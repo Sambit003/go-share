@@ -14,6 +14,7 @@ import (
 
 	"go-share/internal/crypto"
 	"go-share/internal/lan"
+	"go-share/internal/tlsutil"
 )
 
 // Config holds all validated runtime configuration for go-share.
@@ -36,6 +37,12 @@ type Config struct {
 	MDNSEnabled      bool
 	MDNSHostname     string
 	MDNSInstanceName string
+
+	TLSMode          tlsutil.Mode
+	TLSCertsDir      string
+	TLSCertFile      string
+	TLSKeyFile       string
+	HTTPRedirectAddr string
 
 	JWTSecret     []byte
 	JWTIssuer     string
@@ -96,6 +103,10 @@ func Load(envFiles ...string) (Config, error) {
 		PublicBaseURL:    getEnv("PUBLIC_BASE_URL", ""),
 		MDNSHostname:     getEnv("MDNS_HOSTNAME", "goshare"),
 		MDNSInstanceName: getEnv("MDNS_INSTANCE_NAME", "Go-Share"),
+		TLSCertsDir:      getEnv("TLS_CERTS_DIR", "./data/certs"),
+		TLSCertFile:      getEnv("TLS_CERT_FILE", ""),
+		TLSKeyFile:       getEnv("TLS_KEY_FILE", ""),
+		HTTPRedirectAddr: getEnv("HTTP_REDIRECT_ADDR", ""),
 		JWTIssuer:        getEnv("JWT_ISSUER", "go-share"),
 		DBDriver:        strings.ToLower(getEnv("DB_DRIVER", "local")),
 		DBLocalDir:      getEnv("DB_LOCAL_DIR", "./data/state"),
@@ -181,6 +192,9 @@ func Load(envFiles ...string) (Config, error) {
 	if cfg.PQCProfile, err = crypto.ParseSecurityProfile(os.Getenv("PQC_PROFILE")); err != nil {
 		return Config{}, err
 	}
+	if cfg.TLSMode, err = tlsutil.ParseMode(os.Getenv("TLS_MODE")); err != nil {
+		return Config{}, err
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -229,6 +243,15 @@ func (c Config) Validate() error {
 	}
 	if c.HashAlgorithm != "" && c.HashAlgorithm != "sha384" && c.HashAlgorithm != "sha512" {
 		return fmt.Errorf("unsupported HASH_ALGORITHM %q (expected sha384 or sha512)", c.HashAlgorithm)
+	}
+	if c.TLSMode != "" && c.TLSMode != tlsutil.ModeOff && c.TLSMode != tlsutil.ModeAuto && c.TLSMode != tlsutil.ModeCustom {
+		return fmt.Errorf("unsupported TLS_MODE %q (expected off, auto, or custom)", c.TLSMode)
+	}
+	if c.TLSMode == tlsutil.ModeAuto && strings.TrimSpace(c.TLSCertsDir) == "" {
+		return errors.New("TLS_CERTS_DIR is required when TLS_MODE=auto")
+	}
+	if c.TLSMode == tlsutil.ModeCustom && (strings.TrimSpace(c.TLSCertFile) == "" || strings.TrimSpace(c.TLSKeyFile) == "") {
+		return errors.New("TLS_CERT_FILE and TLS_KEY_FILE are required when TLS_MODE=custom")
 	}
 	bm := strings.ToLower(strings.TrimSpace(c.BindMode))
 	if bm != "" && bm != "lan" && bm != "all" && bm != "loopback" && !strings.HasPrefix(bm, "interface:") {

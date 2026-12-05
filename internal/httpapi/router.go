@@ -14,6 +14,7 @@ import (
 	"go-share/internal/repository"
 	"go-share/internal/service"
 	"go-share/internal/storage"
+	"go-share/internal/tlsutil"
 )
 
 // Dependencies bundles all services and settings required by the HTTP API.
@@ -36,6 +37,9 @@ type Dependencies struct {
 	LANEndpoints       []lan.Endpoint
 	ReachableURLs      []string
 	CryptoPosture      crypto.CryptoPosture
+	TLSMode            tlsutil.Mode
+	CACertPEM          []byte
+	TLSCertInfo        *tlsutil.CertInfo
 }
 
 type route struct {
@@ -130,6 +134,9 @@ func NewHandler(deps Dependencies) http.Handler {
 		lanEndpoints:  deps.LANEndpoints,
 		reachableURLs: deps.ReachableURLs,
 		cryptoPosture: deps.CryptoPosture,
+		tlsMode:       deps.TLSMode,
+		caCertPEM:     deps.CACertPEM,
+		tlsCertInfo:   deps.TLSCertInfo,
 	}
 	authH := &authHandler{
 		svc:    deps.AuthService,
@@ -153,6 +160,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/healthz", http.HandlerFunc(healthH.liveness))
 	rt.handle(http.MethodGet, "/readyz", http.HandlerFunc(healthH.readiness))
 	rt.handle(http.MethodGet, "/openapi.yaml", http.HandlerFunc(healthH.openAPI))
+	rt.handle(http.MethodGet, "/ca.crt", http.HandlerFunc(healthH.caCert))
 	rt.handle(http.MethodGet, "/api/v1/system/network", limitMW(requireAuth(http.HandlerFunc(healthH.networkInfo))))
 	rt.handle(http.MethodGet, "/api/v1/system/crypto", limitMW(requireAuth(http.HandlerFunc(healthH.cryptoInfo))))
 
