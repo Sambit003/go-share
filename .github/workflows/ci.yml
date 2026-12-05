@@ -27,5 +27,5 @@ jobs:
 
       - name: Build with PostgreSQL driver
         run: |
-          go get github.com/jackc/pgx/v5@v5.7.5
+          go get github.com/jackc/pgx/v5/stdlib@v5.7.5
           go build -tags postgres ./cmd/server
