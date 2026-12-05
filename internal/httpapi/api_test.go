@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -94,6 +95,7 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 		LANOnly:            true,
 		BindMode:           "lan",
 		ReachableURLs:      []string{"http://127.0.0.1:8080"},
+		CryptoPosture:      crypto.BuildPosture(crypto.ProfileHybrid, "sha384", true),
 	})
 
 	env.server = httptest.NewServer(handler)
@@ -312,6 +314,8 @@ func TestFileUploadEncryptionIsolationAndDeletion(t *testing.T) {
 	_, _ = rand.Read(largePayload)
 	sum := sha256.Sum256(largePayload)
 	expectedSHA := hex.EncodeToString(sum[:])
+	sum384 := sha512.Sum384(largePayload)
+	expectedSHA384 := hex.EncodeToString(sum384[:])
 
 	_, managedFile := env.uploadFile(t, aliceToken, `quarterly "report".bin`, largePayload, map[string]string{
 		"description":     "Q4 encrypted report",
@@ -320,18 +324,18 @@ func TestFileUploadEncryptionIsolationAndDeletion(t *testing.T) {
 	if managedFile.EncryptionMode != domain.EncryptionManaged {
 		t.Fatalf("expected managed encryption, got %s", managedFile.EncryptionMode)
 	}
-	if managedFile.SHA256 != expectedSHA || managedFile.Size != int64(len(largePayload)) {
-		t.Fatalf("checksum/size mismatch: got sha=%s size=%d", managedFile.SHA256, managedFile.Size)
+	if managedFile.SHA256 != expectedSHA || managedFile.SHA384 != expectedSHA384 || managedFile.Size != int64(len(largePayload)) {
+		t.Fatalf("checksum/size mismatch: got sha256=%s sha384=%s size=%d", managedFile.SHA256, managedFile.SHA384, managedFile.Size)
 	}
 
-	// Verify file on disk is actually encrypted (starts with GSHR magic, not plaintext)
+	// Verify file on disk is actually encrypted with GSHR v2 header (not plaintext)
 	diskPath := filepath.Join(env.storageDir, aliceID, managedFile.ID)
 	rawDisk, err := os.ReadFile(diskPath)
 	if err != nil {
 		t.Fatalf("expected encrypted blob at %s: %v", diskPath, err)
 	}
-	if !bytes.HasPrefix(rawDisk, []byte("GSHR")) {
-		t.Fatal("stored blob does not start with GSHR encrypted stream header")
+	if !bytes.HasPrefix(rawDisk, []byte{'G', 'S', 'H', 'R', 0x02}) {
+		t.Fatal("stored blob does not start with GSHR v2 encrypted stream header")
 	}
 
 	// Download and verify byte-for-byte plaintext match + safe Content-Disposition
@@ -688,5 +692,24 @@ func TestSystemNetworkEndpointRequiresAuth(t *testing.T) {
 	}
 	if !body.LANOnly || body.BindMode != "lan" || len(body.ReachableURLs) == 0 {
 		t.Fatalf("unexpected network info: %+v", body)
+	}
+
+	// Verify /api/v1/system/crypto returns active CNSA 2.0 / PQC posture
+	cryptoUnauth := env.doJSON(t, http.MethodGet, "/api/v1/system/crypto", "", nil, nil)
+	_ = cryptoUnauth.Body.Close()
+	if cryptoUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth on /system/crypto, got %d", cryptoUnauth.StatusCode)
+	}
+	cryptoResp := env.doJSON(t, http.MethodGet, "/api/v1/system/crypto", token, nil, nil)
+	defer cryptoResp.Body.Close()
+	if cryptoResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/v1/system/crypto, got %d", cryptoResp.StatusCode)
+	}
+	var posture crypto.CryptoPosture
+	if err := json.NewDecoder(cryptoResp.Body).Decode(&posture); err != nil {
+		t.Fatalf("decode crypto posture: %v", err)
+	}
+	if posture.StreamFormat != "GSHR-v2" || posture.SymmetricCipher != "AES-256-GCM" || posture.PasswordKDF != "PBKDF2-HMAC-SHA512" {
+		t.Fatalf("unexpected crypto posture: %+v", posture)
 	}
 }

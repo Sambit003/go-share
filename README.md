@@ -4,9 +4,10 @@ A production-grade, encrypted file-sharing REST API written in Go.
 
 ## Key Features
 
-- **Streaming Chunked AES-256-GCM Encryption (`GSHR` v1)**
-  - HKDF-SHA256 per-file key derivation, unique per-chunk 96-bit nonces (`noncePrefix || chunkIndex`), and associated data binding the stream header, chunk index, and finality flag (prevents nonce reuse, reordering, truncation, and trailing-byte injection).
+- **Streaming Chunked AES-256-GCM Encryption (`GSHR` v2, NSA CNSA 2.0 Aligned)**
+  - Algorithm-agile `GSHR` v2 format with **HKDF-SHA384 / HKDF-SHA512** per-file key derivation (with full backward decryption of `GSHR` v1 streams), unique per-chunk 96-bit nonces (`noncePrefix || chunkIndex`), dual SHA-256 + SHA-384 integrity digests, and associated data binding the stream header, chunk index, and finality flag.
   - Constant `O(chunkSize)` memory streaming for both uploads and downloads.
+  - Configurable `PQC_PROFILE` (`hybrid` default or `cnsa2` strict mode) targeting Go 1.26 native post-quantum primitives (`crypto/mlkem`, `crypto/hpke`, `crypto/mldsa`, hybrid PQC TLS 1.3).
   - **Envelope Encryption (`managed`)**: Random 256-bit per-file DEK wrapped with `STORAGE_MASTER_KEY` — clients never handle raw encryption keys.
   - **Zero-Knowledge Passphrase Mode (`passphrase`)**: Wraps the per-file DEK using PBKDF2-HMAC-SHA256 derived from a client-supplied passphrase that the server never stores.
 - **Full File-Sharing Workflows**
@@ -17,7 +18,7 @@ A production-grade, encrypted file-sharing REST API written in Go.
   - **S3-Compatible Object Storage (`STORAGE_DRIVER=s3`)**: Pure-Go AWS SigV4 client supporting AWS S3, MinIO, and Cloudflare R2.
 - **Clean Layered Architecture & Production Ops**
   - Strict dependency injection (`cmd/server` -> `internal/httpapi` -> `internal/service` -> `internal/repository` / `internal/storage`).
-  - Access + refresh HS256 JWT authentication, salted PBKDF2-HMAC-SHA256 (OWASP 600k iterations) password hashing, constant-time verification, and timing-equalized login.
+  - Access + refresh HS256 JWT authentication, salted PBKDF2-HMAC-SHA512 password hashing (with backward PBKDF2-HMAC-SHA256 verification), constant-time verification, and timing-equalized login.
   - Structured `log/slog` logging (with automatic token redaction), request IDs, panic recovery, CORS, per-IP token-bucket rate limiting, graceful shutdown, `/healthz`, `/readyz`, and embedded OpenAPI 3.1 docs at `/openapi.yaml`.
 
 ## Quick Start

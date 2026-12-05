@@ -6,53 +6,102 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"math"
 )
 
 const (
-	streamMagic       = "GSHR"
-	streamVersion     = byte(1)
-	streamHeaderSize  = 4 + 1 + 1 + 4 + 32 + 8 // 50 bytes
-	frameHeaderSize   = 4 + 1                  // 5 bytes (uint32 ciphertext len + 1-byte final flag)
-	DefaultChunkSize  = 64 * 1024              // 64 KiB
-	MinChunkSize      = 1024                   // 1 KiB
-	MaxChunkSize      = 16 * 1024 * 1024       // 16 MiB
-	hkdfStreamInfo    = "go-share-aead-stream-v1"
-	streamSaltSize    = 32
-	streamNoncePrefix = 8
-	streamNonceSize   = 12
+	streamMagic        = "GSHR"
+	streamVersionV1    = byte(1)
+	streamVersionV2    = byte(2)
+	streamHeaderV1Size = 4 + 1 + 1 + 4 + 32 + 8     // 50 bytes
+	streamHeaderV2Size = 4 + 1 + 1 + 1 + 1 + 4 + 32 + 8 // 52 bytes
+	frameHeaderSize    = 4 + 1                      // 5 bytes (uint32 ciphertext len + 1-byte final flag)
+	DefaultChunkSize   = 64 * 1024                  // 64 KiB
+	MinChunkSize       = 1024                       // 1 KiB
+	MaxChunkSize       = 16 * 1024 * 1024           // 16 MiB
+	hkdfStreamInfoV1   = "go-share-aead-stream-v1"
+	hkdfStreamInfoV2   = "go-share-aead-stream-v2"
+	streamSaltSize     = 32
+	streamNoncePrefix  = 8
+	streamNonceSize    = 12
 )
 
+// SuiteID identifies the AEAD + HKDF hash suite encoded in a GSHR stream header.
+type SuiteID uint8
+
+const (
+	SuiteAES256GCM_HKDFSHA256 SuiteID = 1 // GSHR v1 legacy
+	SuiteAES256GCM_HKDFSHA384 SuiteID = 2 // GSHR v2 default (CNSA 2.0 aligned)
+	SuiteAES256GCM_HKDFSHA512 SuiteID = 3 // GSHR v2 high-margin
+)
+
+func (s SuiteID) String() string {
+	switch s {
+	case SuiteAES256GCM_HKDFSHA256:
+		return "AES-256-GCM+HKDF-SHA256"
+	case SuiteAES256GCM_HKDFSHA384:
+		return "AES-256-GCM+HKDF-SHA384"
+	case SuiteAES256GCM_HKDFSHA512:
+		return "AES-256-GCM+HKDF-SHA512"
+	default:
+		return fmt.Sprintf("unknown-suite(%d)", s)
+	}
+}
+
+func (s SuiteID) isValid() bool {
+	return s == SuiteAES256GCM_HKDFSHA256 || s == SuiteAES256GCM_HKDFSHA384 || s == SuiteAES256GCM_HKDFSHA512
+}
+
+// StreamOptions configures chunked authenticated stream encryption.
+type StreamOptions struct {
+	Suite     SuiteID
+	ChunkSize int
+}
+
 var (
-	ErrInvalidKey       = errors.New("encryption key must be 32 bytes")
-	ErrCorruptStream    = errors.New("corrupt or invalid encrypted stream")
-	ErrAuthentication   = errors.New("decryption authentication failed")
-	ErrStreamTooLarge   = errors.New("stream exceeds maximum chunk count")
+	ErrInvalidKey     = errors.New("encryption key must be 32 bytes")
+	ErrCorruptStream  = errors.New("corrupt or invalid encrypted stream")
+	ErrAuthentication = errors.New("decryption authentication failed")
+	ErrStreamTooLarge = errors.New("stream exceeds maximum chunk count")
 )
 
 // HKDFExtract performs RFC 5869 HKDF-Extract with SHA-256.
 func HKDFExtract(secret, salt []byte) []byte {
-	if len(salt) == 0 {
-		salt = make([]byte, sha256.Size)
-	}
-	mac := hmac.New(sha256.New, salt)
-	mac.Write(secret)
-	return mac.Sum(nil)
+	return HKDFExtractHash(sha256.New, secret, salt)
 }
 
 // HKDFExpand performs RFC 5869 HKDF-Expand with SHA-256.
 func HKDFExpand(prk, info []byte, length int) ([]byte, error) {
-	if length <= 0 || length > 255*sha256.Size {
+	return HKDFExpandHash(sha256.New, prk, info, length)
+}
+
+// HKDFExtractHash performs RFC 5869 HKDF-Extract with an arbitrary hash constructor.
+func HKDFExtractHash(newHash func() hash.Hash, secret, salt []byte) []byte {
+	hashSize := newHash().Size()
+	if len(salt) == 0 {
+		salt = make([]byte, hashSize)
+	}
+	mac := hmac.New(newHash, salt)
+	mac.Write(secret)
+	return mac.Sum(nil)
+}
+
+// HKDFExpandHash performs RFC 5869 HKDF-Expand with an arbitrary hash constructor.
+func HKDFExpandHash(newHash func() hash.Hash, prk, info []byte, length int) ([]byte, error) {
+	hashSize := newHash().Size()
+	if length <= 0 || length > 255*hashSize {
 		return nil, errors.New("invalid HKDF output length")
 	}
 	out := make([]byte, 0, length)
 	var prev []byte
 	var counter byte = 1
-	mac := hmac.New(sha256.New, prk)
+	mac := hmac.New(newHash, prk)
 	for len(out) < length {
 		mac.Reset()
 		mac.Write(prev)
@@ -65,13 +114,30 @@ func HKDFExpand(prk, info []byte, length int) ([]byte, error) {
 	return out[:length], nil
 }
 
-// EncryptStream encrypts src to dst using versioned chunked AES-256-GCM with HKDF-derived
-// per-stream keys, unique per-chunk nonces, and AAD binding header, chunk index, and finality.
-// It operates in O(chunkSize) memory and returns the number of plaintext bytes read.
+// EncryptStream encrypts src to dst using the default CNSA 2.0-aligned GSHR v2 suite
+// (AES-256-GCM + HKDF-SHA384) with unique per-chunk nonces and header/index/finality AAD.
 func EncryptStream(dst io.Writer, src io.Reader, key []byte, chunkSize int) (int64, error) {
+	return EncryptStreamWithOptions(dst, src, key, StreamOptions{
+		Suite:     SuiteAES256GCM_HKDFSHA384,
+		ChunkSize: chunkSize,
+	})
+}
+
+// EncryptStreamWithOptions writes a versioned GSHR v2 (or v1 when Suite==SuiteAES256GCM_HKDFSHA256)
+// chunked AEAD stream in O(chunkSize) memory and returns plaintext bytes read.
+func EncryptStreamWithOptions(dst io.Writer, src io.Reader, key []byte, opts StreamOptions) (int64, error) {
 	if len(key) != 32 {
 		return 0, ErrInvalidKey
 	}
+	suite := opts.Suite
+	if suite == 0 {
+		suite = SuiteAES256GCM_HKDFSHA384
+	}
+	if !suite.isValid() {
+		return 0, fmt.Errorf("unsupported stream suite %d", suite)
+	}
+
+	chunkSize := opts.ChunkSize
 	if chunkSize <= 0 {
 		chunkSize = DefaultChunkSize
 	}
@@ -79,34 +145,54 @@ func EncryptStream(dst io.Writer, src io.Reader, key []byte, chunkSize int) (int
 		return 0, fmt.Errorf("chunk size %d out of bounds [%d, %d]", chunkSize, MinChunkSize, MaxChunkSize)
 	}
 
-	var header [streamHeaderSize]byte
-	copy(header[0:4], streamMagic)
-	header[4] = streamVersion
-	header[5] = 0 // reserved flags
-	binary.BigEndian.PutUint32(header[6:10], uint32(chunkSize))
-	if _, err := io.ReadFull(rand.Reader, header[10:42]); err != nil {
+	var salt [streamSaltSize]byte
+	if _, err := io.ReadFull(rand.Reader, salt[:]); err != nil {
 		return 0, fmt.Errorf("generate stream salt: %w", err)
 	}
-	if _, err := io.ReadFull(rand.Reader, header[42:50]); err != nil {
+	var noncePrefix [streamNoncePrefix]byte
+	if _, err := io.ReadFull(rand.Reader, noncePrefix[:]); err != nil {
 		return 0, fmt.Errorf("generate stream nonce prefix: %w", err)
 	}
 
-	gcm, err := newStreamGCM(key, header[10:42])
+	var header []byte
+	if suite == SuiteAES256GCM_HKDFSHA256 {
+		var h [streamHeaderV1Size]byte
+		copy(h[0:4], streamMagic)
+		h[4] = streamVersionV1
+		h[5] = 0
+		binary.BigEndian.PutUint32(h[6:10], uint32(chunkSize))
+		copy(h[10:42], salt[:])
+		copy(h[42:50], noncePrefix[:])
+		header = h[:]
+	} else {
+		var h [streamHeaderV2Size]byte
+		copy(h[0:4], streamMagic)
+		h[4] = streamVersionV2
+		h[5] = byte(suite)
+		h[6] = 0 // flags
+		h[7] = 0 // reserved
+		binary.BigEndian.PutUint32(h[8:12], uint32(chunkSize))
+		copy(h[12:44], salt[:])
+		copy(h[44:52], noncePrefix[:])
+		header = h[:]
+	}
+
+	gcm, err := newStreamGCMForSuite(suite, key, salt[:])
 	if err != nil {
 		return 0, err
 	}
 
-	if _, err := dst.Write(header[:]); err != nil {
+	if _, err := dst.Write(header); err != nil {
 		return 0, fmt.Errorf("write stream header: %w", err)
 	}
 
 	plainBuf := make([]byte, chunkSize)
 	var frameHdr [frameHeaderSize]byte
 	var nonce [streamNonceSize]byte
-	copy(nonce[0:streamNoncePrefix], header[42:50])
+	copy(nonce[0:streamNoncePrefix], noncePrefix[:])
 
-	var aad [streamHeaderSize + 8 + 1]byte
-	copy(aad[0:streamHeaderSize], header[:])
+	aad := make([]byte, len(header)+8+1)
+	copy(aad[0:len(header)], header)
 
 	var chunkIdx uint64
 	var totalPlain int64
@@ -129,10 +215,10 @@ func EncryptStream(dst io.Writer, src io.Reader, key []byte, chunkSize int) (int
 
 		totalPlain += int64(n)
 		binary.BigEndian.PutUint32(nonce[streamNoncePrefix:streamNonceSize], uint32(chunkIdx))
-		binary.BigEndian.PutUint64(aad[streamHeaderSize:streamHeaderSize+8], chunkIdx)
-		aad[streamHeaderSize+8] = finalByte
+		binary.BigEndian.PutUint64(aad[len(header):len(header)+8], chunkIdx)
+		aad[len(header)+8] = finalByte
 
-		ciphertext := gcm.Seal(nil, nonce[:], plainBuf[:n], aad[:])
+		ciphertext := gcm.Seal(nil, nonce[:], plainBuf[:n], aad)
 		binary.BigEndian.PutUint32(frameHdr[0:4], uint32(len(ciphertext)))
 		frameHdr[4] = finalByte
 
@@ -151,51 +237,94 @@ func EncryptStream(dst io.Writer, src io.Reader, key []byte, chunkSize int) (int
 }
 
 type decryptStreamReader struct {
-	src       io.Reader
-	gcm       cipher.AEAD
-	header    [streamHeaderSize]byte
-	chunkSize int
-	chunkIdx  uint64
-	buf       []byte
-	seenFinal bool
-	err       error
+	src         io.Reader
+	gcm         cipher.AEAD
+	header      []byte
+	noncePrefix [streamNoncePrefix]byte
+	chunkSize   int
+	chunkIdx    uint64
+	buf         []byte
+	seenFinal   bool
+	err         error
 }
 
-// NewDecryptReader validates the stream header and returns an io.Reader that decrypts
-// and authenticates chunks incrementally in O(chunkSize) memory.
+// NewDecryptReader auto-detects GSHR v1 or v2 headers and returns an io.Reader
+// that decrypts and authenticates chunks incrementally in O(chunkSize) memory.
 func NewDecryptReader(src io.Reader, key []byte) (io.Reader, error) {
 	if len(key) != 32 {
 		return nil, ErrInvalidKey
 	}
 
-	var header [streamHeaderSize]byte
-	if _, err := io.ReadFull(src, header[:]); err != nil {
+	var prefix [5]byte
+	if _, err := io.ReadFull(src, prefix[:]); err != nil {
 		return nil, fmt.Errorf("%w: truncated header", ErrCorruptStream)
 	}
-	if string(header[0:4]) != streamMagic {
+	if string(prefix[0:4]) != streamMagic {
 		return nil, fmt.Errorf("%w: bad magic", ErrCorruptStream)
 	}
-	if header[4] != streamVersion {
-		return nil, fmt.Errorf("%w: unsupported version %d", ErrCorruptStream, header[4])
+
+	version := prefix[4]
+	var (
+		header      []byte
+		suite       SuiteID
+		chunkSize   int
+		salt        []byte
+		noncePrefix [streamNoncePrefix]byte
+	)
+
+	switch version {
+	case streamVersionV1:
+		h := make([]byte, streamHeaderV1Size)
+		copy(h[:5], prefix[:])
+		if _, err := io.ReadFull(src, h[5:]); err != nil {
+			return nil, fmt.Errorf("%w: truncated v1 header", ErrCorruptStream)
+		}
+		if h[5] != 0 {
+			return nil, fmt.Errorf("%w: unsupported flags %d", ErrCorruptStream, h[5])
+		}
+		suite = SuiteAES256GCM_HKDFSHA256
+		chunkSize = int(binary.BigEndian.Uint32(h[6:10]))
+		salt = h[10:42]
+		copy(noncePrefix[:], h[42:50])
+		header = h
+
+	case streamVersionV2:
+		h := make([]byte, streamHeaderV2Size)
+		copy(h[:5], prefix[:])
+		if _, err := io.ReadFull(src, h[5:]); err != nil {
+			return nil, fmt.Errorf("%w: truncated v2 header", ErrCorruptStream)
+		}
+		suite = SuiteID(h[5])
+		if suite != SuiteAES256GCM_HKDFSHA384 && suite != SuiteAES256GCM_HKDFSHA512 {
+			return nil, fmt.Errorf("%w: unsupported v2 suite %d", ErrCorruptStream, suite)
+		}
+		if h[6] != 0 || h[7] != 0 {
+			return nil, fmt.Errorf("%w: unsupported v2 flags", ErrCorruptStream)
+		}
+		chunkSize = int(binary.BigEndian.Uint32(h[8:12]))
+		salt = h[12:44]
+		copy(noncePrefix[:], h[44:52])
+		header = h
+
+	default:
+		return nil, fmt.Errorf("%w: unsupported version %d", ErrCorruptStream, version)
 	}
-	if header[5] != 0 {
-		return nil, fmt.Errorf("%w: unsupported flags %d", ErrCorruptStream, header[5])
-	}
-	chunkSize := int(binary.BigEndian.Uint32(header[6:10]))
+
 	if chunkSize < MinChunkSize || chunkSize > MaxChunkSize {
 		return nil, fmt.Errorf("%w: invalid chunk size %d", ErrCorruptStream, chunkSize)
 	}
 
-	gcm, err := newStreamGCM(key, header[10:42])
+	gcm, err := newStreamGCMForSuite(suite, key, salt)
 	if err != nil {
 		return nil, err
 	}
 
 	return &decryptStreamReader{
-		src:       src,
-		gcm:       gcm,
-		header:    header,
-		chunkSize: chunkSize,
+		src:         src,
+		gcm:         gcm,
+		header:      header,
+		noncePrefix: noncePrefix,
+		chunkSize:   chunkSize,
 	}, nil
 }
 
@@ -246,15 +375,15 @@ func (r *decryptStreamReader) readNextChunk() error {
 	}
 
 	var nonce [streamNonceSize]byte
-	copy(nonce[0:streamNoncePrefix], r.header[42:50])
+	copy(nonce[0:streamNoncePrefix], r.noncePrefix[:])
 	binary.BigEndian.PutUint32(nonce[streamNoncePrefix:streamNonceSize], uint32(r.chunkIdx))
 
-	var aad [streamHeaderSize + 8 + 1]byte
-	copy(aad[0:streamHeaderSize], r.header[:])
-	binary.BigEndian.PutUint64(aad[streamHeaderSize:streamHeaderSize+8], r.chunkIdx)
-	aad[streamHeaderSize+8] = finalByte
+	aad := make([]byte, len(r.header)+8+1)
+	copy(aad[0:len(r.header)], r.header)
+	binary.BigEndian.PutUint64(aad[len(r.header):len(r.header)+8], r.chunkIdx)
+	aad[len(r.header)+8] = finalByte
 
-	plain, err := r.gcm.Open(nil, nonce[:], ct, aad[:])
+	plain, err := r.gcm.Open(nil, nonce[:], ct, aad)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrAuthentication, err)
 	}
@@ -272,9 +401,27 @@ func (r *decryptStreamReader) readNextChunk() error {
 	return nil
 }
 
-func newStreamGCM(masterKey, salt []byte) (cipher.AEAD, error) {
-	prk := HKDFExtract(masterKey, salt)
-	derived, err := HKDFExpand(prk, []byte(hkdfStreamInfo), 32)
+func newStreamGCMForSuite(suite SuiteID, masterKey, salt []byte) (cipher.AEAD, error) {
+	var (
+		newHash func() hash.Hash
+		info    string
+	)
+	switch suite {
+	case SuiteAES256GCM_HKDFSHA256:
+		newHash = sha256.New
+		info = hkdfStreamInfoV1
+	case SuiteAES256GCM_HKDFSHA384:
+		newHash = sha512.New384
+		info = hkdfStreamInfoV2 + "-sha384"
+	case SuiteAES256GCM_HKDFSHA512:
+		newHash = sha512.New
+		info = hkdfStreamInfoV2 + "-sha512"
+	default:
+		return nil, fmt.Errorf("unsupported suite %d", suite)
+	}
+
+	prk := HKDFExtractHash(newHash, masterKey, salt)
+	derived, err := HKDFExpandHash(newHash, prk, []byte(info), 32)
 	if err != nil {
 		return nil, err
 	}

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"go-share/internal/crypto"
 	"go-share/internal/lan"
 )
 
@@ -38,6 +39,8 @@ type Config struct {
 	JWTRefreshTTL time.Duration
 
 	StorageMasterKey []byte
+	PQCProfile       crypto.SecurityProfile
+	HashAlgorithm    string
 
 	DBDriver       string
 	DBLocalDir     string
@@ -99,6 +102,7 @@ func Load(envFiles ...string) (Config, error) {
 		DBSSLMode:       getEnv("DB_SSLMODE", "disable"),
 		StorageDriver:   strings.ToLower(getEnv("STORAGE_DRIVER", "local")),
 		StorageBasePath: getEnv("STORAGE_BASE_PATH", "./uploads"),
+		HashAlgorithm:   strings.ToLower(getEnv("HASH_ALGORITHM", "sha384")),
 		S3Endpoint:      getEnv("S3_ENDPOINT", ""),
 		S3Region:        getEnv("S3_REGION", "us-east-1"),
 		S3Bucket:        getEnv("S3_BUCKET", ""),
@@ -165,6 +169,9 @@ func Load(envFiles ...string) (Config, error) {
 		}
 		cfg.StorageMasterKey = key
 	}
+	if cfg.PQCProfile, err = crypto.ParseSecurityProfile(os.Getenv("PQC_PROFILE")); err != nil {
+		return Config{}, err
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -207,6 +214,12 @@ func (c Config) Validate() error {
 	}
 	if len(c.StorageMasterKey) > 0 && len(c.StorageMasterKey) != 32 {
 		return errors.New("STORAGE_MASTER_KEY must decode to exactly 32 bytes")
+	}
+	if c.PQCProfile != "" && !c.PQCProfile.IsValid() {
+		return fmt.Errorf("unsupported PQC_PROFILE %q (expected hybrid or cnsa2)", c.PQCProfile)
+	}
+	if c.HashAlgorithm != "" && c.HashAlgorithm != "sha384" && c.HashAlgorithm != "sha512" {
+		return fmt.Errorf("unsupported HASH_ALGORITHM %q (expected sha384 or sha512)", c.HashAlgorithm)
 	}
 	bm := strings.ToLower(strings.TrimSpace(c.BindMode))
 	if bm != "" && bm != "lan" && bm != "all" && bm != "loopback" && !strings.HasPrefix(bm, "interface:") {

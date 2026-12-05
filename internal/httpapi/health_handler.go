@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"go-share/api"
+	"go-share/internal/crypto"
 	"go-share/internal/lan"
 	"go-share/internal/repository"
 	"go-share/internal/storage"
@@ -18,6 +19,7 @@ type healthHandler struct {
 	bindMode      string
 	lanEndpoints  []lan.Endpoint
 	reachableURLs []string
+	cryptoPosture crypto.CryptoPosture
 }
 
 func (h *healthHandler) liveness(w http.ResponseWriter, r *http.Request) {
@@ -77,4 +79,8 @@ func (h *healthHandler) networkInfo(w http.ResponseWriter, r *http.Request) {
 		"reachable_urls": urls,
 		"endpoints":      endpoints,
 	})
+}
+
+func (h *healthHandler) cryptoInfo(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, h.cryptoPosture)
 }

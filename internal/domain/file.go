@@ -32,6 +32,7 @@ type File struct {
 	ContentType    string         `json:"content_type"`
 	Size           int64          `json:"size"`
 	SHA256         string         `json:"sha256"`
+	SHA384         string         `json:"sha384,omitempty"`
 	Description    string         `json:"description"`
 	StorageKey     string         `json:"-"`
 	EncryptionMode EncryptionMode `json:"encryption_mode"`

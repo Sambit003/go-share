@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS files (
     content_type    TEXT NOT NULL DEFAULT 'application/octet-stream',
     size            BIGINT NOT NULL CHECK (size >= 0),
     sha256          TEXT NOT NULL,
+    sha384          TEXT NOT NULL DEFAULT '',
     description     TEXT NOT NULL DEFAULT '',
     storage_key     TEXT NOT NULL UNIQUE,
     encryption_mode TEXT NOT NULL DEFAULT 'none' CHECK (encryption_mode IN ('none', 'managed', 'passphrase')),
