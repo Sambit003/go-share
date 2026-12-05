@@ -76,6 +76,7 @@ type storedFile struct {
 	ContentType    string                `json:"content_type"`
 	Size           int64                 `json:"size"`
 	SHA256         string                `json:"sha256"`
+	SHA384         string                `json:"sha384,omitempty"`
 	Description    string                `json:"description"`
 	StorageKey     string                `json:"storage_key"`
 	EncryptionMode domain.EncryptionMode `json:"encryption_mode"`
@@ -96,6 +97,7 @@ func toStoredFile(f domain.File) storedFile {
 		ContentType:    f.ContentType,
 		Size:           f.Size,
 		SHA256:         f.SHA256,
+		SHA384:         f.SHA384,
 		Description:    f.Description,
 		StorageKey:     f.StorageKey,
 		EncryptionMode: f.EncryptionMode,
@@ -117,6 +119,7 @@ func (f storedFile) toDomain() domain.File {
 		ContentType:    f.ContentType,
 		Size:           f.Size,
 		SHA256:         f.SHA256,
+		SHA384:         f.SHA384,
 		Description:    f.Description,
 		StorageKey:     f.StorageKey,
 		EncryptionMode: f.EncryptionMode,

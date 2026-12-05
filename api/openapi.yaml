@@ -54,6 +54,7 @@ components:
         content_type: { type: string }
         size: { type: integer, format: int64 }
         sha256: { type: string }
+        sha384: { type: string }
         description: { type: string }
         encryption_mode: { type: string, enum: [none, managed, passphrase] }
         created_at: { type: string, format: date-time }
@@ -106,6 +107,12 @@ paths:
       summary: List discovered LAN endpoints, bind mode, and reachable URLs
       responses:
         "200": { description: Network reachability metadata }
+        "401": { description: Unauthorized }
+  /api/v1/system/crypto:
+    get:
+      summary: Inspect active CNSA 2.0 / PQC cryptographic posture
+      responses:
+        "200": { description: Active non-sensitive cryptographic suite posture }
         "401": { description: Unauthorized }
   /api/v1/auth/register:
     post:

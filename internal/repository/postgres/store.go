@@ -123,11 +123,11 @@ type FileRepo struct{ db *sql.DB }
 
 func (r *FileRepo) Create(ctx context.Context, file *domain.File) error {
 	const q = `
-		INSERT INTO files (id, owner_id, name, content_type, size, sha256, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`
+		INSERT INTO files (id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`
 	_, err := r.db.ExecContext(ctx, q,
 		file.ID, file.OwnerID, file.Name, file.ContentType, file.Size,
-		file.SHA256, file.Description, file.StorageKey, string(file.EncryptionMode),
+		file.SHA256, file.SHA384, file.Description, file.StorageKey, string(file.EncryptionMode),
 		file.WrappedDEK, file.CreatedAt.UTC(), file.UpdatedAt.UTC(),
 	)
 	if err != nil {
@@ -141,13 +141,13 @@ func (r *FileRepo) Create(ctx context.Context, file *domain.File) error {
 
 func (r *FileRepo) GetByID(ctx context.Context, id string) (*domain.File, error) {
 	const q = `
-		SELECT id, owner_id, name, content_type, size, sha256, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at
+		SELECT id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at
 		FROM files WHERE id = $1`
 	var f domain.File
 	var encMode string
 	err := r.db.QueryRowContext(ctx, q, id).Scan(
 		&f.ID, &f.OwnerID, &f.Name, &f.ContentType, &f.Size,
-		&f.SHA256, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
+		&f.SHA256, &f.SHA384, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
 		&f.CreatedAt, &f.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -184,7 +184,7 @@ func (r *FileRepo) List(ctx context.Context, filter domain.ListFilesFilter) (dom
 			return domain.Page[domain.File]{}, fmt.Errorf("count files: %w", err)
 		}
 		q := fmt.Sprintf(`
-			SELECT id, owner_id, name, content_type, size, sha256, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at
+			SELECT id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at
 			FROM files
 			WHERE owner_id = $1
 			ORDER BY %s %s, id ASC
@@ -199,7 +199,7 @@ func (r *FileRepo) List(ctx context.Context, filter domain.ListFilesFilter) (dom
 			return domain.Page[domain.File]{}, fmt.Errorf("count filtered files: %w", err)
 		}
 		q := fmt.Sprintf(`
-			SELECT id, owner_id, name, content_type, size, sha256, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at
+			SELECT id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at
 			FROM files
 			WHERE owner_id = $1 AND (name ILIKE $2 OR description ILIKE $2)
 			ORDER BY %s %s, id ASC
@@ -217,7 +217,7 @@ func (r *FileRepo) List(ctx context.Context, filter domain.ListFilesFilter) (dom
 		var encMode string
 		if err := rows.Scan(
 			&f.ID, &f.OwnerID, &f.Name, &f.ContentType, &f.Size,
-			&f.SHA256, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
+			&f.SHA256, &f.SHA384, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
 			&f.CreatedAt, &f.UpdatedAt,
 		); err != nil {
 			return domain.Page[domain.File]{}, fmt.Errorf("scan file row: %w", err)
@@ -242,12 +242,12 @@ func (r *FileRepo) UpdateMetadata(ctx context.Context, id, name, description str
 		UPDATE files
 		SET name = $1, description = $2, updated_at = $3
 		WHERE id = $4
-		RETURNING id, owner_id, name, content_type, size, sha256, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at`
+		RETURNING id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at`
 	var f domain.File
 	var encMode string
 	err := r.db.QueryRowContext(ctx, q, name, description, updatedAt.UTC(), id).Scan(
 		&f.ID, &f.OwnerID, &f.Name, &f.ContentType, &f.Size,
-		&f.SHA256, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
+		&f.SHA256, &f.SHA384, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
 		&f.CreatedAt, &f.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -506,7 +506,7 @@ func (r *ShareRepo) ListSharedWithUser(ctx context.Context, recipientID string, 
 	}
 
 	const q = `
-		SELECT f.id, f.owner_id, f.name, f.content_type, f.size, f.sha256, f.description, f.storage_key, f.encryption_mode, f.wrapped_dek, f.created_at, f.updated_at,
+		SELECT f.id, f.owner_id, f.name, f.content_type, f.size, f.sha256, f.sha384, f.description, f.storage_key, f.encryption_mode, f.wrapped_dek, f.created_at, f.updated_at,
 		       fs.id, fs.role, fs.created_at
 		FROM file_shares fs
 		JOIN files f ON f.id = fs.file_id
@@ -525,7 +525,7 @@ func (r *ShareRepo) ListSharedWithUser(ctx context.Context, recipientID string, 
 		var encMode, role string
 		if err := rows.Scan(
 			&v.File.ID, &v.File.OwnerID, &v.File.Name, &v.File.ContentType, &v.File.Size,
-			&v.File.SHA256, &v.File.Description, &v.File.StorageKey, &encMode, &v.File.WrappedDEK,
+			&v.File.SHA256, &v.File.SHA384, &v.File.Description, &v.File.StorageKey, &encMode, &v.File.WrappedDEK,
 			&v.File.CreatedAt, &v.File.UpdatedAt,
 			&v.ShareID, &role, &v.SharedAt,
 		); err != nil {

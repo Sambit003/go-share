@@ -36,6 +36,7 @@ type PublicLinkPreview struct {
 	ContentType            string                `json:"content_type"`
 	Size                   int64                 `json:"size"`
 	SHA256                 string                `json:"sha256"`
+	SHA384                 string                `json:"sha384,omitempty"`
 	Description            string                `json:"description"`
 	EncryptionMode         domain.EncryptionMode `json:"encryption_mode"`
 	RequiresLinkPassword   bool                  `json:"requires_link_password"`
@@ -204,6 +205,7 @@ func (s *ShareService) InspectPublicLink(ctx context.Context, rawToken string) (
 		ContentType:            file.ContentType,
 		Size:                   file.Size,
 		SHA256:                 file.SHA256,
+		SHA384:                 file.SHA384,
 		Description:            file.Description,
 		EncryptionMode:         file.EncryptionMode,
 		RequiresLinkPassword:   link.PasswordHash != "",

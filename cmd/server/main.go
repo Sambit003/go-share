@@ -209,9 +209,11 @@ func runServe(args []string, errOut io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("connect postgres (ensure binary was built with -tags postgres): %w", err)
 		}
-		if err := pg.ApplySchema(ctx, migrations.InitialSchemaUp); err != nil {
-			_ = pg.Close()
-			return fmt.Errorf("apply postgres schema: %w", err)
+		for _, stmt := range migrations.AllUp() {
+			if err := pg.ApplySchema(ctx, stmt); err != nil {
+				_ = pg.Close()
+				return fmt.Errorf("apply postgres schema: %w", err)
+			}
 		}
 		userRepo = pg.Users()
 		fileRepo = pg.Files()
@@ -271,7 +273,9 @@ func runServe(args []string, errOut io.Writer) error {
 	// Wire services
 	authSvc := service.NewAuthService(userRepo, hasher, tokens)
 	fileSvc := service.NewFileService(fileRepo, shareRepo, store, envelope)
+	fileSvc.SetStreamSuite(cfg.PQCProfile.DefaultStreamSuite(cfg.HashAlgorithm))
 	shareSvc := service.NewShareService(fileRepo, userRepo, shareRepo, fileSvc, hasher)
+	posture := crypto.BuildPosture(cfg.PQCProfile, cfg.HashAlgorithm, envelope.HasMasterKey())
 
 	// Discover LAN interfaces and resolve bind address & reachable URLs
 	endpoints, err := lan.DiscoverEndpoints()
@@ -304,6 +308,7 @@ func runServe(args []string, errOut io.Writer) error {
 		BindMode:           cfg.BindMode,
 		LANEndpoints:       endpoints,
 		ReachableURLs:      reachableURLs,
+		CryptoPosture:      posture,
 	})
 
 	srv := &http.Server{
@@ -322,6 +327,8 @@ func runServe(args []string, errOut io.Writer) error {
 			"bind_mode", cfg.BindMode,
 			"lan_only", len(allowedCIDRs) > 0,
 			"reachable_urls", reachableURLs,
+			"pqc_profile", posture.Profile,
+			"stream_suite", posture.StreamSuite,
 			"env", cfg.AppEnv,
 			"jwt_secret_fp", "sha256:"+bootstrap.KeyFingerprint(cfg.JWTSecret),
 			"master_key_fp", "sha256:"+bootstrap.KeyFingerprint(cfg.StorageMasterKey),

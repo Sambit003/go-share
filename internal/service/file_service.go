@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -41,14 +42,15 @@ type DownloadResult struct {
 
 // FileService orchestrates file storage, streaming encryption, and authorization.
 type FileService struct {
-	files    repository.FileRepository
-	shares   repository.ShareRepository
-	storage  storage.Backend
-	envelope *crypto.EnvelopeCipher
-	now      func() time.Time
+	files       repository.FileRepository
+	shares      repository.ShareRepository
+	storage     storage.Backend
+	envelope    *crypto.EnvelopeCipher
+	streamSuite crypto.SuiteID
+	now         func() time.Time
 }
 
-// NewFileService creates a FileService.
+// NewFileService creates a FileService defaulting to CNSA 2.0-aligned GSHR v2 (HKDF-SHA384).
 func NewFileService(
 	files repository.FileRepository,
 	shares repository.ShareRepository,
@@ -56,11 +58,19 @@ func NewFileService(
 	envelope *crypto.EnvelopeCipher,
 ) *FileService {
 	return &FileService{
-		files:    files,
-		shares:   shares,
-		storage:  store,
-		envelope: envelope,
-		now:      time.Now,
+		files:       files,
+		shares:      shares,
+		storage:     store,
+		envelope:    envelope,
+		streamSuite: crypto.SuiteAES256GCM_HKDFSHA384,
+		now:         time.Now,
+	}
+}
+
+// SetStreamSuite configures the GSHR encryption suite used for new uploads.
+func (s *FileService) SetStreamSuite(suite crypto.SuiteID) {
+	if suite != 0 {
+		s.streamSuite = suite
 	}
 }
 
@@ -127,8 +137,9 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 		}
 	}
 
-	hasher := sha256.New()
-	counter := &countingReader{r: io.TeeReader(in.Content, hasher)}
+	hasher256 := sha256.New()
+	hasher384 := sha512.New384()
+	counter := &countingReader{r: io.TeeReader(in.Content, io.MultiWriter(hasher256, hasher384))}
 
 	if mode == domain.EncryptionNone {
 		if _, err := s.storage.Put(ctx, storageKey, counter); err != nil {
@@ -148,7 +159,8 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 		Name:           name,
 		ContentType:    contentType,
 		Size:           counter.n,
-		SHA256:         hex.EncodeToString(hasher.Sum(nil)),
+		SHA256:         hex.EncodeToString(hasher256.Sum(nil)),
+		SHA384:         hex.EncodeToString(hasher384.Sum(nil)),
 		Description:    desc,
 		StorageKey:     storageKey,
 		EncryptionMode: mode,
@@ -168,7 +180,10 @@ func (s *FileService) putEncrypted(ctx context.Context, key string, src io.Reade
 	pr, pw := io.Pipe()
 	errCh := make(chan error, 1)
 	go func() {
-		_, err := crypto.EncryptStream(pw, src, dek, crypto.DefaultChunkSize)
+		_, err := crypto.EncryptStreamWithOptions(pw, src, dek, crypto.StreamOptions{
+			Suite:     s.streamSuite,
+			ChunkSize: crypto.DefaultChunkSize,
+		})
 		_ = pw.CloseWithError(err)
 		errCh <- err
 	}()

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"go-share/internal/auth"
+	"go-share/internal/crypto"
 	"go-share/internal/lan"
 	"go-share/internal/repository"
 	"go-share/internal/service"
@@ -34,6 +35,7 @@ type Dependencies struct {
 	BindMode           string
 	LANEndpoints       []lan.Endpoint
 	ReachableURLs      []string
+	CryptoPosture      crypto.CryptoPosture
 }
 
 type route struct {
@@ -127,6 +129,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		bindMode:      deps.BindMode,
 		lanEndpoints:  deps.LANEndpoints,
 		reachableURLs: deps.ReachableURLs,
+		cryptoPosture: deps.CryptoPosture,
 	}
 	authH := &authHandler{
 		svc:    deps.AuthService,
@@ -151,6 +154,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/readyz", http.HandlerFunc(healthH.readiness))
 	rt.handle(http.MethodGet, "/openapi.yaml", http.HandlerFunc(healthH.openAPI))
 	rt.handle(http.MethodGet, "/api/v1/system/network", limitMW(requireAuth(http.HandlerFunc(healthH.networkInfo))))
+	rt.handle(http.MethodGet, "/api/v1/system/crypto", limitMW(requireAuth(http.HandlerFunc(healthH.cryptoInfo))))
 
 	// Auth endpoints
 	rt.handle(http.MethodPost, "/api/v1/auth/register", limitMW(http.HandlerFunc(authH.register)))
