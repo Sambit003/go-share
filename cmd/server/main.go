@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"go-share/internal/auth"
+	"go-share/internal/bootstrap"
 	"go-share/internal/config"
 	"go-share/internal/crypto"
 	"go-share/internal/httpapi"
@@ -25,20 +28,146 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
-		fmt.Fprintf(os.Stderr, "go-share fatal error: %v\n", err)
+	if err := runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
+		fmt.Fprintf(os.Stderr, "go-share error: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
-	cfg, err := config.Load(".env")
+func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
+	if len(args) == 0 {
+		return runServe(nil, errOut)
+	}
+
+	switch args[0] {
+	case "serve":
+		return runServe(args[1:], errOut)
+	case "init":
+		return runInit(args[1:], in, out, errOut)
+	case "doctor":
+		return runDoctor(args[1:], out, errOut)
+	case "help", "-h", "--help":
+		printUsage(out)
+		return nil
+	default:
+		// Backward compatibility: flags passed directly without a subcommand target `serve`.
+		if strings.HasPrefix(args[0], "-") {
+			return runServe(args, errOut)
+		}
+		printUsage(errOut)
+		return fmt.Errorf("unknown command %q", args[0])
+	}
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprint(w, `go-share — Encrypted local-network-first file-sharing server
+
+Usage:
+  go-share [serve] [--config PATH] [--auto-init]
+  go-share init    [--config PATH] [--data-dir PATH] [--http-addr ADDR] [--non-interactive] [--force]
+  go-share doctor  [--config PATH]
+  go-share help
+
+Commands:
+  serve   Start the HTTP API server (default command)
+  init    Generate a secure first-run configuration file with random 256-bit secrets
+  doctor  Validate configuration, file permissions, key strength, and storage writability
+`)
+}
+
+func runInit(args []string, in io.Reader, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+
+	var opts bootstrap.InitOptions
+	fs.StringVar(&opts.ConfigPath, "config", "", "Path to configuration file (default: OS user config directory)")
+	fs.StringVar(&opts.DataDir, "data-dir", "", "Path to data directory for uploads and certs")
+	fs.StringVar(&opts.HTTPAddr, "http-addr", ":8080", "HTTP listen address")
+	fs.StringVar(&opts.DBDriver, "db-driver", "memory", "Database driver (memory or postgres)")
+	fs.StringVar(&opts.StorageDriver, "storage-driver", "local", "Storage driver (local or s3)")
+	fs.BoolVar(&opts.NonInteractive, "non-interactive", false, "Skip interactive prompts and apply defaults/flags")
+	fs.BoolVar(&opts.Force, "force", false, "Overwrite an existing configuration file")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	_, err := bootstrap.RunInteractive(in, out, opts)
+	return err
+}
+
+func runDoctor(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+
+	var configPath string
+	fs.StringVar(&configPath, "config", "", "Path to configuration file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	resolved := resolveExistingConfigPath(configPath)
+	report, err := bootstrap.Doctor(resolved)
 	if err != nil {
-		return fmt.Errorf("load configuration: %w", err)
+		return err
+	}
+
+	fmt.Fprintln(out, "Go-Share Configuration Doctor")
+	fmt.Fprintln(out, "-----------------------------")
+	for _, c := range report.Checks {
+		fmt.Fprintf(out, "[%-4s] %-22s %s\n", c.Status, c.Name, c.Message)
+	}
+	if !report.Healthy {
+		return errors.New("one or more health checks failed")
+	}
+	return nil
+}
+
+func runServe(args []string, errOut io.Writer) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+
+	var (
+		configPath string
+		dataDir    string
+		autoInit   bool
+	)
+	fs.StringVar(&configPath, "config", "", "Path to configuration file")
+	fs.StringVar(&dataDir, "data-dir", "", "Data directory used if --auto-init generates a config")
+	fs.BoolVar(&autoInit, "auto-init", false, "Automatically generate a secure default config if none exists")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfgFile, bootstrapCreated, err := prepareServeConfig(configPath, dataDir, autoInit)
+	if err != nil {
+		return err
+	}
+
+	var envFiles []string
+	if cfgFile != "" {
+		envFiles = append(envFiles, cfgFile)
+	}
+
+	cfg, err := config.Load(envFiles...)
+	if err != nil {
+		return fmt.Errorf("load configuration: %w (tip: run `go-share init` or pass `--auto-init`)", err)
 	}
 
 	logger := newLogger(cfg.LogLevel, cfg.LogFormat)
 	slog.SetDefault(logger)
+
+	if bootstrapCreated {
+		logger.Info("first-run configuration generated",
+			"config_path", cfgFile,
+			"jwt_secret_fp", "sha256:"+bootstrap.KeyFingerprint(cfg.JWTSecret),
+			"master_key_fp", "sha256:"+bootstrap.KeyFingerprint(cfg.StorageMasterKey),
+		)
+	}
+	if cfgFile != "" {
+		if permErr := bootstrap.CheckPermissions(cfgFile); errors.Is(permErr, bootstrap.ErrInsecurePermissions) {
+			logger.Warn("insecure configuration file permissions", "config_path", cfgFile, "warning", permErr.Error())
+		}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -154,7 +283,12 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("starting go-share HTTP server", "addr", cfg.HTTPAddr, "env", cfg.AppEnv)
+		logger.Info("starting go-share HTTP server",
+			"addr", cfg.HTTPAddr,
+			"env", cfg.AppEnv,
+			"jwt_secret_fp", "sha256:"+bootstrap.KeyFingerprint(cfg.JWTSecret),
+			"master_key_fp", "sha256:"+bootstrap.KeyFingerprint(cfg.StorageMasterKey),
+		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 			return
@@ -175,6 +309,55 @@ func run() error {
 		logger.Info("server stopped cleanly")
 		return nil
 	}
+}
+
+func resolveExistingConfigPath(explicit string) string {
+	if strings.TrimSpace(explicit) != "" {
+		return strings.TrimSpace(explicit)
+	}
+	if _, err := os.Stat(".env"); err == nil {
+		return ".env"
+	}
+	if paths, err := bootstrap.ResolvePaths("", ""); err == nil {
+		if _, err := os.Stat(paths.ConfigFile); err == nil {
+			return paths.ConfigFile
+		}
+	}
+	return ""
+}
+
+func prepareServeConfig(explicit, dataDir string, autoInit bool) (cfgFile string, created bool, err error) {
+	if strings.TrimSpace(explicit) != "" {
+		cfgFile = strings.TrimSpace(explicit)
+		if autoInit {
+			res, err := bootstrap.EnsureConfig(bootstrap.InitOptions{
+				ConfigPath:     cfgFile,
+				DataDir:        dataDir,
+				NonInteractive: true,
+			})
+			if err != nil {
+				return "", false, fmt.Errorf("auto-init config: %w", err)
+			}
+			return res.ConfigPath, res.Created, nil
+		}
+		return cfgFile, false, nil
+	}
+
+	if existing := resolveExistingConfigPath(""); existing != "" {
+		return existing, false, nil
+	}
+
+	if autoInit && strings.TrimSpace(os.Getenv("JWT_SECRET")) == "" {
+		res, err := bootstrap.EnsureConfig(bootstrap.InitOptions{
+			DataDir:        dataDir,
+			NonInteractive: true,
+		})
+		if err != nil {
+			return "", false, fmt.Errorf("auto-init config: %w", err)
+		}
+		return res.ConfigPath, res.Created, nil
+	}
+	return "", false, nil
 }
 
 func newLogger(levelStr, format string) *slog.Logger {
