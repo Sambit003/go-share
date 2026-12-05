@@ -4,10 +4,12 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"sort"
 	"strings"
 
 	"go-share/internal/auth"
+	"go-share/internal/lan"
 	"go-share/internal/repository"
 	"go-share/internal/service"
 	"go-share/internal/storage"
@@ -26,6 +28,12 @@ type Dependencies struct {
 	CORSAllowedOrigins []string
 	RateLimitRPS       float64
 	RateLimitBurst     int
+	AllowedCIDRs       []netip.Prefix
+	TrustedProxies     []netip.Prefix
+	LANOnly            bool
+	BindMode           string
+	LANEndpoints       []lan.Endpoint
+	ReachableURLs      []string
 }
 
 type route struct {
@@ -112,9 +120,13 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt := &router{}
 
 	healthH := &healthHandler{
-		db:      deps.DBHealth,
-		storage: deps.Storage,
-		logger:  deps.Logger,
+		db:            deps.DBHealth,
+		storage:       deps.Storage,
+		logger:        deps.Logger,
+		lanOnly:       deps.LANOnly,
+		bindMode:      deps.BindMode,
+		lanEndpoints:  deps.LANEndpoints,
+		reachableURLs: deps.ReachableURLs,
 	}
 	authH := &authHandler{
 		svc:    deps.AuthService,
@@ -132,41 +144,43 @@ func NewHandler(deps Dependencies) http.Handler {
 
 	requireAuth := AuthMiddleware(deps.Tokens)
 	limiter := NewRateLimiter(deps.RateLimitRPS, deps.RateLimitBurst)
+	limitMW := limiter.Middleware(deps.TrustedProxies)
 
 	// Health & OpenAPI docs (unauthenticated, unthrottled)
 	rt.handle(http.MethodGet, "/healthz", http.HandlerFunc(healthH.liveness))
 	rt.handle(http.MethodGet, "/readyz", http.HandlerFunc(healthH.readiness))
 	rt.handle(http.MethodGet, "/openapi.yaml", http.HandlerFunc(healthH.openAPI))
+	rt.handle(http.MethodGet, "/api/v1/system/network", limitMW(requireAuth(http.HandlerFunc(healthH.networkInfo))))
 
 	// Auth endpoints
-	rt.handle(http.MethodPost, "/api/v1/auth/register", limiter.Middleware(http.HandlerFunc(authH.register)))
-	rt.handle(http.MethodPost, "/api/v1/auth/login", limiter.Middleware(http.HandlerFunc(authH.login)))
-	rt.handle(http.MethodPost, "/api/v1/auth/refresh", limiter.Middleware(http.HandlerFunc(authH.refresh)))
-	rt.handle(http.MethodGet, "/api/v1/auth/me", limiter.Middleware(requireAuth(http.HandlerFunc(authH.me))))
+	rt.handle(http.MethodPost, "/api/v1/auth/register", limitMW(http.HandlerFunc(authH.register)))
+	rt.handle(http.MethodPost, "/api/v1/auth/login", limitMW(http.HandlerFunc(authH.login)))
+	rt.handle(http.MethodPost, "/api/v1/auth/refresh", limitMW(http.HandlerFunc(authH.refresh)))
+	rt.handle(http.MethodGet, "/api/v1/auth/me", limitMW(requireAuth(http.HandlerFunc(authH.me))))
 
 	// File endpoints (authenticated)
-	rt.handle(http.MethodPost, "/api/v1/files", limiter.Middleware(requireAuth(http.HandlerFunc(fileH.upload))))
-	rt.handle(http.MethodGet, "/api/v1/files", limiter.Middleware(requireAuth(http.HandlerFunc(fileH.list))))
-	rt.handle(http.MethodGet, "/api/v1/files/{id}", limiter.Middleware(requireAuth(http.HandlerFunc(fileH.getMetadata))))
-	rt.handle(http.MethodGet, "/api/v1/files/{id}/download", limiter.Middleware(requireAuth(http.HandlerFunc(fileH.download))))
-	rt.handle(http.MethodPatch, "/api/v1/files/{id}", limiter.Middleware(requireAuth(http.HandlerFunc(fileH.updateMetadata))))
-	rt.handle(http.MethodDelete, "/api/v1/files/{id}", limiter.Middleware(requireAuth(http.HandlerFunc(fileH.delete))))
+	rt.handle(http.MethodPost, "/api/v1/files", limitMW(requireAuth(http.HandlerFunc(fileH.upload))))
+	rt.handle(http.MethodGet, "/api/v1/files", limitMW(requireAuth(http.HandlerFunc(fileH.list))))
+	rt.handle(http.MethodGet, "/api/v1/files/{id}", limitMW(requireAuth(http.HandlerFunc(fileH.getMetadata))))
+	rt.handle(http.MethodGet, "/api/v1/files/{id}/download", limitMW(requireAuth(http.HandlerFunc(fileH.download))))
+	rt.handle(http.MethodPatch, "/api/v1/files/{id}", limitMW(requireAuth(http.HandlerFunc(fileH.updateMetadata))))
+	rt.handle(http.MethodDelete, "/api/v1/files/{id}", limitMW(requireAuth(http.HandlerFunc(fileH.delete))))
 
 	// Share link management (authenticated, owner-only)
-	rt.handle(http.MethodPost, "/api/v1/files/{id}/links", limiter.Middleware(requireAuth(http.HandlerFunc(shareH.createLink))))
-	rt.handle(http.MethodGet, "/api/v1/files/{id}/links", limiter.Middleware(requireAuth(http.HandlerFunc(shareH.listLinks))))
-	rt.handle(http.MethodDelete, "/api/v1/links/{linkId}", limiter.Middleware(requireAuth(http.HandlerFunc(shareH.revokeLink))))
+	rt.handle(http.MethodPost, "/api/v1/files/{id}/links", limitMW(requireAuth(http.HandlerFunc(shareH.createLink))))
+	rt.handle(http.MethodGet, "/api/v1/files/{id}/links", limitMW(requireAuth(http.HandlerFunc(shareH.listLinks))))
+	rt.handle(http.MethodDelete, "/api/v1/links/{linkId}", limitMW(requireAuth(http.HandlerFunc(shareH.revokeLink))))
 
 	// User-to-user sharing (authenticated)
-	rt.handle(http.MethodPost, "/api/v1/files/{id}/shares", limiter.Middleware(requireAuth(http.HandlerFunc(shareH.shareWithUser))))
-	rt.handle(http.MethodGet, "/api/v1/files/{id}/shares", limiter.Middleware(requireAuth(http.HandlerFunc(shareH.listFileShares))))
-	rt.handle(http.MethodDelete, "/api/v1/files/{id}/shares/{shareId}", limiter.Middleware(requireAuth(http.HandlerFunc(shareH.revokeFileShare))))
-	rt.handle(http.MethodGet, "/api/v1/shared-with-me", limiter.Middleware(requireAuth(http.HandlerFunc(shareH.listSharedWithMe))))
+	rt.handle(http.MethodPost, "/api/v1/files/{id}/shares", limitMW(requireAuth(http.HandlerFunc(shareH.shareWithUser))))
+	rt.handle(http.MethodGet, "/api/v1/files/{id}/shares", limitMW(requireAuth(http.HandlerFunc(shareH.listFileShares))))
+	rt.handle(http.MethodDelete, "/api/v1/files/{id}/shares/{shareId}", limitMW(requireAuth(http.HandlerFunc(shareH.revokeFileShare))))
+	rt.handle(http.MethodGet, "/api/v1/shared-with-me", limitMW(requireAuth(http.HandlerFunc(shareH.listSharedWithMe))))
 
 	// Public share link access (unauthenticated, rate-limited)
-	rt.handle(http.MethodGet, "/api/v1/s/{token}", limiter.Middleware(http.HandlerFunc(shareH.inspectPublicLink)))
-	rt.handle(http.MethodGet, "/api/v1/s/{token}/download", limiter.Middleware(http.HandlerFunc(shareH.downloadPublicLink)))
-	rt.handle(http.MethodPost, "/api/v1/s/{token}/download", limiter.Middleware(http.HandlerFunc(shareH.downloadPublicLink)))
+	rt.handle(http.MethodGet, "/api/v1/s/{token}", limitMW(http.HandlerFunc(shareH.inspectPublicLink)))
+	rt.handle(http.MethodGet, "/api/v1/s/{token}/download", limitMW(http.HandlerFunc(shareH.downloadPublicLink)))
+	rt.handle(http.MethodPost, "/api/v1/s/{token}/download", limitMW(http.HandlerFunc(shareH.downloadPublicLink)))
 
 	return chain(
 		rt,
@@ -174,6 +188,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		RecoveryMiddleware(deps.Logger),
 		SecurityHeadersMiddleware,
 		CORSMiddleware(deps.CORSAllowedOrigins),
-		LoggingMiddleware(deps.Logger),
+		LoggingMiddleware(deps.Logger, deps.TrustedProxies),
+		lan.AllowlistMiddleware(deps.AllowedCIDRs, deps.TrustedProxies, deps.Logger),
 	)
 }

@@ -23,6 +23,7 @@ import (
 	"go-share/internal/crypto"
 	"go-share/internal/domain"
 	"go-share/internal/httpapi"
+	"go-share/internal/lan"
 	"go-share/internal/repository/memory"
 	"go-share/internal/service"
 	"go-share/internal/storage"
@@ -89,6 +90,10 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 		CORSAllowedOrigins: []string{"https://app.example.com"},
 		RateLimitRPS:       rps,
 		RateLimitBurst:     burst,
+		AllowedCIDRs:       lan.DefaultPrivateCIDRs(),
+		LANOnly:            true,
+		BindMode:           "lan",
+		ReachableURLs:      []string{"http://127.0.0.1:8080"},
 	})
 
 	env.server = httptest.NewServer(handler)
@@ -655,5 +660,33 @@ func TestRateLimiting(t *testing.T) {
 	}
 	if !limited {
 		t.Fatal("expected rate limiter to return 429 Too Many Requests")
+	}
+}
+
+func TestSystemNetworkEndpointRequiresAuth(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+
+	unauth := env.doJSON(t, http.MethodGet, "/api/v1/system/network", "", nil, nil)
+	_ = unauth.Body.Close()
+	if unauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth, got %d", unauth.StatusCode)
+	}
+
+	_, token, _ := env.registerUser(t, "net@example.com", "Net", "Password123!")
+	resp := env.doJSON(t, http.MethodGet, "/api/v1/system/network", token, nil, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/v1/system/network, got %d", resp.StatusCode)
+	}
+	var body struct {
+		LANOnly       bool     `json:"lan_only"`
+		BindMode      string   `json:"bind_mode"`
+		ReachableURLs []string `json:"reachable_urls"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode network info: %v", err)
+	}
+	if !body.LANOnly || body.BindMode != "lan" || len(body.ReachableURLs) == 0 {
+		t.Fatalf("unexpected network info: %+v", body)
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"go-share/internal/config"
 	"go-share/internal/crypto"
 	"go-share/internal/httpapi"
+	"go-share/internal/lan"
 	"go-share/internal/repository"
 	"go-share/internal/repository/memory"
 	"go-share/internal/repository/postgres"
@@ -257,6 +258,18 @@ func runServe(args []string, errOut io.Writer) error {
 	fileSvc := service.NewFileService(fileRepo, shareRepo, store, envelope)
 	shareSvc := service.NewShareService(fileRepo, userRepo, shareRepo, fileSvc, hasher)
 
+	// Discover LAN interfaces and resolve bind address & reachable URLs
+	endpoints, err := lan.DiscoverEndpoints()
+	if err != nil {
+		logger.Warn("failed to enumerate network interfaces", "error", err)
+	}
+	listenAddr, err := lan.ResolveBindAddr(cfg.HTTPAddr, cfg.BindMode, endpoints)
+	if err != nil {
+		return fmt.Errorf("resolve listen address: %w", err)
+	}
+	allowedCIDRs := cfg.EffectiveAllowedCIDRs()
+	reachableURLs := lan.ReachableURLs("http", listenAddr, endpoints, cfg.PublicBaseURL)
+
 	// Wire HTTP API
 	handler := httpapi.NewHandler(httpapi.Dependencies{
 		Logger:             logger,
@@ -270,10 +283,16 @@ func runServe(args []string, errOut io.Writer) error {
 		CORSAllowedOrigins: cfg.CORSAllowedOrigins,
 		RateLimitRPS:       cfg.RateLimitRPS,
 		RateLimitBurst:     cfg.RateLimitBurst,
+		AllowedCIDRs:       allowedCIDRs,
+		TrustedProxies:     cfg.TrustedProxies,
+		LANOnly:            len(allowedCIDRs) > 0,
+		BindMode:           cfg.BindMode,
+		LANEndpoints:       endpoints,
+		ReachableURLs:      reachableURLs,
 	})
 
 	srv := &http.Server{
-		Addr:              cfg.HTTPAddr,
+		Addr:              listenAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       5 * time.Minute,
@@ -284,7 +303,10 @@ func runServe(args []string, errOut io.Writer) error {
 	errCh := make(chan error, 1)
 	go func() {
 		logger.Info("starting go-share HTTP server",
-			"addr", cfg.HTTPAddr,
+			"addr", listenAddr,
+			"bind_mode", cfg.BindMode,
+			"lan_only", len(allowedCIDRs) > 0,
+			"reachable_urls", reachableURLs,
 			"env", cfg.AppEnv,
 			"jwt_secret_fp", "sha256:"+bootstrap.KeyFingerprint(cfg.JWTSecret),
 			"master_key_fp", "sha256:"+bootstrap.KeyFingerprint(cfg.StorageMasterKey),

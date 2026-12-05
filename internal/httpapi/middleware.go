@@ -3,14 +3,15 @@ package httpapi
 import (
 	"context"
 	"log/slog"
-	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
 
 	"go-share/internal/auth"
 	"go-share/internal/domain"
+	"go-share/internal/lan"
 )
 
 type ctxKey int
@@ -115,7 +116,7 @@ func (sr *statusRecorder) Write(p []byte) (int, error) {
 }
 
 // LoggingMiddleware logs structured HTTP request telemetry via slog.
-func LoggingMiddleware(logger *slog.Logger) Middleware {
+func LoggingMiddleware(logger *slog.Logger, trustedProxies []netip.Prefix) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
@@ -129,7 +130,7 @@ func LoggingMiddleware(logger *slog.Logger) Middleware {
 					"status", rec.status,
 					"bytes", rec.bytes,
 					"duration_ms", time.Since(start).Milliseconds(),
-					"remote_ip", clientIP(r),
+					"remote_ip", lan.ClientIPString(r, trustedProxies),
 				)
 			}
 		})
@@ -275,30 +276,16 @@ func (rl *RateLimiter) Allow(key string) bool {
 	return true
 }
 
-// Middleware enforces the per-IP rate limit on wrapped handlers.
-func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !rl.Allow(clientIP(r)) {
-			w.Header().Set("Retry-After", "1")
-			writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many requests, please retry shortly", "")
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func clientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		if idx := strings.IndexByte(xff, ','); idx >= 0 {
-			xff = xff[:idx]
-		}
-		if ip := strings.TrimSpace(xff); ip != "" {
-			return ip
-		}
+// Middleware enforces the per-IP rate limit on wrapped handlers using validated client IPs.
+func (rl *RateLimiter) Middleware(trustedProxies []netip.Prefix) Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !rl.Allow(lan.ClientIPString(r, trustedProxies)) {
+				w.Header().Set("Retry-After", "1")
+				writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many requests, please retry shortly", "")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil && host != "" {
-		return host
-	}
-	return r.RemoteAddr
 }

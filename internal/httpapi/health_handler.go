@@ -5,14 +5,19 @@ import (
 	"net/http"
 
 	"go-share/api"
+	"go-share/internal/lan"
 	"go-share/internal/repository"
 	"go-share/internal/storage"
 )
 
 type healthHandler struct {
-	db      repository.HealthChecker
-	storage storage.Backend
-	logger  *slog.Logger
+	db            repository.HealthChecker
+	storage       storage.Backend
+	logger        *slog.Logger
+	lanOnly       bool
+	bindMode      string
+	lanEndpoints  []lan.Endpoint
+	reachableURLs []string
 }
 
 func (h *healthHandler) liveness(w http.ResponseWriter, r *http.Request) {
@@ -55,4 +60,21 @@ func (h *healthHandler) openAPI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(api.OpenAPISpec)
+}
+
+func (h *healthHandler) networkInfo(w http.ResponseWriter, r *http.Request) {
+	endpoints := h.lanEndpoints
+	if endpoints == nil {
+		endpoints = []lan.Endpoint{}
+	}
+	urls := h.reachableURLs
+	if urls == nil {
+		urls = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"lan_only":       h.lanOnly,
+		"bind_mode":      h.bindMode,
+		"reachable_urls": urls,
+		"endpoints":      endpoints,
+	})
 }
