@@ -1,0 +1,398 @@
+openapi: 3.1.0
+info:
+  title: Go-Share API
+  version: 0.1.0
+  description: >
+    Production-grade encrypted file-sharing REST API with streaming chunked AES-256-GCM
+    encryption, envelope & passphrase key management, expiring/one-time/password-protected
+    public share links, user-to-user collaboration permissions, and pluggable local/S3 storage.
+servers:
+  - url: http://localhost:8080
+    description: Local development server
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error, code]
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+        field:
+          type: string
+        request_id:
+          type: string
+    User:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        name: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    TokenPair:
+      type: object
+      properties:
+        access_token: { type: string }
+        refresh_token: { type: string }
+        token_type: { type: string, example: Bearer }
+        expires_in: { type: integer }
+    File:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        owner_id: { type: string, format: uuid }
+        name: { type: string }
+        content_type: { type: string }
+        size: { type: integer, format: int64 }
+        sha256: { type: string }
+        description: { type: string }
+        encryption_mode: { type: string, enum: [none, managed, passphrase] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    ShareLink:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        file_id: { type: string, format: uuid }
+        created_by: { type: string, format: uuid }
+        has_password: { type: boolean }
+        expires_at: { type: string, format: date-time, nullable: true }
+        max_downloads: { type: integer, nullable: true }
+        download_count: { type: integer }
+        revoked_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+    FileShare:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        file_id: { type: string, format: uuid }
+        owner_id: { type: string, format: uuid }
+        recipient_id: { type: string, format: uuid }
+        recipient_email: { type: string, format: email }
+        role: { type: string, enum: [viewer, editor] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+paths:
+  /healthz:
+    get:
+      summary: Liveness probe
+      security: []
+      responses:
+        "200": { description: Service is alive }
+  /readyz:
+    get:
+      summary: Readiness probe (database and storage checks)
+      security: []
+      responses:
+        "200": { description: Service is ready }
+        "503": { description: Dependency unavailable }
+  /openapi.yaml:
+    get:
+      summary: OpenAPI 3.1 specification
+      security: []
+      responses:
+        "200": { description: OpenAPI YAML document }
+  /api/v1/auth/register:
+    post:
+      summary: Register a new user account
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                name: { type: string }
+                password: { type: string, minLength: 8 }
+      responses:
+        "201": { description: Account created }
+        "400": { description: Validation error }
+        "409": { description: Email already registered }
+  /api/v1/auth/login:
+    post:
+      summary: Authenticate with email and password
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        "200": { description: Authenticated }
+        "401": { description: Invalid credentials }
+  /api/v1/auth/refresh:
+    post:
+      summary: Exchange a refresh token for a new token pair
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses:
+        "200": { description: Fresh token pair }
+        "401": { description: Invalid refresh token }
+  /api/v1/auth/me:
+    get:
+      summary: Get current authenticated user profile
+      responses:
+        "200": { description: User profile }
+        "401": { description: Unauthorized }
+  /api/v1/files:
+    post:
+      summary: Upload a file (supports streaming chunked AES-256-GCM encryption)
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+                description: { type: string }
+                encryption_mode: { type: string, enum: [none, managed, passphrase] }
+                passphrase: { type: string, description: Required when encryption_mode is passphrase }
+      responses:
+        "201": { description: File uploaded }
+        "400": { description: Validation error }
+        "413": { description: Payload too large }
+    get:
+      summary: List authenticated user's files with pagination, search, and sorting
+      parameters:
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: sort_by
+          in: query
+          schema: { type: string, enum: [created_at, name, size] }
+        - name: order
+          in: query
+          schema: { type: string, enum: [asc, desc] }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 20, maximum: 100 }
+        - name: offset
+          in: query
+          schema: { type: integer, default: 0 }
+      responses:
+        "200": { description: Paginated file list }
+  /api/v1/files/{id}:
+    get:
+      summary: Get file metadata (owner or collaborator)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: File metadata }
+        "403": { description: Forbidden }
+        "404": { description: Not found }
+    patch:
+      summary: Update safe file metadata (name, description)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                description: { type: string }
+      responses:
+        "200": { description: Updated file metadata }
+        "403": { description: Forbidden }
+    delete:
+      summary: Permanently delete file metadata, shares, links, and stored blob
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204": { description: Deleted }
+        "403": { description: Forbidden }
+  /api/v1/files/{id}/download:
+    get:
+      summary: Stream-download a file (owner or collaborator)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: X-File-Passphrase
+          in: header
+          schema: { type: string }
+      responses:
+        "200": { description: Binary file stream }
+        "403": { description: Forbidden }
+  /api/v1/files/{id}/links:
+    post:
+      summary: Create an expiring / download-capped / password-protected public share link
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                expires_in_seconds: { type: integer }
+                max_downloads: { type: integer }
+                password: { type: string }
+      responses:
+        "201": { description: Share link created (raw token returned once) }
+    get:
+      summary: List share links for an owned file
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: List of share links }
+  /api/v1/links/{linkId}:
+    delete:
+      summary: Revoke a share link
+      parameters:
+        - name: linkId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204": { description: Link revoked }
+  /api/v1/files/{id}/shares:
+    post:
+      summary: Share a file directly with another user by email
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+                role: { type: string, enum: [viewer, editor], default: viewer }
+      responses:
+        "201": { description: Share created or updated }
+    get:
+      summary: List collaborators on an owned file
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Collaborator list }
+  /api/v1/files/{id}/shares/{shareId}:
+    delete:
+      summary: Revoke a user-to-user file share
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: shareId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204": { description: Share revoked }
+  /api/v1/shared-with-me:
+    get:
+      summary: List files shared directly with the authenticated user
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 20 }
+        - name: offset
+          in: query
+          schema: { type: integer, default: 0 }
+      responses:
+        "200": { description: Paginated list of shared files }
+  /api/v1/s/{token}:
+    get:
+      summary: Inspect safe metadata for a public share link
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Public link preview }
+        "404": { description: Link not found }
+        "410": { description: Link expired, revoked, or download limit reached }
+  /api/v1/s/{token}/download:
+    get:
+      summary: Download a file via public share link (using headers for optional secrets)
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+        - name: X-Link-Password
+          in: header
+          schema: { type: string }
+        - name: X-File-Passphrase
+          in: header
+          schema: { type: string }
+      responses:
+        "200": { description: Binary file stream }
+        "410": { description: Link expired, revoked, or download limit reached }
+    post:
+      summary: Download a file via public share link (using JSON body for optional secrets)
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                password: { type: string }
+                passphrase: { type: string }
+      responses:
+        "200": { description: Binary file stream }
+        "410": { description: Link expired, revoked, or download limit reached }

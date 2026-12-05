@@ -1,0 +1,287 @@
+package config
+
+import (
+	"bufio"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config holds all validated runtime configuration for go-share.
+type Config struct {
+	AppEnv             string
+	HTTPAddr           string
+	LogLevel           string
+	LogFormat          string
+	CORSAllowedOrigins []string
+	MaxUploadBytes     int64
+	RateLimitRPS       float64
+	RateLimitBurst     int
+
+	JWTSecret     []byte
+	JWTIssuer     string
+	JWTAccessTTL  time.Duration
+	JWTRefreshTTL time.Duration
+
+	StorageMasterKey []byte
+
+	DBDriver       string
+	DBHost         string
+	DBPort         string
+	DBUser         string
+	DBPassword     string
+	DBName         string
+	DBSSLMode      string
+	DBMaxOpenConns int
+	DBMaxIdleConns int
+
+	StorageDriver   string
+	StorageBasePath string
+
+	S3Endpoint     string
+	S3Region       string
+	S3Bucket       string
+	S3AccessKey    string
+	S3SecretKey    string
+	S3UsePathStyle bool
+}
+
+// PostgresDSN returns a PostgreSQL connection URI / key-value DSN.
+func (c Config) PostgresDSN() string {
+	return fmt.Sprintf(
+		"host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
+		c.DBHost, c.DBPort, c.DBUser, c.DBPassword, c.DBName, c.DBSSLMode,
+	)
+}
+
+// Load reads optional .env files (without overriding existing OS environment variables)
+// and builds a validated Config.
+func Load(envFiles ...string) (Config, error) {
+	for _, f := range envFiles {
+		if err := loadDotEnv(f); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return Config{}, fmt.Errorf("load env file %s: %w", f, err)
+		}
+	}
+
+	var err error
+	cfg := Config{
+		AppEnv:          getEnv("APP_ENV", "development"),
+		HTTPAddr:        getEnv("HTTP_ADDR", ":8080"),
+		LogLevel:        getEnv("LOG_LEVEL", "info"),
+		LogFormat:       getEnv("LOG_FORMAT", "text"),
+		JWTIssuer:       getEnv("JWT_ISSUER", "go-share"),
+		DBDriver:        strings.ToLower(getEnv("DB_DRIVER", "memory")),
+		DBHost:          getEnv("DB_HOST", "localhost"),
+		DBPort:          getEnv("DB_PORT", "5432"),
+		DBUser:          getEnv("DB_USER", "goshare"),
+		DBPassword:      getEnv("DB_PASSWORD", ""),
+		DBName:          getEnv("DB_NAME", "goshare_db"),
+		DBSSLMode:       getEnv("DB_SSLMODE", "disable"),
+		StorageDriver:   strings.ToLower(getEnv("STORAGE_DRIVER", "local")),
+		StorageBasePath: getEnv("STORAGE_BASE_PATH", "./uploads"),
+		S3Endpoint:      getEnv("S3_ENDPOINT", ""),
+		S3Region:        getEnv("S3_REGION", "us-east-1"),
+		S3Bucket:        getEnv("S3_BUCKET", ""),
+		S3AccessKey:     getEnv("S3_ACCESS_KEY", ""),
+		S3SecretKey:     getEnv("S3_SECRET_KEY", ""),
+	}
+
+	origins := getEnv("CORS_ALLOWED_ORIGINS", "*")
+	for _, part := range strings.Split(origins, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			cfg.CORSAllowedOrigins = append(cfg.CORSAllowedOrigins, trimmed)
+		}
+	}
+
+	if cfg.MaxUploadBytes, err = getEnvInt64("MAX_UPLOAD_BYTES", 100<<20); err != nil {
+		return Config{}, err
+	}
+	if cfg.RateLimitRPS, err = getEnvFloat64("RATE_LIMIT_RPS", 20); err != nil {
+		return Config{}, err
+	}
+	if cfg.RateLimitBurst, err = getEnvInt("RATE_LIMIT_BURST", 40); err != nil {
+		return Config{}, err
+	}
+	if cfg.JWTAccessTTL, err = getEnvDuration("JWT_ACCESS_TTL", 15*time.Minute); err != nil {
+		return Config{}, err
+	}
+	if cfg.JWTRefreshTTL, err = getEnvDuration("JWT_REFRESH_TTL", 7*24*time.Hour); err != nil {
+		return Config{}, err
+	}
+	if cfg.DBMaxOpenConns, err = getEnvInt("DB_MAX_OPEN_CONNS", 25); err != nil {
+		return Config{}, err
+	}
+	if cfg.DBMaxIdleConns, err = getEnvInt("DB_MAX_IDLE_CONNS", 5); err != nil {
+		return Config{}, err
+	}
+	if cfg.S3UsePathStyle, err = getEnvBool("S3_USE_PATH_STYLE", true); err != nil {
+		return Config{}, err
+	}
+
+	jwtSecret := os.Getenv("JWT_SECRET")
+	if jwtSecret != "" {
+		cfg.JWTSecret = []byte(jwtSecret)
+	}
+
+	if masterRaw := strings.TrimSpace(os.Getenv("STORAGE_MASTER_KEY")); masterRaw != "" {
+		key, err := decodeKey32(masterRaw)
+		if err != nil {
+			return Config{}, fmt.Errorf("STORAGE_MASTER_KEY: %w", err)
+		}
+		cfg.StorageMasterKey = key
+	}
+
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// Validate enforces invariants on the loaded configuration.
+func (c Config) Validate() error {
+	if len(c.JWTSecret) < 32 {
+		return errors.New("JWT_SECRET is required and must be at least 32 bytes")
+	}
+	if c.MaxUploadBytes <= 0 {
+		return errors.New("MAX_UPLOAD_BYTES must be positive")
+	}
+	if c.JWTAccessTTL <= 0 || c.JWTRefreshTTL <= 0 {
+		return errors.New("JWT TTL durations must be positive")
+	}
+	if c.DBDriver != "memory" && c.DBDriver != "postgres" {
+		return fmt.Errorf("unsupported DB_DRIVER %q (expected memory or postgres)", c.DBDriver)
+	}
+	if c.StorageDriver != "local" && c.StorageDriver != "s3" {
+		return fmt.Errorf("unsupported STORAGE_DRIVER %q (expected local or s3)", c.StorageDriver)
+	}
+	if c.StorageDriver == "local" && strings.TrimSpace(c.StorageBasePath) == "" {
+		return errors.New("STORAGE_BASE_PATH is required when STORAGE_DRIVER=local")
+	}
+	if c.StorageDriver == "s3" {
+		if c.S3Endpoint == "" || c.S3Bucket == "" || c.S3AccessKey == "" || c.S3SecretKey == "" {
+			return errors.New("S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY, and S3_SECRET_KEY are required when STORAGE_DRIVER=s3")
+		}
+	}
+	if len(c.StorageMasterKey) > 0 && len(c.StorageMasterKey) != 32 {
+		return errors.New("STORAGE_MASTER_KEY must decode to exactly 32 bytes")
+	}
+	return nil
+}
+
+func decodeKey32(raw string) ([]byte, error) {
+	if len(raw) == 64 {
+		if b, err := hex.DecodeString(raw); err == nil && len(b) == 32 {
+			return b, nil
+		}
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if b, err := enc.DecodeString(raw); err == nil && len(b) == 32 {
+			return b, nil
+		}
+	}
+	return nil, errors.New("must be a 32-byte hex (64 chars) or base64-encoded key")
+}
+
+func loadDotEnv(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "export ") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		}
+		idx := strings.IndexByte(line, '=')
+		if idx <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:idx])
+		val := strings.TrimSpace(line[idx+1:])
+		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+			val = val[1 : len(val)-1]
+		}
+		if _, exists := os.LookupEnv(key); !exists {
+			_ = os.Setenv(key, val)
+		}
+	}
+	return scanner.Err()
+}
+
+func getEnv(key, fallback string) string {
+	if v, ok := os.LookupEnv(key); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return fallback
+}
+
+func getEnvInt(key string, fallback int) (int, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer: %w", key, err)
+	}
+	return n, nil
+}
+
+func getEnvInt64(key string, fallback int64) (int64, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer: %w", key, err)
+	}
+	return n, nil
+}
+
+func getEnvFloat64(key string, fallback float64) (float64, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback, nil
+	}
+	n, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a number: %w", key, err)
+	}
+	return n, nil
+}
+
+func getEnvBool(key string, fallback bool) (bool, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("%s must be a boolean: %w", key, err)
+	}
+	return b, nil
+}
+
+func getEnvDuration(key string, fallback time.Duration) (time.Duration, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a valid duration: %w", key, err)
+	}
+	return d, nil
+}

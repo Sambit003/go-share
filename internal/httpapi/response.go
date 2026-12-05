@@ -1,0 +1,145 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"mime"
+	"net/http"
+	"strconv"
+
+	"go-share/internal/domain"
+	"go-share/internal/service"
+)
+
+// ErrorBody is the uniform JSON error envelope returned across all API endpoints.
+type ErrorBody struct {
+	Error     string `json:"error"`
+	Code      string `json:"code"`
+	Field     string `json:"field,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
+}
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if data == nil {
+		return
+	}
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func writeError(w http.ResponseWriter, r *http.Request, status int, code, msg, field string) {
+	writeJSON(w, status, ErrorBody{
+		Error:     msg,
+		Code:      code,
+		Field:     field,
+		RequestID: RequestIDFromContext(r.Context()),
+	})
+}
+
+func writeDomainError(w http.ResponseWriter, r *http.Request, logger *slog.Logger, err error) {
+	var valErr *domain.ValidationError
+	if errors.As(err, &valErr) {
+		writeError(w, r, http.StatusBadRequest, "validation_error", valErr.Message, valErr.Field)
+		return
+	}
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		writeError(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum allowed size", "")
+		return
+	}
+
+	switch {
+	case errors.Is(err, domain.ErrValidation):
+		writeError(w, r, http.StatusBadRequest, "validation_error", err.Error(), "")
+	case errors.Is(err, domain.ErrInvalidCredentials):
+		writeError(w, r, http.StatusUnauthorized, "invalid_credentials", "invalid email or password", "")
+	case errors.Is(err, domain.ErrInvalidToken), errors.Is(err, domain.ErrUnauthorized):
+		writeError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required", "")
+	case errors.Is(err, domain.ErrForbidden):
+		writeError(w, r, http.StatusForbidden, "forbidden", "you do not have permission to perform this action", "")
+	case errors.Is(err, domain.ErrNotFound):
+		writeError(w, r, http.StatusNotFound, "not_found", "resource not found", "")
+	case errors.Is(err, domain.ErrConflict):
+		writeError(w, r, http.StatusConflict, "conflict", "resource already exists", "")
+	case errors.Is(err, domain.ErrExpired):
+		writeError(w, r, http.StatusGone, "link_expired", "share link has expired", "")
+	case errors.Is(err, domain.ErrRevoked):
+		writeError(w, r, http.StatusGone, "link_revoked", "share link has been revoked", "")
+	case errors.Is(err, domain.ErrDownloadLimitReached):
+		writeError(w, r, http.StatusGone, "download_limit_reached", "share link download limit has been reached", "")
+	case errors.Is(err, domain.ErrPassphraseRequired):
+		writeError(w, r, http.StatusUnauthorized, "passphrase_required", "a password or decryption passphrase is required", "")
+	case errors.Is(err, domain.ErrInvalidPassphrase):
+		writeError(w, r, http.StatusUnauthorized, "invalid_passphrase", "incorrect password or decryption passphrase", "")
+	case errors.Is(err, domain.ErrEncryptionDisabled):
+		writeError(w, r, http.StatusBadRequest, "encryption_disabled", "server-managed encryption is not enabled", "")
+	case errors.Is(err, domain.ErrTooLarge):
+		writeError(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "file exceeds maximum allowed size", "")
+	default:
+		if logger != nil {
+			logger.Error("internal request error",
+				"request_id", RequestIDFromContext(r.Context()),
+				"method", r.Method,
+				"path", r.URL.Path,
+				"error", err,
+			)
+		}
+		writeError(w, r, http.StatusInternalServerError, "internal_error", "an internal error occurred", "")
+	}
+}
+
+func decodeJSON(r *http.Request, dst any, maxBytes int64) error {
+	if maxBytes <= 0 {
+		maxBytes = 1 << 20 // 1 MiB default for JSON bodies
+	}
+	lr := io.LimitReader(r.Body, maxBytes+1)
+	dec := json.NewDecoder(lr)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return domain.NewValidationError("body", "request body must not be empty")
+		}
+		return domain.NewValidationError("body", "invalid JSON payload")
+	}
+	// Ensure no trailing JSON tokens.
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return domain.NewValidationError("body", "unexpected trailing JSON data")
+	}
+	return nil
+}
+
+func streamDownload(w http.ResponseWriter, r *http.Request, logger *slog.Logger, res *service.DownloadResult) {
+	defer res.Reader.Close()
+
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": res.File.Name})
+	if disposition == "" {
+		disposition = "attachment"
+	}
+	contentType := res.File.ContentType
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+
+	w.Header().Set("Content-Disposition", disposition)
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	if res.File.SHA256 != "" {
+		w.Header().Set("ETag", `"`+res.File.SHA256+`"`)
+	}
+	if res.File.Size >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(res.File.Size, 10))
+	}
+
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.Copy(w, res.Reader); err != nil && logger != nil {
+		logger.Warn("stream download interrupted",
+			"request_id", RequestIDFromContext(r.Context()),
+			"file_id", res.File.ID,
+			"error", err,
+		)
+	}
+}

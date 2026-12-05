@@ -1,0 +1,659 @@
+package httpapi_test
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go-share/internal/auth"
+	"go-share/internal/crypto"
+	"go-share/internal/domain"
+	"go-share/internal/httpapi"
+	"go-share/internal/repository/memory"
+	"go-share/internal/service"
+	"go-share/internal/storage"
+)
+
+type testEnv struct {
+	server     *httptest.Server
+	storageDir string
+	memStore   *memory.Store
+	shareSvc   *service.ShareService
+	now        time.Time
+	mu         sync.Mutex
+}
+
+func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
+	t.Helper()
+
+	storageDir := t.TempDir()
+	localStore, err := storage.NewLocalStorage(storageDir)
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	mem := memory.NewStore()
+	hasher := crypto.NewPasswordHasher(1000) // fast deterministic iterations for tests
+	masterKey := bytes.Repeat([]byte{0xAB}, 32)
+	envelope, err := crypto.NewEnvelopeCipher(masterKey, 1000)
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher: %v", err)
+	}
+	jwtSecret := []byte("integration-test-jwt-secret-key-at-least-32-bytes")
+	tokens, err := auth.NewTokenManager(jwtSecret, "go-share-test", 15*time.Minute, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+
+	env := &testEnv{
+		storageDir: storageDir,
+		memStore:   mem,
+		now:        time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC),
+	}
+	clock := func() time.Time {
+		env.mu.Lock()
+		defer env.mu.Unlock()
+		return env.now
+	}
+	tokens.SetClock(clock)
+
+	authSvc := service.NewAuthService(mem.Users(), hasher, tokens)
+	fileSvc := service.NewFileService(mem.Files(), mem.Shares(), localStore, envelope)
+	shareSvc := service.NewShareService(mem.Files(), mem.Users(), mem.Shares(), fileSvc, hasher)
+	shareSvc.SetClock(clock)
+	env.shareSvc = shareSvc
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	handler := httpapi.NewHandler(httpapi.Dependencies{
+		Logger:             logger,
+		Tokens:             tokens,
+		AuthService:        authSvc,
+		FileService:        fileSvc,
+		ShareService:       shareSvc,
+		DBHealth:           mem,
+		Storage:            localStore,
+		MaxUploadBytes:     5 << 20,
+		CORSAllowedOrigins: []string{"https://app.example.com"},
+		RateLimitRPS:       rps,
+		RateLimitBurst:     burst,
+	})
+
+	env.server = httptest.NewServer(handler)
+	t.Cleanup(env.server.Close)
+	return env
+}
+
+func (e *testEnv) advanceClock(d time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.now = e.now.Add(d)
+}
+
+func (e *testEnv) doJSON(t *testing.T, method, path, bearer string, body any, headers map[string]string) *http.Response {
+	t.Helper()
+	var rdr io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, e.server.URL+path, rdr)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := e.server.Client().Do(req)
+	if err != nil {
+		t.Fatalf("Do %s %s: %v", method, path, err)
+	}
+	return resp
+}
+
+func (e *testEnv) registerUser(t *testing.T, email, name, password string) (userID, accessToken, refreshToken string) {
+	t.Helper()
+	resp := e.doJSON(t, http.MethodPost, "/api/v1/auth/register", "", map[string]string{
+		"email":    email,
+		"name":     name,
+		"password": password,
+	}, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("register %s failed (%d): %s", email, resp.StatusCode, b)
+	}
+	var out service.AuthResult
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode register response: %v", err)
+	}
+	return out.User.ID, out.Tokens.AccessToken, out.Tokens.RefreshToken
+}
+
+func (e *testEnv) uploadFile(t *testing.T, bearer, filename string, content []byte, fields map[string]string, headers map[string]string) (*http.Response, *domain.File) {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, err := mw.CreateFormFile("file", filename)
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	if _, err := part.Write(content); err != nil {
+		t.Fatalf("write part: %v", err)
+	}
+	for k, v := range fields {
+		if err := mw.WriteField(k, v); err != nil {
+			t.Fatalf("WriteField %s: %v", k, err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, e.server.URL+"/api/v1/files", &body)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := e.server.Client().Do(req)
+	if err != nil {
+		t.Fatalf("upload Do: %v", err)
+	}
+	if resp.StatusCode == http.StatusCreated {
+		var f domain.File
+		if err := json.NewDecoder(resp.Body).Decode(&f); err != nil {
+			t.Fatalf("decode uploaded file: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp, &f
+	}
+	return resp, nil
+}
+
+func TestHealthDocsAndCORS(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+
+	resp := env.doJSON(t, http.MethodGet, "/healthz", "", nil, map[string]string{"Origin": "https://app.example.com"})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("healthz status = %d", resp.StatusCode)
+	}
+	if resp.Header.Get("X-Request-ID") == "" {
+		t.Fatal("expected X-Request-ID header")
+	}
+	if resp.Header.Get("Access-Control-Allow-Origin") != "https://app.example.com" {
+		t.Fatalf("unexpected CORS header: %q", resp.Header.Get("Access-Control-Allow-Origin"))
+	}
+
+	readyResp := env.doJSON(t, http.MethodGet, "/readyz", "", nil, nil)
+	defer readyResp.Body.Close()
+	if readyResp.StatusCode != http.StatusOK {
+		t.Fatalf("readyz status = %d", readyResp.StatusCode)
+	}
+
+	specResp := env.doJSON(t, http.MethodGet, "/openapi.yaml", "", nil, nil)
+	defer specResp.Body.Close()
+	specBody, _ := io.ReadAll(specResp.Body)
+	if specResp.StatusCode != http.StatusOK || !strings.Contains(string(specBody), "openapi: 3.1.0") {
+		t.Fatalf("unexpected openapi response: %d", specResp.StatusCode)
+	}
+}
+
+func TestAuthFlowAndSecurity(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+
+	// Weak password rejected
+	resp := env.doJSON(t, http.MethodPost, "/api/v1/auth/register", "", map[string]string{
+		"email": "weak@example.com", "password": "short",
+	}, nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for weak password, got %d", resp.StatusCode)
+	}
+
+	_, access, refresh := env.registerUser(t, "Alice@Example.com", "Alice", "CorrectPassword!99")
+
+	// Duplicate email rejected (case-insensitive)
+	dup := env.doJSON(t, http.MethodPost, "/api/v1/auth/register", "", map[string]string{
+		"email": "alice@example.com", "password": "CorrectPassword!99",
+	}, nil)
+	_ = dup.Body.Close()
+	if dup.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 for duplicate email, got %d", dup.StatusCode)
+	}
+
+	// Wrong password & unknown email return identical generic 401
+	badPass := env.doJSON(t, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+		"email": "alice@example.com", "password": "WrongPassword!99",
+	}, nil)
+	var err1 httpapi.ErrorBody
+	_ = json.NewDecoder(badPass.Body).Decode(&err1)
+	_ = badPass.Body.Close()
+
+	badUser := env.doJSON(t, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+		"email": "nobody@example.com", "password": "WrongPassword!99",
+	}, nil)
+	var err2 httpapi.ErrorBody
+	_ = json.NewDecoder(badUser.Body).Decode(&err2)
+	_ = badUser.Body.Close()
+
+	if badPass.StatusCode != http.StatusUnauthorized || badUser.StatusCode != http.StatusUnauthorized || err1.Error != err2.Error {
+		t.Fatalf("login errors leaked user existence: %+v vs %+v", err1, err2)
+	}
+
+	// Valid login succeeds (regression test for old ComparePassword bug!)
+	okLogin := env.doJSON(t, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+		"email": "alice@example.com", "password": "CorrectPassword!99",
+	}, nil)
+	_ = okLogin.Body.Close()
+	if okLogin.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on valid login, got %d", okLogin.StatusCode)
+	}
+
+	// /me works with Bearer access token, rejects refresh token
+	meOK := env.doJSON(t, http.MethodGet, "/api/v1/auth/me", access, nil, nil)
+	_ = meOK.Body.Close()
+	if meOK.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /me, got %d", meOK.StatusCode)
+	}
+	meRefresh := env.doJSON(t, http.MethodGet, "/api/v1/auth/me", refresh, nil, nil)
+	_ = meRefresh.Body.Close()
+	if meRefresh.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected refresh token to be rejected on /me, got %d", meRefresh.StatusCode)
+	}
+
+	// Refresh exchanges refresh token for fresh pair
+	refResp := env.doJSON(t, http.MethodPost, "/api/v1/auth/refresh", "", map[string]string{
+		"refresh_token": refresh,
+	}, nil)
+	defer refResp.Body.Close()
+	if refResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on refresh, got %d", refResp.StatusCode)
+	}
+}
+
+func TestFileUploadEncryptionIsolationAndDeletion(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+	aliceID, aliceToken, _ := env.registerUser(t, "alice@example.com", "Alice", "Password123!")
+	_, bobToken, _ := env.registerUser(t, "bob@example.com", "Bob", "Password123!")
+
+	// Upload large multi-chunk (>150 KiB) managed-encrypted file
+	largePayload := make([]byte, 160*1024+77)
+	_, _ = rand.Read(largePayload)
+	sum := sha256.Sum256(largePayload)
+	expectedSHA := hex.EncodeToString(sum[:])
+
+	_, managedFile := env.uploadFile(t, aliceToken, `quarterly "report".bin`, largePayload, map[string]string{
+		"description":     "Q4 encrypted report",
+		"encryption_mode": "managed",
+	}, nil)
+	if managedFile.EncryptionMode != domain.EncryptionManaged {
+		t.Fatalf("expected managed encryption, got %s", managedFile.EncryptionMode)
+	}
+	if managedFile.SHA256 != expectedSHA || managedFile.Size != int64(len(largePayload)) {
+		t.Fatalf("checksum/size mismatch: got sha=%s size=%d", managedFile.SHA256, managedFile.Size)
+	}
+
+	// Verify file on disk is actually encrypted (starts with GSHR magic, not plaintext)
+	diskPath := filepath.Join(env.storageDir, aliceID, managedFile.ID)
+	rawDisk, err := os.ReadFile(diskPath)
+	if err != nil {
+		t.Fatalf("expected encrypted blob at %s: %v", diskPath, err)
+	}
+	if !bytes.HasPrefix(rawDisk, []byte("GSHR")) {
+		t.Fatal("stored blob does not start with GSHR encrypted stream header")
+	}
+
+	// Download and verify byte-for-byte plaintext match + safe Content-Disposition
+	dlResp := env.doJSON(t, http.MethodGet, "/api/v1/files/"+managedFile.ID+"/download", aliceToken, nil, nil)
+	downloaded, _ := io.ReadAll(dlResp.Body)
+	_ = dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK {
+		t.Fatalf("download failed: %d", dlResp.StatusCode)
+	}
+	if !bytes.Equal(downloaded, largePayload) {
+		t.Fatal("downloaded decrypted payload mismatch")
+	}
+	if cd := dlResp.Header.Get("Content-Disposition"); !strings.Contains(cd, "attachment;") {
+		t.Fatalf("unexpected Content-Disposition: %q", cd)
+	}
+
+	// Upload passphrase-encrypted zero-knowledge file
+	secretNote := []byte("top-secret-zero-knowledge-content")
+	_, passFile := env.uploadFile(t, aliceToken, "vault.txt", secretNote, map[string]string{
+		"encryption_mode": "passphrase",
+		"passphrase":      "my-vault-passphrase",
+	}, nil)
+
+	// Missing/wrong passphrase returns 401; right passphrase succeeds
+	noPass := env.doJSON(t, http.MethodGet, "/api/v1/files/"+passFile.ID+"/download", aliceToken, nil, nil)
+	_ = noPass.Body.Close()
+	if noPass.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without passphrase, got %d", noPass.StatusCode)
+	}
+	wrongPass := env.doJSON(t, http.MethodGet, "/api/v1/files/"+passFile.ID+"/download", aliceToken, nil, map[string]string{
+		"X-File-Passphrase": "wrong-passphrase",
+	})
+	_ = wrongPass.Body.Close()
+	if wrongPass.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong passphrase, got %d", wrongPass.StatusCode)
+	}
+	rightPass := env.doJSON(t, http.MethodGet, "/api/v1/files/"+passFile.ID+"/download", aliceToken, nil, map[string]string{
+		"X-File-Passphrase": "my-vault-passphrase",
+	})
+	gotSecret, _ := io.ReadAll(rightPass.Body)
+	_ = rightPass.Body.Close()
+	if rightPass.StatusCode != http.StatusOK || !bytes.Equal(gotSecret, secretNote) {
+		t.Fatalf("passphrase download failed: status=%d body=%q", rightPass.StatusCode, gotSecret)
+	}
+
+	// Cross-user isolation: Bob sees 0 files and gets 403 on Alice's file
+	bobList := env.doJSON(t, http.MethodGet, "/api/v1/files", bobToken, nil, nil)
+	var bobPage domain.Page[domain.File]
+	_ = json.NewDecoder(bobList.Body).Decode(&bobPage)
+	_ = bobList.Body.Close()
+	if bobPage.Total != 0 {
+		t.Fatalf("cross-user leak! Bob saw %d files", bobPage.Total)
+	}
+	bobGet := env.doJSON(t, http.MethodGet, "/api/v1/files/"+managedFile.ID, bobToken, nil, nil)
+	_ = bobGet.Body.Close()
+	if bobGet.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for Bob reading Alice's file, got %d", bobGet.StatusCode)
+	}
+
+	// LFI regression test: PATCH rejects unknown/path fields
+	lfiResp := env.doJSON(t, http.MethodPatch, "/api/v1/files/"+managedFile.ID, aliceToken, map[string]string{
+		"path": "/etc/passwd",
+	}, nil)
+	_ = lfiResp.Body.Close()
+	if lfiResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting unknown path field in PATCH, got %d", lfiResp.StatusCode)
+	}
+
+	// Alice search & pagination
+	listResp := env.doJSON(t, http.MethodGet, "/api/v1/files?q=vault&limit=1&offset=0", aliceToken, nil, nil)
+	var alicePage domain.Page[domain.File]
+	_ = json.NewDecoder(listResp.Body).Decode(&alicePage)
+	_ = listResp.Body.Close()
+	if alicePage.Total != 1 || len(alicePage.Items) != 1 || alicePage.Items[0].ID != passFile.ID {
+		t.Fatalf("unexpected search/pagination result: %+v", alicePage)
+	}
+
+	// Delete removes both DB record AND physical blob from disk
+	delResp := env.doJSON(t, http.MethodDelete, "/api/v1/files/"+managedFile.ID, aliceToken, nil, nil)
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 on delete, got %d", delResp.StatusCode)
+	}
+	if _, err := os.Stat(diskPath); !os.IsNotExist(err) {
+		t.Fatalf("expected blob %s to be deleted from disk, stat err=%v", diskPath, err)
+	}
+}
+
+func TestPublicShareLinksAndConcurrentBurnAfterReading(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+	_, aliceToken, _ := env.registerUser(t, "alice@example.com", "Alice", "Password123!")
+
+	payload := []byte("shared-confidential-document-v1")
+	_, file := env.uploadFile(t, aliceToken, "contract.pdf", payload, map[string]string{
+		"encryption_mode": "managed",
+	}, nil)
+
+	// 1. One-time password-protected link
+	ttl := int64(3600)
+	maxDL := 1
+	createResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+file.ID+"/links", aliceToken, map[string]any{
+		"expires_in_seconds": ttl,
+		"max_downloads":      maxDL,
+		"password":           "s3cr3t",
+	}, nil)
+	var created struct {
+		Link  domain.ShareLink `json:"link"`
+		Token string           `json:"token"`
+		URL   string           `json:"url"`
+	}
+	_ = json.NewDecoder(createResp.Body).Decode(&created)
+	_ = createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated || created.Token == "" {
+		t.Fatalf("create link failed: status=%d", createResp.StatusCode)
+	}
+
+	// Public preview hides owner internals and reports password requirement
+	prevResp := env.doJSON(t, http.MethodGet, "/api/v1/s/"+created.Token, "", nil, nil)
+	var preview service.PublicLinkPreview
+	_ = json.NewDecoder(prevResp.Body).Decode(&preview)
+	_ = prevResp.Body.Close()
+	if prevResp.StatusCode != http.StatusOK || !preview.RequiresLinkPassword || preview.FileName != "contract.pdf" {
+		t.Fatalf("unexpected public preview: status=%d preview=%+v", prevResp.StatusCode, preview)
+	}
+
+	// Wrong password fails with 401 and does NOT consume the one-time download
+	wrongResp := env.doJSON(t, http.MethodPost, "/api/v1/s/"+created.Token+"/download", "", map[string]string{
+		"password": "wrong",
+	}, nil)
+	_ = wrongResp.Body.Close()
+	if wrongResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong link password, got %d", wrongResp.StatusCode)
+	}
+
+	// Correct password succeeds
+	okResp := env.doJSON(t, http.MethodPost, "/api/v1/s/"+created.Token+"/download", "", map[string]string{
+		"password": "s3cr3t",
+	}, nil)
+	gotBody, _ := io.ReadAll(okResp.Body)
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK || !bytes.Equal(gotBody, payload) {
+		t.Fatalf("public link download failed: status=%d body=%q", okResp.StatusCode, gotBody)
+	}
+
+	// Second download fails with 410 Gone (burn-after-reading exhausted)
+	secondResp := env.doJSON(t, http.MethodPost, "/api/v1/s/"+created.Token+"/download", "", map[string]string{
+		"password": "s3cr3t",
+	}, nil)
+	_ = secondResp.Body.Close()
+	if secondResp.StatusCode != http.StatusGone {
+		t.Fatalf("expected 410 Gone after max_downloads reached, got %d", secondResp.StatusCode)
+	}
+
+	// 2. Concurrent race test: 10 goroutines racing on max_downloads=2 -> exactly 2 succeed
+	raceResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+file.ID+"/links", aliceToken, map[string]any{
+		"max_downloads": 2,
+	}, nil)
+	var raceLink struct {
+		Link  domain.ShareLink `json:"link"`
+		Token string           `json:"token"`
+	}
+	_ = json.NewDecoder(raceResp.Body).Decode(&raceLink)
+	_ = raceResp.Body.Close()
+
+	var okCount, goneCount atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := env.doJSON(t, http.MethodGet, "/api/v1/s/"+raceLink.Token+"/download", "", nil, nil)
+			_, _ = io.Copy(io.Discard, r.Body)
+			_ = r.Body.Close()
+			switch r.StatusCode {
+			case http.StatusOK:
+				okCount.Add(1)
+			case http.StatusGone:
+				goneCount.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if okCount.Load() != 2 || goneCount.Load() != 8 {
+		t.Fatalf("race condition on max_downloads: ok=%d gone=%d (want 2 ok, 8 gone)", okCount.Load(), goneCount.Load())
+	}
+
+	// 3. Expiry and revocation enforcement
+	expResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+file.ID+"/links", aliceToken, map[string]any{
+		"expires_in_seconds": 60,
+	}, nil)
+	var expLink struct {
+		Link  domain.ShareLink `json:"link"`
+		Token string           `json:"token"`
+	}
+	_ = json.NewDecoder(expResp.Body).Decode(&expLink)
+	_ = expResp.Body.Close()
+
+	env.advanceClock(61 * time.Second)
+	expiredInspect := env.doJSON(t, http.MethodGet, "/api/v1/s/"+expLink.Token, "", nil, nil)
+	_ = expiredInspect.Body.Close()
+	if expiredInspect.StatusCode != http.StatusGone {
+		t.Fatalf("expected 410 Gone for expired link, got %d", expiredInspect.StatusCode)
+	}
+
+	// Revocation
+	revCreate := env.doJSON(t, http.MethodPost, "/api/v1/files/"+file.ID+"/links", aliceToken, map[string]any{}, nil)
+	var revLink struct {
+		Link  domain.ShareLink `json:"link"`
+		Token string           `json:"token"`
+	}
+	_ = json.NewDecoder(revCreate.Body).Decode(&revLink)
+	_ = revCreate.Body.Close()
+
+	revDel := env.doJSON(t, http.MethodDelete, "/api/v1/links/"+revLink.Link.ID, aliceToken, nil, nil)
+	_ = revDel.Body.Close()
+	if revDel.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 on revoke, got %d", revDel.StatusCode)
+	}
+	afterRev := env.doJSON(t, http.MethodGet, "/api/v1/s/"+revLink.Token, "", nil, nil)
+	_ = afterRev.Body.Close()
+	if afterRev.StatusCode != http.StatusGone {
+		t.Fatalf("expected 410 Gone for revoked link, got %d", afterRev.StatusCode)
+	}
+}
+
+func TestUserToUserSharingPermissions(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+	_, aliceToken, _ := env.registerUser(t, "alice@example.com", "Alice", "Password123!")
+	_, bobToken, _ := env.registerUser(t, "bob@example.com", "Bob", "Password123!")
+
+	payload := []byte("collaborative-design-doc")
+	_, file := env.uploadFile(t, aliceToken, "design.md", payload, map[string]string{
+		"encryption_mode": "managed",
+	}, nil)
+
+	// Share with Bob as viewer
+	shResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+file.ID+"/shares", aliceToken, map[string]string{
+		"email": "bob@example.com",
+		"role":  "viewer",
+	}, nil)
+	var share domain.FileShare
+	_ = json.NewDecoder(shResp.Body).Decode(&share)
+	_ = shResp.Body.Close()
+	if shResp.StatusCode != http.StatusCreated || share.Role != domain.ShareRoleViewer {
+		t.Fatalf("share failed: status=%d share=%+v", shResp.StatusCode, share)
+	}
+
+	// Bob sees file in /shared-with-me and can download it
+	swmResp := env.doJSON(t, http.MethodGet, "/api/v1/shared-with-me", bobToken, nil, nil)
+	var swmPage domain.Page[domain.SharedFileView]
+	_ = json.NewDecoder(swmResp.Body).Decode(&swmPage)
+	_ = swmResp.Body.Close()
+	if swmPage.Total != 1 || swmPage.Items[0].File.ID != file.ID || swmPage.Items[0].Role != domain.ShareRoleViewer {
+		t.Fatalf("unexpected shared-with-me page: %+v", swmPage)
+	}
+
+	bobDL := env.doJSON(t, http.MethodGet, "/api/v1/files/"+file.ID+"/download", bobToken, nil, nil)
+	bobBytes, _ := io.ReadAll(bobDL.Body)
+	_ = bobDL.Body.Close()
+	if bobDL.StatusCode != http.StatusOK || !bytes.Equal(bobBytes, payload) {
+		t.Fatalf("viewer download failed: %d", bobDL.StatusCode)
+	}
+
+	// Viewer CANNOT edit metadata or delete
+	viewerPatch := env.doJSON(t, http.MethodPatch, "/api/v1/files/"+file.ID, bobToken, map[string]string{
+		"description": "viewer edit attempt",
+	}, nil)
+	_ = viewerPatch.Body.Close()
+	if viewerPatch.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer PATCH, got %d", viewerPatch.StatusCode)
+	}
+
+	// Upgrade Bob to editor -> PATCH succeeds, DELETE still forbidden
+	upResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+file.ID+"/shares", aliceToken, map[string]string{
+		"email": "bob@example.com",
+		"role":  "editor",
+	}, nil)
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusCreated {
+		t.Fatalf("upgrade to editor failed: %d", upResp.StatusCode)
+	}
+
+	editorPatch := env.doJSON(t, http.MethodPatch, "/api/v1/files/"+file.ID, bobToken, map[string]string{
+		"description": "updated by editor Bob",
+	}, nil)
+	var updated domain.File
+	_ = json.NewDecoder(editorPatch.Body).Decode(&updated)
+	_ = editorPatch.Body.Close()
+	if editorPatch.StatusCode != http.StatusOK || updated.Description != "updated by editor Bob" {
+		t.Fatalf("editor PATCH failed: status=%d file=%+v", editorPatch.StatusCode, updated)
+	}
+
+	editorDel := env.doJSON(t, http.MethodDelete, "/api/v1/files/"+file.ID, bobToken, nil, nil)
+	_ = editorDel.Body.Close()
+	if editorDel.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for editor DELETE, got %d", editorDel.StatusCode)
+	}
+
+	// Revoke Bob's share -> Bob immediately loses access
+	revShare := env.doJSON(t, http.MethodDelete, "/api/v1/files/"+file.ID+"/shares/"+share.ID, aliceToken, nil, nil)
+	_ = revShare.Body.Close()
+	if revShare.StatusCode != http.StatusNoContent {
+		t.Fatalf("revoke share failed: %d", revShare.StatusCode)
+	}
+	afterRev := env.doJSON(t, http.MethodGet, "/api/v1/files/"+file.ID+"/download", bobToken, nil, nil)
+	_ = afterRev.Body.Close()
+	if afterRev.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 after share revoked, got %d", afterRev.StatusCode)
+	}
+}
+
+func TestRateLimiting(t *testing.T) {
+	env := newTestEnv(t, 1, 2) // 1 req/s, burst 2
+
+	var limited bool
+	for i := 0; i < 5; i++ {
+		resp := env.doJSON(t, http.MethodGet, "/api/v1/s/nonexistent-token", "", nil, nil)
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests {
+			limited = true
+			if resp.Header.Get("Retry-After") == "" {
+				t.Fatal("expected Retry-After header on 429")
+			}
+			break
+		}
+	}
+	if !limited {
+		t.Fatal("expected rate limiter to return 429 Too Many Requests")
+	}
+}
