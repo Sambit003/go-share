@@ -1,0 +1,332 @@
+package localdb_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go-share/internal/domain"
+	"go-share/internal/repository"
+	"go-share/internal/repository/localdb"
+	"go-share/internal/repository/memory"
+)
+
+type repoBundle struct {
+	users  repository.UserRepository
+	files  repository.FileRepository
+	shares repository.ShareRepository
+	health repository.HealthChecker
+}
+
+// runConformanceSuite verifies identical behavioral semantics across repository implementations.
+func runConformanceSuite(t *testing.T, newBundle func(t *testing.T) repoBundle) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 1, 0, 0, 0, time.UTC)
+
+	t.Run("users_crud_and_conflict", func(t *testing.T) {
+		b := newBundle(t)
+		u := &domain.User{
+			ID: "u-1", Email: "Alice@Example.com", Name: "Alice",
+			PasswordHash: "hash1", CreatedAt: now, UpdatedAt: now,
+		}
+		if err := b.users.Create(ctx, u); err != nil {
+			t.Fatalf("Create user: %v", err)
+		}
+		if err := b.users.Create(ctx, &domain.User{ID: "u-2", Email: "alice@example.com", PasswordHash: "h"}); !errors.Is(err, domain.ErrConflict) {
+			t.Fatalf("expected ErrConflict on duplicate email, got %v", err)
+		}
+		got, err := b.users.GetByEmail(ctx, "ALICE@example.com")
+		if err != nil || got.ID != "u-1" || got.Email != "alice@example.com" {
+			t.Fatalf("GetByEmail: got=%+v err=%v", got, err)
+		}
+		if _, err := b.users.GetByID(ctx, "missing"); !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound, got %v", err)
+		}
+	})
+
+	t.Run("files_list_search_sort_update_cascade_delete", func(t *testing.T) {
+		b := newBundle(t)
+		_ = b.users.Create(ctx, &domain.User{ID: "u-1", Email: "a@ex.com", PasswordHash: "h", CreatedAt: now, UpdatedAt: now})
+		_ = b.users.Create(ctx, &domain.User{ID: "u-2", Email: "b@ex.com", PasswordHash: "h", CreatedAt: now, UpdatedAt: now})
+
+		f1 := &domain.File{
+			ID: "f-1", OwnerID: "u-1", Name: "beta.txt", ContentType: "text/plain",
+			Size: 200, SHA256: "aaa", Description: "alpha note", StorageKey: "u-1/f-1",
+			EncryptionMode: domain.EncryptionManaged, WrappedDEK: []byte{1, 2, 3, 4},
+			CreatedAt: now, UpdatedAt: now,
+		}
+		f2 := &domain.File{
+			ID: "f-2", OwnerID: "u-1", Name: "alpha.bin", ContentType: "application/octet-stream",
+			Size: 500, SHA256: "bbb", Description: "report", StorageKey: "u-1/f-2",
+			EncryptionMode: domain.EncryptionNone,
+			CreatedAt: now.Add(time.Minute), UpdatedAt: now.Add(time.Minute),
+		}
+		f3 := &domain.File{
+			ID: "f-3", OwnerID: "u-2", Name: "secret.bin", Size: 10, StorageKey: "u-2/f-3",
+			CreatedAt: now, UpdatedAt: now,
+		}
+		for _, f := range []*domain.File{f1, f2, f3} {
+			if err := b.files.Create(ctx, f); err != nil {
+				t.Fatalf("Create file %s: %v", f.ID, err)
+			}
+		}
+
+		// Owner-scoped list sorted by name asc
+		page, err := b.files.List(ctx, domain.ListFilesFilter{OwnerID: "u-1", SortBy: "name", Order: "asc", Limit: 10})
+		if err != nil || page.Total != 2 || page.Items[0].ID != "f-2" || page.Items[1].ID != "f-1" {
+			t.Fatalf("unexpected sorted page: %+v err=%v", page, err)
+		}
+
+		// Case-insensitive search
+		search, err := b.files.List(ctx, domain.ListFilesFilter{OwnerID: "u-1", Query: "REPORT"})
+		if err != nil || search.Total != 1 || search.Items[0].ID != "f-2" {
+			t.Fatalf("unexpected search result: %+v err=%v", search, err)
+		}
+
+		// Update metadata
+		upd, err := b.files.UpdateMetadata(ctx, "f-1", "renamed.txt", "new desc", now.Add(2*time.Minute))
+		if err != nil || upd.Name != "renamed.txt" || upd.Description != "new desc" {
+			t.Fatalf("UpdateMetadata: got=%+v err=%v", upd, err)
+		}
+
+		// Attach link + share to f-1, then delete f-1 -> must cascade
+		_ = b.shares.CreateLink(ctx, &domain.ShareLink{
+			ID: "l-1", FileID: "f-1", CreatedBy: "u-1", TokenHash: "tokhash1", CreatedAt: now,
+		})
+		_ = b.shares.UpsertFileShare(ctx, &domain.FileShare{
+			ID: "s-1", FileID: "f-1", OwnerID: "u-1", RecipientID: "u-2", Role: domain.ShareRoleViewer, CreatedAt: now, UpdatedAt: now,
+		})
+
+		if err := b.files.Delete(ctx, "f-1"); err != nil {
+			t.Fatalf("Delete file: %v", err)
+		}
+		if _, err := b.shares.GetLinkByID(ctx, "l-1"); !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("expected share link cascade delete, got %v", err)
+		}
+		if _, err := b.shares.GetFileShare(ctx, "f-1", "u-2"); !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("expected file share cascade delete, got %v", err)
+		}
+	})
+
+	t.Run("shares_upsert_and_links_lifecycle", func(t *testing.T) {
+		b := newBundle(t)
+		_ = b.users.Create(ctx, &domain.User{ID: "u-1", Email: "owner@ex.com", PasswordHash: "h", CreatedAt: now, UpdatedAt: now})
+		_ = b.users.Create(ctx, &domain.User{ID: "u-2", Email: "collab@ex.com", PasswordHash: "h", CreatedAt: now, UpdatedAt: now})
+		_ = b.files.Create(ctx, &domain.File{ID: "f-1", OwnerID: "u-1", Name: "doc.pdf", Size: 42, StorageKey: "u-1/f-1", CreatedAt: now, UpdatedAt: now})
+
+		sh := &domain.FileShare{
+			ID: "s-1", FileID: "f-1", OwnerID: "u-1", RecipientID: "u-2", RecipientEmail: "collab@ex.com",
+			Role: domain.ShareRoleViewer, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := b.shares.UpsertFileShare(ctx, sh); err != nil {
+			t.Fatalf("UpsertFileShare viewer: %v", err)
+		}
+		// Upgrade role via upsert preserves ID & CreatedAt
+		sh2 := &domain.FileShare{
+			ID: "s-new", FileID: "f-1", OwnerID: "u-1", RecipientID: "u-2",
+			Role: domain.ShareRoleEditor, CreatedAt: now.Add(time.Hour), UpdatedAt: now.Add(time.Hour),
+		}
+		if err := b.shares.UpsertFileShare(ctx, sh2); err != nil {
+			t.Fatalf("UpsertFileShare editor: %v", err)
+		}
+		if sh2.ID != "s-1" {
+			t.Fatalf("expected upsert to preserve original share ID s-1, got %s", sh2.ID)
+		}
+		sharedPage, err := b.shares.ListSharedWithUser(ctx, "u-2", 10, 0)
+		if err != nil || sharedPage.Total != 1 || sharedPage.Items[0].Role != domain.ShareRoleEditor {
+			t.Fatalf("unexpected shared-with-user page: %+v err=%v", sharedPage, err)
+		}
+
+		maxDL := 1
+		if err := b.shares.CreateLink(ctx, &domain.ShareLink{
+			ID: "l-1", FileID: "f-1", CreatedBy: "u-1", TokenHash: "hash-abc", MaxDownloads: &maxDL, CreatedAt: now,
+		}); err != nil {
+			t.Fatalf("CreateLink: %v", err)
+		}
+		if err := b.shares.ConsumeLinkDownload(ctx, "l-1", now); err != nil {
+			t.Fatalf("first ConsumeLinkDownload: %v", err)
+		}
+		if err := b.shares.ConsumeLinkDownload(ctx, "l-1", now); !errors.Is(err, domain.ErrDownloadLimitReached) {
+			t.Fatalf("expected ErrDownloadLimitReached, got %v", err)
+		}
+		if err := b.shares.RevokeLink(ctx, "l-1", now.Add(time.Minute)); err != nil {
+			t.Fatalf("RevokeLink: %v", err)
+		}
+		gotLink, _ := b.shares.GetLinkByTokenHash(ctx, "hash-abc")
+		if gotLink.RevokedAt == nil {
+			t.Fatal("expected RevokedAt to be set")
+		}
+	})
+}
+
+func TestRepositoryConformance(t *testing.T) {
+	t.Run("memory", func(t *testing.T) {
+		runConformanceSuite(t, func(t *testing.T) repoBundle {
+			s := memory.NewStore()
+			return repoBundle{users: s.Users(), files: s.Files(), shares: s.Shares(), health: s}
+		})
+	})
+
+	t.Run("localdb", func(t *testing.T) {
+		runConformanceSuite(t, func(t *testing.T) repoBundle {
+			s, err := localdb.Open(context.Background(), localdb.Options{
+				Dir:      t.TempDir(),
+				SyncMode: "normal",
+			})
+			if err != nil {
+				t.Fatalf("localdb.Open: %v", err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			return repoBundle{users: s.Users(), files: s.Files(), shares: s.Shares(), health: s}
+		})
+	})
+}
+
+func TestLocalDBDurabilityCompactionAndCrashRecovery(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 6, 2, 0, 0, 0, time.UTC)
+
+	// Open with low compaction threshold to exercise automatic compaction too.
+	s, err := localdb.Open(ctx, localdb.Options{
+		Dir:             dir,
+		SyncMode:        "full",
+		CompactAfterOps: 4,
+	})
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+
+	dek := []byte("wrapped-dek-secret-bytes-12345678")
+	if err := s.Users().Create(ctx, &domain.User{ID: "u-1", Email: "alice@lan.local", PasswordHash: "ph", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	if err := s.Files().Create(ctx, &domain.File{
+		ID: "f-1", OwnerID: "u-1", Name: "movie.mkv", Size: 999999, SHA256: "deadbeef",
+		StorageKey: "u-1/f-1", EncryptionMode: domain.EncryptionManaged, WrappedDEK: dek,
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("create file: %v", err)
+	}
+	maxDL := 5
+	if err := s.Shares().CreateLink(ctx, &domain.ShareLink{
+		ID: "l-1", FileID: "f-1", CreatedBy: "u-1", TokenHash: "th-1", MaxDownloads: &maxDL, CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("create link: %v", err)
+	}
+	// 4th op triggers automatic compaction!
+	if err := s.Shares().ConsumeLinkDownload(ctx, "l-1", now); err != nil {
+		t.Fatalf("consume 1: %v", err)
+	}
+	// 5th op lands in fresh WAL after compaction!
+	if err := s.Shares().ConsumeLinkDownload(ctx, "l-1", now); err != nil {
+		t.Fatalf("consume 2: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+
+	// Simulate sudden power loss: append a torn/corrupt partial WAL frame to wal.log!
+	walPath := filepath.Join(dir, "wal.log")
+	wf, err := os.OpenFile(walPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatalf("open wal to corrupt tail: %v", err)
+	}
+	_, _ = wf.Write([]byte{0x00, 0x00, 0x01, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, '{', '"', 'o', 'p'})
+	_ = wf.Close()
+
+	// Reopen MUST cleanly recover snapshot + valid WAL record and truncate torn tail!
+	s2, err := localdb.Open(ctx, localdb.Options{Dir: dir, SyncMode: "full"})
+	if err != nil {
+		t.Fatalf("Open 2 after torn tail: %v", err)
+	}
+	defer s2.Close()
+
+	gotUser, err := s2.Users().GetByEmail(ctx, "alice@lan.local")
+	if err != nil || gotUser.PasswordHash != "ph" {
+		t.Fatalf("user password hash not persisted across reopen: got=%+v err=%v", gotUser, err)
+	}
+	gotFile, err := s2.Files().GetByID(ctx, "f-1")
+	if err != nil {
+		t.Fatalf("GetByID after reopen: %v", err)
+	}
+	if gotFile.Name != "movie.mkv" || gotFile.StorageKey != "u-1/f-1" || !bytes.Equal(gotFile.WrappedDEK, dek) {
+		t.Fatalf("file state corrupted across reopen: %+v", gotFile)
+	}
+	gotLink, err := s2.Shares().GetLinkByTokenHash(ctx, "th-1")
+	if err != nil || gotLink.DownloadCount != 2 || gotLink.TokenHash != "th-1" {
+		t.Fatalf("expected DownloadCount=2 and TokenHash preserved after reopen, got=%+v err=%v", gotLink, err)
+	}
+
+	// Explicit Compact() succeeds cleanly
+	if err := s2.Compact(ctx); err != nil {
+		t.Fatalf("explicit Compact: %v", err)
+	}
+}
+
+func TestLocalDBExclusiveLockAndConcurrentConsume(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	now := time.Now().UTC()
+
+	s, err := localdb.Open(ctx, localdb.Options{Dir: dir, SyncMode: "normal"})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Second concurrent Open on same dir MUST fail with ErrLocked
+	if _, err := localdb.Open(ctx, localdb.Options{Dir: dir}); !errors.Is(err, localdb.ErrLocked) {
+		t.Fatalf("expected ErrLocked on second Open, got %v", err)
+	}
+
+	maxDL := 3
+	_ = s.Users().Create(ctx, &domain.User{ID: "u-1", Email: "a@b.com", PasswordHash: "h", CreatedAt: now, UpdatedAt: now})
+	_ = s.Files().Create(ctx, &domain.File{ID: "f-1", OwnerID: "u-1", Name: "x.bin", Size: 1, StorageKey: "u-1/f-1", CreatedAt: now, UpdatedAt: now})
+	_ = s.Shares().CreateLink(ctx, &domain.ShareLink{
+		ID: "l-race", FileID: "f-1", CreatedBy: "u-1", TokenHash: "race-hash", MaxDownloads: &maxDL, CreatedAt: now,
+	})
+
+	// 20 goroutines racing on max_downloads=3 -> exactly 3 succeed
+	var okCount, limitCount atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := s.Shares().ConsumeLinkDownload(ctx, "l-race", now)
+			switch {
+			case err == nil:
+				okCount.Add(1)
+			case errors.Is(err, domain.ErrDownloadLimitReached):
+				limitCount.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if okCount.Load() != 3 || limitCount.Load() != 17 {
+		t.Fatalf("race failure: ok=%d limit=%d (want 3 ok, 17 limit)", okCount.Load(), limitCount.Load())
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopening after Close succeeds and persists download_count=3
+	s2, err := localdb.Open(ctx, localdb.Options{Dir: dir, SyncMode: "normal"})
+	if err != nil {
+		t.Fatalf("Reopen after Close failed: %v", err)
+	}
+	defer s2.Close()
+
+	l, err := s2.Shares().GetLinkByID(ctx, "l-race")
+	if err != nil || l.DownloadCount != 3 {
+		t.Fatalf("expected persisted DownloadCount=3, got %+v err=%v", l, err)
+	}
+}

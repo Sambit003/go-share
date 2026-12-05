@@ -31,6 +31,8 @@ type Config struct {
 	StorageMasterKey []byte
 
 	DBDriver       string
+	DBLocalDir     string
+	DBLocalSync    string
 	DBHost         string
 	DBPort         string
 	DBUser         string
@@ -75,7 +77,9 @@ func Load(envFiles ...string) (Config, error) {
 		LogLevel:        getEnv("LOG_LEVEL", "info"),
 		LogFormat:       getEnv("LOG_FORMAT", "text"),
 		JWTIssuer:       getEnv("JWT_ISSUER", "go-share"),
-		DBDriver:        strings.ToLower(getEnv("DB_DRIVER", "memory")),
+		DBDriver:        strings.ToLower(getEnv("DB_DRIVER", "local")),
+		DBLocalDir:      getEnv("DB_LOCAL_DIR", "./data/state"),
+		DBLocalSync:     strings.ToLower(getEnv("DB_LOCAL_SYNC", "full")),
 		DBHost:          getEnv("DB_HOST", "localhost"),
 		DBPort:          getEnv("DB_PORT", "5432"),
 		DBUser:          getEnv("DB_USER", "goshare"),
@@ -153,8 +157,16 @@ func (c Config) Validate() error {
 	if c.JWTAccessTTL <= 0 || c.JWTRefreshTTL <= 0 {
 		return errors.New("JWT TTL durations must be positive")
 	}
-	if c.DBDriver != "memory" && c.DBDriver != "postgres" {
-		return fmt.Errorf("unsupported DB_DRIVER %q (expected memory or postgres)", c.DBDriver)
+	if c.DBDriver != "memory" && c.DBDriver != "local" && c.DBDriver != "postgres" {
+		return fmt.Errorf("unsupported DB_DRIVER %q (expected memory, local, or postgres)", c.DBDriver)
+	}
+	if c.DBDriver == "local" {
+		if strings.TrimSpace(c.DBLocalDir) == "" {
+			return errors.New("DB_LOCAL_DIR is required when DB_DRIVER=local")
+		}
+		if c.DBLocalSync != "" && c.DBLocalSync != "full" && c.DBLocalSync != "normal" {
+			return fmt.Errorf("unsupported DB_LOCAL_SYNC %q (expected full or normal)", c.DBLocalSync)
+		}
 	}
 	if c.StorageDriver != "local" && c.StorageDriver != "s3" {
 		return fmt.Errorf("unsupported STORAGE_DRIVER %q (expected local or s3)", c.StorageDriver)
