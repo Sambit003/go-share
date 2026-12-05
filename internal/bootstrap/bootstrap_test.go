@@ -1,0 +1,211 @@
+package bootstrap
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"go-share/internal/config"
+)
+
+func clearAppEnv(t *testing.T) {
+	t.Helper()
+	keys := []string{
+		"APP_ENV", "HTTP_ADDR", "LOG_LEVEL", "LOG_FORMAT", "CORS_ALLOWED_ORIGINS",
+		"MAX_UPLOAD_BYTES", "RATE_LIMIT_RPS", "RATE_LIMIT_BURST",
+		"JWT_SECRET", "JWT_ISSUER", "JWT_ACCESS_TTL", "JWT_REFRESH_TTL",
+		"STORAGE_MASTER_KEY", "DB_DRIVER", "STORAGE_DRIVER", "STORAGE_BASE_PATH",
+	}
+	for _, k := range keys {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+}
+
+func TestResolvePaths(t *testing.T) {
+	tmp := t.TempDir()
+	xdgCfg := filepath.Join(tmp, "xdg-cfg")
+	xdgData := filepath.Join(tmp, "xdg-data")
+	t.Setenv("XDG_CONFIG_HOME", xdgCfg)
+	t.Setenv("XDG_DATA_HOME", xdgData)
+
+	p, err := ResolvePaths("", "")
+	if err != nil {
+		t.Fatalf("ResolvePaths default: %v", err)
+	}
+	if p.ConfigDir != filepath.Join(xdgCfg, "go-share") {
+		t.Fatalf("unexpected ConfigDir: %s", p.ConfigDir)
+	}
+	if p.ConfigFile != filepath.Join(xdgCfg, "go-share", "go-share.env") {
+		t.Fatalf("unexpected ConfigFile: %s", p.ConfigFile)
+	}
+	if p.DataDir != filepath.Join(xdgData, "go-share") {
+		t.Fatalf("unexpected DataDir: %s", p.DataDir)
+	}
+
+	customCfg := filepath.Join(tmp, "custom", "my.env")
+	customData := filepath.Join(tmp, "custom-data")
+	p2, err := ResolvePaths(customCfg, customData)
+	if err != nil {
+		t.Fatalf("ResolvePaths overrides: %v", err)
+	}
+	if p2.ConfigFile != customCfg || p2.DataDir != customData {
+		t.Fatalf("unexpected overrides: %+v", p2)
+	}
+}
+
+func TestInitConfigAtomicNoOverwriteAndValidLoad(t *testing.T) {
+	clearAppEnv(t)
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "cfg", "go-share.env")
+	dataDir := filepath.Join(tmp, "data")
+
+	res, err := InitConfig(InitOptions{
+		ConfigPath: cfgPath,
+		DataDir:    dataDir,
+		HTTPAddr:   ":8443",
+	})
+	if err != nil {
+		t.Fatalf("InitConfig: %v", err)
+	}
+	if !res.Created || res.ConfigPath != cfgPath {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if len(res.JWTSecretFingerprint) != 8 || len(res.MasterKeyFingerprint) != 8 {
+		t.Fatalf("expected 8-char fingerprints, got jwt=%q master=%q", res.JWTSecretFingerprint, res.MasterKeyFingerprint)
+	}
+
+	// Verify file permissions on POSIX
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(cfgPath)
+		if err != nil {
+			t.Fatalf("stat config: %v", err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 permissions, got %04o", fi.Mode().Perm())
+		}
+	}
+
+	// Verify generated config loads and validates cleanly with config.Load
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load on generated file failed: %v", err)
+	}
+	if loaded.HTTPAddr != ":8443" {
+		t.Fatalf("expected :8443, got %s", loaded.HTTPAddr)
+	}
+	if len(loaded.JWTSecret) < 32 || len(loaded.StorageMasterKey) != 32 {
+		t.Fatalf("unexpected key lengths: jwt=%d master=%d", len(loaded.JWTSecret), len(loaded.StorageMasterKey))
+	}
+	if KeyFingerprint(loaded.JWTSecret) != res.JWTSecretFingerprint {
+		t.Fatalf("JWT fingerprint mismatch")
+	}
+	if KeyFingerprint(loaded.StorageMasterKey) != res.MasterKeyFingerprint {
+		t.Fatalf("MasterKey fingerprint mismatch")
+	}
+
+	// Existing config must NOT be overwritten without Force
+	origBytes, _ := os.ReadFile(cfgPath)
+	if _, err := InitConfig(InitOptions{ConfigPath: cfgPath, DataDir: dataDir}); !errors.Is(err, ErrConfigExists) {
+		t.Fatalf("expected ErrConfigExists, got %v", err)
+	}
+	afterBytes, _ := os.ReadFile(cfgPath)
+	if !bytes.Equal(origBytes, afterBytes) {
+		t.Fatal("existing config file was modified when Force=false")
+	}
+
+	// EnsureConfig is idempotent and does not overwrite
+	ensured, err := EnsureConfig(InitOptions{ConfigPath: cfgPath, DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("EnsureConfig on existing file: %v", err)
+	}
+	if ensured.Created {
+		t.Fatal("expected EnsureConfig Created=false for existing file")
+	}
+
+	// Force=true rotates keys cleanly
+	forced, err := InitConfig(InitOptions{ConfigPath: cfgPath, DataDir: dataDir, Force: true})
+	if err != nil {
+		t.Fatalf("InitConfig Force=true: %v", err)
+	}
+	if forced.MasterKeyFingerprint == res.MasterKeyFingerprint {
+		t.Fatal("expected Force=true to generate a fresh random master key")
+	}
+}
+
+func TestRunInteractiveNoSecretLeakage(t *testing.T) {
+	clearAppEnv(t)
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "interactive.env")
+	customData := filepath.Join(tmp, "lan-data")
+
+	input := strings.NewReader(":9000\n" + customData + "\nmemory\nlocal\n")
+	var output bytes.Buffer
+
+	res, err := RunInteractive(input, &output, InitOptions{ConfigPath: cfgPath})
+	if err != nil {
+		t.Fatalf("RunInteractive: %v", err)
+	}
+
+	rawFile, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read generated config: %v", err)
+	}
+	// Extract raw JWT_SECRET and STORAGE_MASTER_KEY from file and assert neither appears in stdout
+	printed := output.String()
+	for _, line := range strings.Split(string(rawFile), "\n") {
+		if strings.HasPrefix(line, "JWT_SECRET=") || strings.HasPrefix(line, "STORAGE_MASTER_KEY=") {
+			secret := strings.SplitN(line, "=", 2)[1]
+			if strings.Contains(printed, secret) {
+				t.Fatalf("raw secret leaked into interactive output!")
+			}
+		}
+	}
+	if !strings.Contains(printed, "sha256:"+res.JWTSecretFingerprint) {
+		t.Fatalf("expected JWT fingerprint in output, got:\n%s", printed)
+	}
+	if res.Paths.DataDir != customData {
+		t.Fatalf("expected custom data dir %s, got %s", customData, res.Paths.DataDir)
+	}
+}
+
+func TestCheckPermissionsAndDoctor(t *testing.T) {
+	clearAppEnv(t)
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "go-share.env")
+	dataDir := filepath.Join(tmp, "data")
+
+	if _, err := InitConfig(InitOptions{ConfigPath: cfgPath, DataDir: dataDir}); err != nil {
+		t.Fatalf("InitConfig: %v", err)
+	}
+
+	report, err := Doctor(cfgPath)
+	if err != nil {
+		t.Fatalf("Doctor: %v", err)
+	}
+	if !report.Healthy {
+		t.Fatalf("expected healthy doctor report, got checks=%+v", report.Checks)
+	}
+
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(cfgPath, 0o644); err != nil {
+			t.Fatalf("chmod: %v", err)
+		}
+		if err := CheckPermissions(cfgPath); !errors.Is(err, ErrInsecurePermissions) {
+			t.Fatalf("expected ErrInsecurePermissions for 0644, got %v", err)
+		}
+	}
+
+	// Missing config + missing JWT_SECRET fails validation check
+	badReport, err := Doctor(filepath.Join(tmp, "nonexistent.env"))
+	if err != nil {
+		t.Fatalf("Doctor missing: %v", err)
+	}
+	if badReport.Healthy {
+		t.Fatal("expected unhealthy doctor report when no config and no JWT_SECRET env exist")
+	}
+}

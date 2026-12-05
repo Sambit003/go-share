@@ -1,0 +1,543 @@
+package bootstrap
+
+import (
+	"bufio"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"go-share/internal/config"
+)
+
+var (
+	// ErrConfigExists is returned when initializing a config path that already exists without Force.
+	ErrConfigExists = errors.New("configuration file already exists (pass --force to overwrite)")
+	// ErrInsecurePermissions is returned on POSIX systems when a config file is group/world accessible.
+	ErrInsecurePermissions = errors.New("configuration file has insecure permissions (recommended: chmod 600)")
+)
+
+// Paths holds resolved OS-appropriate filesystem locations for go-share.
+type Paths struct {
+	ConfigDir  string
+	ConfigFile string
+	DataDir    string
+	UploadsDir string
+	CertsDir   string
+}
+
+// InitOptions controls first-run configuration creation.
+type InitOptions struct {
+	ConfigPath     string
+	DataDir        string
+	HTTPAddr       string
+	DBDriver       string
+	StorageDriver  string
+	Force          bool
+	NonInteractive bool
+}
+
+// Result summarizes the outcome of a bootstrap operation without exposing raw secret values.
+type Result struct {
+	ConfigPath           string
+	Created              bool
+	Paths                Paths
+	JWTSecretFingerprint string
+	MasterKeyFingerprint string
+}
+
+// DoctorStatus represents the health state of an individual diagnostic check.
+type DoctorStatus string
+
+const (
+	StatusOK   DoctorStatus = "OK"
+	StatusWarn DoctorStatus = "WARN"
+	StatusFail DoctorStatus = "FAIL"
+)
+
+// DoctorCheck records one configuration or environment diagnostic result.
+type DoctorCheck struct {
+	Name    string
+	Status  DoctorStatus
+	Message string
+}
+
+// DoctorReport aggregates all startup and security hygiene checks.
+type DoctorReport struct {
+	ConfigPath string
+	Healthy    bool
+	Checks     []DoctorCheck
+}
+
+// KeyFingerprint returns the first 8 hex characters of SHA-256(key),
+// safe for logs and diagnostic output without leaking key material.
+func KeyFingerprint(key []byte) string {
+	if len(key) == 0 {
+		return "none"
+	}
+	sum := sha256.Sum256(key)
+	return hex.EncodeToString(sum[:4])
+}
+
+// ResolvePaths computes OS-native config and data paths with optional overrides.
+func ResolvePaths(configOverride, dataDirOverride string) (Paths, error) {
+	cfgDir, err := defaultConfigDir()
+	if err != nil {
+		return Paths{}, fmt.Errorf("resolve config directory: %w", err)
+	}
+	dataDir, err := defaultDataDir(cfgDir)
+	if err != nil {
+		return Paths{}, fmt.Errorf("resolve data directory: %w", err)
+	}
+
+	cfgFile := filepath.Join(cfgDir, "go-share.env")
+	if strings.TrimSpace(configOverride) != "" {
+		absCfg, err := filepath.Abs(strings.TrimSpace(configOverride))
+		if err != nil {
+			return Paths{}, fmt.Errorf("resolve config path: %w", err)
+		}
+		cfgFile = absCfg
+		cfgDir = filepath.Dir(absCfg)
+	}
+
+	if strings.TrimSpace(dataDirOverride) != "" {
+		absData, err := filepath.Abs(strings.TrimSpace(dataDirOverride))
+		if err != nil {
+			return Paths{}, fmt.Errorf("resolve data directory: %w", err)
+		}
+		dataDir = absData
+	}
+
+	return Paths{
+		ConfigDir:  cfgDir,
+		ConfigFile: cfgFile,
+		DataDir:    dataDir,
+		UploadsDir: filepath.Join(dataDir, "uploads"),
+		CertsDir:   filepath.Join(dataDir, "certs"),
+	}, nil
+}
+
+func defaultConfigDir() (string, error) {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		return filepath.Join(xdg, "go-share"), nil
+	}
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "go-share"), nil
+}
+
+func defaultDataDir(cfgDir string) (string, error) {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
+		return filepath.Join(xdg, "go-share"), nil
+	}
+	if runtime.GOOS == "linux" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, ".local", "share", "go-share"), nil
+		}
+	}
+	return filepath.Join(cfgDir, "data"), nil
+}
+
+// InitConfig generates a new cryptographically secure configuration file atomically.
+// It refuses to overwrite an existing config file unless opts.Force is true.
+func InitConfig(opts InitOptions) (Result, error) {
+	paths, err := ResolvePaths(opts.ConfigPath, opts.DataDir)
+	if err != nil {
+		return Result{}, err
+	}
+
+	if _, err := os.Stat(paths.ConfigFile); err == nil {
+		if !opts.Force {
+			return Result{ConfigPath: paths.ConfigFile, Created: false, Paths: paths}, ErrConfigExists
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Result{}, fmt.Errorf("stat config file: %w", err)
+	}
+
+	opts = applyDefaults(opts)
+	if err := validateInitOptions(opts); err != nil {
+		return Result{}, err
+	}
+
+	// Ensure directories exist with restrictive permissions.
+	if err := os.MkdirAll(paths.ConfigDir, 0o700); err != nil {
+		return Result{}, fmt.Errorf("create config directory: %w", err)
+	}
+	if err := os.MkdirAll(paths.UploadsDir, 0o750); err != nil {
+		return Result{}, fmt.Errorf("create uploads directory: %w", err)
+	}
+	if err := os.MkdirAll(paths.CertsDir, 0o700); err != nil {
+		return Result{}, fmt.Errorf("create certs directory: %w", err)
+	}
+
+	jwtSecret, err := randomHex32()
+	if err != nil {
+		return Result{}, fmt.Errorf("generate JWT secret: %w", err)
+	}
+	masterKeyBytes, masterKeyHex, err := randomKey32()
+	if err != nil {
+		return Result{}, fmt.Errorf("generate storage master key: %w", err)
+	}
+
+	rendered := renderEnvFile(opts, paths, jwtSecret, masterKeyHex)
+	if err := writeFileAtomic0600(paths.ConfigFile, []byte(rendered), opts.Force); err != nil {
+		return Result{}, err
+	}
+
+	return Result{
+		ConfigPath:           paths.ConfigFile,
+		Created:              true,
+		Paths:                paths,
+		JWTSecretFingerprint: KeyFingerprint([]byte(jwtSecret)),
+		MasterKeyFingerprint: KeyFingerprint(masterKeyBytes),
+	}, nil
+}
+
+// EnsureConfig checks for an existing config file and atomically generates a secure
+// default config if none exists. When the file already exists and Force is false,
+// it succeeds with Created=false without modifying the file.
+func EnsureConfig(opts InitOptions) (Result, error) {
+	res, err := InitConfig(opts)
+	if errors.Is(err, ErrConfigExists) && !opts.Force {
+		return res, nil
+	}
+	return res, err
+}
+
+// RunInteractive prompts the operator for basic LAN settings (or skips prompts when
+// opts.NonInteractive is true) and writes the validated configuration file.
+func RunInteractive(in io.Reader, out io.Writer, opts InitOptions) (Result, error) {
+	paths, err := ResolvePaths(opts.ConfigPath, opts.DataDir)
+	if err != nil {
+		return Result{}, err
+	}
+	if _, err := os.Stat(paths.ConfigFile); err == nil && !opts.Force {
+		return Result{ConfigPath: paths.ConfigFile, Created: false, Paths: paths}, ErrConfigExists
+	}
+
+	opts = applyDefaults(opts)
+	if !opts.NonInteractive {
+		reader := bufio.NewReader(in)
+		fmt.Fprintln(out, "Go-Share First-Run Setup")
+		fmt.Fprintln(out, "------------------------")
+
+		opts.HTTPAddr, err = promptLine(reader, out, "HTTP listen address", opts.HTTPAddr)
+		if err != nil {
+			return Result{}, err
+		}
+		dataDir, err := promptLine(reader, out, "Data directory", paths.DataDir)
+		if err != nil {
+			return Result{}, err
+		}
+		opts.DataDir = dataDir
+
+		opts.DBDriver, err = promptChoice(reader, out, "Database driver (memory/postgres)", opts.DBDriver, []string{"memory", "postgres"})
+		if err != nil {
+			return Result{}, err
+		}
+		opts.StorageDriver, err = promptChoice(reader, out, "Storage driver (local/s3)", opts.StorageDriver, []string{"local", "s3"})
+		if err != nil {
+			return Result{}, err
+		}
+	}
+
+	res, err := InitConfig(opts)
+	if err != nil {
+		return Result{}, err
+	}
+
+	fmt.Fprintf(out, "\nConfiguration initialized cleanly:\n")
+	fmt.Fprintf(out, "  Config file:          %s\n", res.ConfigPath)
+	fmt.Fprintf(out, "  Uploads directory:    %s\n", res.Paths.UploadsDir)
+	fmt.Fprintf(out, "  Certs directory:      %s\n", res.Paths.CertsDir)
+	fmt.Fprintf(out, "  JWT secret ID:        sha256:%s (256-bit random)\n", res.JWTSecretFingerprint)
+	fmt.Fprintf(out, "  Master key ID:        sha256:%s (256-bit random)\n", res.MasterKeyFingerprint)
+	fmt.Fprintf(out, "\nNext step: run `go-share serve --config %q`\n", res.ConfigPath)
+	return res, nil
+}
+
+// CheckPermissions verifies that an existing config file is a regular file and is not
+// group- or world-readable on POSIX systems.
+func CheckPermissions(configPath string) error {
+	fi, err := os.Stat(configPath)
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", configPath)
+	}
+	if runtime.GOOS != "windows" {
+		if fi.Mode().Perm()&0o077 != 0 {
+			return fmt.Errorf("%w (current mode: %04o)", ErrInsecurePermissions, fi.Mode().Perm())
+		}
+	}
+	return nil
+}
+
+// Doctor audits config presence, permissions, key strength, and storage writability.
+func Doctor(configPath string) (*DoctorReport, error) {
+	report := &DoctorReport{
+		ConfigPath: configPath,
+		Healthy:    true,
+	}
+
+	add := func(name string, status DoctorStatus, msg string) {
+		report.Checks = append(report.Checks, DoctorCheck{Name: name, Status: status, Message: msg})
+		if status == StatusFail {
+			report.Healthy = false
+		}
+	}
+
+	// 1. Config file check
+	var envFiles []string
+	if configPath != "" {
+		if err := CheckPermissions(configPath); err != nil {
+			switch {
+			case errors.Is(err, os.ErrNotExist):
+				add("config_file", StatusWarn, fmt.Sprintf("%s not found (relying on environment variables)", configPath))
+			case errors.Is(err, ErrInsecurePermissions):
+				add("config_permissions", StatusWarn, err.Error())
+				envFiles = append(envFiles, configPath)
+			default:
+				add("config_file", StatusFail, err.Error())
+			}
+		} else {
+			add("config_permissions", StatusOK, fmt.Sprintf("%s present with safe permissions", configPath))
+			envFiles = append(envFiles, configPath)
+		}
+	}
+
+	// 2. Load & validate configuration without polluting current process env permanently.
+	cfg, err := loadConfigIsolated(envFiles...)
+	if err != nil {
+		add("config_validation", StatusFail, err.Error())
+		return report, nil
+	}
+	add("config_validation", StatusOK, fmt.Sprintf("valid (db=%s, storage=%s, addr=%s)", cfg.DBDriver, cfg.StorageDriver, cfg.HTTPAddr))
+
+	// 3. Key fingerprints (never print raw secrets)
+	add("jwt_secret", StatusOK, fmt.Sprintf("configured (%d bytes, fingerprint sha256:%s)", len(cfg.JWTSecret), KeyFingerprint(cfg.JWTSecret)))
+	if len(cfg.StorageMasterKey) == 32 {
+		add("storage_master_key", StatusOK, fmt.Sprintf("configured (32 bytes, fingerprint sha256:%s)", KeyFingerprint(cfg.StorageMasterKey)))
+	} else {
+		add("storage_master_key", StatusWarn, "not configured (server-managed envelope encryption disabled)")
+	}
+
+	// 4. Local storage directory writability check
+	if cfg.StorageDriver == "local" {
+		if err := probeWritableDir(cfg.StorageBasePath); err != nil {
+			add("storage_writability", StatusFail, err.Error())
+		} else {
+			add("storage_writability", StatusOK, fmt.Sprintf("%s is readable and writable", cfg.StorageBasePath))
+		}
+	}
+
+	return report, nil
+}
+
+func loadConfigIsolated(envFiles ...string) (config.Config, error) {
+	snapshot := snapshotEnv()
+	defer restoreEnv(snapshot)
+	return config.Load(envFiles...)
+}
+
+func snapshotEnv() map[string]string {
+	env := os.Environ()
+	m := make(map[string]string, len(env))
+	for _, entry := range env {
+		if idx := strings.IndexByte(entry, '='); idx > 0 {
+			m[entry[:idx]] = entry[idx+1:]
+		}
+	}
+	return m
+}
+
+func restoreEnv(orig map[string]string) {
+	for _, entry := range os.Environ() {
+		if idx := strings.IndexByte(entry, '='); idx > 0 {
+			k := entry[:idx]
+			if _, ok := orig[k]; !ok {
+				_ = os.Unsetenv(k)
+			}
+		}
+	}
+	for k, v := range orig {
+		_ = os.Setenv(k, v)
+	}
+}
+
+func probeWritableDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return fmt.Errorf("cannot create storage directory %s: %w", dir, err)
+	}
+	f, err := os.CreateTemp(dir, ".goshare-doctor-*.tmp")
+	if err != nil {
+		return fmt.Errorf("storage directory %s is not writable: %w", dir, err)
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return nil
+}
+
+func applyDefaults(opts InitOptions) InitOptions {
+	if strings.TrimSpace(opts.HTTPAddr) == "" {
+		opts.HTTPAddr = ":8080"
+	}
+	if strings.TrimSpace(opts.DBDriver) == "" {
+		opts.DBDriver = "memory"
+	}
+	if strings.TrimSpace(opts.StorageDriver) == "" {
+		opts.StorageDriver = "local"
+	}
+	opts.DBDriver = strings.ToLower(strings.TrimSpace(opts.DBDriver))
+	opts.StorageDriver = strings.ToLower(strings.TrimSpace(opts.StorageDriver))
+	return opts
+}
+
+func validateInitOptions(opts InitOptions) error {
+	if opts.DBDriver != "memory" && opts.DBDriver != "postgres" {
+		return fmt.Errorf("unsupported db driver %q (expected memory or postgres)", opts.DBDriver)
+	}
+	if opts.StorageDriver != "local" && opts.StorageDriver != "s3" {
+		return fmt.Errorf("unsupported storage driver %q (expected local or s3)", opts.StorageDriver)
+	}
+	return nil
+}
+
+func promptLine(r *bufio.Reader, out io.Writer, label, fallback string) (string, error) {
+	fmt.Fprintf(out, "%s [%s]: ", label, fallback)
+	line, err := r.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	val := strings.TrimSpace(line)
+	if val == "" {
+		return fallback, nil
+	}
+	return val, nil
+}
+
+func promptChoice(r *bufio.Reader, out io.Writer, label, fallback string, allowed []string) (string, error) {
+	val, err := promptLine(r, out, label, fallback)
+	if err != nil {
+		return "", err
+	}
+	val = strings.ToLower(strings.TrimSpace(val))
+	for _, a := range allowed {
+		if val == a {
+			return val, nil
+		}
+	}
+	return "", fmt.Errorf("invalid choice %q (expected one of: %s)", val, strings.Join(allowed, ", "))
+}
+
+func randomHex32() (string, error) {
+	_, h, err := randomKey32()
+	return h, err
+}
+
+func randomKey32() ([]byte, string, error) {
+	b := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, b); err != nil {
+		return nil, "", err
+	}
+	return b, hex.EncodeToString(b), nil
+}
+
+func writeFileAtomic0600(dstPath string, data []byte, force bool) error {
+	dir := filepath.Dir(dstPath)
+	suffix, err := randomHex32()
+	if err != nil {
+		return err
+	}
+	tmpPath := filepath.Join(dir, ".go-share-init-"+suffix[:12]+".tmp")
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("create temporary config file: %w", err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = f.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := f.Write(data); err != nil {
+		return fmt.Errorf("write config file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync config file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close config file: %w", err)
+	}
+
+	if force {
+		_ = os.Remove(dstPath)
+	} else {
+		// Re-check atomically right before rename to avoid clobbering on Windows.
+		if _, err := os.Stat(dstPath); err == nil {
+			return ErrConfigExists
+		}
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return fmt.Errorf("commit config file: %w", err)
+	}
+	cleanup = false
+	return nil
+}
+
+func renderEnvFile(opts InitOptions, paths Paths, jwtSecret, masterKeyHex string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Go-Share configuration generated on %s\n", time.Now().UTC().Format(time.RFC3339))
+	fmt.Fprintf(&b, "# Keep this file private (chmod 600). Rotating STORAGE_MASTER_KEY makes existing managed-encrypted files unreadable.\n\n")
+	fmt.Fprintf(&b, "APP_ENV=production\n")
+	fmt.Fprintf(&b, "HTTP_ADDR=%s\n", opts.HTTPAddr)
+	fmt.Fprintf(&b, "LOG_LEVEL=info\n")
+	fmt.Fprintf(&b, "LOG_FORMAT=text\n")
+	fmt.Fprintf(&b, "CORS_ALLOWED_ORIGINS=*\n")
+	fmt.Fprintf(&b, "MAX_UPLOAD_BYTES=104857600\n")
+	fmt.Fprintf(&b, "RATE_LIMIT_RPS=20\n")
+	fmt.Fprintf(&b, "RATE_LIMIT_BURST=40\n\n")
+
+	fmt.Fprintf(&b, "# Cryptographically random 256-bit secrets\n")
+	fmt.Fprintf(&b, "JWT_SECRET=%s\n", jwtSecret)
+	fmt.Fprintf(&b, "JWT_ISSUER=go-share\n")
+	fmt.Fprintf(&b, "JWT_ACCESS_TTL=15m\n")
+	fmt.Fprintf(&b, "JWT_REFRESH_TTL=168h\n")
+	fmt.Fprintf(&b, "STORAGE_MASTER_KEY=%s\n\n", masterKeyHex)
+
+	fmt.Fprintf(&b, "# Database\n")
+	fmt.Fprintf(&b, "DB_DRIVER=%s\n", opts.DBDriver)
+	if opts.DBDriver == "postgres" {
+		fmt.Fprintf(&b, "DB_HOST=localhost\n")
+		fmt.Fprintf(&b, "DB_PORT=5432\n")
+		fmt.Fprintf(&b, "DB_USER=goshare\n")
+		fmt.Fprintf(&b, "DB_PASSWORD=change-me\n")
+		fmt.Fprintf(&b, "DB_NAME=goshare_db\n")
+		fmt.Fprintf(&b, "DB_SSLMODE=disable\n")
+	}
+	fmt.Fprintf(&b, "\n# Storage\n")
+	fmt.Fprintf(&b, "STORAGE_DRIVER=%s\n", opts.StorageDriver)
+	fmt.Fprintf(&b, "STORAGE_BASE_PATH=%s\n", filepath.ToSlash(paths.UploadsDir))
+	if opts.StorageDriver == "s3" {
+		fmt.Fprintf(&b, "S3_ENDPOINT=http://localhost:9000\n")
+		fmt.Fprintf(&b, "S3_REGION=us-east-1\n")
+		fmt.Fprintf(&b, "S3_BUCKET=go-share\n")
+		fmt.Fprintf(&b, "S3_ACCESS_KEY=change-me\n")
+		fmt.Fprintf(&b, "S3_SECRET_KEY=change-me\n")
+		fmt.Fprintf(&b, "S3_USE_PATH_STYLE=true\n")
+	}
+	return b.String()
+}

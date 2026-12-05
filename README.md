@@ -22,11 +22,20 @@ A production-grade, encrypted file-sharing REST API written in Go.
 
 ## Quick Start
 
-### 1. Zero-Setup Local Run (In-Memory DB + Local Storage)
+### 1. Zero-Setup Local Run (First-Run Auto-Bootstrap)
+
+Generate a secure configuration file with cryptographically random 256-bit `JWT_SECRET` and `STORAGE_MASTER_KEY` in one command:
 
 ```bash
-cp .env.example .env
-go run ./cmd/server
+go run ./cmd/server init
+go run ./cmd/server doctor
+go run ./cmd/server serve
+```
+
+Or launch immediately with automatic first-run config generation:
+
+```bash
+go run ./cmd/server serve --auto-init
 ```
 
 The API starts on `http://localhost:8080` and serves its OpenAPI 3.1 spec at `http://localhost:8080/openapi.yaml`.
