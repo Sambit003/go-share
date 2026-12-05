@@ -5,11 +5,10 @@ WORKDIR /src
 
 RUN apk add --no-cache ca-certificates git
 
-COPY go.mod go.sum ./
-RUN go mod download
-
+COPY go.mod ./
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -tags postgres -trimpath -ldflags="-s -w" -o /out/go-share ./cmd/server
+RUN go get github.com/jackc/pgx/v5@v5.7.5 && \
+    CGO_ENABLED=0 GOOS=linux go build -tags postgres -trimpath -ldflags="-s -w" -o /out/go-share ./cmd/server
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata && \
