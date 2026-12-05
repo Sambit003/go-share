@@ -101,6 +101,12 @@ paths:
       security: []
       responses:
         "200": { description: OpenAPI YAML document }
+  /api/v1/system/network:
+    get:
+      summary: List discovered LAN endpoints, bind mode, and reachable URLs
+      responses:
+        "200": { description: Network reachability metadata }
+        "401": { description: Unauthorized }
   /api/v1/auth/register:
     post:
       summary: Register a new user account

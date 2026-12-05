@@ -6,10 +6,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"go-share/internal/lan"
 )
 
 // Config holds all validated runtime configuration for go-share.
@@ -22,6 +25,12 @@ type Config struct {
 	MaxUploadBytes     int64
 	RateLimitRPS       float64
 	RateLimitBurst     int
+
+	BindMode        string
+	LANOnly         bool
+	LANAllowedCIDRs []netip.Prefix
+	TrustedProxies  []netip.Prefix
+	PublicBaseURL   string
 
 	JWTSecret     []byte
 	JWTIssuer     string
@@ -76,6 +85,8 @@ func Load(envFiles ...string) (Config, error) {
 		HTTPAddr:        getEnv("HTTP_ADDR", ":8080"),
 		LogLevel:        getEnv("LOG_LEVEL", "info"),
 		LogFormat:       getEnv("LOG_FORMAT", "text"),
+		BindMode:        getEnv("BIND_MODE", "lan"),
+		PublicBaseURL:   getEnv("PUBLIC_BASE_URL", ""),
 		JWTIssuer:       getEnv("JWT_ISSUER", "go-share"),
 		DBDriver:        strings.ToLower(getEnv("DB_DRIVER", "local")),
 		DBLocalDir:      getEnv("DB_LOCAL_DIR", "./data/state"),
@@ -125,6 +136,21 @@ func Load(envFiles ...string) (Config, error) {
 	}
 	if cfg.S3UsePathStyle, err = getEnvBool("S3_USE_PATH_STYLE", true); err != nil {
 		return Config{}, err
+	}
+	if cfg.LANOnly, err = getEnvBool("LAN_ONLY", true); err != nil {
+		return Config{}, err
+	}
+	if rawCIDRs := strings.TrimSpace(os.Getenv("LAN_ALLOWED_CIDRS")); rawCIDRs != "" {
+		cfg.LANAllowedCIDRs, err = lan.ParseCIDRs(strings.Split(rawCIDRs, ","))
+		if err != nil {
+			return Config{}, fmt.Errorf("LAN_ALLOWED_CIDRS: %w", err)
+		}
+	}
+	if rawProxies := strings.TrimSpace(os.Getenv("TRUSTED_PROXIES")); rawProxies != "" {
+		cfg.TrustedProxies, err = lan.ParseCIDRs(strings.Split(rawProxies, ","))
+		if err != nil {
+			return Config{}, fmt.Errorf("TRUSTED_PROXIES: %w", err)
+		}
 	}
 
 	jwtSecret := os.Getenv("JWT_SECRET")
@@ -181,6 +207,21 @@ func (c Config) Validate() error {
 	}
 	if len(c.StorageMasterKey) > 0 && len(c.StorageMasterKey) != 32 {
 		return errors.New("STORAGE_MASTER_KEY must decode to exactly 32 bytes")
+	}
+	bm := strings.ToLower(strings.TrimSpace(c.BindMode))
+	if bm != "" && bm != "lan" && bm != "all" && bm != "loopback" && !strings.HasPrefix(bm, "interface:") {
+		return fmt.Errorf("unsupported BIND_MODE %q (expected lan, loopback, all, or interface:<name>)", c.BindMode)
+	}
+	return nil
+}
+
+// EffectiveAllowedCIDRs returns the active CIDR allowlist (or nil when LAN_ONLY is disabled and no custom list is set).
+func (c Config) EffectiveAllowedCIDRs() []netip.Prefix {
+	if len(c.LANAllowedCIDRs) > 0 {
+		return c.LANAllowedCIDRs
+	}
+	if c.LANOnly {
+		return lan.DefaultPrivateCIDRs()
 	}
 	return nil
 }
