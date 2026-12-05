@@ -1,0 +1,563 @@
+package postgres
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"go-share/internal/domain"
+	"go-share/internal/repository"
+)
+
+// Store implements PostgreSQL-backed repositories using standard database/sql.
+type Store struct {
+	db *sql.DB
+}
+
+// NewStore wraps an opened *sql.DB connection pool.
+func NewStore(db *sql.DB) *Store {
+	return &Store{db: db}
+}
+
+// Open opens a PostgreSQL connection pool using the registered "pgx" driver,
+// configures pool limits, and verifies connectivity.
+func Open(ctx context.Context, dsn string, maxOpen, maxIdle int) (*Store, error) {
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open postgres connection: %w", err)
+	}
+	if maxOpen > 0 {
+		db.SetMaxOpenConns(maxOpen)
+	}
+	if maxIdle > 0 {
+		db.SetMaxIdleConns(maxIdle)
+	}
+	db.SetConnMaxLifetime(30 * time.Minute)
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping postgres: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+// ApplySchema executes an idempotent SQL migration script against the database.
+func (s *Store) ApplySchema(ctx context.Context, schemaSQL string) error {
+	if _, err := s.db.ExecContext(ctx, schemaSQL); err != nil {
+		return fmt.Errorf("apply database schema: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
+func (s *Store) Close() error                   { return s.db.Close() }
+
+func (s *Store) Users() repository.UserRepository   { return &UserRepo{db: s.db} }
+func (s *Store) Files() repository.FileRepository   { return &FileRepo{db: s.db} }
+func (s *Store) Shares() repository.ShareRepository { return &ShareRepo{db: s.db} }
+
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "23505") || strings.Contains(msg, "duplicate key") || strings.Contains(msg, "unique constraint")
+}
+
+// --- UserRepo ---
+
+type UserRepo struct{ db *sql.DB }
+
+func (r *UserRepo) Create(ctx context.Context, user *domain.User) error {
+	const q = `
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6)`
+	_, err := r.db.ExecContext(ctx, q,
+		user.ID,
+		domain.NormalizeEmail(user.Email),
+		user.Name,
+		user.PasswordHash,
+		user.CreatedAt.UTC(),
+		user.UpdatedAt.UTC(),
+	)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return domain.ErrConflict
+		}
+		return fmt.Errorf("insert user: %w", err)
+	}
+	return nil
+}
+
+func (r *UserRepo) GetByID(ctx context.Context, id string) (*domain.User, error) {
+	const q = `SELECT id, email, name, password_hash, created_at, updated_at FROM users WHERE id = $1`
+	var u domain.User
+	err := r.db.QueryRowContext(ctx, q, id).Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.CreatedAt, &u.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get user by id: %w", err)
+	}
+	return &u, nil
+}
+
+func (r *UserRepo) GetByEmail(ctx context.Context, email string) (*domain.User, error) {
+	const q = `SELECT id, email, name, password_hash, created_at, updated_at FROM users WHERE email = $1`
+	var u domain.User
+	err := r.db.QueryRowContext(ctx, q, domain.NormalizeEmail(email)).Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.CreatedAt, &u.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get user by email: %w", err)
+	}
+	return &u, nil
+}
+
+// --- FileRepo ---
+
+type FileRepo struct{ db *sql.DB }
+
+func (r *FileRepo) Create(ctx context.Context, file *domain.File) error {
+	const q = `
+		INSERT INTO files (id, owner_id, name, content_type, size, sha256, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`
+	_, err := r.db.ExecContext(ctx, q,
+		file.ID, file.OwnerID, file.Name, file.ContentType, file.Size,
+		file.SHA256, file.Description, file.StorageKey, string(file.EncryptionMode),
+		file.WrappedDEK, file.CreatedAt.UTC(), file.UpdatedAt.UTC(),
+	)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return domain.ErrConflict
+		}
+		return fmt.Errorf("insert file: %w", err)
+	}
+	return nil
+}
+
+func (r *FileRepo) GetByID(ctx context.Context, id string) (*domain.File, error) {
+	const q = `
+		SELECT id, owner_id, name, content_type, size, sha256, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at
+		FROM files WHERE id = $1`
+	var f domain.File
+	var encMode string
+	err := r.db.QueryRowContext(ctx, q, id).Scan(
+		&f.ID, &f.OwnerID, &f.Name, &f.ContentType, &f.Size,
+		&f.SHA256, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
+		&f.CreatedAt, &f.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get file by id: %w", err)
+	}
+	f.EncryptionMode = domain.EncryptionMode(encMode)
+	return &f, nil
+}
+
+func (r *FileRepo) List(ctx context.Context, filter domain.ListFilesFilter) (domain.Page[domain.File], error) {
+	filter.Normalize()
+
+	orderCol := "created_at"
+	switch filter.SortBy {
+	case "name":
+		orderCol = "lower(name)"
+	case "size":
+		orderCol = "size"
+	}
+	orderDir := "DESC"
+	if filter.Order == "asc" {
+		orderDir = "ASC"
+	}
+
+	var total int
+	var rows *sql.Rows
+	var err error
+
+	if filter.Query == "" {
+		if err = r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM files WHERE owner_id = $1`, filter.OwnerID).Scan(&total); err != nil {
+			return domain.Page[domain.File]{}, fmt.Errorf("count files: %w", err)
+		}
+		q := fmt.Sprintf(`
+			SELECT id, owner_id, name, content_type, size, sha256, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at
+			FROM files
+			WHERE owner_id = $1
+			ORDER BY %s %s, id ASC
+			LIMIT $2 OFFSET $3`, orderCol, orderDir)
+		rows, err = r.db.QueryContext(ctx, q, filter.OwnerID, filter.Limit, filter.Offset)
+	} else {
+		pattern := "%" + filter.Query + "%"
+		if err = r.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM files WHERE owner_id = $1 AND (name ILIKE $2 OR description ILIKE $2)`,
+			filter.OwnerID, pattern,
+		).Scan(&total); err != nil {
+			return domain.Page[domain.File]{}, fmt.Errorf("count filtered files: %w", err)
+		}
+		q := fmt.Sprintf(`
+			SELECT id, owner_id, name, content_type, size, sha256, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at
+			FROM files
+			WHERE owner_id = $1 AND (name ILIKE $2 OR description ILIKE $2)
+			ORDER BY %s %s, id ASC
+			LIMIT $3 OFFSET $4`, orderCol, orderDir)
+		rows, err = r.db.QueryContext(ctx, q, filter.OwnerID, pattern, filter.Limit, filter.Offset)
+	}
+	if err != nil {
+		return domain.Page[domain.File]{}, fmt.Errorf("list files: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]domain.File, 0)
+	for rows.Next() {
+		var f domain.File
+		var encMode string
+		if err := rows.Scan(
+			&f.ID, &f.OwnerID, &f.Name, &f.ContentType, &f.Size,
+			&f.SHA256, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
+			&f.CreatedAt, &f.UpdatedAt,
+		); err != nil {
+			return domain.Page[domain.File]{}, fmt.Errorf("scan file row: %w", err)
+		}
+		f.EncryptionMode = domain.EncryptionMode(encMode)
+		items = append(items, f)
+	}
+	if err := rows.Err(); err != nil {
+		return domain.Page[domain.File]{}, fmt.Errorf("iterate file rows: %w", err)
+	}
+
+	return domain.Page[domain.File]{
+		Items:  items,
+		Total:  total,
+		Limit:  filter.Limit,
+		Offset: filter.Offset,
+	}, nil
+}
+
+func (r *FileRepo) UpdateMetadata(ctx context.Context, id, name, description string, updatedAt time.Time) (*domain.File, error) {
+	const q = `
+		UPDATE files
+		SET name = $1, description = $2, updated_at = $3
+		WHERE id = $4
+		RETURNING id, owner_id, name, content_type, size, sha256, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at`
+	var f domain.File
+	var encMode string
+	err := r.db.QueryRowContext(ctx, q, name, description, updatedAt.UTC(), id).Scan(
+		&f.ID, &f.OwnerID, &f.Name, &f.ContentType, &f.Size,
+		&f.SHA256, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
+		&f.CreatedAt, &f.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("update file metadata: %w", err)
+	}
+	f.EncryptionMode = domain.EncryptionMode(encMode)
+	return &f, nil
+}
+
+func (r *FileRepo) Delete(ctx context.Context, id string) error {
+	res, err := r.db.ExecContext(ctx, `DELETE FROM files WHERE id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("delete file: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+// --- ShareRepo ---
+
+type ShareRepo struct{ db *sql.DB }
+
+func (r *ShareRepo) CreateLink(ctx context.Context, link *domain.ShareLink) error {
+	const q = `
+		INSERT INTO share_links (id, file_id, created_by, token_hash, password_hash, expires_at, max_downloads, download_count, revoked_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`
+	_, err := r.db.ExecContext(ctx, q,
+		link.ID, link.FileID, link.CreatedBy, link.TokenHash, link.PasswordHash,
+		link.ExpiresAt, link.MaxDownloads, link.DownloadCount, link.RevokedAt, link.CreatedAt.UTC(),
+	)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return domain.ErrConflict
+		}
+		return fmt.Errorf("insert share link: %w", err)
+	}
+	return nil
+}
+
+func scanShareLink(scanner interface{ Scan(dest ...any) error }) (*domain.ShareLink, error) {
+	var l domain.ShareLink
+	var expiresAt, revokedAt sql.NullTime
+	var maxDownloads sql.NullInt64
+	if err := scanner.Scan(
+		&l.ID, &l.FileID, &l.CreatedBy, &l.TokenHash, &l.PasswordHash,
+		&expiresAt, &maxDownloads, &l.DownloadCount, &revokedAt, &l.CreatedAt,
+	); err != nil {
+		return nil, err
+	}
+	if expiresAt.Valid {
+		t := expiresAt.Time
+		l.ExpiresAt = &t
+	}
+	if maxDownloads.Valid {
+		m := int(maxDownloads.Int64)
+		l.MaxDownloads = &m
+	}
+	if revokedAt.Valid {
+		t := revokedAt.Time
+		l.RevokedAt = &t
+	}
+	l.HasPassword = l.PasswordHash != ""
+	return &l, nil
+}
+
+func (r *ShareRepo) GetLinkByID(ctx context.Context, id string) (*domain.ShareLink, error) {
+	const q = `
+		SELECT id, file_id, created_by, token_hash, password_hash, expires_at, max_downloads, download_count, revoked_at, created_at
+		FROM share_links WHERE id = $1`
+	l, err := scanShareLink(r.db.QueryRowContext(ctx, q, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get share link by id: %w", err)
+	}
+	return l, nil
+}
+
+func (r *ShareRepo) GetLinkByTokenHash(ctx context.Context, tokenHash string) (*domain.ShareLink, error) {
+	const q = `
+		SELECT id, file_id, created_by, token_hash, password_hash, expires_at, max_downloads, download_count, revoked_at, created_at
+		FROM share_links WHERE token_hash = $1`
+	l, err := scanShareLink(r.db.QueryRowContext(ctx, q, tokenHash))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get share link by token: %w", err)
+	}
+	return l, nil
+}
+
+func (r *ShareRepo) ListLinksByFile(ctx context.Context, fileID string) ([]domain.ShareLink, error) {
+	const q = `
+		SELECT id, file_id, created_by, token_hash, password_hash, expires_at, max_downloads, download_count, revoked_at, created_at
+		FROM share_links WHERE file_id = $1 ORDER BY created_at DESC`
+	rows, err := r.db.QueryContext(ctx, q, fileID)
+	if err != nil {
+		return nil, fmt.Errorf("list share links: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]domain.ShareLink, 0)
+	for rows.Next() {
+		l, err := scanShareLink(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan share link: %w", err)
+		}
+		out = append(out, *l)
+	}
+	return out, rows.Err()
+}
+
+func (r *ShareRepo) RevokeLink(ctx context.Context, id string, revokedAt time.Time) error {
+	res, err := r.db.ExecContext(ctx, `UPDATE share_links SET revoked_at = $1 WHERE id = $2`, revokedAt.UTC(), id)
+	if err != nil {
+		return fmt.Errorf("revoke share link: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+// ConsumeLinkDownload atomically checks active constraints and increments download_count.
+func (r *ShareRepo) ConsumeLinkDownload(ctx context.Context, id string, now time.Time) error {
+	const q = `
+		UPDATE share_links
+		SET download_count = download_count + 1
+		WHERE id = $1
+		  AND revoked_at IS NULL
+		  AND (expires_at IS NULL OR expires_at > $2)
+		  AND (max_downloads IS NULL OR download_count < max_downloads)`
+	res, err := r.db.ExecContext(ctx, q, id, now.UTC())
+	if err != nil {
+		return fmt.Errorf("consume share link download: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 1 {
+		return nil
+	}
+	// Determine exact domain error when the atomic guard failed.
+	l, err := r.GetLinkByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if err := l.ValidateActive(now); err != nil {
+		return err
+	}
+	return domain.ErrDownloadLimitReached
+}
+
+func (r *ShareRepo) UpsertFileShare(ctx context.Context, share *domain.FileShare) error {
+	const q = `
+		INSERT INTO file_shares (id, file_id, owner_id, recipient_id, role, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (file_id, recipient_id)
+		DO UPDATE SET role = EXCLUDED.role, updated_at = EXCLUDED.updated_at
+		RETURNING id, created_at`
+	return r.db.QueryRowContext(ctx, q,
+		share.ID, share.FileID, share.OwnerID, share.RecipientID, string(share.Role),
+		share.CreatedAt.UTC(), share.UpdatedAt.UTC(),
+	).Scan(&share.ID, &share.CreatedAt)
+}
+
+func (r *ShareRepo) GetFileShare(ctx context.Context, fileID, recipientID string) (*domain.FileShare, error) {
+	const q = `
+		SELECT fs.id, fs.file_id, fs.owner_id, fs.recipient_id, u.email, fs.role, fs.created_at, fs.updated_at
+		FROM file_shares fs
+		JOIN users u ON u.id = fs.recipient_id
+		WHERE fs.file_id = $1 AND fs.recipient_id = $2`
+	var sh domain.FileShare
+	var role string
+	err := r.db.QueryRowContext(ctx, q, fileID, recipientID).Scan(
+		&sh.ID, &sh.FileID, &sh.OwnerID, &sh.RecipientID, &sh.RecipientEmail, &role, &sh.CreatedAt, &sh.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get file share: %w", err)
+	}
+	sh.Role = domain.ShareRole(role)
+	return &sh, nil
+}
+
+func (r *ShareRepo) GetFileShareByID(ctx context.Context, id string) (*domain.FileShare, error) {
+	const q = `
+		SELECT fs.id, fs.file_id, fs.owner_id, fs.recipient_id, u.email, fs.role, fs.created_at, fs.updated_at
+		FROM file_shares fs
+		JOIN users u ON u.id = fs.recipient_id
+		WHERE fs.id = $1`
+	var sh domain.FileShare
+	var role string
+	err := r.db.QueryRowContext(ctx, q, id).Scan(
+		&sh.ID, &sh.FileID, &sh.OwnerID, &sh.RecipientID, &sh.RecipientEmail, &role, &sh.CreatedAt, &sh.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get file share by id: %w", err)
+	}
+	sh.Role = domain.ShareRole(role)
+	return &sh, nil
+}
+
+func (r *ShareRepo) ListFileShares(ctx context.Context, fileID string) ([]domain.FileShare, error) {
+	const q = `
+		SELECT fs.id, fs.file_id, fs.owner_id, fs.recipient_id, u.email, fs.role, fs.created_at, fs.updated_at
+		FROM file_shares fs
+		JOIN users u ON u.id = fs.recipient_id
+		WHERE fs.file_id = $1
+		ORDER BY fs.created_at DESC`
+	rows, err := r.db.QueryContext(ctx, q, fileID)
+	if err != nil {
+		return nil, fmt.Errorf("list file shares: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]domain.FileShare, 0)
+	for rows.Next() {
+		var sh domain.FileShare
+		var role string
+		if err := rows.Scan(&sh.ID, &sh.FileID, &sh.OwnerID, &sh.RecipientID, &sh.RecipientEmail, &role, &sh.CreatedAt, &sh.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan file share: %w", err)
+		}
+		sh.Role = domain.ShareRole(role)
+		out = append(out, sh)
+	}
+	return out, rows.Err()
+}
+
+func (r *ShareRepo) ListSharedWithUser(ctx context.Context, recipientID string, limit, offset int) (domain.Page[domain.SharedFileView], error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	var total int
+	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM file_shares WHERE recipient_id = $1`, recipientID).Scan(&total); err != nil {
+		return domain.Page[domain.SharedFileView]{}, fmt.Errorf("count shared files: %w", err)
+	}
+
+	const q = `
+		SELECT f.id, f.owner_id, f.name, f.content_type, f.size, f.sha256, f.description, f.storage_key, f.encryption_mode, f.wrapped_dek, f.created_at, f.updated_at,
+		       fs.id, fs.role, fs.created_at
+		FROM file_shares fs
+		JOIN files f ON f.id = fs.file_id
+		WHERE fs.recipient_id = $1
+		ORDER BY fs.created_at DESC
+		LIMIT $2 OFFSET $3`
+	rows, err := r.db.QueryContext(ctx, q, recipientID, limit, offset)
+	if err != nil {
+		return domain.Page[domain.SharedFileView]{}, fmt.Errorf("list shared files: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]domain.SharedFileView, 0)
+	for rows.Next() {
+		var v domain.SharedFileView
+		var encMode, role string
+		if err := rows.Scan(
+			&v.File.ID, &v.File.OwnerID, &v.File.Name, &v.File.ContentType, &v.File.Size,
+			&v.File.SHA256, &v.File.Description, &v.File.StorageKey, &encMode, &v.File.WrappedDEK,
+			&v.File.CreatedAt, &v.File.UpdatedAt,
+			&v.ShareID, &role, &v.SharedAt,
+		); err != nil {
+			return domain.Page[domain.SharedFileView]{}, fmt.Errorf("scan shared file view: %w", err)
+		}
+		v.File.EncryptionMode = domain.EncryptionMode(encMode)
+		v.Role = domain.ShareRole(role)
+		items = append(items, v)
+	}
+	return domain.Page[domain.SharedFileView]{
+		Items:  items,
+		Total:  total,
+		Limit:  limit,
+		Offset: offset,
+	}, rows.Err()
+}
+
+func (r *ShareRepo) DeleteFileShare(ctx context.Context, id string) error {
+	res, err := r.db.ExecContext(ctx, `DELETE FROM file_shares WHERE id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("delete file share: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+var (
+	_ repository.UserRepository  = (*UserRepo)(nil)
+	_ repository.FileRepository  = (*FileRepo)(nil)
+	_ repository.ShareRepository = (*ShareRepo)(nil)
+	_ repository.HealthChecker   = (*Store)(nil)
+)

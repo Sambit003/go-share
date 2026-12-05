@@ -1,0 +1,31 @@
+# Binaries & build artifacts
+bin/
+dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+config.yaml
+config.local.yaml
+
+# Local uploads & runtime data
+uploads/
+data/
+tmp/
+
+# IDE & OS files
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

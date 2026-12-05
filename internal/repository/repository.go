@@ -1,0 +1,47 @@
+package repository
+
+import (
+	"context"
+	"time"
+
+	"go-share/internal/domain"
+)
+
+// UserRepository manages persistence of user accounts.
+type UserRepository interface {
+	Create(ctx context.Context, user *domain.User) error
+	GetByID(ctx context.Context, id string) (*domain.User, error)
+	GetByEmail(ctx context.Context, email string) (*domain.User, error)
+}
+
+// FileRepository manages persistence of file metadata.
+type FileRepository interface {
+	Create(ctx context.Context, file *domain.File) error
+	GetByID(ctx context.Context, id string) (*domain.File, error)
+	List(ctx context.Context, filter domain.ListFilesFilter) (domain.Page[domain.File], error)
+	UpdateMetadata(ctx context.Context, id, name, description string, updatedAt time.Time) (*domain.File, error)
+	Delete(ctx context.Context, id string) error
+}
+
+// ShareRepository manages persistence of public share links and user-to-user file shares.
+type ShareRepository interface {
+	CreateLink(ctx context.Context, link *domain.ShareLink) error
+	GetLinkByID(ctx context.Context, id string) (*domain.ShareLink, error)
+	GetLinkByTokenHash(ctx context.Context, tokenHash string) (*domain.ShareLink, error)
+	ListLinksByFile(ctx context.Context, fileID string) ([]domain.ShareLink, error)
+	RevokeLink(ctx context.Context, id string, revokedAt time.Time) error
+	ConsumeLinkDownload(ctx context.Context, id string, now time.Time) error
+
+	UpsertFileShare(ctx context.Context, share *domain.FileShare) error
+	GetFileShare(ctx context.Context, fileID, recipientID string) (*domain.FileShare, error)
+	GetFileShareByID(ctx context.Context, id string) (*domain.FileShare, error)
+	ListFileShares(ctx context.Context, fileID string) ([]domain.FileShare, error)
+	ListSharedWithUser(ctx context.Context, recipientID string, limit, offset int) (domain.Page[domain.SharedFileView], error)
+	DeleteFileShare(ctx context.Context, id string) error
+}
+
+// HealthChecker checks backing store readiness.
+type HealthChecker interface {
+	Ping(ctx context.Context) error
+	Close() error
+}

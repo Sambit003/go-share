@@ -1,0 +1,150 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"go-share/internal/auth"
+	"go-share/internal/crypto"
+	"go-share/internal/domain"
+	"go-share/internal/repository"
+)
+
+// RegisterInput carries account registration fields.
+type RegisterInput struct {
+	Email    string `json:"email"`
+	Name     string `json:"name"`
+	Password string `json:"password"`
+}
+
+// LoginInput carries credential login fields.
+type LoginInput struct {
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+// AuthResult is returned after successful registration or login.
+type AuthResult struct {
+	User   domain.User    `json:"user"`
+	Tokens auth.TokenPair `json:"tokens"`
+}
+
+// AuthService coordinates user registration, login, and token refresh.
+type AuthService struct {
+	users       repository.UserRepository
+	hasher      *crypto.PasswordHasher
+	tokens      *auth.TokenManager
+	dummyHash   string
+	now         func() time.Time
+}
+
+// NewAuthService constructs an AuthService.
+func NewAuthService(users repository.UserRepository, hasher *crypto.PasswordHasher, tokens *auth.TokenManager) *AuthService {
+	// Precompute a dummy hash so unknown-user logins expend comparable CPU time.
+	dummy, _ := hasher.Hash("dummy-timing-equalization-password")
+	return &AuthService{
+		users:     users,
+		hasher:    hasher,
+		tokens:    tokens,
+		dummyHash: dummy,
+		now:       time.Now,
+	}
+}
+
+// Register validates input, hashes the password, creates the user, and issues tokens.
+func (s *AuthService) Register(ctx context.Context, in RegisterInput) (*AuthResult, error) {
+	if err := domain.ValidateEmail(in.Email); err != nil {
+		return nil, err
+	}
+	if err := domain.ValidatePassword(in.Password); err != nil {
+		return nil, err
+	}
+	name := strings.TrimSpace(in.Name)
+	if len(name) > 100 {
+		return nil, domain.NewValidationError("name", "must be at most 100 characters")
+	}
+
+	hash, err := s.hasher.Hash(in.Password)
+	if err != nil {
+		return nil, err
+	}
+	id, err := domain.NewUUID()
+	if err != nil {
+		return nil, err
+	}
+
+	now := s.now().UTC()
+	user := &domain.User{
+		ID:           id,
+		Email:        domain.NormalizeEmail(in.Email),
+		Name:         name,
+		PasswordHash: hash,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := s.users.Create(ctx, user); err != nil {
+		return nil, err
+	}
+
+	pair, err := s.tokens.IssuePair(user.ID, user.Email)
+	if err != nil {
+		return nil, err
+	}
+	return &AuthResult{User: *user, Tokens: pair}, nil
+}
+
+// Login authenticates a user by email and password without leaking whether the email exists.
+func (s *AuthService) Login(ctx context.Context, in LoginInput) (*AuthResult, error) {
+	email := domain.NormalizeEmail(in.Email)
+	if email == "" || in.Password == "" {
+		return nil, domain.ErrInvalidCredentials
+	}
+
+	user, err := s.users.GetByEmail(ctx, email)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			if s.dummyHash != "" {
+				_ = s.hasher.Verify(s.dummyHash, in.Password)
+			}
+			return nil, domain.ErrInvalidCredentials
+		}
+		return nil, err
+	}
+
+	if !s.hasher.Verify(user.PasswordHash, in.Password) {
+		return nil, domain.ErrInvalidCredentials
+	}
+
+	pair, err := s.tokens.IssuePair(user.ID, user.Email)
+	if err != nil {
+		return nil, err
+	}
+	return &AuthResult{User: *user, Tokens: pair}, nil
+}
+
+// Refresh validates a refresh token and issues a new token pair.
+func (s *AuthService) Refresh(ctx context.Context, refreshToken string) (*auth.TokenPair, error) {
+	claims, err := s.tokens.Verify(refreshToken, auth.TokenTypeRefresh)
+	if err != nil {
+		return nil, domain.ErrInvalidToken
+	}
+	user, err := s.users.GetByID(ctx, claims.Subject)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil, domain.ErrInvalidToken
+		}
+		return nil, err
+	}
+	pair, err := s.tokens.IssuePair(user.ID, user.Email)
+	if err != nil {
+		return nil, err
+	}
+	return &pair, nil
+}
+
+// GetProfile returns the authenticated user's profile.
+func (s *AuthService) GetProfile(ctx context.Context, userID string) (*domain.User, error) {
+	return s.users.GetByID(ctx, userID)
+}

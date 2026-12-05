@@ -1,0 +1,304 @@
+package httpapi
+
+import (
+	"context"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"go-share/internal/auth"
+	"go-share/internal/domain"
+)
+
+type ctxKey int
+
+const (
+	ctxKeyRequestID ctxKey = iota + 1
+	ctxKeyUserID
+	ctxKeyUserEmail
+	ctxKeyPathParams
+)
+
+// RequestIDFromContext extracts the correlation request ID.
+func RequestIDFromContext(ctx context.Context) string {
+	v, _ := ctx.Value(ctxKeyRequestID).(string)
+	return v
+}
+
+// UserIDFromContext extracts the authenticated user's ID.
+func UserIDFromContext(ctx context.Context) string {
+	v, _ := ctx.Value(ctxKeyUserID).(string)
+	return v
+}
+
+// PathParam returns a named route parameter captured by the router.
+func PathParam(r *http.Request, name string) string {
+	params, _ := r.Context().Value(ctxKeyPathParams).(map[string]string)
+	return params[name]
+}
+
+// Middleware wraps an http.Handler.
+type Middleware func(http.Handler) http.Handler
+
+func chain(h http.Handler, mws ...Middleware) http.Handler {
+	for i := len(mws) - 1; i >= 0; i-- {
+		h = mws[i](h)
+	}
+	return h
+}
+
+// RequestIDMiddleware attaches or propagates an X-Request-ID header.
+func RequestIDMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqID := strings.TrimSpace(r.Header.Get("X-Request-ID"))
+		if reqID == "" || len(reqID) > 64 {
+			if id, err := domain.NewUUID(); err == nil {
+				reqID = id
+			}
+		}
+		w.Header().Set("X-Request-ID", reqID)
+		ctx := context.WithValue(r.Context(), ctxKeyRequestID, reqID)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// SecurityHeadersMiddleware adds baseline HTTP defense-in-depth headers.
+func SecurityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// RecoveryMiddleware catches panics and returns a clean JSON 500 response.
+func RecoveryMiddleware(logger *slog.Logger) Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					if logger != nil {
+						logger.Error("panic recovered",
+							"request_id", RequestIDFromContext(r.Context()),
+							"method", r.Method,
+							"path", r.URL.Path,
+							"panic", rec,
+						)
+					}
+					writeError(w, r, http.StatusInternalServerError, "internal_error", "an internal error occurred", "")
+				}
+			}()
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Write(p []byte) (int, error) {
+	n, err := sr.ResponseWriter.Write(p)
+	sr.bytes += int64(n)
+	return n, err
+}
+
+// LoggingMiddleware logs structured HTTP request telemetry via slog.
+func LoggingMiddleware(logger *slog.Logger) Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
+			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+			next.ServeHTTP(rec, r)
+			if logger != nil {
+				logger.Info("http_request",
+					"request_id", RequestIDFromContext(r.Context()),
+					"method", r.Method,
+					"path", sanitizeLogPath(r.URL.Path),
+					"status", rec.status,
+					"bytes", rec.bytes,
+					"duration_ms", time.Since(start).Milliseconds(),
+					"remote_ip", clientIP(r),
+				)
+			}
+		})
+	}
+}
+
+// sanitizeLogPath redacts raw share tokens from access logs so secrets don't leak into logs.
+func sanitizeLogPath(path string) string {
+	const prefix = "/api/v1/s/"
+	if !strings.HasPrefix(path, prefix) {
+		return path
+	}
+	rest := strings.TrimPrefix(path, prefix)
+	if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+		return prefix + "[REDACTED]" + rest[idx:]
+	}
+	return prefix + "[REDACTED]"
+}
+
+// CORSMiddleware handles CORS headers and OPTIONS preflight requests.
+func CORSMiddleware(allowedOrigins []string) Middleware {
+	allowAll := false
+	originSet := make(map[string]struct{}, len(allowedOrigins))
+	for _, o := range allowedOrigins {
+		if o == "*" {
+			allowAll = true
+		}
+		originSet[o] = struct{}{}
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origin := r.Header.Get("Origin")
+			if origin != "" {
+				if allowAll {
+					w.Header().Set("Access-Control-Allow-Origin", "*")
+				} else if _, ok := originSet[origin]; ok {
+					w.Header().Set("Access-Control-Allow-Origin", origin)
+					w.Header().Add("Vary", "Origin")
+				}
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-ID, X-File-Passphrase, X-Link-Password")
+				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, ETag, X-Request-ID")
+				w.Header().Set("Access-Control-Max-Age", "600")
+			}
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// AuthMiddleware requires a valid Bearer access JWT and injects user identity into context.
+func AuthMiddleware(tokens *auth.TokenManager) Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			header := strings.TrimSpace(r.Header.Get("Authorization"))
+			if header == "" {
+				writeError(w, r, http.StatusUnauthorized, "unauthorized", "authorization header required", "")
+				return
+			}
+			parts := strings.SplitN(header, " ", 2)
+			if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || strings.TrimSpace(parts[1]) == "" {
+				writeError(w, r, http.StatusUnauthorized, "unauthorized", "authorization header must use Bearer scheme", "")
+				return
+			}
+
+			claims, err := tokens.Verify(strings.TrimSpace(parts[1]), auth.TokenTypeAccess)
+			if err != nil {
+				writeError(w, r, http.StatusUnauthorized, "unauthorized", "invalid or expired access token", "")
+				return
+			}
+
+			ctx := context.WithValue(r.Context(), ctxKeyUserID, claims.Subject)
+			ctx = context.WithValue(ctx, ctxKeyUserEmail, claims.Email)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
+// RateLimiter implements a per-IP token-bucket rate limiter with automatic stale bucket cleanup.
+type RateLimiter struct {
+	mu       sync.Mutex
+	rps      float64
+	burst    float64
+	buckets  map[string]*tokenBucket
+	lastGC   time.Time
+	now      func() time.Time
+}
+
+type tokenBucket struct {
+	tokens   float64
+	lastSeen time.Time
+}
+
+// NewRateLimiter constructs a RateLimiter. If rps <= 0 or burst <= 0, rate limiting is disabled.
+func NewRateLimiter(rps float64, burst int) *RateLimiter {
+	return &RateLimiter{
+		rps:     rps,
+		burst:   float64(burst),
+		buckets: make(map[string]*tokenBucket),
+		lastGC:  time.Now(),
+		now:     time.Now,
+	}
+}
+
+// Allow consumes one token for key and reports whether the request is permitted.
+func (rl *RateLimiter) Allow(key string) bool {
+	if rl == nil || rl.rps <= 0 || rl.burst <= 0 {
+		return true
+	}
+
+	now := rl.now()
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	if now.Sub(rl.lastGC) > 5*time.Minute {
+		for k, b := range rl.buckets {
+			if now.Sub(b.lastSeen) > 10*time.Minute {
+				delete(rl.buckets, k)
+			}
+		}
+		rl.lastGC = now
+	}
+
+	b, ok := rl.buckets[key]
+	if !ok {
+		rl.buckets[key] = &tokenBucket{tokens: rl.burst - 1, lastSeen: now}
+		return true
+	}
+
+	elapsed := now.Sub(b.lastSeen).Seconds()
+	b.lastSeen = now
+	b.tokens += elapsed * rl.rps
+	if b.tokens > rl.burst {
+		b.tokens = rl.burst
+	}
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// Middleware enforces the per-IP rate limit on wrapped handlers.
+func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !rl.Allow(clientIP(r)) {
+			w.Header().Set("Retry-After", "1")
+			writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many requests, please retry shortly", "")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func clientIP(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		if idx := strings.IndexByte(xff, ','); idx >= 0 {
+			xff = xff[:idx]
+		}
+		if ip := strings.TrimSpace(xff); ip != "" {
+			return ip
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	return r.RemoteAddr
+}

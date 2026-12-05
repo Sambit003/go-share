@@ -1,0 +1,352 @@
+package service
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"time"
+
+	"go-share/internal/crypto"
+	"go-share/internal/domain"
+	"go-share/internal/repository"
+)
+
+const maxShareLinkTTL = 365 * 24 * time.Hour
+
+// CreateShareLinkInput configures a new public share link.
+type CreateShareLinkInput struct {
+	ExpiresInSeconds *int64 `json:"expires_in_seconds,omitempty"`
+	MaxDownloads     *int   `json:"max_downloads,omitempty"`
+	Password         string `json:"password,omitempty"`
+}
+
+// CreatedShareLink returns the persisted share link along with the raw token (shown once).
+type CreatedShareLink struct {
+	Link  domain.ShareLink `json:"link"`
+	Token string           `json:"token"`
+}
+
+// PublicLinkPreview exposes safe metadata for a public share link without leaking owner internals.
+type PublicLinkPreview struct {
+	FileName               string                `json:"file_name"`
+	ContentType            string                `json:"content_type"`
+	Size                   int64                 `json:"size"`
+	SHA256                 string                `json:"sha256"`
+	Description            string                `json:"description"`
+	EncryptionMode         domain.EncryptionMode `json:"encryption_mode"`
+	RequiresLinkPassword   bool                  `json:"requires_link_password"`
+	RequiresFilePassphrase bool                  `json:"requires_file_passphrase"`
+	ExpiresAt              *time.Time            `json:"expires_at,omitempty"`
+	RemainingDownloads     *int                  `json:"remaining_downloads,omitempty"`
+}
+
+// ShareWithUserInput grants another registered user direct access to a file.
+type ShareWithUserInput struct {
+	Email string           `json:"email"`
+	Role  domain.ShareRole `json:"role"`
+}
+
+// ShareService manages public share links and direct user-to-user sharing.
+type ShareService struct {
+	files   repository.FileRepository
+	users   repository.UserRepository
+	shares  repository.ShareRepository
+	fileSvc *FileService
+	hasher  *crypto.PasswordHasher
+	now     func() time.Time
+}
+
+// NewShareService constructs a ShareService.
+func NewShareService(
+	files repository.FileRepository,
+	users repository.UserRepository,
+	shares repository.ShareRepository,
+	fileSvc *FileService,
+	hasher *crypto.PasswordHasher,
+) *ShareService {
+	return &ShareService{
+		files:   files,
+		users:   users,
+		shares:  shares,
+		fileSvc: fileSvc,
+		hasher:  hasher,
+		now:     time.Now,
+	}
+}
+
+// SetClock overrides the time source (for deterministic expiry tests).
+func (s *ShareService) SetClock(fn func() time.Time) {
+	if fn != nil {
+		s.now = fn
+	}
+}
+
+// CreateLink creates a cryptographically random public share link for an owned file.
+func (s *ShareService) CreateLink(ctx context.Context, userID, fileID string, in CreateShareLinkInput) (*CreatedShareLink, error) {
+	file, err := s.files.GetByID(ctx, fileID)
+	if err != nil {
+		return nil, err
+	}
+	if file.OwnerID != userID {
+		return nil, domain.ErrForbidden
+	}
+
+	now := s.now().UTC()
+	var expiresAt *time.Time
+	if in.ExpiresInSeconds != nil {
+		d := time.Duration(*in.ExpiresInSeconds) * time.Second
+		if d <= 0 || d > maxShareLinkTTL {
+			return nil, domain.NewValidationError("expires_in_seconds", "must be between 1 second and 365 days")
+		}
+		t := now.Add(d)
+		expiresAt = &t
+	}
+	if in.MaxDownloads != nil && *in.MaxDownloads <= 0 {
+		return nil, domain.NewValidationError("max_downloads", "must be greater than 0")
+	}
+
+	var passwordHash string
+	if in.Password != "" {
+		if len(in.Password) < 4 || len(in.Password) > 128 {
+			return nil, domain.NewValidationError("password", "must be between 4 and 128 characters")
+		}
+		passwordHash, err = s.hasher.Hash(in.Password)
+		if err != nil {
+			return nil, fmt.Errorf("hash link password: %w", err)
+		}
+	}
+
+	rawToken, tokenHash, err := generateShareToken()
+	if err != nil {
+		return nil, err
+	}
+	linkID, err := domain.NewUUID()
+	if err != nil {
+		return nil, err
+	}
+
+	link := &domain.ShareLink{
+		ID:           linkID,
+		FileID:       file.ID,
+		CreatedBy:    userID,
+		TokenHash:    tokenHash,
+		PasswordHash: passwordHash,
+		HasPassword:  passwordHash != "",
+		ExpiresAt:    expiresAt,
+		MaxDownloads: in.MaxDownloads,
+		CreatedAt:    now,
+	}
+	if err := s.shares.CreateLink(ctx, link); err != nil {
+		return nil, err
+	}
+	return &CreatedShareLink{Link: *link, Token: rawToken}, nil
+}
+
+// ListLinks returns all share links created for a file (owner-only).
+func (s *ShareService) ListLinks(ctx context.Context, userID, fileID string) ([]domain.ShareLink, error) {
+	file, err := s.files.GetByID(ctx, fileID)
+	if err != nil {
+		return nil, err
+	}
+	if file.OwnerID != userID {
+		return nil, domain.ErrForbidden
+	}
+	return s.shares.ListLinksByFile(ctx, file.ID)
+}
+
+// RevokeLink revokes an active share link (owner-only).
+func (s *ShareService) RevokeLink(ctx context.Context, userID, linkID string) error {
+	link, err := s.shares.GetLinkByID(ctx, linkID)
+	if err != nil {
+		return err
+	}
+	file, err := s.files.GetByID(ctx, link.FileID)
+	if err != nil {
+		return err
+	}
+	if file.OwnerID != userID && link.CreatedBy != userID {
+		return domain.ErrForbidden
+	}
+	return s.shares.RevokeLink(ctx, link.ID, s.now().UTC())
+}
+
+// InspectPublicLink returns safe metadata for an active public share token.
+func (s *ShareService) InspectPublicLink(ctx context.Context, rawToken string) (*PublicLinkPreview, error) {
+	if strings.TrimSpace(rawToken) == "" {
+		return nil, domain.ErrNotFound
+	}
+	link, err := s.shares.GetLinkByTokenHash(ctx, hashToken(rawToken))
+	if err != nil {
+		return nil, err
+	}
+	if err := link.ValidateActive(s.now().UTC()); err != nil {
+		return nil, err
+	}
+	file, err := s.files.GetByID(ctx, link.FileID)
+	if err != nil {
+		return nil, err
+	}
+
+	var remaining *int
+	if link.MaxDownloads != nil {
+		rem := *link.MaxDownloads - link.DownloadCount
+		if rem < 0 {
+			rem = 0
+		}
+		remaining = &rem
+	}
+	return &PublicLinkPreview{
+		FileName:               file.Name,
+		ContentType:            file.ContentType,
+		Size:                   file.Size,
+		SHA256:                 file.SHA256,
+		Description:            file.Description,
+		EncryptionMode:         file.EncryptionMode,
+		RequiresLinkPassword:   link.PasswordHash != "",
+		RequiresFilePassphrase: file.EncryptionMode == domain.EncryptionPassphrase,
+		ExpiresAt:              link.ExpiresAt,
+		RemainingDownloads:     remaining,
+	}, nil
+}
+
+// DownloadPublicLink validates link constraints, password, and file decryption before atomically
+// incrementing the download counter and returning the decrypted stream.
+func (s *ShareService) DownloadPublicLink(ctx context.Context, rawToken, linkPassword, filePassphrase string) (*DownloadResult, error) {
+	if strings.TrimSpace(rawToken) == "" {
+		return nil, domain.ErrNotFound
+	}
+	now := s.now().UTC()
+	link, err := s.shares.GetLinkByTokenHash(ctx, hashToken(rawToken))
+	if err != nil {
+		return nil, err
+	}
+	if err := link.ValidateActive(now); err != nil {
+		return nil, err
+	}
+	if link.PasswordHash != "" {
+		if linkPassword == "" {
+			return nil, domain.ErrPassphraseRequired
+		}
+		if !s.hasher.Verify(link.PasswordHash, linkPassword) {
+			return nil, domain.ErrInvalidPassphrase
+		}
+	}
+
+	file, err := s.files.GetByID(ctx, link.FileID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Verify file decryption key before consuming a download slot.
+	dek, err := s.fileSvc.resolveFileDEK(file, filePassphrase)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.shares.ConsumeLinkDownload(ctx, link.ID, now); err != nil {
+		zeroBytes(dek)
+		return nil, err
+	}
+
+	return s.fileSvc.openFileStreamWithDEK(ctx, file, dek)
+}
+
+// ShareWithUser shares an owned file with another registered user (or updates their role).
+func (s *ShareService) ShareWithUser(ctx context.Context, ownerID, fileID string, in ShareWithUserInput) (*domain.FileShare, error) {
+	if err := domain.ValidateEmail(in.Email); err != nil {
+		return nil, err
+	}
+	role := in.Role
+	if role == "" {
+		role = domain.ShareRoleViewer
+	}
+	if !role.IsValid() {
+		return nil, domain.NewValidationError("role", "must be viewer or editor")
+	}
+
+	file, err := s.files.GetByID(ctx, fileID)
+	if err != nil {
+		return nil, err
+	}
+	if file.OwnerID != ownerID {
+		return nil, domain.ErrForbidden
+	}
+
+	recipient, err := s.users.GetByEmail(ctx, in.Email)
+	if err != nil {
+		return nil, err
+	}
+	if recipient.ID == ownerID {
+		return nil, domain.NewValidationError("email", "cannot share a file with yourself")
+	}
+
+	shareID, err := domain.NewUUID()
+	if err != nil {
+		return nil, err
+	}
+	now := s.now().UTC()
+	share := &domain.FileShare{
+		ID:             shareID,
+		FileID:         file.ID,
+		OwnerID:        ownerID,
+		RecipientID:    recipient.ID,
+		RecipientEmail: recipient.Email,
+		Role:           role,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	if err := s.shares.UpsertFileShare(ctx, share); err != nil {
+		return nil, err
+	}
+	return share, nil
+}
+
+// ListFileShares lists all collaborators granted access to a file (owner-only).
+func (s *ShareService) ListFileShares(ctx context.Context, ownerID, fileID string) ([]domain.FileShare, error) {
+	file, err := s.files.GetByID(ctx, fileID)
+	if err != nil {
+		return nil, err
+	}
+	if file.OwnerID != ownerID {
+		return nil, domain.ErrForbidden
+	}
+	return s.shares.ListFileShares(ctx, file.ID)
+}
+
+// ListSharedWithMe returns paginated files shared directly with userID.
+func (s *ShareService) ListSharedWithMe(ctx context.Context, userID string, limit, offset int) (domain.Page[domain.SharedFileView], error) {
+	return s.shares.ListSharedWithUser(ctx, userID, limit, offset)
+}
+
+// RevokeFileShare removes a collaborator's access (allowed by file owner or recipient).
+func (s *ShareService) RevokeFileShare(ctx context.Context, actorID, fileID, shareID string) error {
+	sh, err := s.shares.GetFileShareByID(ctx, shareID)
+	if err != nil {
+		return err
+	}
+	if sh.FileID != fileID {
+		return domain.ErrNotFound
+	}
+	if sh.OwnerID != actorID && sh.RecipientID != actorID {
+		return domain.ErrForbidden
+	}
+	return s.shares.DeleteFileShare(ctx, sh.ID)
+}
+
+func generateShareToken() (raw string, hash string, err error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", "", fmt.Errorf("generate share token: %w", err)
+	}
+	raw = base64.RawURLEncoding.EncodeToString(buf)
+	return raw, hashToken(raw), nil
+}
+
+func hashToken(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
