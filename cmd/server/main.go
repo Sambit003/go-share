@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -18,6 +21,7 @@ import (
 	"go-share/internal/bootstrap"
 	"go-share/internal/config"
 	"go-share/internal/crypto"
+	"go-share/internal/discovery/mdns"
 	"go-share/internal/httpapi"
 	"go-share/internal/lan"
 	"go-share/internal/repository"
@@ -48,6 +52,8 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runInit(args[1:], in, out, errOut)
 	case "doctor":
 		return runDoctor(args[1:], out, errOut)
+	case "discover":
+		return runDiscover(args[1:], out, errOut)
 	case "help", "-h", "--help":
 		printUsage(out)
 		return nil
@@ -66,14 +72,16 @@ func printUsage(w io.Writer) {
 
 Usage:
   go-share [serve] [--config PATH] [--auto-init]
-  go-share init    [--config PATH] [--data-dir PATH] [--http-addr ADDR] [--non-interactive] [--force]
-  go-share doctor  [--config PATH]
+  go-share init     [--config PATH] [--data-dir PATH] [--http-addr ADDR] [--non-interactive] [--force]
+  go-share doctor   [--config PATH]
+  go-share discover [--timeout 2s] [--service _goshare._tcp]
   go-share help
 
 Commands:
-  serve   Start the HTTP API server (default command)
-  init    Generate a secure first-run configuration file with random 256-bit secrets
-  doctor  Validate configuration, file permissions, key strength, and storage writability
+  serve    Start the HTTP API server (default command)
+  init     Generate a secure first-run configuration file with random 256-bit secrets
+  doctor   Validate configuration, file permissions, key strength, and storage writability
+  discover Browse the local network for active go-share nodes via mDNS/DNS-SD
 `)
 }
 
@@ -120,6 +128,39 @@ func runDoctor(args []string, out, errOut io.Writer) error {
 	}
 	if !report.Healthy {
 		return errors.New("one or more health checks failed")
+	}
+	return nil
+}
+
+func runDiscover(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("discover", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+
+	var (
+		timeout     time.Duration
+		serviceType string
+	)
+	fs.DurationVar(&timeout, "timeout", 2*time.Second, "Discovery browse timeout")
+	fs.StringVar(&serviceType, "service", mdns.DefaultServiceType, "DNS-SD service type to browse")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout+time.Second)
+	defer cancel()
+
+	peers, err := mdns.Browse(ctx, serviceType, timeout)
+	if err != nil {
+		return fmt.Errorf("mDNS discovery failed: %w", err)
+	}
+	if len(peers) == 0 {
+		fmt.Fprintf(out, "No %s instances discovered on the local network.\n", serviceType)
+		return nil
+	}
+	fmt.Fprintf(out, "Discovered %d go-share node(s) on the local network:\n", len(peers))
+	for _, p := range peers {
+		fmt.Fprintf(out, "  - %s  %s  (addrs=%v version=%s tls=%s)\n",
+			p.InstanceName, p.URL(), p.Addrs, p.TXT["version"], p.TXT["tls"])
 	}
 	return nil
 }
@@ -289,6 +330,45 @@ func runServe(args []string, errOut io.Writer) error {
 	allowedCIDRs := cfg.EffectiveAllowedCIDRs()
 	reachableURLs := lan.ReachableURLs("http", listenAddr, endpoints, cfg.PublicBaseURL)
 
+	// Start mDNS / DNS-SD LAN advertisement (degrades gracefully if UDP 5353 is blocked)
+	if cfg.MDNSEnabled {
+		if port, ok := parsePortUint16(listenAddr); ok {
+			lanIPs := make([]netip.Addr, 0, len(endpoints))
+			for _, ep := range endpoints {
+				if ep.Class == lan.ClassLAN || ep.Class == lan.ClassVPN {
+					lanIPs = append(lanIPs, ep.Addr)
+				}
+			}
+			adv, err := mdns.NewAdvertiser(mdns.ServiceConfig{
+				InstanceName: cfg.MDNSInstanceName,
+				ServiceType:  mdns.DefaultServiceType,
+				Hostname:     cfg.MDNSHostname,
+				Port:         port,
+				IPs:          lanIPs,
+				TXT: map[string]string{
+					"version": "0.1.0",
+					"tls":     "false",
+					"api":     "/api/v1",
+				},
+				Logger: logger,
+			})
+			if err != nil {
+				logger.Warn("mDNS advertiser configuration skipped", "error", err)
+			} else if err := adv.Start(ctx); err != nil {
+				logger.Warn("mDNS multicast unavailable; continuing without .local advertisement", "error", err)
+			} else {
+				defer func() {
+					if err := adv.Close(); err != nil {
+						logger.Warn("mDNS shutdown error", "error", err)
+					}
+				}()
+				mdnsURL := fmt.Sprintf("http://%s.local:%d", strings.TrimSuffix(cfg.MDNSHostname, ".local"), port)
+				reachableURLs = append([]string{mdnsURL}, reachableURLs...)
+				logger.Info("advertising go-share via mDNS/DNS-SD", "url", mdnsURL, "service", mdns.DefaultServiceType)
+			}
+		}
+	}
+
 	// Wire HTTP API
 	handler := httpapi.NewHandler(httpapi.Dependencies{
 		Logger:             logger,
@@ -402,6 +482,18 @@ func prepareServeConfig(explicit, dataDir string, autoInit bool) (cfgFile string
 		return res.ConfigPath, res.Created, nil
 	}
 	return "", false, nil
+}
+
+func parsePortUint16(addr string) (uint16, bool) {
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0, false
+	}
+	p, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || p == 0 {
+		return 0, false
+	}
+	return uint16(p), true
 }
 
 func newLogger(levelStr, format string) *slog.Logger {

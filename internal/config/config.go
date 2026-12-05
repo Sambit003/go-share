@@ -33,6 +33,10 @@ type Config struct {
 	TrustedProxies  []netip.Prefix
 	PublicBaseURL   string
 
+	MDNSEnabled      bool
+	MDNSHostname     string
+	MDNSInstanceName string
+
 	JWTSecret     []byte
 	JWTIssuer     string
 	JWTAccessTTL  time.Duration
@@ -88,9 +92,11 @@ func Load(envFiles ...string) (Config, error) {
 		HTTPAddr:        getEnv("HTTP_ADDR", ":8080"),
 		LogLevel:        getEnv("LOG_LEVEL", "info"),
 		LogFormat:       getEnv("LOG_FORMAT", "text"),
-		BindMode:        getEnv("BIND_MODE", "lan"),
-		PublicBaseURL:   getEnv("PUBLIC_BASE_URL", ""),
-		JWTIssuer:       getEnv("JWT_ISSUER", "go-share"),
+		BindMode:         getEnv("BIND_MODE", "lan"),
+		PublicBaseURL:    getEnv("PUBLIC_BASE_URL", ""),
+		MDNSHostname:     getEnv("MDNS_HOSTNAME", "goshare"),
+		MDNSInstanceName: getEnv("MDNS_INSTANCE_NAME", "Go-Share"),
+		JWTIssuer:        getEnv("JWT_ISSUER", "go-share"),
 		DBDriver:        strings.ToLower(getEnv("DB_DRIVER", "local")),
 		DBLocalDir:      getEnv("DB_LOCAL_DIR", "./data/state"),
 		DBLocalSync:     strings.ToLower(getEnv("DB_LOCAL_SYNC", "full")),
@@ -142,6 +148,9 @@ func Load(envFiles ...string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.LANOnly, err = getEnvBool("LAN_ONLY", true); err != nil {
+		return Config{}, err
+	}
+	if cfg.MDNSEnabled, err = getEnvBool("MDNS_ENABLED", true); err != nil {
 		return Config{}, err
 	}
 	if rawCIDRs := strings.TrimSpace(os.Getenv("LAN_ALLOWED_CIDRS")); rawCIDRs != "" {
