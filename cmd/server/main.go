@@ -20,6 +20,7 @@ import (
 	"go-share/internal/crypto"
 	"go-share/internal/httpapi"
 	"go-share/internal/repository"
+	"go-share/internal/repository/localdb"
 	"go-share/internal/repository/memory"
 	"go-share/internal/repository/postgres"
 	"go-share/internal/service"
@@ -83,7 +84,7 @@ func runInit(args []string, in io.Reader, out, errOut io.Writer) error {
 	fs.StringVar(&opts.ConfigPath, "config", "", "Path to configuration file (default: OS user config directory)")
 	fs.StringVar(&opts.DataDir, "data-dir", "", "Path to data directory for uploads and certs")
 	fs.StringVar(&opts.HTTPAddr, "http-addr", ":8080", "HTTP listen address")
-	fs.StringVar(&opts.DBDriver, "db-driver", "memory", "Database driver (memory or postgres)")
+	fs.StringVar(&opts.DBDriver, "db-driver", "local", "Database driver (local, memory, or postgres)")
 	fs.StringVar(&opts.StorageDriver, "storage-driver", "local", "Storage driver (local or s3)")
 	fs.BoolVar(&opts.NonInteractive, "non-interactive", false, "Skip interactive prompts and apply defaults/flags")
 	fs.BoolVar(&opts.Force, "force", false, "Overwrite an existing configuration file")
@@ -181,6 +182,20 @@ func runServe(args []string, errOut io.Writer) error {
 	)
 
 	switch cfg.DBDriver {
+	case "local":
+		ldb, err := localdb.Open(ctx, localdb.Options{
+			Dir:      cfg.DBLocalDir,
+			SyncMode: cfg.DBLocalSync,
+			Logger:   logger,
+		})
+		if err != nil {
+			return fmt.Errorf("open embedded local database: %w", err)
+		}
+		userRepo = ldb.Users()
+		fileRepo = ldb.Files()
+		shareRepo = ldb.Shares()
+		dbHealth = ldb
+		logger.Info("opened durable embedded local database", "dir", cfg.DBLocalDir, "sync", cfg.DBLocalSync)
 	case "memory":
 		mem := memory.NewStore()
 		userRepo = mem.Users()

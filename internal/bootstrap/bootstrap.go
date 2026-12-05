@@ -29,6 +29,7 @@ type Paths struct {
 	ConfigDir  string
 	ConfigFile string
 	DataDir    string
+	StateDir   string
 	UploadsDir string
 	CertsDir   string
 }
@@ -119,6 +120,7 @@ func ResolvePaths(configOverride, dataDirOverride string) (Paths, error) {
 		ConfigDir:  cfgDir,
 		ConfigFile: cfgFile,
 		DataDir:    dataDir,
+		StateDir:   filepath.Join(dataDir, "state"),
 		UploadsDir: filepath.Join(dataDir, "uploads"),
 		CertsDir:   filepath.Join(dataDir, "certs"),
 	}, nil
@@ -171,6 +173,9 @@ func InitConfig(opts InitOptions) (Result, error) {
 	// Ensure directories exist with restrictive permissions.
 	if err := os.MkdirAll(paths.ConfigDir, 0o700); err != nil {
 		return Result{}, fmt.Errorf("create config directory: %w", err)
+	}
+	if err := os.MkdirAll(paths.StateDir, 0o700); err != nil {
+		return Result{}, fmt.Errorf("create state directory: %w", err)
 	}
 	if err := os.MkdirAll(paths.UploadsDir, 0o750); err != nil {
 		return Result{}, fmt.Errorf("create uploads directory: %w", err)
@@ -240,7 +245,7 @@ func RunInteractive(in io.Reader, out io.Writer, opts InitOptions) (Result, erro
 		}
 		opts.DataDir = dataDir
 
-		opts.DBDriver, err = promptChoice(reader, out, "Database driver (memory/postgres)", opts.DBDriver, []string{"memory", "postgres"})
+		opts.DBDriver, err = promptChoice(reader, out, "Database driver (local/memory/postgres)", opts.DBDriver, []string{"local", "memory", "postgres"})
 		if err != nil {
 			return Result{}, err
 		}
@@ -332,7 +337,16 @@ func Doctor(configPath string) (*DoctorReport, error) {
 		add("storage_master_key", StatusWarn, "not configured (server-managed envelope encryption disabled)")
 	}
 
-	// 4. Local storage directory writability check
+	// 4. Local database state directory check
+	if cfg.DBDriver == "local" {
+		if err := probeWritableDir(cfg.DBLocalDir); err != nil {
+			add("localdb_writability", StatusFail, err.Error())
+		} else {
+			add("localdb_writability", StatusOK, fmt.Sprintf("%s is readable and writable (sync=%s)", cfg.DBLocalDir, cfg.DBLocalSync))
+		}
+	}
+
+	// 5. Local storage directory writability check
 	if cfg.StorageDriver == "local" {
 		if err := probeWritableDir(cfg.StorageBasePath); err != nil {
 			add("storage_writability", StatusFail, err.Error())
@@ -394,7 +408,7 @@ func applyDefaults(opts InitOptions) InitOptions {
 		opts.HTTPAddr = ":8080"
 	}
 	if strings.TrimSpace(opts.DBDriver) == "" {
-		opts.DBDriver = "memory"
+		opts.DBDriver = "local"
 	}
 	if strings.TrimSpace(opts.StorageDriver) == "" {
 		opts.StorageDriver = "local"
@@ -405,8 +419,8 @@ func applyDefaults(opts InitOptions) InitOptions {
 }
 
 func validateInitOptions(opts InitOptions) error {
-	if opts.DBDriver != "memory" && opts.DBDriver != "postgres" {
-		return fmt.Errorf("unsupported db driver %q (expected memory or postgres)", opts.DBDriver)
+	if opts.DBDriver != "local" && opts.DBDriver != "memory" && opts.DBDriver != "postgres" {
+		return fmt.Errorf("unsupported db driver %q (expected local, memory, or postgres)", opts.DBDriver)
 	}
 	if opts.StorageDriver != "local" && opts.StorageDriver != "s3" {
 		return fmt.Errorf("unsupported storage driver %q (expected local or s3)", opts.StorageDriver)
@@ -520,6 +534,10 @@ func renderEnvFile(opts InitOptions, paths Paths, jwtSecret, masterKeyHex string
 
 	fmt.Fprintf(&b, "# Database\n")
 	fmt.Fprintf(&b, "DB_DRIVER=%s\n", opts.DBDriver)
+	if opts.DBDriver == "local" {
+		fmt.Fprintf(&b, "DB_LOCAL_DIR=%s\n", filepath.ToSlash(paths.StateDir))
+		fmt.Fprintf(&b, "DB_LOCAL_SYNC=full\n")
+	}
 	if opts.DBDriver == "postgres" {
 		fmt.Fprintf(&b, "DB_HOST=localhost\n")
 		fmt.Fprintf(&b, "DB_PORT=5432\n")

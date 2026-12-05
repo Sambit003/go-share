@@ -1,0 +1,834 @@
+package localdb
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"go-share/internal/domain"
+	"go-share/internal/repository"
+)
+
+const defaultCompactAfterOps = 1000
+
+// Options configures the durable embedded store.
+type Options struct {
+	Dir             string // Directory storing snapshot + WAL files (0700 perms)
+	SyncMode        string // "full" (fsync every commit, default) or "normal"
+	CompactAfterOps int    // Automatic snapshot compaction threshold (default 1000)
+	Logger          *slog.Logger
+}
+
+// Store implements UserRepository, FileRepository, ShareRepository, and HealthChecker
+// backed by an atomic snapshot + CRC32C write-ahead log on local disk.
+type Store struct {
+	mu              sync.RWMutex
+	dir             string
+	syncFull        bool
+	compactAfterOps int
+	logger          *slog.Logger
+	lock            *dirLock
+	wal             *os.File
+	walOps          int
+	closed          bool
+
+	users        map[string]domain.User
+	usersByEmail map[string]string
+	files        map[string]domain.File
+	links        map[string]domain.ShareLink
+	linksByHash  map[string]string
+	shares       map[string]domain.FileShare
+}
+
+// Open replays the latest snapshot + WAL, verifies record checksums, acquires an
+// exclusive advisory lockfile (state.lock), and returns a ready Store.
+func Open(ctx context.Context, opts Options) (*Store, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(opts.Dir) == "" {
+		return nil, errors.New("localdb directory must not be empty")
+	}
+	absDir, err := filepath.Abs(opts.Dir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve localdb directory: %w", err)
+	}
+	if err := os.MkdirAll(absDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create localdb directory: %w", err)
+	}
+
+	syncMode := strings.ToLower(strings.TrimSpace(opts.SyncMode))
+	if syncMode == "" {
+		syncMode = "full"
+	}
+	if syncMode != "full" && syncMode != "normal" {
+		return nil, fmt.Errorf("unsupported localdb sync mode %q (expected full or normal)", opts.SyncMode)
+	}
+	compactAfter := opts.CompactAfterOps
+	if compactAfter <= 0 {
+		compactAfter = defaultCompactAfterOps
+	}
+
+	lock, err := acquireDirLock(absDir)
+	if err != nil {
+		return nil, err
+	}
+
+	s := &Store{
+		dir:             absDir,
+		syncFull:        syncMode == "full",
+		compactAfterOps: compactAfter,
+		logger:          opts.Logger,
+		lock:            lock,
+		users:           make(map[string]domain.User),
+		usersByEmail:    make(map[string]string),
+		files:           make(map[string]domain.File),
+		links:           make(map[string]domain.ShareLink),
+		linksByHash:     make(map[string]string),
+		shares:          make(map[string]domain.FileShare),
+	}
+
+	snap, err := readSnapshot(absDir)
+	if err != nil {
+		_ = lock.Release()
+		return nil, err
+	}
+	if snap != nil {
+		s.loadSnapshot(snap)
+	}
+
+	walPath := filepath.Join(absDir, "wal.log")
+	walFile, err := os.OpenFile(walPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		_ = lock.Release()
+		return nil, fmt.Errorf("open wal file: %w", err)
+	}
+	s.wal = walFile
+
+	ops, truncated, err := replayWAL(walFile, s.applyRecordLocked)
+	if err != nil {
+		_ = walFile.Close()
+		_ = lock.Release()
+		return nil, err
+	}
+	s.walOps = ops
+	if truncated && s.logger != nil {
+		s.logger.Warn("recovered localdb from torn trailing WAL frame", "dir", absDir, "replayed_ops", ops)
+	}
+
+	return s, nil
+}
+
+func (s *Store) loadSnapshot(snap *snapshotPayload) {
+	for id, su := range snap.Users {
+		u := su.toDomain()
+		s.users[id] = u
+		s.usersByEmail[u.Email] = id
+	}
+	for id, sf := range snap.Files {
+		s.files[id] = sf.toDomain()
+	}
+	for id, sl := range snap.Links {
+		cp := sl.toDomain()
+		s.links[id] = cp
+		s.linksByHash[cp.TokenHash] = id
+	}
+	for id, sh := range snap.Shares {
+		s.shares[id] = sh
+	}
+}
+
+func (s *Store) applyRecordLocked(rec walRecord) error {
+	switch rec.Op {
+	case opUserCreate:
+		if rec.User == nil {
+			return errors.New("missing user in wal record")
+		}
+		u := rec.User.toDomain()
+		s.users[u.ID] = u
+		s.usersByEmail[u.Email] = u.ID
+	case opFileCreate:
+		if rec.File == nil {
+			return errors.New("missing file in wal record")
+		}
+		f := rec.File.toDomain()
+		s.files[f.ID] = f
+	case opFileUpdate:
+		if rec.FileUpdate == nil {
+			return errors.New("missing file_update in wal record")
+		}
+		if f, ok := s.files[rec.FileUpdate.ID]; ok {
+			f.Name = rec.FileUpdate.Name
+			f.Description = rec.FileUpdate.Description
+			f.UpdatedAt = rec.FileUpdate.UpdatedAt
+			s.files[f.ID] = f
+		}
+	case opFileDelete:
+		s.deleteFileLocked(rec.ID)
+	case opLinkCreate:
+		if rec.Link == nil {
+			return errors.New("missing link in wal record")
+		}
+		cp := rec.Link.toDomain()
+		s.links[cp.ID] = cp
+		s.linksByHash[cp.TokenHash] = cp.ID
+	case opLinkRevoke:
+		if l, ok := s.links[rec.ID]; ok && rec.Timestamp != nil {
+			t := rec.Timestamp.UTC()
+			l.RevokedAt = &t
+			s.links[rec.ID] = l
+		}
+	case opLinkConsume:
+		if l, ok := s.links[rec.ID]; ok {
+			l.DownloadCount++
+			s.links[rec.ID] = l
+		}
+	case opShareUpsert:
+		if rec.Share == nil {
+			return errors.New("missing share in wal record")
+		}
+		s.shares[rec.Share.ID] = *rec.Share
+	case opShareDelete:
+		delete(s.shares, rec.ID)
+	default:
+		return fmt.Errorf("unknown wal op %q", rec.Op)
+	}
+	return nil
+}
+
+func (s *Store) deleteFileLocked(fileID string) {
+	delete(s.files, fileID)
+	for lid, l := range s.links {
+		if l.FileID == fileID {
+			delete(s.linksByHash, l.TokenHash)
+			delete(s.links, lid)
+		}
+	}
+	for sid, sh := range s.shares {
+		if sh.FileID == fileID {
+			delete(s.shares, sid)
+		}
+	}
+}
+
+func (s *Store) commitWALAndMaybeCompactLocked(rec walRecord) error {
+	if s.closed {
+		return errors.New("localdb store is closed")
+	}
+	if err := appendWALRecord(s.wal, rec, s.syncFull); err != nil {
+		return err
+	}
+	s.walOps++
+	return nil
+}
+
+func (s *Store) maybeCompactLocked() error {
+	if s.walOps < s.compactAfterOps {
+		return nil
+	}
+	return s.compactLocked()
+}
+
+// Compact writes an atomic snapshot of current state and rotates/truncates the WAL.
+func (s *Store) Compact(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("localdb store is closed")
+	}
+	return s.compactLocked()
+}
+
+func (s *Store) compactLocked() error {
+	snap := snapshotPayload{
+		Version: snapshotVersion,
+		SavedAt: time.Now().UTC(),
+		Users:   make(map[string]storedUser, len(s.users)),
+		Files:   make(map[string]storedFile, len(s.files)),
+		Links:   make(map[string]storedLink, len(s.links)),
+		Shares:  make(map[string]domain.FileShare, len(s.shares)),
+	}
+	for k, v := range s.users {
+		snap.Users[k] = toStoredUser(v)
+	}
+	for k, v := range s.files {
+		snap.Files[k] = toStoredFile(v)
+	}
+	for k, v := range s.links {
+		snap.Links[k] = toStoredLink(v)
+	}
+	for k, v := range s.shares {
+		snap.Shares[k] = v
+	}
+
+	if err := writeSnapshotAtomic(s.dir, snap); err != nil {
+		return err
+	}
+	if err := truncateWAL(s.wal, 0); err != nil {
+		return err
+	}
+	s.walOps = 0
+	return nil
+}
+
+// Ping verifies the store is open and its WAL handle is healthy.
+func (s *Store) Ping(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.wal == nil {
+		return errors.New("localdb store is closed")
+	}
+	_, err := s.wal.Stat()
+	return err
+}
+
+// Close flushes the WAL, closes handles, and releases the exclusive directory lock.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+
+	var firstErr error
+	if s.wal != nil {
+		if err := s.wal.Sync(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if err := s.wal.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		s.wal = nil
+	}
+	if s.lock != nil {
+		if err := s.lock.Release(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		s.lock = nil
+	}
+	return firstErr
+}
+
+func (s *Store) Users() repository.UserRepository   { return &userRepo{s: s} }
+func (s *Store) Files() repository.FileRepository   { return &fileRepo{s: s} }
+func (s *Store) Shares() repository.ShareRepository { return &shareRepo{s: s} }
+
+// --- UserRepository ---
+
+type userRepo struct{ s *Store }
+
+func (r *userRepo) Create(ctx context.Context, user *domain.User) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	email := domain.NormalizeEmail(user.Email)
+	if _, exists := r.s.usersByEmail[email]; exists {
+		return domain.ErrConflict
+	}
+	if _, exists := r.s.users[user.ID]; exists {
+		return domain.ErrConflict
+	}
+
+	cp := *user
+	cp.Email = email
+	su := toStoredUser(cp)
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opUserCreate, User: &su}); err != nil {
+		return err
+	}
+	r.s.users[cp.ID] = cp
+	r.s.usersByEmail[email] = cp.ID
+	return r.s.maybeCompactLocked()
+}
+
+func (r *userRepo) GetByID(ctx context.Context, id string) (*domain.User, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	u, ok := r.s.users[id]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	return &u, nil
+}
+
+func (r *userRepo) GetByEmail(ctx context.Context, email string) (*domain.User, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	id, ok := r.s.usersByEmail[domain.NormalizeEmail(email)]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	u := r.s.users[id]
+	return &u, nil
+}
+
+// --- FileRepository ---
+
+type fileRepo struct{ s *Store }
+
+func (r *fileRepo) Create(ctx context.Context, file *domain.File) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	if _, exists := r.s.files[file.ID]; exists {
+		return domain.ErrConflict
+	}
+	cp := cloneFile(*file)
+	sf := toStoredFile(cp)
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opFileCreate, File: &sf}); err != nil {
+		return err
+	}
+	r.s.files[cp.ID] = cp
+	return r.s.maybeCompactLocked()
+}
+
+func (r *fileRepo) GetByID(ctx context.Context, id string) (*domain.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	f, ok := r.s.files[id]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	cp := cloneFile(f)
+	return &cp, nil
+}
+
+func (r *fileRepo) List(ctx context.Context, filter domain.ListFilesFilter) (domain.Page[domain.File], error) {
+	if err := ctx.Err(); err != nil {
+		return domain.Page[domain.File]{}, err
+	}
+	filter.Normalize()
+
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	q := strings.ToLower(filter.Query)
+	matched := make([]domain.File, 0)
+	for _, f := range r.s.files {
+		if f.OwnerID != filter.OwnerID {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(f.Name), q) && !strings.Contains(strings.ToLower(f.Description), q) {
+			continue
+		}
+		matched = append(matched, cloneFile(f))
+	}
+
+	sort.Slice(matched, func(i, j int) bool {
+		var less bool
+		switch filter.SortBy {
+		case "name":
+			less = strings.ToLower(matched[i].Name) < strings.ToLower(matched[j].Name)
+		case "size":
+			less = matched[i].Size < matched[j].Size
+		default:
+			if matched[i].CreatedAt.Equal(matched[j].CreatedAt) {
+				less = matched[i].ID < matched[j].ID
+			} else {
+				less = matched[i].CreatedAt.Before(matched[j].CreatedAt)
+			}
+		}
+		if filter.Order == "desc" {
+			return !less
+		}
+		return less
+	})
+
+	total := len(matched)
+	start := filter.Offset
+	if start > total {
+		start = total
+	}
+	end := start + filter.Limit
+	if end > total {
+		end = total
+	}
+	return domain.Page[domain.File]{
+		Items:  matched[start:end],
+		Total:  total,
+		Limit:  filter.Limit,
+		Offset: filter.Offset,
+	}, nil
+}
+
+func (r *fileRepo) UpdateMetadata(ctx context.Context, id, name, description string, updatedAt time.Time) (*domain.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	f, ok := r.s.files[id]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	upd := fileUpdateOp{
+		ID:          id,
+		Name:        name,
+		Description: description,
+		UpdatedAt:   updatedAt.UTC(),
+	}
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opFileUpdate, FileUpdate: &upd}); err != nil {
+		return nil, err
+	}
+	f.Name = upd.Name
+	f.Description = upd.Description
+	f.UpdatedAt = upd.UpdatedAt
+	r.s.files[id] = f
+	if err := r.s.maybeCompactLocked(); err != nil {
+		return nil, err
+	}
+	cp := cloneFile(f)
+	return &cp, nil
+}
+
+func (r *fileRepo) Delete(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	if _, ok := r.s.files[id]; !ok {
+		return domain.ErrNotFound
+	}
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opFileDelete, ID: id}); err != nil {
+		return err
+	}
+	r.s.deleteFileLocked(id)
+	return r.s.maybeCompactLocked()
+}
+
+// --- ShareRepository ---
+
+type shareRepo struct{ s *Store }
+
+func (r *shareRepo) CreateLink(ctx context.Context, link *domain.ShareLink) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	if _, exists := r.s.linksByHash[link.TokenHash]; exists {
+		return domain.ErrConflict
+	}
+	cp := cloneLink(*link)
+	sl := toStoredLink(cp)
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opLinkCreate, Link: &sl}); err != nil {
+		return err
+	}
+	r.s.links[cp.ID] = cp
+	r.s.linksByHash[cp.TokenHash] = cp.ID
+	return r.s.maybeCompactLocked()
+}
+
+func (r *shareRepo) GetLinkByID(ctx context.Context, id string) (*domain.ShareLink, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	l, ok := r.s.links[id]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	cp := cloneLink(l)
+	return &cp, nil
+}
+
+func (r *shareRepo) GetLinkByTokenHash(ctx context.Context, tokenHash string) (*domain.ShareLink, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	id, ok := r.s.linksByHash[tokenHash]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	cp := cloneLink(r.s.links[id])
+	return &cp, nil
+}
+
+func (r *shareRepo) ListLinksByFile(ctx context.Context, fileID string) ([]domain.ShareLink, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	out := make([]domain.ShareLink, 0)
+	for _, l := range r.s.links {
+		if l.FileID == fileID {
+			out = append(out, cloneLink(l))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	return out, nil
+}
+
+func (r *shareRepo) RevokeLink(ctx context.Context, id string, revokedAt time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	l, ok := r.s.links[id]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	t := revokedAt.UTC()
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opLinkRevoke, ID: id, Timestamp: &t}); err != nil {
+		return err
+	}
+	l.RevokedAt = &t
+	r.s.links[id] = l
+	return r.s.maybeCompactLocked()
+}
+
+func (r *shareRepo) ConsumeLinkDownload(ctx context.Context, id string, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	l, ok := r.s.links[id]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	if err := l.ValidateActive(now); err != nil {
+		return err
+	}
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opLinkConsume, ID: id}); err != nil {
+		return err
+	}
+	l.DownloadCount++
+	r.s.links[id] = l
+	return r.s.maybeCompactLocked()
+}
+
+func (r *shareRepo) UpsertFileShare(ctx context.Context, share *domain.FileShare) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	target := *share
+	for id, existing := range r.s.shares {
+		if existing.FileID == share.FileID && existing.RecipientID == share.RecipientID {
+			target = existing
+			target.Role = share.Role
+			target.UpdatedAt = share.UpdatedAt.UTC()
+			if share.RecipientEmail != "" {
+				target.RecipientEmail = share.RecipientEmail
+			}
+			share.ID = id
+			share.CreatedAt = existing.CreatedAt
+			break
+		}
+	}
+
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opShareUpsert, Share: &target}); err != nil {
+		return err
+	}
+	r.s.shares[target.ID] = target
+	return r.s.maybeCompactLocked()
+}
+
+func (r *shareRepo) GetFileShare(ctx context.Context, fileID, recipientID string) (*domain.FileShare, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	for _, sh := range r.s.shares {
+		if sh.FileID == fileID && sh.RecipientID == recipientID {
+			if u, ok := r.s.users[sh.RecipientID]; ok {
+				sh.RecipientEmail = u.Email
+			}
+			return &sh, nil
+		}
+	}
+	return nil, domain.ErrNotFound
+}
+
+func (r *shareRepo) GetFileShareByID(ctx context.Context, id string) (*domain.FileShare, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	sh, ok := r.s.shares[id]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	if u, ok := r.s.users[sh.RecipientID]; ok {
+		sh.RecipientEmail = u.Email
+	}
+	return &sh, nil
+}
+
+func (r *shareRepo) ListFileShares(ctx context.Context, fileID string) ([]domain.FileShare, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	out := make([]domain.FileShare, 0)
+	for _, sh := range r.s.shares {
+		if sh.FileID == fileID {
+			if u, ok := r.s.users[sh.RecipientID]; ok {
+				sh.RecipientEmail = u.Email
+			}
+			out = append(out, sh)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	return out, nil
+}
+
+func (r *shareRepo) ListSharedWithUser(ctx context.Context, recipientID string, limit, offset int) (domain.Page[domain.SharedFileView], error) {
+	if err := ctx.Err(); err != nil {
+		return domain.Page[domain.SharedFileView]{}, err
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	views := make([]domain.SharedFileView, 0)
+	for _, sh := range r.s.shares {
+		if sh.RecipientID != recipientID {
+			continue
+		}
+		f, ok := r.s.files[sh.FileID]
+		if !ok {
+			continue
+		}
+		views = append(views, domain.SharedFileView{
+			File:     cloneFile(f),
+			ShareID:  sh.ID,
+			Role:     sh.Role,
+			SharedAt: sh.CreatedAt,
+		})
+	}
+	sort.Slice(views, func(i, j int) bool {
+		return views[i].SharedAt.After(views[j].SharedAt)
+	})
+
+	total := len(views)
+	start := offset
+	if start > total {
+		start = total
+	}
+	end := start + limit
+	if end > total {
+		end = total
+	}
+	return domain.Page[domain.SharedFileView]{
+		Items:  views[start:end],
+		Total:  total,
+		Limit:  limit,
+		Offset: offset,
+	}, nil
+}
+
+func (r *shareRepo) DeleteFileShare(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	if _, ok := r.s.shares[id]; !ok {
+		return domain.ErrNotFound
+	}
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opShareDelete, ID: id}); err != nil {
+		return err
+	}
+	delete(r.s.shares, id)
+	return r.s.maybeCompactLocked()
+}
+
+func cloneFile(f domain.File) domain.File {
+	if f.WrappedDEK != nil {
+		f.WrappedDEK = append([]byte(nil), f.WrappedDEK...)
+	}
+	return f
+}
+
+func cloneLink(l domain.ShareLink) domain.ShareLink {
+	if l.ExpiresAt != nil {
+		t := *l.ExpiresAt
+		l.ExpiresAt = &t
+	}
+	if l.MaxDownloads != nil {
+		m := *l.MaxDownloads
+		l.MaxDownloads = &m
+	}
+	if l.RevokedAt != nil {
+		t := *l.RevokedAt
+		l.RevokedAt = &t
+	}
+	l.HasPassword = l.PasswordHash != ""
+	return l
+}
+
+var (
+	_ repository.UserRepository  = (*userRepo)(nil)
+	_ repository.FileRepository  = (*fileRepo)(nil)
+	_ repository.ShareRepository = (*shareRepo)(nil)
+	_ repository.HealthChecker   = (*Store)(nil)
+)
