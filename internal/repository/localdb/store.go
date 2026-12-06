@@ -45,6 +45,8 @@ type Store struct {
 	links        map[string]domain.ShareLink
 	linksByHash  map[string]string
 	shares       map[string]domain.FileShare
+	pqcKeys      map[string]domain.UserPQCKey
+	envelopes    map[string]domain.FileKeyEnvelope
 }
 
 // Open replays the latest snapshot + WAL, verifies record checksums, acquires an
@@ -93,6 +95,8 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		links:           make(map[string]domain.ShareLink),
 		linksByHash:     make(map[string]string),
 		shares:          make(map[string]domain.FileShare),
+		pqcKeys:         make(map[string]domain.UserPQCKey),
+		envelopes:       make(map[string]domain.FileKeyEnvelope),
 	}
 
 	snap, err := readSnapshot(absDir)
@@ -142,6 +146,12 @@ func (s *Store) loadSnapshot(snap *snapshotPayload) {
 	}
 	for id, sh := range snap.Shares {
 		s.shares[id] = sh
+	}
+	for id, k := range snap.PQCKeys {
+		s.pqcKeys[id] = clonePQCKey(k)
+	}
+	for id, env := range snap.Envelopes {
+		s.envelopes[id] = cloneEnvelope(env)
 	}
 }
 
@@ -197,6 +207,20 @@ func (s *Store) applyRecordLocked(rec walRecord) error {
 		s.shares[rec.Share.ID] = *rec.Share
 	case opShareDelete:
 		delete(s.shares, rec.ID)
+	case opPQCKeyUpsert:
+		if rec.PQCKey == nil {
+			return errors.New("missing pqc_key in wal record")
+		}
+		s.applyPQCKeyUpsertLocked(*rec.PQCKey)
+	case opEnvelopeUpsert:
+		if rec.Envelope == nil {
+			return errors.New("missing envelope in wal record")
+		}
+		s.envelopes[rec.Envelope.FileID+"|"+rec.Envelope.RecipientID] = cloneEnvelope(*rec.Envelope)
+	case opEnvelopeDelete:
+		if rec.EnvelopePair != nil {
+			delete(s.envelopes, rec.EnvelopePair.FileID+"|"+rec.EnvelopePair.RecipientID)
+		}
 	default:
 		return fmt.Errorf("unknown wal op %q", rec.Op)
 	}
@@ -216,6 +240,23 @@ func (s *Store) deleteFileLocked(fileID string) {
 			delete(s.shares, sid)
 		}
 	}
+	for ek, env := range s.envelopes {
+		if env.FileID == fileID {
+			delete(s.envelopes, ek)
+		}
+	}
+}
+
+func (s *Store) applyPQCKeyUpsertLocked(k domain.UserPQCKey) {
+	now := k.CreatedAt.UTC()
+	for id, existing := range s.pqcKeys {
+		if existing.UserID == k.UserID && existing.RevokedAt == nil && id != k.ID {
+			t := now
+			existing.RevokedAt = &t
+			s.pqcKeys[id] = existing
+		}
+	}
+	s.pqcKeys[k.ID] = clonePQCKey(k)
 }
 
 func (s *Store) commitWALAndMaybeCompactLocked(rec walRecord) error {
@@ -251,12 +292,14 @@ func (s *Store) Compact(ctx context.Context) error {
 
 func (s *Store) compactLocked() error {
 	snap := snapshotPayload{
-		Version: snapshotVersion,
-		SavedAt: time.Now().UTC(),
-		Users:   make(map[string]storedUser, len(s.users)),
-		Files:   make(map[string]storedFile, len(s.files)),
-		Links:   make(map[string]storedLink, len(s.links)),
-		Shares:  make(map[string]domain.FileShare, len(s.shares)),
+		Version:   snapshotVersion,
+		SavedAt:   time.Now().UTC(),
+		Users:     make(map[string]storedUser, len(s.users)),
+		Files:     make(map[string]storedFile, len(s.files)),
+		Links:     make(map[string]storedLink, len(s.links)),
+		Shares:    make(map[string]domain.FileShare, len(s.shares)),
+		PQCKeys:   make(map[string]domain.UserPQCKey, len(s.pqcKeys)),
+		Envelopes: make(map[string]domain.FileKeyEnvelope, len(s.envelopes)),
 	}
 	for k, v := range s.users {
 		snap.Users[k] = toStoredUser(v)
@@ -269,6 +312,12 @@ func (s *Store) compactLocked() error {
 	}
 	for k, v := range s.shares {
 		snap.Shares[k] = v
+	}
+	for k, v := range s.pqcKeys {
+		snap.PQCKeys[k] = clonePQCKey(v)
+	}
+	for k, v := range s.envelopes {
+		snap.Envelopes[k] = cloneEnvelope(v)
 	}
 
 	if err := writeSnapshotAtomic(s.dir, snap); err != nil {
@@ -323,9 +372,10 @@ func (s *Store) Close() error {
 	return firstErr
 }
 
-func (s *Store) Users() repository.UserRepository   { return &userRepo{s: s} }
-func (s *Store) Files() repository.FileRepository   { return &fileRepo{s: s} }
-func (s *Store) Shares() repository.ShareRepository { return &shareRepo{s: s} }
+func (s *Store) Users() repository.UserRepository     { return &userRepo{s: s} }
+func (s *Store) Files() repository.FileRepository     { return &fileRepo{s: s} }
+func (s *Store) Shares() repository.ShareRepository   { return &shareRepo{s: s} }
+func (s *Store) PQCKeys() repository.PQCKeyRepository { return &pqcKeyRepo{s: s} }
 
 // --- UserRepository ---
 
@@ -826,9 +876,139 @@ func cloneLink(l domain.ShareLink) domain.ShareLink {
 	return l
 }
 
+// --- PQCKeyRepository ---
+
+type pqcKeyRepo struct{ s *Store }
+
+func (r *pqcKeyRepo) UpsertUserKey(ctx context.Context, key *domain.UserPQCKey) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	cp := clonePQCKey(*key)
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opPQCKeyUpsert, PQCKey: &cp}); err != nil {
+		return err
+	}
+	r.s.applyPQCKeyUpsertLocked(cp)
+	return r.s.maybeCompactLocked()
+}
+
+func (r *pqcKeyRepo) GetActiveUserKey(ctx context.Context, userID string) (*domain.UserPQCKey, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	var latest *domain.UserPQCKey
+	for _, k := range r.s.pqcKeys {
+		if k.UserID != userID || k.RevokedAt != nil {
+			continue
+		}
+		if latest == nil || k.CreatedAt.After(latest.CreatedAt) {
+			cp := clonePQCKey(k)
+			latest = &cp
+		}
+	}
+	if latest == nil {
+		return nil, domain.ErrNotFound
+	}
+	return latest, nil
+}
+
+func (r *pqcKeyRepo) UpsertFileEnvelope(ctx context.Context, env *domain.FileKeyEnvelope) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	cp := cloneEnvelope(*env)
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opEnvelopeUpsert, Envelope: &cp}); err != nil {
+		return err
+	}
+	r.s.envelopes[cp.FileID+"|"+cp.RecipientID] = cp
+	return r.s.maybeCompactLocked()
+}
+
+func (r *pqcKeyRepo) GetFileEnvelope(ctx context.Context, fileID, recipientID string) (*domain.FileKeyEnvelope, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	env, ok := r.s.envelopes[fileID+"|"+recipientID]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	cp := cloneEnvelope(env)
+	return &cp, nil
+}
+
+func (r *pqcKeyRepo) DeleteFileEnvelope(ctx context.Context, fileID, recipientID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{
+		Op:           opEnvelopeDelete,
+		EnvelopePair: &envelopePairOp{FileID: fileID, RecipientID: recipientID},
+	}); err != nil {
+		return err
+	}
+	delete(r.s.envelopes, fileID+"|"+recipientID)
+	return r.s.maybeCompactLocked()
+}
+
+func (r *pqcKeyRepo) ListFileEnvelopes(ctx context.Context, fileID string) ([]domain.FileKeyEnvelope, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	out := make([]domain.FileKeyEnvelope, 0)
+	for _, env := range r.s.envelopes {
+		if env.FileID == fileID {
+			out = append(out, cloneEnvelope(env))
+		}
+	}
+	return out, nil
+}
+
+func clonePQCKey(k domain.UserPQCKey) domain.UserPQCKey {
+	if k.PublicKey != nil {
+		k.PublicKey = append([]byte(nil), k.PublicKey...)
+	}
+	if k.EncryptedPrivateKey != nil {
+		k.EncryptedPrivateKey = append([]byte(nil), k.EncryptedPrivateKey...)
+	}
+	if k.RevokedAt != nil {
+		t := *k.RevokedAt
+		k.RevokedAt = &t
+	}
+	return k
+}
+
+func cloneEnvelope(e domain.FileKeyEnvelope) domain.FileKeyEnvelope {
+	if e.Encap != nil {
+		e.Encap = append([]byte(nil), e.Encap...)
+	}
+	if e.WrappedDEK != nil {
+		e.WrappedDEK = append([]byte(nil), e.WrappedDEK...)
+	}
+	return e
+}
+
 var (
-	_ repository.UserRepository  = (*userRepo)(nil)
-	_ repository.FileRepository  = (*fileRepo)(nil)
-	_ repository.ShareRepository = (*shareRepo)(nil)
-	_ repository.HealthChecker   = (*Store)(nil)
+	_ repository.UserRepository   = (*userRepo)(nil)
+	_ repository.FileRepository   = (*fileRepo)(nil)
+	_ repository.ShareRepository  = (*shareRepo)(nil)
+	_ repository.PQCKeyRepository = (*pqcKeyRepo)(nil)
+	_ repository.HealthChecker    = (*Store)(nil)
 )

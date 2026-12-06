@@ -126,8 +126,11 @@ func (h *fileHandler) download(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid file id", "id")
 		return
 	}
-	passphrase := r.Header.Get("X-File-Passphrase")
-	res, err := h.svc.Download(r.Context(), UserIDFromContext(r.Context()), fileID, passphrase)
+	secret := r.Header.Get("X-File-Passphrase")
+	if decapKey := strings.TrimSpace(r.Header.Get("X-PQC-Decap-Key")); decapKey != "" {
+		secret = decapKey
+	}
+	res, err := h.svc.Download(r.Context(), UserIDFromContext(r.Context()), fileID, secret)
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return

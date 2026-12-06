@@ -40,6 +40,16 @@ type ShareRepository interface {
 	DeleteFileShare(ctx context.Context, id string) error
 }
 
+// PQCKeyRepository manages per-user PQC identity keys and per-recipient DEK envelopes.
+type PQCKeyRepository interface {
+	UpsertUserKey(ctx context.Context, key *domain.UserPQCKey) error
+	GetActiveUserKey(ctx context.Context, userID string) (*domain.UserPQCKey, error)
+	UpsertFileEnvelope(ctx context.Context, env *domain.FileKeyEnvelope) error
+	GetFileEnvelope(ctx context.Context, fileID, recipientID string) (*domain.FileKeyEnvelope, error)
+	DeleteFileEnvelope(ctx context.Context, fileID, recipientID string) error
+	ListFileEnvelopes(ctx context.Context, fileID string) ([]domain.FileKeyEnvelope, error)
+}
+
 // HealthChecker checks backing store readiness.
 type HealthChecker interface {
 	Ping(ctx context.Context) error

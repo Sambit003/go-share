@@ -24,6 +24,7 @@ type Dependencies struct {
 	AuthService        *service.AuthService
 	FileService        *service.FileService
 	ShareService       *service.ShareService
+	PQCService         *service.PQCService
 	DBHealth           repository.HealthChecker
 	Storage            storage.Backend
 	MaxUploadBytes     int64
@@ -151,6 +152,10 @@ func NewHandler(deps Dependencies) http.Handler {
 		svc:    deps.ShareService,
 		logger: deps.Logger,
 	}
+	pqcH := &pqcHandler{
+		svc:    deps.PQCService,
+		logger: deps.Logger,
+	}
 
 	requireAuth := AuthMiddleware(deps.Tokens)
 	limiter := NewRateLimiter(deps.RateLimitRPS, deps.RateLimitBurst)
@@ -169,12 +174,17 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodPost, "/api/v1/auth/login", limitMW(http.HandlerFunc(authH.login)))
 	rt.handle(http.MethodPost, "/api/v1/auth/refresh", limitMW(http.HandlerFunc(authH.refresh)))
 	rt.handle(http.MethodGet, "/api/v1/auth/me", limitMW(requireAuth(http.HandlerFunc(authH.me))))
+	rt.handle(http.MethodPost, "/api/v1/auth/keys", limitMW(requireAuth(http.HandlerFunc(pqcH.registerKey))))
+	rt.handle(http.MethodGet, "/api/v1/auth/keys", limitMW(requireAuth(http.HandlerFunc(pqcH.getOwnKey))))
+	rt.handle(http.MethodGet, "/api/v1/users/{id}/public-key", limitMW(requireAuth(http.HandlerFunc(pqcH.getUserPublicKey))))
 
 	// File endpoints (authenticated)
 	rt.handle(http.MethodPost, "/api/v1/files", limitMW(requireAuth(http.HandlerFunc(fileH.upload))))
 	rt.handle(http.MethodGet, "/api/v1/files", limitMW(requireAuth(http.HandlerFunc(fileH.list))))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}", limitMW(requireAuth(http.HandlerFunc(fileH.getMetadata))))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/download", limitMW(requireAuth(http.HandlerFunc(fileH.download))))
+	rt.handle(http.MethodGet, "/api/v1/files/{id}/envelope", limitMW(requireAuth(http.HandlerFunc(pqcH.getFileEnvelope))))
+	rt.handle(http.MethodPut, "/api/v1/files/{id}/envelopes/{recipientId}", limitMW(requireAuth(http.HandlerFunc(pqcH.putRecipientEnvelope))))
 	rt.handle(http.MethodPatch, "/api/v1/files/{id}", limitMW(requireAuth(http.HandlerFunc(fileH.updateMetadata))))
 	rt.handle(http.MethodDelete, "/api/v1/files/{id}", limitMW(requireAuth(http.HandlerFunc(fileH.delete))))
 

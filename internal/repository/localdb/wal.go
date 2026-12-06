@@ -32,8 +32,11 @@ const (
 	opLinkCreate  opType = "link_create"
 	opLinkRevoke  opType = "link_revoke"
 	opLinkConsume opType = "link_consume"
-	opShareUpsert opType = "share_upsert"
-	opShareDelete opType = "share_delete"
+	opShareUpsert    opType = "share_upsert"
+	opShareDelete    opType = "share_delete"
+	opPQCKeyUpsert   opType = "pqc_key_upsert"
+	opEnvelopeUpsert opType = "envelope_upsert"
+	opEnvelopeDelete opType = "envelope_delete"
 )
 
 // Explicit persistence DTOs include security-sensitive fields marked json:"-" on domain structs.
@@ -175,14 +178,22 @@ func (l storedLink) toDomain() domain.ShareLink {
 }
 
 type walRecord struct {
-	Op         opType            `json:"op"`
-	User       *storedUser       `json:"user,omitempty"`
-	File       *storedFile       `json:"file,omitempty"`
-	FileUpdate *fileUpdateOp     `json:"file_update,omitempty"`
-	ID         string            `json:"id,omitempty"`
-	Link       *storedLink       `json:"link,omitempty"`
-	Timestamp  *time.Time        `json:"ts,omitempty"`
-	Share      *domain.FileShare `json:"share,omitempty"`
+	Op           opType                  `json:"op"`
+	User         *storedUser             `json:"user,omitempty"`
+	File         *storedFile             `json:"file,omitempty"`
+	FileUpdate   *fileUpdateOp           `json:"file_update,omitempty"`
+	ID           string                  `json:"id,omitempty"`
+	Link         *storedLink             `json:"link,omitempty"`
+	Timestamp    *time.Time              `json:"ts,omitempty"`
+	Share        *domain.FileShare       `json:"share,omitempty"`
+	PQCKey       *domain.UserPQCKey      `json:"pqc_key,omitempty"`
+	Envelope     *domain.FileKeyEnvelope `json:"envelope,omitempty"`
+	EnvelopePair *envelopePairOp         `json:"envelope_pair,omitempty"`
+}
+
+type envelopePairOp struct {
+	FileID      string `json:"file_id"`
+	RecipientID string `json:"recipient_id"`
 }
 
 type fileUpdateOp struct {
@@ -193,12 +204,14 @@ type fileUpdateOp struct {
 }
 
 type snapshotPayload struct {
-	Version int                         `json:"version"`
-	SavedAt time.Time                   `json:"saved_at"`
-	Users   map[string]storedUser       `json:"users"`
-	Files   map[string]storedFile       `json:"files"`
-	Links   map[string]storedLink       `json:"links"`
-	Shares  map[string]domain.FileShare `json:"shares"`
+	Version   int                               `json:"version"`
+	SavedAt   time.Time                         `json:"saved_at"`
+	Users     map[string]storedUser             `json:"users"`
+	Files     map[string]storedFile             `json:"files"`
+	Links     map[string]storedLink             `json:"links"`
+	Shares    map[string]domain.FileShare       `json:"shares"`
+	PQCKeys   map[string]domain.UserPQCKey      `json:"pqc_keys,omitempty"`
+	Envelopes map[string]domain.FileKeyEnvelope `json:"envelopes,omitempty"`
 }
 
 func appendWALRecord(f *os.File, rec walRecord, syncCommit bool) error {

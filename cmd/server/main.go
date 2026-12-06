@@ -219,10 +219,11 @@ func runServe(args []string, errOut io.Writer) error {
 
 	// Initialize repositories
 	var (
-		userRepo  repository.UserRepository
-		fileRepo  repository.FileRepository
-		shareRepo repository.ShareRepository
-		dbHealth  repository.HealthChecker
+		userRepo   repository.UserRepository
+		fileRepo   repository.FileRepository
+		shareRepo  repository.ShareRepository
+		pqcKeyRepo repository.PQCKeyRepository
+		dbHealth   repository.HealthChecker
 	)
 
 	switch cfg.DBDriver {
@@ -238,6 +239,7 @@ func runServe(args []string, errOut io.Writer) error {
 		userRepo = ldb.Users()
 		fileRepo = ldb.Files()
 		shareRepo = ldb.Shares()
+		pqcKeyRepo = ldb.PQCKeys()
 		dbHealth = ldb
 		logger.Info("opened durable embedded local database", "dir", cfg.DBLocalDir, "sync", cfg.DBLocalSync)
 	case "memory":
@@ -245,6 +247,7 @@ func runServe(args []string, errOut io.Writer) error {
 		userRepo = mem.Users()
 		fileRepo = mem.Files()
 		shareRepo = mem.Shares()
+		pqcKeyRepo = mem.PQCKeys()
 		dbHealth = mem
 		logger.Warn("running with in-memory database (data is ephemeral); set DB_DRIVER=postgres for persistence")
 	case "postgres":
@@ -261,6 +264,7 @@ func runServe(args []string, errOut io.Writer) error {
 		userRepo = pg.Users()
 		fileRepo = pg.Files()
 		shareRepo = pg.Shares()
+		pqcKeyRepo = pg.PQCKeys()
 		dbHealth = pg
 		logger.Info("connected to PostgreSQL database")
 	default:
@@ -317,7 +321,10 @@ func runServe(args []string, errOut io.Writer) error {
 	authSvc := service.NewAuthService(userRepo, hasher, tokens)
 	fileSvc := service.NewFileService(fileRepo, shareRepo, store, envelope)
 	fileSvc.SetStreamSuite(cfg.PQCProfile.DefaultStreamSuite(cfg.HashAlgorithm))
+	fileSvc.SetPQCKeyRepository(pqcKeyRepo)
+	pqcSvc := service.NewPQCService(pqcKeyRepo, fileRepo, shareRepo)
 	shareSvc := service.NewShareService(fileRepo, userRepo, shareRepo, fileSvc, hasher)
+	shareSvc.SetPQCService(pqcSvc)
 	posture := crypto.BuildPosture(cfg.PQCProfile, cfg.HashAlgorithm, envelope.HasMasterKey())
 
 	// Discover LAN interfaces and resolve bind address & reachable URLs
@@ -430,6 +437,7 @@ func runServe(args []string, errOut io.Writer) error {
 		AuthService:        authSvc,
 		FileService:        fileSvc,
 		ShareService:       shareSvc,
+		PQCService:         pqcSvc,
 		DBHealth:           dbHealth,
 		Storage:            store,
 		MaxUploadBytes:     cfg.MaxUploadBytes,

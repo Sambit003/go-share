@@ -13,11 +13,12 @@ const (
 	EncryptionNone       EncryptionMode = "none"
 	EncryptionManaged    EncryptionMode = "managed"
 	EncryptionPassphrase EncryptionMode = "passphrase"
+	EncryptionPQC        EncryptionMode = "pqc"
 )
 
 func (m EncryptionMode) IsValid() bool {
 	switch m {
-	case EncryptionNone, EncryptionManaged, EncryptionPassphrase:
+	case EncryptionNone, EncryptionManaged, EncryptionPassphrase, EncryptionPQC:
 		return true
 	default:
 		return false
