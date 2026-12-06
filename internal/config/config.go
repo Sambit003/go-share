@@ -25,8 +25,11 @@ type Config struct {
 	LogLevel           string
 	LogFormat          string
 	CORSAllowedOrigins []string
-	MaxUploadBytes     int64
-	UploadSessionTTL   time.Duration
+	MaxUploadBytes        int64
+	DefaultUserQuotaBytes int64
+	MaxTotalStorageBytes  int64
+	AuditLogPath          string
+	UploadSessionTTL      time.Duration
 	RateLimitRPS       float64
 	RateLimitBurst     int
 
@@ -122,6 +125,7 @@ func Load(envFiles ...string) (Config, error) {
 		JWTAlg:           strings.ToUpper(getEnv("JWT_ALG", "HS384")),
 		JWTIssuer:        getEnv("JWT_ISSUER", "go-share"),
 		SigningKeyPath:   getEnv("SIGNING_KEY_PATH", "./data/certs/signing-mldsa87.key"),
+		AuditLogPath:     getEnv("AUDIT_LOG_PATH", "./data/audit/audit.jsonl"),
 		DBDriver:        strings.ToLower(getEnv("DB_DRIVER", "local")),
 		DBLocalDir:      getEnv("DB_LOCAL_DIR", "./data/state"),
 		DBLocalSync:     strings.ToLower(getEnv("DB_LOCAL_SYNC", "full")),
@@ -149,6 +153,12 @@ func Load(envFiles ...string) (Config, error) {
 	}
 
 	if cfg.MaxUploadBytes, err = getEnvInt64("MAX_UPLOAD_BYTES", 100<<20); err != nil {
+		return Config{}, err
+	}
+	if cfg.DefaultUserQuotaBytes, err = getEnvInt64("DEFAULT_USER_QUOTA_BYTES", 0); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxTotalStorageBytes, err = getEnvInt64("MAX_TOTAL_STORAGE_BYTES", 0); err != nil {
 		return Config{}, err
 	}
 	if cfg.UploadSessionTTL, err = getEnvDuration("UPLOAD_SESSION_TTL", 24*time.Hour); err != nil {

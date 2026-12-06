@@ -7,11 +7,14 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"path"
 	"strconv"
 	"strings"
 
+	"go-share/internal/audit"
 	"go-share/internal/domain"
+	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/service"
 )
@@ -19,6 +22,8 @@ import (
 type fileHandler struct {
 	svc            *service.FileService
 	meshCatalog    *mesh.CatalogService
+	auditLog       *audit.Logger
+	trustedProxies []netip.Prefix
 	logger         *slog.Logger
 	maxUploadBytes int64
 }
@@ -66,11 +71,21 @@ func (h *fileHandler) upload(w http.ResponseWriter, r *http.Request) {
 		EncryptionMode: domain.EncryptionMode(strings.ToLower(strings.TrimSpace(r.FormValue("encryption_mode")))),
 		Passphrase:     passphrase,
 		SyncPolicy:     domain.SyncPolicy(strings.ToLower(strings.TrimSpace(r.FormValue("sync_policy")))),
+		ExpectedSize:   header.Size,
 		Content:        src,
 	})
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return
+	}
+	if h.auditLog != nil && file != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  file.OwnerID,
+			Action:   "file.upload",
+			TargetID: file.ID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			Detail:   file.Name,
+		})
 	}
 	writeJSON(w, http.StatusCreated, file)
 }
@@ -167,6 +182,15 @@ func (h *fileHandler) download(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
+	if h.auditLog != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  userID,
+			Action:   "file.download",
+			TargetID: fileID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			Detail:   file.Name,
+		})
+	}
 	streamDownload(w, r, h.logger, res)
 }
 
@@ -179,6 +203,14 @@ func (h *fileHandler) delete(w http.ResponseWriter, r *http.Request) {
 	if err := h.svc.Delete(r.Context(), UserIDFromContext(r.Context()), fileID); err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return
+	}
+	if h.auditLog != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  UserIDFromContext(r.Context()),
+			Action:   "file.delete",
+			TargetID: fileID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+		})
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

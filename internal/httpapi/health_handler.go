@@ -3,8 +3,10 @@ package httpapi
 import (
 	"log/slog"
 	"net/http"
+	"strconv"
 
 	"go-share/api"
+	"go-share/internal/audit"
 	"go-share/internal/crypto"
 	"go-share/internal/lan"
 	"go-share/internal/repository"
@@ -15,6 +17,7 @@ import (
 type healthHandler struct {
 	db            repository.HealthChecker
 	storage       storage.Backend
+	auditLog      *audit.Logger
 	logger        *slog.Logger
 	lanOnly       bool
 	bindMode      string
@@ -114,6 +117,29 @@ func (h *healthHandler) cryptoInfo(w http.ResponseWriter, r *http.Request) {
 		resp["connection_tls_curve"] = r.TLS.CurveID.String()
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *healthHandler) auditLogEntries(w http.ResponseWriter, r *http.Request) {
+	if h.auditLog == nil {
+		writeError(w, r, http.StatusNotImplemented, "audit_unavailable", "tamper-evident audit log is not configured", "")
+		return
+	}
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 {
+		limit = 50
+	}
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
+	items, total := h.auditLog.ListRecent(limit, offset)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":  items,
+		"total":  total,
+		"limit":  limit,
+		"offset": offset,
+	})
 }
 
 func (h *healthHandler) caCert(w http.ResponseWriter, r *http.Request) {

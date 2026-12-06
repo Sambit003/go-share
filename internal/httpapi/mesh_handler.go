@@ -9,9 +9,12 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"strings"
 
+	"go-share/internal/audit"
 	"go-share/internal/domain"
+	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/service"
 )
@@ -25,13 +28,15 @@ func MeshPeerFromContext(ctx context.Context) *domain.TrustedPeer {
 }
 
 type meshHandler struct {
-	registry     *mesh.PeerRegistry
-	pairing      *mesh.PairingService
-	identitySync *mesh.IdentitySyncService
-	catalog      *mesh.CatalogService
-	queue        *mesh.TransferQueue
-	fileSvc      *service.FileService
-	logger       *slog.Logger
+	registry       *mesh.PeerRegistry
+	pairing        *mesh.PairingService
+	identitySync   *mesh.IdentitySyncService
+	catalog        *mesh.CatalogService
+	queue          *mesh.TransferQueue
+	fileSvc        *service.FileService
+	auditLog       *audit.Logger
+	trustedProxies []netip.Prefix
+	logger         *slog.Logger
 }
 
 // self serves GET /api/v1/mesh/self (unauthenticated) with the local node's identity and ML-DSA-87 fingerprint.
@@ -98,6 +103,15 @@ func (h *meshHandler) acceptPairing(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
+	if h.auditLog != nil && peer != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  UserIDFromContext(r.Context()),
+			Action:   "mesh.pair",
+			TargetID: peer.NodeID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			Detail:   peer.Name,
+		})
+	}
 	writeJSON(w, http.StatusCreated, peer)
 }
 
@@ -138,6 +152,14 @@ func (h *meshHandler) unpairPeer(w http.ResponseWriter, r *http.Request) {
 	if err := h.pairing.Unpair(r.Context(), nodeID); err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return
+	}
+	if h.auditLog != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  UserIDFromContext(r.Context()),
+			Action:   "mesh.unpair",
+			TargetID: nodeID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+		})
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -328,6 +350,15 @@ func (h *meshHandler) pushFile(w http.ResponseWriter, r *http.Request) {
 		}
 		writeDomainError(w, r, h.logger, err)
 		return
+	}
+	if h.auditLog != nil && updated != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  ownerID,
+			Action:   "file.push",
+			TargetID: updated.ID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			Detail:   "target=" + targetID,
+		})
 	}
 	writeJSON(w, http.StatusOK, updated)
 }

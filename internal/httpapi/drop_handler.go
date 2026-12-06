@@ -7,6 +7,7 @@ import (
 	"net/netip"
 
 	"go-share/internal/domain"
+	"go-share/internal/audit"
 	"go-share/internal/events"
 	"go-share/internal/lan"
 	"go-share/internal/qr"
@@ -17,6 +18,7 @@ type dropHandler struct {
 	dropSvc        *service.DropService
 	shareSvc       *service.ShareService
 	broker         *events.Broker
+	auditLog       *audit.Logger
 	logger         *slog.Logger
 	maxUploadBytes int64
 	trustedProxies []netip.Prefix
@@ -113,6 +115,15 @@ func (h *dropHandler) uploadByPIN(w http.ResponseWriter, r *http.Request) {
 		}
 		writeDomainError(w, r, h.logger, err)
 		return
+	}
+	if h.auditLog != nil && file != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  file.OwnerID,
+			Action:   "drop.upload",
+			TargetID: file.ID,
+			RemoteIP: clientIP,
+			Detail:   file.Name,
+		})
 	}
 	if h.broker != nil && file != nil {
 		h.broker.Publish(events.Event{

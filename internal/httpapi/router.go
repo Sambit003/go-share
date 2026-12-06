@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"go-share/internal/audit"
 	"go-share/internal/auth"
 	"go-share/internal/clipboard"
 	"go-share/internal/crypto"
@@ -57,6 +58,7 @@ type Dependencies struct {
 	MeshTransfers      *mesh.TransferQueue
 	EventBroker        *events.Broker
 	Clipboard          *clipboard.Store
+	AuditLog           *audit.Logger
 }
 
 type route struct {
@@ -149,6 +151,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	healthH := &healthHandler{
 		db:            deps.DBHealth,
 		storage:       deps.Storage,
+		auditLog:      deps.AuditLog,
 		logger:        deps.Logger,
 		lanOnly:       deps.LANOnly,
 		bindMode:      deps.BindMode,
@@ -162,12 +165,16 @@ func NewHandler(deps Dependencies) http.Handler {
 		pqcSigner:     deps.PQCSigner,
 	}
 	authH := &authHandler{
-		svc:    deps.AuthService,
-		logger: deps.Logger,
+		svc:            deps.AuthService,
+		auditLog:       deps.AuditLog,
+		trustedProxies: deps.TrustedProxies,
+		logger:         deps.Logger,
 	}
 	fileH := &fileHandler{
 		svc:            deps.FileService,
 		meshCatalog:    deps.MeshCatalog,
+		auditLog:       deps.AuditLog,
+		trustedProxies: deps.TrustedProxies,
 		logger:         deps.Logger,
 		maxUploadBytes: deps.MaxUploadBytes,
 	}
@@ -193,6 +200,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		dropSvc:        deps.DropService,
 		shareSvc:       deps.ShareService,
 		broker:         deps.EventBroker,
+		auditLog:       deps.AuditLog,
 		logger:         deps.Logger,
 		maxUploadBytes: deps.MaxUploadBytes,
 		trustedProxies: deps.TrustedProxies,
@@ -210,13 +218,15 @@ func NewHandler(deps Dependencies) http.Handler {
 		logger:   deps.Logger,
 	}
 	meshH := &meshHandler{
-		registry:     deps.MeshRegistry,
-		pairing:      deps.MeshPairing,
-		identitySync: deps.MeshIdentitySync,
-		catalog:      deps.MeshCatalog,
-		queue:        deps.MeshTransfers,
-		fileSvc:      deps.FileService,
-		logger:       deps.Logger,
+		registry:       deps.MeshRegistry,
+		pairing:        deps.MeshPairing,
+		identitySync:   deps.MeshIdentitySync,
+		catalog:        deps.MeshCatalog,
+		queue:          deps.MeshTransfers,
+		fileSvc:        deps.FileService,
+		auditLog:       deps.AuditLog,
+		trustedProxies: deps.TrustedProxies,
+		logger:         deps.Logger,
 	}
 
 	requireAuth := AuthMiddleware(deps.Tokens)
@@ -244,6 +254,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/.well-known/pqc-keys.json", http.HandlerFunc(manifestH.pqcKeys))
 	rt.handle(http.MethodGet, "/api/v1/system/network", limitMW(requireAuth(http.HandlerFunc(healthH.networkInfo))))
 	rt.handle(http.MethodGet, "/api/v1/system/crypto", limitMW(requireAuth(http.HandlerFunc(healthH.cryptoInfo))))
+	rt.handle(http.MethodGet, "/api/v1/system/audit", limitMW(requireAuth(http.HandlerFunc(healthH.auditLogEntries))))
 
 	// Multi-node LAN mesh discovery, pairing & ML-DSA-87 signed peer RPC
 	rt.handle(http.MethodGet, "/api/v1/mesh/self", limitMW(http.HandlerFunc(meshH.self)))

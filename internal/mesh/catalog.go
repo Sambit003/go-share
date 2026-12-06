@@ -321,6 +321,11 @@ func (s *CatalogService) ReceiveBlob(ctx context.Context, meta ReceiveBlobMeta, 
 	if !domain.IsValidUUID(f.ID) || !domain.IsValidUUID(f.OwnerID) {
 		return nil, domain.NewValidationError("file", "invalid file or owner UUID")
 	}
+	if f.Size > 0 {
+		if err := s.fileSvc.CheckQuota(ctx, f.OwnerID, f.Size); err != nil {
+			return nil, err
+		}
+	}
 
 	// Spool incoming stream to a temp file while checking exact signed ciphertext SHA-384.
 	tmp, err := os.CreateTemp("", "goshare-mesh-recv-*.blob")

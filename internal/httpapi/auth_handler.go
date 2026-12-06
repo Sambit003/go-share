@@ -3,13 +3,18 @@ package httpapi
 import (
 	"log/slog"
 	"net/http"
+	"net/netip"
 
+	"go-share/internal/audit"
+	"go-share/internal/lan"
 	"go-share/internal/service"
 )
 
 type authHandler struct {
-	svc    *service.AuthService
-	logger *slog.Logger
+	svc            *service.AuthService
+	auditLog       *audit.Logger
+	trustedProxies []netip.Prefix
+	logger         *slog.Logger
 }
 
 func (h *authHandler) register(w http.ResponseWriter, r *http.Request) {
@@ -22,6 +27,15 @@ func (h *authHandler) register(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return
+	}
+	if h.auditLog != nil && res != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  res.User.ID,
+			Action:   "auth.register",
+			TargetID: res.User.ID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			Detail:   res.User.Email,
+		})
 	}
 	writeJSON(w, http.StatusCreated, res)
 }
@@ -36,6 +50,15 @@ func (h *authHandler) login(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return
+	}
+	if h.auditLog != nil && res != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  res.User.ID,
+			Action:   "auth.login",
+			TargetID: res.User.ID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			Detail:   res.User.Email,
+		})
 	}
 	writeJSON(w, http.StatusOK, res)
 }

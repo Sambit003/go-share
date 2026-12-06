@@ -20,6 +20,7 @@ var (
 	ErrInvalidPassphrase    = errors.New("invalid passphrase")
 	ErrEncryptionDisabled   = errors.New("server-managed encryption is not configured")
 	ErrTooLarge             = errors.New("payload too large")
+	ErrQuotaExceeded        = errors.New("storage quota exceeded")
 )
 
 // ValidationError carries structured validation failure details while matching ErrValidation via errors.Is.
