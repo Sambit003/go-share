@@ -83,6 +83,11 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 	shareSvc.SetClock(clock)
 	env.shareSvc = shareSvc
 
+	pqcSigner, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner: %v", err)
+	}
+
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	handler := httpapi.NewHandler(httpapi.Dependencies{
 		Logger:             logger,
@@ -104,6 +109,7 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 		CryptoPosture:      crypto.BuildPosture(crypto.ProfileHybrid, "sha384", true),
 		TLSMode:            tlsutil.ModeAuto,
 		CACertPEM:          []byte("-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----\n"),
+		PQCSigner:          pqcSigner,
 	})
 
 	env.server = httptest.NewServer(handler)
@@ -911,5 +917,92 @@ func TestPQCEndToEndRecipientSharing(t *testing.T) {
 	_ = bobAfterRev.Body.Close()
 	if bobAfterRev.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for Bob after revocation, got %d", bobAfterRev.StatusCode)
+	}
+}
+
+func TestMLDSA87PublicKeyDiscoveryAndSignedManifests(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+	_, aliceToken, _ := env.registerUser(t, "alice-sig@example.com", "Alice", "Password123!")
+	_, eveToken, _ := env.registerUser(t, "eve-sig@example.com", "Eve", "Password123!")
+
+	// 1. Fetch public ML-DSA-87 key set from /.well-known/pqc-keys.json (no auth required)
+	keysResp := env.doJSON(t, http.MethodGet, "/.well-known/pqc-keys.json", "", nil, nil)
+	var keySet struct {
+		Keys []crypto.PublicKeyRecord `json:"keys"`
+	}
+	if err := json.NewDecoder(keysResp.Body).Decode(&keySet); err != nil {
+		t.Fatalf("decode pqc-keys.json: %v", err)
+	}
+	_ = keysResp.Body.Close()
+	if keysResp.StatusCode != http.StatusOK || len(keySet.Keys) != 1 {
+		t.Fatalf("expected 1 key in /.well-known/pqc-keys.json, status=%d keys=%+v", keysResp.StatusCode, keySet.Keys)
+	}
+	pubKeyRec := keySet.Keys[0]
+	if pubKeyRec.Algorithm != string(crypto.SignMLDSA87) || pubKeyRec.KeyID == "" {
+		t.Fatalf("unexpected public key record: %+v", pubKeyRec)
+	}
+	pubKeyBytes, err := base64.StdEncoding.DecodeString(pubKeyRec.PublicKeyB64)
+	if err != nil {
+		t.Fatalf("decode public_key_b64: %v", err)
+	}
+
+	// 2. Upload file and fetch authenticated manifest
+	payload := []byte("signed-lan-release-artifact-payload")
+	_, file := env.uploadFile(t, aliceToken, "artifact.tar.gz", payload, map[string]string{
+		"encryption_mode": "managed",
+	}, nil)
+
+	manResp := env.doJSON(t, http.MethodGet, "/api/v1/files/"+file.ID+"/manifest", aliceToken, nil, nil)
+	var manifest crypto.FileManifest
+	if err := json.NewDecoder(manResp.Body).Decode(&manifest); err != nil {
+		t.Fatalf("decode file manifest: %v", err)
+	}
+	_ = manResp.Body.Close()
+	if manResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /manifest, got %d", manResp.StatusCode)
+	}
+	if err := crypto.VerifyFileManifest(manifest, pubKeyBytes); err != nil {
+		t.Fatalf("offline ML-DSA-87 verification of file manifest failed: %v", err)
+	}
+	if manifest.FileID != file.ID || manifest.Size != int64(len(payload)) || manifest.SHA384 == "" {
+		t.Fatalf("unexpected manifest metadata: %+v", manifest)
+	}
+
+	// Eve cannot fetch Alice's private file manifest (403)
+	eveMan := env.doJSON(t, http.MethodGet, "/api/v1/files/"+file.ID+"/manifest", eveToken, nil, nil)
+	_ = eveMan.Body.Close()
+	if eveMan.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for Eve requesting manifest, got %d", eveMan.StatusCode)
+	}
+
+	// 3. Create public share link and verify /api/v1/s/{token}/manifest works unauthenticated
+	linkResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+file.ID+"/links", aliceToken, map[string]any{}, nil)
+	var created struct {
+		Link  domain.ShareLink `json:"link"`
+		Token string           `json:"token"`
+	}
+	_ = json.NewDecoder(linkResp.Body).Decode(&created)
+	_ = linkResp.Body.Close()
+
+	pubManResp := env.doJSON(t, http.MethodGet, "/api/v1/s/"+created.Token+"/manifest", "", nil, nil)
+	var pubManifest crypto.FileManifest
+	if err := json.NewDecoder(pubManResp.Body).Decode(&pubManifest); err != nil {
+		t.Fatalf("decode public link manifest: %v", err)
+	}
+	_ = pubManResp.Body.Close()
+	if pubManResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on public link manifest, got %d", pubManResp.StatusCode)
+	}
+	if err := crypto.VerifyFileManifest(pubManifest, pubKeyBytes); err != nil {
+		t.Fatalf("offline ML-DSA-87 verification of public link manifest failed: %v", err)
+	}
+
+	// Revoking the share link returns 410 Gone on /manifest
+	revResp := env.doJSON(t, http.MethodDelete, "/api/v1/links/"+created.Link.ID, aliceToken, nil, nil)
+	_ = revResp.Body.Close()
+	goneMan := env.doJSON(t, http.MethodGet, "/api/v1/s/"+created.Token+"/manifest", "", nil, nil)
+	_ = goneMan.Body.Close()
+	if goneMan.StatusCode != http.StatusGone {
+		t.Fatalf("expected 410 Gone for revoked public link manifest, got %d", goneMan.StatusCode)
 	}
 }

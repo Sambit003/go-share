@@ -222,6 +222,21 @@ func (s *ShareService) InspectPublicLink(ctx context.Context, rawToken string) (
 	}, nil
 }
 
+// GetPublicLinkFile resolves the file metadata for an active public share link without consuming a download.
+func (s *ShareService) GetPublicLinkFile(ctx context.Context, rawToken string) (*domain.File, error) {
+	if strings.TrimSpace(rawToken) == "" {
+		return nil, domain.ErrNotFound
+	}
+	link, err := s.shares.GetLinkByTokenHash(ctx, hashToken(rawToken))
+	if err != nil {
+		return nil, err
+	}
+	if err := link.ValidateActive(s.now().UTC()); err != nil {
+		return nil, err
+	}
+	return s.files.GetByID(ctx, link.FileID)
+}
+
 // DownloadPublicLink validates link constraints, password, and file decryption before atomically
 // incrementing the download counter and returning the decrypted stream.
 func (s *ShareService) DownloadPublicLink(ctx context.Context, rawToken, linkPassword, filePassphrase string) (*DownloadResult, error) {

@@ -3,19 +3,26 @@ package auth
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"strings"
 	"time"
 
+	"go-share/internal/crypto"
 	"go-share/internal/domain"
 )
 
 const (
 	TokenTypeAccess  = "access"
 	TokenTypeRefresh = "refresh"
+
+	AlgHS256   = "HS256"
+	AlgHS384   = "HS384"
+	AlgMLDSA87 = "MLDSA87"
 )
 
 // Claims represents validated JWT claims.
@@ -37,30 +44,90 @@ type TokenPair struct {
 	ExpiresIn    int64  `json:"expires_in"`
 }
 
-// TokenManager issues and verifies HS256 JWTs.
+// TokenManagerOptions configures algorithm-agile JWT signing (HS256, HS384, or MLDSA87).
+type TokenManagerOptions struct {
+	Algorithm  string          // HS256, HS384, or MLDSA87 (default: HS256 when omitted)
+	Secret     []byte          // Required (>=32 bytes) for HS256 / HS384
+	Signer     crypto.Signer   // Required for MLDSA87 (active signing key)
+	VerifyKeys []crypto.Signer // Optional additional verification keys for zero-downtime rotation
+	Issuer     string
+	AccessTTL  time.Duration
+	RefreshTTL time.Duration
+}
+
+// TokenManager issues and verifies JWTs using the configured pinned algorithm.
 type TokenManager struct {
+	alg        string
 	secret     []byte
+	signer     crypto.Signer
+	verifyKeys map[string]crypto.Signer
 	issuer     string
 	accessTTL  time.Duration
 	refreshTTL time.Duration
 	now        func() time.Time
 }
 
-// NewTokenManager constructs a TokenManager with strict secret validation.
+// NewTokenManager constructs an HS256 TokenManager with strict secret validation.
 func NewTokenManager(secret []byte, issuer string, accessTTL, refreshTTL time.Duration) (*TokenManager, error) {
-	if len(secret) < 32 {
-		return nil, errors.New("JWT secret must be at least 32 bytes")
+	return NewTokenManagerWithOptions(TokenManagerOptions{
+		Algorithm:  AlgHS256,
+		Secret:     secret,
+		Issuer:     issuer,
+		AccessTTL:  accessTTL,
+		RefreshTTL: refreshTTL,
+	})
+}
+
+// NewTokenManagerWithOptions constructs a TokenManager supporting HS256, HS384, or MLDSA87.
+func NewTokenManagerWithOptions(opts TokenManagerOptions) (*TokenManager, error) {
+	alg := strings.ToUpper(strings.TrimSpace(opts.Algorithm))
+	if alg == "" {
+		alg = AlgHS256
 	}
+	issuer := opts.Issuer
 	if issuer == "" {
 		issuer = "go-share"
 	}
-	return &TokenManager{
-		secret:     append([]byte(nil), secret...),
+
+	tm := &TokenManager{
+		alg:        alg,
 		issuer:     issuer,
-		accessTTL:  accessTTL,
-		refreshTTL: refreshTTL,
+		accessTTL:  opts.AccessTTL,
+		refreshTTL: opts.RefreshTTL,
 		now:        time.Now,
-	}, nil
+	}
+
+	switch alg {
+	case AlgHS256, AlgHS384:
+		if len(opts.Secret) < 32 {
+			return nil, errors.New("JWT secret must be at least 32 bytes")
+		}
+		tm.secret = append([]byte(nil), opts.Secret...)
+	case AlgMLDSA87:
+		if opts.Signer == nil {
+			return nil, errors.New("ML-DSA-87 signer is required when JWT_ALG=MLDSA87")
+		}
+		if opts.Signer.Algorithm() != crypto.SignMLDSA87 {
+			return nil, fmt.Errorf("JWT_ALG=MLDSA87 requires ML-DSA-87 signer, got %s", opts.Signer.Algorithm())
+		}
+		tm.signer = opts.Signer
+		tm.verifyKeys = make(map[string]crypto.Signer, 1+len(opts.VerifyKeys))
+		tm.verifyKeys[opts.Signer.KeyID()] = opts.Signer
+		for _, vk := range opts.VerifyKeys {
+			if vk != nil && vk.Algorithm() == crypto.SignMLDSA87 {
+				tm.verifyKeys[vk.KeyID()] = vk
+			}
+		}
+	default:
+		return nil, fmt.Errorf("unsupported JWT algorithm %q (expected HS256, HS384, or MLDSA87)", opts.Algorithm)
+	}
+
+	return tm, nil
+}
+
+// Algorithm returns the active pinned JWT signing algorithm.
+func (m *TokenManager) Algorithm() string {
+	return m.alg
 }
 
 // SetClock overrides the time source (intended for deterministic tests).
@@ -88,7 +155,7 @@ func (m *TokenManager) IssuePair(userID, email string) (TokenPair, error) {
 	}, nil
 }
 
-// Verify parses and validates an HS256 JWT and verifies its expected token type.
+// Verify parses and validates a JWT against the manager's pinned algorithm and expected token type.
 func (m *TokenManager) Verify(tokenString, expectedType string) (*Claims, error) {
 	parts := strings.Split(tokenString, ".")
 	if len(parts) != 3 {
@@ -102,11 +169,13 @@ func (m *TokenManager) Verify(tokenString, expectedType string) (*Claims, error)
 	var header struct {
 		Alg string `json:"alg"`
 		Typ string `json:"typ"`
+		Kid string `json:"kid,omitempty"`
 	}
 	if err := json.Unmarshal(headerBytes, &header); err != nil {
 		return nil, domain.ErrInvalidToken
 	}
-	if header.Alg != "HS256" || header.Typ != "JWT" {
+	// Strict algorithm pinning defeats alg=none and HS/asymmetric confusion attacks.
+	if header.Alg != m.alg || header.Typ != "JWT" {
 		return nil, domain.ErrInvalidToken
 	}
 
@@ -115,8 +184,22 @@ func (m *TokenManager) Verify(tokenString, expectedType string) (*Claims, error)
 		return nil, domain.ErrInvalidToken
 	}
 	signingInput := parts[0] + "." + parts[1]
-	expectedSig := m.computeHMAC(signingInput)
-	if !hmac.Equal(sigBytes, expectedSig) {
+
+	switch m.alg {
+	case AlgHS256, AlgHS384:
+		expectedSig := m.computeHMAC(signingInput)
+		if !hmac.Equal(sigBytes, expectedSig) {
+			return nil, domain.ErrInvalidToken
+		}
+	case AlgMLDSA87:
+		if header.Kid == "" {
+			return nil, domain.ErrInvalidToken
+		}
+		vk, ok := m.verifyKeys[header.Kid]
+		if !ok || !vk.Verify(crypto.ContextJWT, []byte(signingInput), sigBytes) {
+			return nil, domain.ErrInvalidToken
+		}
+	default:
 		return nil, domain.ErrInvalidToken
 	}
 
@@ -142,13 +225,26 @@ func (m *TokenManager) Verify(tokenString, expectedType string) (*Claims, error)
 	return &claims, nil
 }
 
+type jwtHeader struct {
+	Alg string `json:"alg"`
+	Typ string `json:"typ"`
+	Kid string `json:"kid,omitempty"`
+}
+
 func (m *TokenManager) sign(userID, email, tokenType string, ttl time.Duration) (string, error) {
 	jti, err := domain.NewUUID()
 	if err != nil {
 		return "", err
 	}
 	now := m.now().UTC()
-	headerJSON := `{"alg":"HS256","typ":"JWT"}`
+	hdr := jwtHeader{Alg: m.alg, Typ: "JWT"}
+	if m.alg == AlgMLDSA87 {
+		hdr.Kid = m.signer.KeyID()
+	}
+	headerJSON, err := json.Marshal(hdr)
+	if err != nil {
+		return "", fmt.Errorf("marshal jwt header: %w", err)
+	}
 	claims := Claims{
 		Subject:   userID,
 		Email:     email,
@@ -163,15 +259,35 @@ func (m *TokenManager) sign(userID, email, tokenType string, ttl time.Duration) 
 		return "", fmt.Errorf("marshal jwt claims: %w", err)
 	}
 
-	h := base64.RawURLEncoding.EncodeToString([]byte(headerJSON))
+	h := base64.RawURLEncoding.EncodeToString(headerJSON)
 	p := base64.RawURLEncoding.EncodeToString(payloadJSON)
 	signingInput := h + "." + p
-	sig := base64.RawURLEncoding.EncodeToString(m.computeHMAC(signingInput))
+
+	var sigBytes []byte
+	switch m.alg {
+	case AlgHS256, AlgHS384:
+		sigBytes = m.computeHMAC(signingInput)
+	case AlgMLDSA87:
+		sigBytes, err = m.signer.Sign(crypto.ContextJWT, []byte(signingInput))
+		if err != nil {
+			return "", fmt.Errorf("sign jwt with ML-DSA-87: %w", err)
+		}
+	default:
+		return "", fmt.Errorf("unsupported jwt algorithm %q", m.alg)
+	}
+
+	sig := base64.RawURLEncoding.EncodeToString(sigBytes)
 	return signingInput + "." + sig, nil
 }
 
 func (m *TokenManager) computeHMAC(input string) []byte {
-	mac := hmac.New(sha256.New, m.secret)
+	var newHash func() hash.Hash
+	if m.alg == AlgHS384 {
+		newHash = sha512.New384
+	} else {
+		newHash = sha256.New
+	}
+	mac := hmac.New(newHash, m.secret)
 	mac.Write([]byte(input))
 	return mac.Sum(nil)
 }

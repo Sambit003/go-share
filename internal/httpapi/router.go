@@ -41,6 +41,7 @@ type Dependencies struct {
 	TLSMode            tlsutil.Mode
 	CACertPEM          []byte
 	TLSCertInfo        *tlsutil.CertInfo
+	PQCSigner          crypto.Signer
 }
 
 type route struct {
@@ -126,6 +127,10 @@ func matchSegments(pattern, actual []string) (map[string]string, bool) {
 func NewHandler(deps Dependencies) http.Handler {
 	rt := &router{}
 
+	jwtAlg := ""
+	if deps.Tokens != nil {
+		jwtAlg = deps.Tokens.Algorithm()
+	}
 	healthH := &healthHandler{
 		db:            deps.DBHealth,
 		storage:       deps.Storage,
@@ -138,6 +143,8 @@ func NewHandler(deps Dependencies) http.Handler {
 		tlsMode:       deps.TLSMode,
 		caCertPEM:     deps.CACertPEM,
 		tlsCertInfo:   deps.TLSCertInfo,
+		jwtAlg:        jwtAlg,
+		pqcSigner:     deps.PQCSigner,
 	}
 	authH := &authHandler{
 		svc:    deps.AuthService,
@@ -156,6 +163,12 @@ func NewHandler(deps Dependencies) http.Handler {
 		svc:    deps.PQCService,
 		logger: deps.Logger,
 	}
+	manifestH := &manifestHandler{
+		files:  deps.FileService,
+		shares: deps.ShareService,
+		signer: deps.PQCSigner,
+		logger: deps.Logger,
+	}
 
 	requireAuth := AuthMiddleware(deps.Tokens)
 	limiter := NewRateLimiter(deps.RateLimitRPS, deps.RateLimitBurst)
@@ -166,6 +179,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/readyz", http.HandlerFunc(healthH.readiness))
 	rt.handle(http.MethodGet, "/openapi.yaml", http.HandlerFunc(healthH.openAPI))
 	rt.handle(http.MethodGet, "/ca.crt", http.HandlerFunc(healthH.caCert))
+	rt.handle(http.MethodGet, "/.well-known/pqc-keys.json", http.HandlerFunc(manifestH.pqcKeys))
 	rt.handle(http.MethodGet, "/api/v1/system/network", limitMW(requireAuth(http.HandlerFunc(healthH.networkInfo))))
 	rt.handle(http.MethodGet, "/api/v1/system/crypto", limitMW(requireAuth(http.HandlerFunc(healthH.cryptoInfo))))
 
@@ -185,6 +199,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/download", limitMW(requireAuth(http.HandlerFunc(fileH.download))))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/envelope", limitMW(requireAuth(http.HandlerFunc(pqcH.getFileEnvelope))))
 	rt.handle(http.MethodPut, "/api/v1/files/{id}/envelopes/{recipientId}", limitMW(requireAuth(http.HandlerFunc(pqcH.putRecipientEnvelope))))
+	rt.handle(http.MethodGet, "/api/v1/files/{id}/manifest", limitMW(requireAuth(http.HandlerFunc(manifestH.fileManifest))))
 	rt.handle(http.MethodPatch, "/api/v1/files/{id}", limitMW(requireAuth(http.HandlerFunc(fileH.updateMetadata))))
 	rt.handle(http.MethodDelete, "/api/v1/files/{id}", limitMW(requireAuth(http.HandlerFunc(fileH.delete))))
 
@@ -201,6 +216,7 @@ func NewHandler(deps Dependencies) http.Handler {
 
 	// Public share link access (unauthenticated, rate-limited)
 	rt.handle(http.MethodGet, "/api/v1/s/{token}", limitMW(http.HandlerFunc(shareH.inspectPublicLink)))
+	rt.handle(http.MethodGet, "/api/v1/s/{token}/manifest", limitMW(http.HandlerFunc(manifestH.publicLinkManifest)))
 	rt.handle(http.MethodGet, "/api/v1/s/{token}/download", limitMW(http.HandlerFunc(shareH.downloadPublicLink)))
 	rt.handle(http.MethodPost, "/api/v1/s/{token}/download", limitMW(http.HandlerFunc(shareH.downloadPublicLink)))
 
