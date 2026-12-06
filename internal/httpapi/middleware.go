@@ -148,17 +148,18 @@ func LoggingMiddleware(logger *slog.Logger, trustedProxies []netip.Prefix) Middl
 	}
 }
 
-// sanitizeLogPath redacts raw share tokens from access logs so secrets don't leak into logs.
+// sanitizeLogPath redacts raw share tokens and quick-drop PINs from access logs.
 func sanitizeLogPath(path string) string {
-	const prefix = "/api/v1/s/"
-	if !strings.HasPrefix(path, prefix) {
-		return path
+	for _, prefix := range []string{"/api/v1/s/", "/api/v1/drop/", "/s/"} {
+		if strings.HasPrefix(path, prefix) {
+			rest := strings.TrimPrefix(path, prefix)
+			if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+				return prefix + "[REDACTED]" + rest[idx:]
+			}
+			return prefix + "[REDACTED]"
+		}
 	}
-	rest := strings.TrimPrefix(path, prefix)
-	if idx := strings.IndexByte(rest, '/'); idx >= 0 {
-		return prefix + "[REDACTED]" + rest[idx:]
-	}
-	return prefix + "[REDACTED]"
+	return path
 }
 
 // CORSMiddleware handles CORS headers and OPTIONS preflight requests.

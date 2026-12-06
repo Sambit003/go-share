@@ -26,6 +26,7 @@ import (
 	"go-share/internal/discovery/mdns"
 	"go-share/internal/httpapi"
 	"go-share/internal/lan"
+	"go-share/internal/qr"
 	"go-share/internal/repository"
 	"go-share/internal/repository/localdb"
 	"go-share/internal/repository/memory"
@@ -360,6 +361,7 @@ func runServe(args []string, errOut io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("initialize resumable upload manager: %w", err)
 	}
+	dropSvc := service.NewDropService(fileSvc, cfg.MaxUploadBytes)
 	go func() {
 		ticker := time.NewTicker(15 * time.Minute)
 		defer ticker.Stop()
@@ -489,12 +491,15 @@ func runServe(args []string, errOut io.Writer) error {
 		ShareService:       shareSvc,
 		PQCService:         pqcSvc,
 		UploadService:      uploadMgr,
+		DropService:        dropSvc,
 		DBHealth:           dbHealth,
 		Storage:            store,
 		MaxUploadBytes:     cfg.MaxUploadBytes,
 		CORSAllowedOrigins: cfg.CORSAllowedOrigins,
 		RateLimitRPS:       cfg.RateLimitRPS,
 		RateLimitBurst:     cfg.RateLimitBurst,
+		DropRateLimitRPS:   5.0 / 60.0,
+		DropRateLimitBurst: 5,
 		AllowedCIDRs:       allowedCIDRs,
 		TrustedProxies:     cfg.TrustedProxies,
 		LANOnly:            len(allowedCIDRs) > 0,
@@ -545,6 +550,11 @@ func runServe(args []string, errOut io.Writer) error {
 	}
 
 	errCh := make(chan error, 1)
+	if cfg.StartupQR && len(reachableURLs) > 0 {
+		if sym, qrErr := qr.Encode(reachableURLs[0], qr.Low); qrErr == nil {
+			fmt.Fprintf(errOut, "\nScan to open Go-Share LAN Portal (%s):\n%s\n", reachableURLs[0], sym.RenderTerminalANSI())
+		}
+	}
 	go func() {
 		logger.Info("starting go-share server",
 			"addr", listenAddr,

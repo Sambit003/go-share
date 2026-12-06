@@ -31,6 +31,7 @@ import (
 	"go-share/internal/service"
 	"go-share/internal/storage"
 	"go-share/internal/tlsutil"
+	"go-share/internal/webui"
 )
 
 type testEnv struct {
@@ -40,6 +41,7 @@ type testEnv struct {
 	memStore   *memory.Store
 	shareSvc   *service.ShareService
 	uploadMgr  *service.UploadSessionManager
+	dropSvc    *service.DropService
 	now        time.Time
 	mu         sync.Mutex
 }
@@ -95,6 +97,10 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 	env.stagingDir = stagingDir
 	env.uploadMgr = uploadMgr
 
+	dropSvc := service.NewDropService(fileSvc, 5<<20)
+	dropSvc.SetClock(clock)
+	env.dropSvc = dropSvc
+
 	pqcSigner, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
 	if err != nil {
 		t.Fatalf("GenerateMLDSASigner: %v", err)
@@ -109,6 +115,7 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 		ShareService:       shareSvc,
 		PQCService:         pqcSvc,
 		UploadService:      uploadMgr,
+		DropService:        dropSvc,
 		DBHealth:           mem,
 		Storage:            localStore,
 		MaxUploadBytes:     5 << 20,
@@ -1209,5 +1216,166 @@ func TestResumableChunkedUploadAndEncryptedRangeDownloads(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(env.stagingDir, expSess.ID+".part")); !os.IsNotExist(err) {
 		t.Fatalf("expected expired staging file to be deleted")
+	}
+}
+
+func TestEmbeddedWebUIShareQRAndPINQuickDrop(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+	_, aliceToken, _ := env.registerUser(t, "alice-ui@example.com", "Alice", "Password123!")
+
+	// 1. Embedded Web UI & strict CSP headers (zero external CDNs)
+	for _, path := range []string{"/", "/app", "/app/assets/app.css", "/app/assets/app.js", "/s/dummy-token"} {
+		resp := env.doJSON(t, http.MethodGet, path, "", nil, nil)
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s failed: status=%d", path, resp.StatusCode)
+		}
+		if csp := resp.Header.Get("Content-Security-Policy"); csp != webui.CSPHeader {
+			t.Fatalf("GET %s missing strict CSP: got %q", path, csp)
+		}
+		if strings.Contains(string(body), "https://cdn") || strings.Contains(string(body), "fonts.googleapis.com") {
+			t.Fatalf("GET %s contains external CDN reference", path)
+		}
+	}
+
+	// 2. Share link SVG QR endpoint
+	_, file := env.uploadFile(t, aliceToken, "photo.jpg", []byte("jpeg-bytes"), map[string]string{
+		"encryption_mode": "managed",
+	}, nil)
+	linkResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+file.ID+"/links", aliceToken, map[string]any{}, nil)
+	var created struct {
+		Link  domain.ShareLink `json:"link"`
+		Token string           `json:"token"`
+	}
+	_ = json.NewDecoder(linkResp.Body).Decode(&created)
+	_ = linkResp.Body.Close()
+
+	qrResp := env.doJSON(t, http.MethodGet, "/api/v1/s/"+created.Token+"/qr", "", nil, nil)
+	qrBody, _ := io.ReadAll(qrResp.Body)
+	_ = qrResp.Body.Close()
+	if qrResp.StatusCode != http.StatusOK || !strings.Contains(qrResp.Header.Get("Content-Type"), "image/svg+xml") || !strings.HasPrefix(string(qrBody), "<svg ") {
+		t.Fatalf("unexpected QR response: status=%d ct=%q", qrResp.StatusCode, qrResp.Header.Get("Content-Type"))
+	}
+
+	// Revoking share link makes QR endpoint return 410 Gone
+	revResp := env.doJSON(t, http.MethodDelete, "/api/v1/links/"+created.Link.ID, aliceToken, nil, nil)
+	_ = revResp.Body.Close()
+	qrGone := env.doJSON(t, http.MethodGet, "/api/v1/s/"+created.Token+"/qr", "", nil, nil)
+	_ = qrGone.Body.Close()
+	if qrGone.StatusCode != http.StatusGone {
+		t.Fatalf("expected 410 Gone on revoked share QR, got %d", qrGone.StatusCode)
+	}
+
+	// Helper to POST multipart file to /api/v1/drop/{pin}
+	postDrop := func(pin, fname string, data []byte) *http.Response {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		fw, _ := mw.CreateFormFile("file", fname)
+		_, _ = fw.Write(data)
+		_ = mw.Close()
+		req, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/drop/"+pin, &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /api/v1/drop/%s: %v", pin, err)
+		}
+		return resp
+	}
+
+	// 3. Time-boxed 6-digit PIN Quick-Drop lifecycle
+	dropCreate := env.doJSON(t, http.MethodPost, "/api/v1/drop-sessions", aliceToken, service.CreateDropSessionInput{
+		TTLSeconds: 300,
+		MaxFiles:   1,
+	}, nil)
+	var dropSess service.DropSession
+	_ = json.NewDecoder(dropCreate.Body).Decode(&dropSess)
+	_ = dropCreate.Body.Close()
+	if dropCreate.StatusCode != http.StatusCreated || len(dropSess.PIN) != 6 {
+		t.Fatalf("create drop session failed: status=%d sess=%+v", dropCreate.StatusCode, dropSess)
+	}
+
+	// Listing active sessions MUST NOT leak plaintext PIN
+	listDrop := env.doJSON(t, http.MethodGet, "/api/v1/drop-sessions", aliceToken, nil, nil)
+	var dropList struct {
+		Items []service.DropSession `json:"items"`
+	}
+	_ = json.NewDecoder(listDrop.Body).Decode(&dropList)
+	_ = listDrop.Body.Close()
+	if len(dropList.Items) != 1 || dropList.Items[0].PIN != "" {
+		t.Fatalf("drop session list leaked PIN or missing item: %+v", dropList.Items)
+	}
+
+	// Guest uploads file using active PIN without any account
+	guestPayload := []byte("guest-phone-photo-over-lan-pin")
+	guestResp := postDrop(dropSess.PIN, "phone.png", guestPayload)
+	var droppedFile domain.File
+	_ = json.NewDecoder(guestResp.Body).Decode(&droppedFile)
+	_ = guestResp.Body.Close()
+	if guestResp.StatusCode != http.StatusCreated || droppedFile.EncryptionMode != domain.EncryptionManaged {
+		t.Fatalf("guest drop failed: status=%d file=%+v", guestResp.StatusCode, droppedFile)
+	}
+
+	// Owner downloads guest-dropped file and verifies plaintext matches
+	ownerDL := env.doJSON(t, http.MethodGet, "/api/v1/files/"+droppedFile.ID+"/download", aliceToken, nil, nil)
+	gotGuest, _ := io.ReadAll(ownerDL.Body)
+	_ = ownerDL.Body.Close()
+	if ownerDL.StatusCode != http.StatusOK || !bytes.Equal(gotGuest, guestPayload) {
+		t.Fatalf("owner download of quick-dropped file failed: status=%d", ownerDL.StatusCode)
+	}
+
+	// Exceeding max_files=1 returns 410 Gone
+	overCap := postDrop(dropSess.PIN, "second.png", []byte("nope"))
+	_ = overCap.Body.Close()
+	if overCap.StatusCode != http.StatusGone {
+		t.Fatalf("expected 410 when drop session max_files reached, got %d", overCap.StatusCode)
+	}
+
+	// 4. Expiry enforcement
+	expDropCreate := env.doJSON(t, http.MethodPost, "/api/v1/drop-sessions", aliceToken, service.CreateDropSessionInput{
+		TTLSeconds: 60,
+		MaxFiles:   5,
+	}, nil)
+	var expDrop service.DropSession
+	_ = json.NewDecoder(expDropCreate.Body).Decode(&expDrop)
+	_ = expDropCreate.Body.Close()
+
+	env.advanceClock(61 * time.Second)
+	expAttempt := postDrop(expDrop.PIN, "late.txt", []byte("too-late"))
+	_ = expAttempt.Body.Close()
+	if expAttempt.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on expired drop PIN, got %d", expAttempt.StatusCode)
+	}
+
+	// 5. Brute-force lockout after 10 consecutive wrong PINs
+	bfCreate := env.doJSON(t, http.MethodPost, "/api/v1/drop-sessions", aliceToken, service.CreateDropSessionInput{
+		TTLSeconds: 300,
+		MaxFiles:   5,
+	}, nil)
+	var bfSess service.DropSession
+	_ = json.NewDecoder(bfCreate.Body).Decode(&bfSess)
+	_ = bfCreate.Body.Close()
+
+	wrongPIN := "000000"
+	if bfSess.PIN == wrongPIN {
+		wrongPIN = "999999"
+	}
+	lockedSeen := false
+	for i := 0; i < service.DropLockoutFailedLimit; i++ {
+		r := postDrop(wrongPIN, "guess.bin", []byte("x"))
+		_ = r.Body.Close()
+		if r.StatusCode == http.StatusTooManyRequests {
+			lockedSeen = true
+		}
+	}
+	if !lockedSeen {
+		t.Fatal("expected 429 lockout after 10 consecutive failed PIN guesses")
+	}
+
+	// Even valid PIN is now rejected with 429 due to lockout
+	afterLock := postDrop(bfSess.PIN, "valid-after-lock.bin", []byte("x"))
+	_ = afterLock.Body.Close()
+	if afterLock.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after brute-force lockout, got %d", afterLock.StatusCode)
 	}
 }

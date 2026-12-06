@@ -1,0 +1,420 @@
+const CHUNK_SIZE = 256 * 1024;
+
+let accessToken = sessionStorage.getItem('goshare_token') || '';
+let selectedFile = null;
+let activeUpload = null;
+let activeShareFileID = '';
+
+const $ = (id) => document.getElementById(id);
+
+function showFlash(msg, isErr = false) {
+  const el = $('flash');
+  el.textContent = msg;
+  el.className = 'card ' + (isErr ? 'status-err' : 'status-ok');
+  el.classList.remove('hidden');
+}
+
+function clearFlash() {
+  $('flash').classList.add('hidden');
+}
+
+function fmtBytes(n) {
+  if (n < 1024) return n + ' B';
+  const units = ['KiB', 'MiB', 'GiB'];
+  let v = n / 1024;
+  let u = 0;
+  while (v >= 1024 && u < units.length - 1) { v /= 1024; u++; }
+  return v.toFixed(1) + ' ' + units[u];
+}
+
+async function apiFetch(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (accessToken) headers['Authorization'] = 'Bearer ' + accessToken;
+  const resp = await fetch(path, Object.assign({}, opts, { headers }));
+  return resp;
+}
+
+function setTab(name) {
+  document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+  ['files', 'drop', 'security'].forEach((t) => {
+    const el = $('tab-' + t);
+    if (!el) return;
+    if (t === name && (t !== 'files' || accessToken)) {
+      el.classList.remove('hidden');
+    } else {
+      el.classList.add('hidden');
+    }
+  });
+  if (name === 'security' && accessToken) loadSystemInfo();
+  if (name === 'drop' && accessToken) loadDropSessions();
+}
+
+async function syncAuthState() {
+  if (!accessToken) {
+    $('auth-section').classList.remove('hidden');
+    $('owner-drop-card').classList.add('hidden');
+    $('logout-btn').classList.add('hidden');
+    $('user-label').textContent = 'Not signed in';
+    $('tab-files').classList.add('hidden');
+    return;
+  }
+  const resp = await apiFetch('/api/v1/auth/me');
+  if (!resp.ok) {
+    accessToken = '';
+    sessionStorage.removeItem('goshare_token');
+    syncAuthState();
+    return;
+  }
+  const user = await resp.json();
+  $('auth-section').classList.add('hidden');
+  $('owner-drop-card').classList.remove('hidden');
+  $('logout-btn').classList.remove('hidden');
+  $('user-label').textContent = user.email;
+  setTab('files');
+  await loadFiles();
+}
+
+async function doAuth(endpoint) {
+  clearFlash();
+  const payload = {
+    email: $('auth-email').value.trim(),
+    password: $('auth-password').value,
+  };
+  if (endpoint === 'register') payload.name = $('auth-name').value.trim();
+  const resp = await fetch('/api/v1/auth/' + endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    showFlash(data.error || 'Authentication failed', true);
+    return;
+  }
+  accessToken = data.tokens.access_token;
+  sessionStorage.setItem('goshare_token', accessToken);
+  showFlash('Authenticated as ' + data.user.email);
+  await syncAuthState();
+}
+
+async function loadFiles() {
+  const q = encodeURIComponent($('search-input').value.trim());
+  const resp = await apiFetch('/api/v1/files?limit=50&q=' + q);
+  if (!resp.ok) return;
+  const page = await resp.json();
+  const tbody = $('files-tbody');
+  tbody.innerHTML = '';
+  for (const f of page.items || []) {
+    const tr = document.createElement('tr');
+    const tdName = document.createElement('td');
+    tdName.textContent = f.name;
+    const tdSize = document.createElement('td');
+    tdSize.textContent = fmtBytes(f.size);
+    const tdMode = document.createElement('td');
+    tdMode.textContent = f.encryption_mode;
+    const tdAct = document.createElement('td');
+    tdAct.className = 'row';
+
+    const dlBtn = document.createElement('button');
+    dlBtn.textContent = 'Download';
+    dlBtn.className = 'secondary';
+    dlBtn.onclick = () => downloadFile(f);
+
+    const shBtn = document.createElement('button');
+    shBtn.textContent = 'Share';
+    shBtn.className = 'secondary';
+    shBtn.onclick = () => openShareModal(f);
+
+    const delBtn = document.createElement('button');
+    delBtn.textContent = 'Delete';
+    delBtn.className = 'danger';
+    delBtn.onclick = async () => {
+      const r = await apiFetch('/api/v1/files/' + f.id, { method: 'DELETE' });
+      if (r.ok) loadFiles();
+    };
+
+    tdAct.append(dlBtn, shBtn, delBtn);
+    tr.append(tdName, tdSize, tdMode, tdAct);
+    tbody.append(tr);
+  }
+}
+
+async function downloadFile(f) {
+  const headers = {};
+  if (f.encryption_mode === 'passphrase') {
+    const p = prompt('Enter decryption passphrase for ' + f.name);
+    if (!p) return;
+    headers['X-File-Passphrase'] = p;
+  }
+  const resp = await apiFetch('/api/v1/files/' + f.id + '/download', { headers });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({}));
+    showFlash(err.error || 'Download failed', true);
+    return;
+  }
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = f.name;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function openShareModal(f) {
+  activeShareFileID = f.id;
+  $('share-modal-title').textContent = 'Share: ' + f.name;
+  $('share-link-result').classList.add('hidden');
+  $('share-modal').classList.remove('hidden');
+}
+
+async function createShareLink() {
+  const body = {};
+  const ttl = parseInt($('link-ttl').value, 10);
+  const maxdl = parseInt($('link-maxdl').value, 10);
+  const pass = $('link-pass').value;
+  if (ttl > 0) body.expires_in_seconds = ttl;
+  if (maxdl > 0) body.max_downloads = maxdl;
+  if (pass) body.password = pass;
+
+  const resp = await apiFetch('/api/v1/files/' + activeShareFileID + '/links', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    showFlash(data.error || 'Failed to create share link', true);
+    return;
+  }
+  const fullURL = window.location.origin + '/s/' + data.token;
+  $('share-link-url').textContent = fullURL;
+  $('share-link-qr').src = '/api/v1/s/' + data.token + '/qr';
+  $('share-link-result').classList.remove('hidden');
+}
+
+async function startResumableUpload() {
+  if (!selectedFile) return;
+  clearFlash();
+  const mode = $('enc-mode').value;
+  const passphrase = $('upload-passphrase').value;
+  if (mode === 'passphrase' && passphrase.length < 6) {
+    showFlash('Passphrase must be at least 6 characters', true);
+    return;
+  }
+
+  const createResp = await apiFetch('/api/v1/uploads', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      file_name: selectedFile.name,
+      content_type: selectedFile.type || 'application/octet-stream',
+      description: $('upload-desc').value.trim(),
+      encryption_mode: mode,
+      total_size: selectedFile.size,
+    }),
+  });
+  const sess = await createResp.json().catch(() => ({}));
+  if (!createResp.ok) {
+    showFlash(sess.error || 'Could not start upload', true);
+    return;
+  }
+
+  activeUpload = {
+    id: sess.id,
+    file: selectedFile,
+    offset: 0,
+    paused: false,
+    cancelled: false,
+    passphrase,
+    startedAt: performance.now(),
+  };
+  $('upload-progress-wrap').classList.remove('hidden');
+  $('upload-pause-btn').classList.remove('hidden');
+  $('upload-cancel-btn').classList.remove('hidden');
+  $('upload-pause-btn').textContent = 'Pause';
+  await pumpUpload();
+}
+
+async function pumpUpload() {
+  if (!activeUpload) return;
+  while (activeUpload && !activeUpload.paused && !activeUpload.cancelled && activeUpload.offset < activeUpload.file.size) {
+    const end = Math.min(activeUpload.offset + CHUNK_SIZE, activeUpload.file.size);
+    const slice = activeUpload.file.slice(activeUpload.offset, end);
+    const resp = await apiFetch('/api/v1/uploads/' + activeUpload.id, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/offset+octet-stream',
+        'Upload-Offset': String(activeUpload.offset),
+      },
+      body: slice,
+    });
+    if (resp.status === 409) {
+      const serverOff = parseInt(resp.headers.get('Upload-Offset') || '0', 10);
+      activeUpload.offset = serverOff;
+      continue;
+    }
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      showFlash(err.error || 'Upload interrupted; click Resume to continue', true);
+      activeUpload.paused = true;
+      $('upload-pause-btn').textContent = 'Resume';
+      return;
+    }
+    activeUpload.offset = end;
+    const pct = activeUpload.file.size > 0 ? Math.round((activeUpload.offset / activeUpload.file.size) * 100) : 100;
+    const elapsedSec = Math.max(0.05, (performance.now() - activeUpload.startedAt) / 1000);
+    const speedMBs = (activeUpload.offset / (1024 * 1024)) / elapsedSec;
+    $('upload-progress-bar').style.width = pct + '%';
+    $('upload-status-text').textContent = `${pct}% (${fmtBytes(activeUpload.offset)} / ${fmtBytes(activeUpload.file.size)}) · ${speedMBs.toFixed(1)} MB/s`;
+  }
+
+  if (!activeUpload || activeUpload.paused || activeUpload.cancelled) return;
+
+  const headers = {};
+  if (activeUpload.passphrase) headers['X-File-Passphrase'] = activeUpload.passphrase;
+  const doneResp = await apiFetch('/api/v1/uploads/' + activeUpload.id + '/complete', { method: 'POST', headers });
+  const file = await doneResp.json().catch(() => ({}));
+  if (!doneResp.ok) {
+    showFlash(file.error || 'Finalizing upload failed', true);
+    return;
+  }
+  activeUpload = null;
+  $('upload-pause-btn').classList.add('hidden');
+  $('upload-cancel-btn').classList.add('hidden');
+  showFlash('Uploaded & encrypted: ' + file.name);
+  await loadFiles();
+}
+
+async function createDropSession() {
+  const resp = await apiFetch('/api/v1/drop-sessions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ttl_seconds: parseInt($('drop-ttl').value, 10) || 600,
+      max_files: parseInt($('drop-maxfiles').value, 10) || 10,
+    }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    showFlash(data.error || 'Failed to open Quick-Drop inbox', true);
+    return;
+  }
+  $('created-pin').textContent = data.pin;
+  $('created-pin-meta').textContent = 'Expires at ' + data.expires_at + ' · Max files: ' + data.max_files;
+  $('active-pin-box').classList.remove('hidden');
+  await loadDropSessions();
+}
+
+async function loadDropSessions() {
+  const resp = await apiFetch('/api/v1/drop-sessions');
+  if (!resp.ok) return;
+  const data = await resp.json();
+  const wrap = $('drop-sessions-list');
+  wrap.innerHTML = '';
+  for (const s of data.items || []) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const info = document.createElement('span');
+    info.className = 'muted';
+    info.textContent = `Session ${s.id.slice(0, 8)} · ${s.uploaded}/${s.max_files} files · expires ${s.expires_at}`;
+    const btn = document.createElement('button');
+    btn.className = 'danger';
+    btn.textContent = 'Close';
+    btn.onclick = async () => {
+      await apiFetch('/api/v1/drop-sessions/' + s.id, { method: 'DELETE' });
+      loadDropSessions();
+    };
+    row.append(info, btn);
+    wrap.append(row);
+  }
+}
+
+async function guestDropUpload() {
+  const pin = $('guest-pin').value.trim();
+  const fileInput = $('guest-file');
+  if (!pin || !fileInput.files || !fileInput.files[0]) {
+    $('guest-drop-status').textContent = 'Enter a 6-digit PIN and select a file.';
+    return;
+  }
+  const fd = new FormData();
+  fd.append('file', fileInput.files[0]);
+  const resp = await fetch('/api/v1/drop/' + encodeURIComponent(pin), { method: 'POST', body: fd });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    $('guest-drop-status').textContent = data.error || 'Drop failed';
+    return;
+  }
+  $('guest-drop-status').textContent = 'Delivered securely: ' + data.name + ' (' + fmtBytes(data.size) + ')';
+}
+
+async function loadSystemInfo() {
+  const [netR, cryR] = await Promise.all([
+    apiFetch('/api/v1/system/network'),
+    apiFetch('/api/v1/system/crypto'),
+  ]);
+  const out = {
+    network: netR.ok ? await netR.json() : null,
+    crypto: cryR.ok ? await cryR.json() : null,
+  };
+  $('system-info-pre').textContent = JSON.stringify(out, null, 2);
+}
+
+// Wire DOM events
+document.querySelectorAll('.tab').forEach((b) => {
+  b.addEventListener('click', () => setTab(b.dataset.tab));
+});
+$('login-btn').addEventListener('click', () => doAuth('login'));
+$('register-btn').addEventListener('click', () => doAuth('register'));
+$('logout-btn').addEventListener('click', () => {
+  accessToken = '';
+  sessionStorage.removeItem('goshare_token');
+  syncAuthState();
+});
+$('enc-mode').addEventListener('change', (e) => {
+  $('upload-passphrase').classList.toggle('hidden', e.target.value !== 'passphrase');
+});
+$('dropzone').addEventListener('click', () => $('file-input').click());
+$('dropzone').addEventListener('dragover', (e) => { e.preventDefault(); $('dropzone').classList.add('dragover'); });
+$('dropzone').addEventListener('dragleave', () => $('dropzone').classList.remove('dragover'));
+$('dropzone').addEventListener('drop', (e) => {
+  e.preventDefault();
+  $('dropzone').classList.remove('dragover');
+  if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+    selectedFile = e.dataTransfer.files[0];
+    $('dropzone').querySelector('p').textContent = `Selected: ${selectedFile.name} (${fmtBytes(selectedFile.size)})`;
+    $('upload-start-btn').disabled = false;
+  }
+});
+$('file-input').addEventListener('change', (e) => {
+  if (e.target.files && e.target.files[0]) {
+    selectedFile = e.target.files[0];
+    $('dropzone').querySelector('p').textContent = `Selected: ${selectedFile.name} (${fmtBytes(selectedFile.size)})`;
+    $('upload-start-btn').disabled = false;
+  }
+});
+$('upload-start-btn').addEventListener('click', startResumableUpload);
+$('upload-pause-btn').addEventListener('click', async () => {
+  if (!activeUpload) return;
+  activeUpload.paused = !activeUpload.paused;
+  $('upload-pause-btn').textContent = activeUpload.paused ? 'Resume' : 'Pause';
+  if (!activeUpload.paused) await pumpUpload();
+});
+$('upload-cancel-btn').addEventListener('click', async () => {
+  if (!activeUpload) return;
+  activeUpload.cancelled = true;
+  await apiFetch('/api/v1/uploads/' + activeUpload.id, { method: 'DELETE' });
+  activeUpload = null;
+  $('upload-progress-wrap').classList.add('hidden');
+  $('upload-pause-btn').classList.add('hidden');
+  $('upload-cancel-btn').classList.add('hidden');
+  showFlash('Upload cancelled');
+});
+$('refresh-files-btn').addEventListener('click', loadFiles);
+$('search-input').addEventListener('input', loadFiles);
+$('create-link-btn').addEventListener('click', createShareLink);
+$('close-share-btn').addEventListener('click', () => $('share-modal').classList.add('hidden'));
+$('create-drop-btn').addEventListener('click', createDropSession);
+$('guest-drop-btn').addEventListener('click', guestDropUpload);
+
+syncAuthState();

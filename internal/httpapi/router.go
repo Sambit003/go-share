@@ -15,6 +15,7 @@ import (
 	"go-share/internal/service"
 	"go-share/internal/storage"
 	"go-share/internal/tlsutil"
+	"go-share/internal/webui"
 )
 
 // Dependencies bundles all services and settings required by the HTTP API.
@@ -26,12 +27,15 @@ type Dependencies struct {
 	ShareService       *service.ShareService
 	PQCService         *service.PQCService
 	UploadService      service.UploadSessionService
+	DropService        *service.DropService
 	DBHealth           repository.HealthChecker
 	Storage            storage.Backend
 	MaxUploadBytes     int64
 	CORSAllowedOrigins []string
 	RateLimitRPS       float64
 	RateLimitBurst     int
+	DropRateLimitRPS   float64
+	DropRateLimitBurst int
 	AllowedCIDRs       []netip.Prefix
 	TrustedProxies     []netip.Prefix
 	LANOnly            bool
@@ -174,10 +178,28 @@ func NewHandler(deps Dependencies) http.Handler {
 		svc:    deps.UploadService,
 		logger: deps.Logger,
 	}
+	dropH := &dropHandler{
+		dropSvc:        deps.DropService,
+		shareSvc:       deps.ShareService,
+		logger:         deps.Logger,
+		maxUploadBytes: deps.MaxUploadBytes,
+		trustedProxies: deps.TrustedProxies,
+	}
 
 	requireAuth := AuthMiddleware(deps.Tokens)
 	limiter := NewRateLimiter(deps.RateLimitRPS, deps.RateLimitBurst)
 	limitMW := limiter.Middleware(deps.TrustedProxies)
+	dropLimiter := NewRateLimiter(deps.DropRateLimitRPS, deps.DropRateLimitBurst)
+	dropLimitMW := dropLimiter.Middleware(deps.TrustedProxies)
+
+	// Embedded air-gapped LAN Web UI & friendly share landing pages
+	rt.handle(http.MethodGet, "/", http.HandlerFunc(webui.ServeIndex))
+	rt.handle(http.MethodGet, "/app", http.HandlerFunc(webui.ServeIndex))
+	rt.handle(http.MethodGet, "/app/assets/{name}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webui.ServeAsset(w, r, PathParam(r, "name"))
+	}))
+	rt.handle(http.MethodGet, "/app/{page}", http.HandlerFunc(webui.ServeIndex))
+	rt.handle(http.MethodGet, "/s/{token}", http.HandlerFunc(webui.ServeSharePage))
 
 	// Health & OpenAPI docs (unauthenticated, unthrottled)
 	rt.handle(http.MethodGet, "/healthz", http.HandlerFunc(healthH.liveness))
@@ -231,8 +253,15 @@ func NewHandler(deps Dependencies) http.Handler {
 	// Public share link access (unauthenticated, rate-limited)
 	rt.handle(http.MethodGet, "/api/v1/s/{token}", limitMW(http.HandlerFunc(shareH.inspectPublicLink)))
 	rt.handle(http.MethodGet, "/api/v1/s/{token}/manifest", limitMW(http.HandlerFunc(manifestH.publicLinkManifest)))
+	rt.handle(http.MethodGet, "/api/v1/s/{token}/qr", limitMW(http.HandlerFunc(dropH.shareLinkQR)))
 	rt.handle(http.MethodGet, "/api/v1/s/{token}/download", limitMW(http.HandlerFunc(shareH.downloadPublicLink)))
 	rt.handle(http.MethodPost, "/api/v1/s/{token}/download", limitMW(http.HandlerFunc(shareH.downloadPublicLink)))
+
+	// Time-boxed 6-digit PIN Quick-Drop inbox
+	rt.handle(http.MethodPost, "/api/v1/drop-sessions", limitMW(requireAuth(http.HandlerFunc(dropH.createSession))))
+	rt.handle(http.MethodGet, "/api/v1/drop-sessions", limitMW(requireAuth(http.HandlerFunc(dropH.listSessions))))
+	rt.handle(http.MethodDelete, "/api/v1/drop-sessions/{id}", limitMW(requireAuth(http.HandlerFunc(dropH.closeSession))))
+	rt.handle(http.MethodPost, "/api/v1/drop/{pin}", dropLimitMW(http.HandlerFunc(dropH.uploadByPIN)))
 
 	return chain(
 		rt,

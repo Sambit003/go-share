@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Go-Share — LAN Encrypted File Sharing</title>
+  <link rel="stylesheet" href="/app/assets/app.css">
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <span>Go-Share</span>
+        <span class="badge">LAN · PQC Ready</span>
+      </div>
+      <div class="row" id="user-bar">
+        <span id="user-label" class="muted">Not signed in</span>
+        <button id="logout-btn" class="secondary hidden" type="button">Sign Out</button>
+      </div>
+    </header>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="files" type="button">Files &amp; Resumable Upload</button>
+      <button class="tab" data-tab="drop" type="button">Quick-Drop PIN</button>
+      <button class="tab" data-tab="security" type="button">LAN &amp; Security</button>
+    </div>
+
+    <div id="flash" class="card hidden"></div>
+
+    <!-- Auth Panel -->
+    <section id="auth-section" class="card">
+      <h2>Sign In or Create LAN Account</h2>
+      <div class="stack">
+        <div class="row">
+          <input id="auth-email" type="email" placeholder="email@lan.local" autocomplete="username">
+          <input id="auth-name" type="text" placeholder="Display name (register only)">
+          <input id="auth-password" type="password" placeholder="Password (min 8 chars)" autocomplete="current-password">
+        </div>
+        <div class="row">
+          <button id="login-btn" type="button">Sign In</button>
+          <button id="register-btn" class="secondary" type="button">Create Account</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Files Tab -->
+    <section id="tab-files" class="stack hidden">
+      <div class="card">
+        <h2>Resumable Chunked Upload</h2>
+        <div id="dropzone" class="dropzone">
+          <p>Drop a file here or click to choose (resumable chunks with live speed &amp; pause/resume)</p>
+          <input id="file-input" type="file" class="hidden">
+        </div>
+        <div class="row mt-md">
+          <select id="enc-mode">
+            <option value="managed">Encryption: Managed (AES-256-GCM)</option>
+            <option value="passphrase">Encryption: Passphrase (Zero-Knowledge)</option>
+            <option value="none">Encryption: None</option>
+          </select>
+          <input id="upload-passphrase" type="password" placeholder="Passphrase (passphrase mode)" class="hidden">
+          <input id="upload-desc" type="text" placeholder="Optional description">
+          <button id="upload-start-btn" type="button" disabled>Start Upload</button>
+          <button id="upload-pause-btn" class="secondary hidden" type="button">Pause</button>
+          <button id="upload-cancel-btn" class="danger hidden" type="button">Cancel</button>
+        </div>
+        <div id="upload-progress-wrap" class="stack hidden mt-md">
+          <div class="progress-track"><div id="upload-progress-bar" class="progress-fill"></div></div>
+          <div id="upload-status-text" class="muted"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row space-between">
+          <h2 class="m-0">Your Files</h2>
+          <div class="row">
+            <input id="search-input" type="search" placeholder="Search files...">
+            <button id="refresh-files-btn" class="secondary" type="button">Refresh</button>
+          </div>
+        </div>
+        <div class="scroll-x mt-md">
+          <table>
+            <thead>
+              <tr><th>Name</th><th>Size</th><th>Mode</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="files-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="share-modal" class="card hidden">
+        <h3 id="share-modal-title">Share File</h3>
+        <div class="row">
+          <input id="link-ttl" type="number" min="60" placeholder="TTL seconds (e.g. 3600)">
+          <input id="link-maxdl" type="number" min="1" placeholder="Max downloads">
+          <input id="link-pass" type="password" placeholder="Optional link password">
+          <button id="create-link-btn" type="button">Generate Link &amp; QR</button>
+          <button id="close-share-btn" class="secondary" type="button">Close</button>
+        </div>
+        <div id="share-link-result" class="stack hidden mt-lg">
+          <div class="mono" id="share-link-url"></div>
+          <div class="qr-wrap"><img id="share-link-qr" alt="Share QR code"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quick-Drop Tab -->
+    <section id="tab-drop" class="stack hidden">
+      <div class="card">
+        <h2>Guest Quick-Drop (No Account Needed)</h2>
+        <p class="muted">Have a 6-digit PIN from a device on your LAN? Drop a file straight into their encrypted vault.</p>
+        <div class="row">
+          <input id="guest-pin" type="text" maxlength="6" placeholder="6-digit PIN">
+          <input id="guest-file" type="file">
+          <button id="guest-drop-btn" type="button">Send File</button>
+        </div>
+        <div id="guest-drop-status" class="muted mt-sm"></div>
+      </div>
+
+      <div id="owner-drop-card" class="card hidden">
+        <h2>Open a Temporary Quick-Drop Inbox</h2>
+        <div class="row">
+          <input id="drop-ttl" type="number" value="600" min="60" max="3600" placeholder="TTL seconds">
+          <input id="drop-maxfiles" type="number" value="10" min="1" max="100" placeholder="Max files">
+          <button id="create-drop-btn" type="button">Generate 6-Digit PIN</button>
+        </div>
+        <div id="active-pin-box" class="stack hidden mt-lg">
+          <div class="pin-box" id="created-pin"></div>
+          <div class="muted" id="created-pin-meta"></div>
+        </div>
+        <div id="drop-sessions-list" class="stack mt-md"></div>
+      </div>
+    </section>
+
+    <!-- LAN & Security Tab -->
+    <section id="tab-security" class="stack hidden">
+      <div class="card">
+        <h2>Local HTTPS Root CA Onboarding</h2>
+        <p class="muted">When running with <code>TLS_MODE=auto</code>, install this node's public Root CA certificate on LAN phones/laptops for trusted hybrid post-quantum HTTPS:</p>
+        <div class="row">
+          <a href="/ca.crt"><button type="button">Download /ca.crt</button></a>
+          <a href="/.well-known/pqc-keys.json" target="_blank" rel="noopener"><button class="secondary" type="button">View ML-DSA-87 Public Keys</button></a>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Live LAN &amp; Cryptographic Posture</h2>
+        <pre id="system-info-pre" class="mono muted">Sign in to inspect /api/v1/system/network and /api/v1/system/crypto.</pre>
+      </div>
+    </section>
+  </div>
+
+  <script type="module" src="/app/assets/app.js"></script>
+</body>
+</html>
