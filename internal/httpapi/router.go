@@ -290,6 +290,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/manifest", limitMW(requireAuth(http.HandlerFunc(manifestH.fileManifest))))
 	rt.handle(http.MethodPatch, "/api/v1/files/{id}", limitMW(requireAuth(http.HandlerFunc(fileH.updateMetadata))))
 	rt.handle(http.MethodDelete, "/api/v1/files/{id}", limitMW(requireAuth(http.HandlerFunc(fileH.delete))))
+	rt.handle(http.MethodGet, "/api/v1/folders/archive", limitMW(requireAuth(http.HandlerFunc(fileH.downloadFolderArchive))))
 
 	// Resumable chunked uploads (authenticated)
 	rt.handle(http.MethodPost, "/api/v1/uploads", limitMW(requireAuth(http.HandlerFunc(uploadH.create))))

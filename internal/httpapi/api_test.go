@@ -1,6 +1,7 @@
 package httpapi_test
 
 import (
+	"archive/zip"
 	"bufio"
 	"bytes"
 	"context"
@@ -2163,5 +2164,82 @@ func TestSSEEventsClipboardGossipAndPWAAssets(t *testing.T) {
 	}
 	if nodeB.eventBroker.SubscriberCount() != 0 {
 		t.Fatalf("expected 0 active SSE subscribers after disconnect, got %d", nodeB.eventBroker.SubscriberCount())
+	}
+}
+
+func TestFolderHierarchyUploadsAndStreamingZipArchive(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+	_, token, _ := env.registerUser(t, "folders@lan.local", "FolderUser", "Password123!")
+
+	// 1. Path traversal in folder_path MUST be rejected with 400
+	badUp, _ := env.uploadFile(t, token, "evil.txt", []byte("x"), map[string]string{
+		"folder_path": "../../etc/passwd",
+	}, nil)
+	_ = badUp.Body.Close()
+	if badUp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on path traversal folder_path, got %d", badUp.StatusCode)
+	}
+
+	// 2. Upload nested hierarchy (managed encrypted) + a file outside the target folder
+	p1 := []byte("readme contents for project alpha")
+	p2 := []byte("nested module source code bytes 0123456789")
+	p3 := []byte("unrelated root note")
+
+	r1, f1 := env.uploadFile(t, token, "README.md", p1, map[string]string{"folder_path": "projects/alpha", "encryption_mode": "managed"}, nil)
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusCreated || f1.FolderPath != "projects/alpha" {
+		t.Fatalf("upload 1 failed: status=%d file=%+v", r1.StatusCode, f1)
+	}
+	r2, f2 := env.uploadFile(t, token, "main.go", p2, map[string]string{"folder_path": "projects/alpha/cmd", "encryption_mode": "managed"}, nil)
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusCreated || f2.FolderPath != "projects/alpha/cmd" {
+		t.Fatalf("upload 2 failed: status=%d file=%+v", r2.StatusCode, f2)
+	}
+	r3, _ := env.uploadFile(t, token, "root.txt", p3, map[string]string{"encryption_mode": "managed"}, nil)
+	_ = r3.Body.Close()
+
+	// 3. GET /api/v1/files?folder=projects/alpha returns exactly the 2 files inside projects/alpha
+	listResp := env.doJSON(t, http.MethodGet, "/api/v1/files?folder=projects/alpha", token, nil, nil)
+	var page domain.Page[domain.File]
+	_ = json.NewDecoder(listResp.Body).Decode(&page)
+	_ = listResp.Body.Close()
+	if listResp.StatusCode != http.StatusOK || len(page.Items) != 2 {
+		t.Fatalf("expected 2 files under projects/alpha, got status=%d items=%+v", listResp.StatusCode, page.Items)
+	}
+
+	// 4. GET /api/v1/folders/archive?prefix=../bad MUST reject traversal with 400
+	badZip := env.doJSON(t, http.MethodGet, "/api/v1/folders/archive?prefix=../bad", token, nil, nil)
+	_ = badZip.Body.Close()
+	if badZip.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on traversal archive prefix, got %d", badZip.StatusCode)
+	}
+
+	// 5. GET /api/v1/folders/archive?prefix=projects/alpha streams valid decrypted ZIP!
+	zipResp := env.doJSON(t, http.MethodGet, "/api/v1/folders/archive?prefix=projects/alpha", token, nil, nil)
+	zipBytes, _ := io.ReadAll(zipResp.Body)
+	_ = zipResp.Body.Close()
+	if zipResp.StatusCode != http.StatusOK || zipResp.Header.Get("Content-Type") != "application/zip" {
+		t.Fatalf("archive download failed: status=%d ct=%q", zipResp.StatusCode, zipResp.Header.Get("Content-Type"))
+	}
+
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		t.Fatalf("zip.NewReader: %v", err)
+	}
+	if len(zr.File) != 2 {
+		t.Fatalf("expected 2 entries in streamed ZIP, got %d", len(zr.File))
+	}
+	gotEntries := make(map[string][]byte, 2)
+	for _, zf := range zr.File {
+		rc, err := zf.Open()
+		if err != nil {
+			t.Fatalf("open zip entry %s: %v", zf.Name, err)
+		}
+		data, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		gotEntries[zf.Name] = data
+	}
+	if !bytes.Equal(gotEntries["README.md"], p1) || !bytes.Equal(gotEntries["cmd/main.go"], p2) {
+		t.Fatalf("unexpected ZIP contents: %v", gotEntries)
 	}
 }

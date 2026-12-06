@@ -7,6 +7,7 @@ let activeShareFileID = '';
 let selfNodeID = '';
 let knownPeers = [];
 let eventSource = null;
+let currentFolder = '';
 
 const $ = (id) => document.getElementById(id);
 
@@ -221,16 +222,31 @@ async function doAuth(endpoint) {
 async function loadFiles() {
   if (!selfNodeID) await refreshPeerCache();
   const q = encodeURIComponent($('search-input').value.trim());
-  const resp = await apiFetch('/api/v1/files?limit=50&q=' + q);
+  const folderQ = currentFolder ? '&folder=' + encodeURIComponent(currentFolder) : '';
+  const resp = await apiFetch('/api/v1/files?limit=50&q=' + q + folderQ);
   if (!resp.ok) return;
   const page = await resp.json();
+  renderFolderBreadcrumbs();
   const tbody = $('files-tbody');
   tbody.innerHTML = '';
   const pairedPeers = knownPeers.filter((p) => p.paired);
   for (const f of page.items || []) {
     const tr = document.createElement('tr');
     const tdName = document.createElement('td');
-    tdName.textContent = f.name;
+    if (f.folder_path) {
+      const folderLink = document.createElement('a');
+      folderLink.href = '#';
+      folderLink.className = 'muted';
+      folderLink.textContent = f.folder_path + '/';
+      folderLink.onclick = (e) => {
+        e.preventDefault();
+        currentFolder = f.folder_path;
+        loadFiles();
+      };
+      tdName.append(folderLink, document.createTextNode(f.name));
+    } else {
+      tdName.textContent = f.name;
+    }
     const tdSize = document.createElement('td');
     tdSize.textContent = fmtBytes(f.size);
     const tdMode = document.createElement('td');
@@ -355,6 +371,81 @@ async function createShareLink() {
   $('share-link-result').classList.remove('hidden');
 }
 
+function renderFolderBreadcrumbs() {
+  const el = $('folder-breadcrumbs');
+  if (!el) return;
+  el.innerHTML = '';
+  const rootBtn = document.createElement('button');
+  rootBtn.type = 'button';
+  rootBtn.className = 'secondary';
+  rootBtn.textContent = '/ Root';
+  rootBtn.onclick = () => {
+    currentFolder = '';
+    loadFiles();
+  };
+  el.append(rootBtn);
+  if (!currentFolder) return;
+  const parts = currentFolder.split('/');
+  let acc = '';
+  for (const seg of parts) {
+    acc = acc ? acc + '/' + seg : seg;
+    const target = acc;
+    const sep = document.createElement('span');
+    sep.textContent = '/';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'secondary';
+    btn.textContent = seg;
+    btn.onclick = () => {
+      currentFolder = target;
+      loadFiles();
+    };
+    el.append(sep, btn);
+  }
+}
+
+async function downloadFolderZip() {
+  const url = '/api/v1/folders/archive?prefix=' + encodeURIComponent(currentFolder);
+  const resp = await apiFetch(url);
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({}));
+    showFlash(err.error || 'Folder archive download failed', true);
+    return;
+  }
+  const blob = await resp.blob();
+  const objURL = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objURL;
+  a.download = (currentFolder ? currentFolder.split('/').pop() : 'go-share-archive') + '.zip';
+  a.click();
+  URL.revokeObjectURL(objURL);
+}
+
+async function uploadFolderFiles(fileList) {
+  if (!fileList || fileList.length === 0) return;
+  clearFlash();
+  const mode = $('enc-mode').value;
+  const passphrase = $('upload-passphrase').value;
+  const baseFolder = ($('upload-folder') ? $('upload-folder').value.trim() : '');
+  let uploadedCount = 0;
+  for (const f of fileList) {
+    const rel = f.webkitRelativePath || f.name;
+    const parts = rel.split('/');
+    parts.pop();
+    const relFolder = [baseFolder, ...parts].filter(Boolean).join('/');
+    const fd = new FormData();
+    fd.append('file', f, f.name);
+    fd.append('encryption_mode', mode);
+    if (relFolder) fd.append('folder_path', relFolder);
+    const headers = {};
+    if (passphrase) headers['X-File-Passphrase'] = passphrase;
+    const r = await apiFetch('/api/v1/files', { method: 'POST', headers, body: fd });
+    if (r.ok) uploadedCount++;
+  }
+  showFlash(`Uploaded ${uploadedCount} of ${fileList.length} file(s) with folder hierarchy`);
+  await loadFiles();
+}
+
 async function startResumableUpload() {
   if (!selectedFile) return;
   clearFlash();
@@ -370,6 +461,7 @@ async function startResumableUpload() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       file_name: selectedFile.name,
+      folder_path: ($('upload-folder') ? $('upload-folder').value.trim() : '') || currentFolder,
       content_type: selectedFile.type || 'application/octet-stream',
       description: $('upload-desc').value.trim(),
       encryption_mode: mode,
@@ -753,6 +845,11 @@ $('upload-cancel-btn').addEventListener('click', async () => {
   showFlash('Upload cancelled');
 });
 $('refresh-files-btn').addEventListener('click', loadFiles);
+if ($('download-zip-btn')) $('download-zip-btn').addEventListener('click', downloadFolderZip);
+if ($('upload-folder-btn') && $('folder-input')) {
+  $('upload-folder-btn').addEventListener('click', () => $('folder-input').click());
+  $('folder-input').addEventListener('change', (e) => uploadFolderFiles(e.target.files));
+}
 $('refresh-nodes-btn').addEventListener('click', loadMeshNodes);
 $('pair-start-btn').addEventListener('click', startNodePairing);
 $('pair-accept-btn').addEventListener('click', acceptNodePairing);

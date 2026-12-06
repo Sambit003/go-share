@@ -633,7 +633,7 @@ paths:
         "404": { description: Not found }
   /api/v1/uploads:
     post:
-      summary: Create a resumable chunked upload session
+      summary: Create a resumable chunked upload session (supports optional folder_path)
       requestBody:
         required: true
         content:
@@ -643,6 +643,7 @@ paths:
               required: [file_name, total_size]
               properties:
                 file_name: { type: string }
+                folder_path: { type: string, description: "Optional sanitized POSIX relative folder path" }
                 content_type: { type: string }
                 description: { type: string }
                 total_size: { type: integer, format: int64 }
@@ -650,6 +651,20 @@ paths:
       responses:
         "201": { description: Upload session created (Location, Upload-Offset, Upload-Length headers) }
         "413": { description: Declared total_size exceeds MAX_UPLOAD_BYTES }
+  /api/v1/folders/archive:
+    get:
+      summary: Stream decrypted files matching a folder prefix directly into an on-the-fly ZIP archive in O(1) memory
+      parameters:
+        - name: prefix
+          in: query
+          schema: { type: string }
+        - name: X-File-Passphrase
+          in: header
+          schema: { type: string }
+      responses:
+        "200": { description: application/zip streaming archive }
+        "400": { description: Invalid or traversal folder prefix }
+        "404": { description: No matching files found }
   /api/v1/uploads/{id}:
     head:
       summary: Query current staged offset and total length of a resumable upload session

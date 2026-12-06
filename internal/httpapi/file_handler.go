@@ -1,9 +1,13 @@
 package httpapi
 
 import (
+	"archive/zip"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 
@@ -56,6 +60,7 @@ func (h *fileHandler) upload(w http.ResponseWriter, r *http.Request) {
 	file, err := h.svc.Upload(r.Context(), service.UploadInput{
 		OwnerID:        UserIDFromContext(r.Context()),
 		FileName:       header.Filename,
+		FolderPath:     r.FormValue("folder_path"),
 		ContentType:    header.Header.Get("Content-Type"),
 		Description:    r.FormValue("description"),
 		EncryptionMode: domain.EncryptionMode(strings.ToLower(strings.TrimSpace(r.FormValue("encryption_mode")))),
@@ -75,14 +80,21 @@ func (h *fileHandler) list(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	offset, _ := strconv.Atoi(q.Get("offset"))
 
+	folderPrefix, err := domain.SanitizeFolderPath(q.Get("folder"))
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+
 	page, err := h.svc.List(r.Context(), domain.ListFilesFilter{
-		OwnerID:   UserIDFromContext(r.Context()),
-		Query:     q.Get("q"),
-		SortBy:    q.Get("sort_by"),
-		Order:     q.Get("order"),
-		Limit:     limit,
-		Offset:    offset,
-		LocalOnly: strings.EqualFold(strings.TrimSpace(q.Get("scope")), "local"),
+		OwnerID:      UserIDFromContext(r.Context()),
+		Query:        q.Get("q"),
+		FolderPrefix: folderPrefix,
+		SortBy:       q.Get("sort_by"),
+		Order:        q.Get("order"),
+		Limit:        limit,
+		Offset:       offset,
+		LocalOnly:    strings.EqualFold(strings.TrimSpace(q.Get("scope")), "local"),
 	})
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
@@ -169,4 +181,93 @@ func (h *fileHandler) delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// downloadFolderArchive serves GET /api/v1/folders/archive?prefix=<folder> by streaming
+// decrypted files directly into an on-the-fly archive/zip HTTP response in O(1) memory.
+func (h *fileHandler) downloadFolderArchive(w http.ResponseWriter, r *http.Request) {
+	prefixRaw := r.URL.Query().Get("prefix")
+	prefix, err := domain.SanitizeFolderPath(prefixRaw)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	userID := UserIDFromContext(r.Context())
+	files, err := h.svc.ListFolderFiles(r.Context(), userID, prefix)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if len(files) == 0 {
+		writeDomainError(w, r, h.logger, domain.ErrNotFound)
+		return
+	}
+
+	secret := r.Header.Get("X-File-Passphrase")
+	if decapKey := strings.TrimSpace(r.Header.Get("X-PQC-Decap-Key")); decapKey != "" {
+		secret = decapKey
+	}
+
+	zipName := "go-share-archive.zip"
+	if prefix != "" {
+		base := domain.SanitizeFilename(path.Base(prefix))
+		if base != "" {
+			zipName = base + ".zip"
+		}
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", zipName))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+
+	zw := zip.NewWriter(w)
+	defer zw.Close()
+
+	usedNames := make(map[string]int, len(files))
+	for _, f := range files {
+		res, dlErr := h.svc.Download(r.Context(), userID, f.ID, secret)
+		if dlErr != nil {
+			// Skip files requiring a different secret (e.g. passphrase-protected inside mixed folder).
+			continue
+		}
+		relDir := f.FolderPath
+		if prefix != "" {
+			if relDir == prefix {
+				relDir = ""
+			} else if strings.HasPrefix(relDir, prefix+"/") {
+				relDir = strings.TrimPrefix(relDir, prefix+"/")
+			}
+		}
+		entryPath := f.Name
+		if relDir != "" {
+			entryPath = relDir + "/" + f.Name
+		}
+		if cnt := usedNames[entryPath]; cnt > 0 {
+			ext := path.Ext(f.Name)
+			stem := strings.TrimSuffix(f.Name, ext)
+			alt := fmt.Sprintf("%s_%d%s", stem, cnt, ext)
+			if relDir != "" {
+				entryPath = relDir + "/" + alt
+			} else {
+				entryPath = alt
+			}
+		}
+		usedNames[entryPath]++
+
+		hdr := &zip.FileHeader{
+			Name:     entryPath,
+			Method:   zip.Deflate,
+			Modified: f.UpdatedAt.UTC(),
+		}
+		entryW, err := zw.CreateHeader(hdr)
+		if err != nil {
+			_ = res.Reader.Close()
+			return
+		}
+		_, copyErr := io.Copy(entryW, res.Reader)
+		_ = res.Reader.Close()
+		if copyErr != nil {
+			return
+		}
+	}
 }

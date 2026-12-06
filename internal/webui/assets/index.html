@@ -55,6 +55,7 @@
         <div id="dropzone" class="dropzone">
           <p>Drop a file here or click to choose (resumable chunks with live speed &amp; pause/resume)</p>
           <input id="file-input" type="file" class="hidden">
+          <input id="folder-input" type="file" webkitdirectory multiple class="hidden">
         </div>
         <div class="row mt-md">
           <select id="enc-mode">
@@ -63,8 +64,10 @@
             <option value="none">Encryption: None</option>
           </select>
           <input id="upload-passphrase" type="password" placeholder="Passphrase (passphrase mode)" class="hidden">
+          <input id="upload-folder" type="text" placeholder="Optional folder (e.g. docs/2026)">
           <input id="upload-desc" type="text" placeholder="Optional description">
           <button id="upload-start-btn" type="button" disabled>Start Upload</button>
+          <button id="upload-folder-btn" class="secondary" type="button">Upload Folder</button>
           <button id="upload-pause-btn" class="secondary hidden" type="button">Pause</button>
           <button id="upload-cancel-btn" class="danger hidden" type="button">Cancel</button>
         </div>
@@ -79,9 +82,11 @@
           <h2 class="m-0">Your Files</h2>
           <div class="row">
             <input id="search-input" type="search" placeholder="Search files...">
+            <button id="download-zip-btn" class="secondary" type="button">Download Folder (.zip)</button>
             <button id="refresh-files-btn" class="secondary" type="button">Refresh</button>
           </div>
         </div>
+        <div id="folder-breadcrumbs" class="row mt-sm muted"></div>
         <div class="scroll-x mt-md">
           <table>
             <thead>

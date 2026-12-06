@@ -3,14 +3,24 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"go-share/internal/auth"
 	"go-share/internal/crypto"
+	"go-share/internal/domain"
+	"go-share/internal/httpapi"
+	"go-share/internal/lan"
+	"go-share/internal/repository/memory"
+	"go-share/internal/service"
+	"go-share/internal/storage"
 )
 
 func TestCLIInitDoctorAndHelp(t *testing.T) {
@@ -203,5 +213,117 @@ func TestCLIVersionAndBackupRestoreRoundTrip(t *testing.T) {
 	// Restore with --force succeeds cleanly
 	if err := runCLI([]string{"restore", "--input", archivePath, "--target-dir", restoreDir, "--force"}, strings.NewReader(""), &out, &errOut); err != nil {
 		t.Fatalf("restore --force failed: %v", err)
+	}
+}
+
+func TestCLISendAndWatchEndToEnd(t *testing.T) {
+	// Spin up an in-memory Go-Share server on loopback
+	storeDir := t.TempDir()
+	localStore, err := storage.NewLocalStorage(storeDir)
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	mem := memory.NewStore()
+	hasher := crypto.NewPasswordHasher(1000)
+	envCipher, err := crypto.NewEnvelopeCipher(bytes.Repeat([]byte{0x42}, 32), 1000)
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher: %v", err)
+	}
+	tokens, err := auth.NewTokenManagerWithOptions(auth.TokenManagerOptions{
+		Algorithm:  auth.AlgHS256,
+		Secret:     []byte("cli-test-jwt-secret-key-at-least-32-bytes"),
+		Issuer:     "go-share-cli-test",
+		AccessTTL:  15 * time.Minute,
+		RefreshTTL: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	authSvc := service.NewAuthService(mem.Users(), hasher, tokens)
+	fileSvc := service.NewFileService(mem.Files(), mem.Shares(), localStore, envCipher)
+	uploadMgr, err := service.NewUploadSessionManager(filepath.Join(storeDir, ".staging"), fileSvc, 5<<20, time.Hour)
+	if err != nil {
+		t.Fatalf("NewUploadSessionManager: %v", err)
+	}
+
+	handler := httpapi.NewHandler(httpapi.Dependencies{
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Tokens:         tokens,
+		AuthService:    authSvc,
+		FileService:    fileSvc,
+		UploadService:  uploadMgr,
+		DBHealth:       mem,
+		Storage:        localStore,
+		MaxUploadBytes: 5 << 20,
+		AllowedCIDRs:   lan.DefaultPrivateCIDRs(),
+	})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	// Register a test account
+	regRes, err := authSvc.Register(t.Context(), service.RegisterInput{
+		Email:    "cli@lan.local",
+		Name:     "CLIUser",
+		Password: "Password123!",
+	})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	// Prepare a nested directory for `go-share send`
+	sendDir := filepath.Join(t.TempDir(), "album")
+	if err := os.MkdirAll(filepath.Join(sendDir, "raw"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(sendDir, "cover.txt"), []byte("cover photo bytes"), 0o640)
+	_ = os.WriteFile(filepath.Join(sendDir, "raw", "shot1.bin"), bytes.Repeat([]byte("PHOTO"), 600), 0o640)
+
+	var out, errOut bytes.Buffer
+	if err := runCLI([]string{
+		"send", sendDir,
+		"--to", srv.URL,
+		"--email", "cli@lan.local",
+		"--password", "Password123!",
+	}, strings.NewReader(""), &out, &errOut); err != nil {
+		t.Fatalf("go-share send failed: %v (stderr=%s)", err, errOut.String())
+	}
+	if !strings.Contains(out.String(), "SHA-384 verified") || !strings.Contains(out.String(), "Sent 2 file(s)") {
+		t.Fatalf("unexpected send output: %s", out.String())
+	}
+
+	// Prepare a watch directory and run `go-share watch --once` with --token
+	watchDir := filepath.Join(t.TempDir(), "inbox")
+	if err := os.MkdirAll(watchDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(watchDir, "report.md"), []byte("# Live Watch Sync\n"), 0o640)
+
+	out.Reset()
+	errOut.Reset()
+	if err := runCLI([]string{
+		"watch", watchDir,
+		"--to", srv.URL,
+		"--token", regRes.Tokens.AccessToken,
+		"--once",
+	}, strings.NewReader(""), &out, &errOut); err != nil {
+		t.Fatalf("go-share watch --once failed: %v (stderr=%s)", err, errOut.String())
+	}
+	if !strings.Contains(out.String(), "inbox/report.md") {
+		t.Fatalf("unexpected watch output: %s", out.String())
+	}
+
+	// Verify all 3 files landed with proper folder_path hierarchy
+	page, err := fileSvc.List(t.Context(), domain.ListFilesFilter{OwnerID: regRes.User.ID, Limit: 20})
+	if err != nil || len(page.Items) != 3 {
+		t.Fatalf("expected 3 uploaded files after send+watch, got %d (err=%v)", len(page.Items), err)
+	}
+	folders := map[string]bool{}
+	for _, f := range page.Items {
+		folders[f.FolderPath+"/"+f.Name] = true
+	}
+	for _, want := range []string{"album/cover.txt", "album/raw/shot1.bin", "inbox/report.md"} {
+		if !folders[want] {
+			t.Fatalf("missing expected remote path %q in %v", want, folders)
+		}
 	}
 }

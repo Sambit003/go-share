@@ -276,7 +276,10 @@ func (r *FileRepo) List(ctx context.Context, filter domain.ListFilesFilter) (dom
 		if filter.LocalOnly && f.StorageKey == "" {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(f.Name), q) && !strings.Contains(strings.ToLower(f.Description), q) {
+		if filter.FolderPrefix != "" && !domain.MatchesFolderPrefix(f.FolderPath, filter.FolderPrefix) {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(f.Name), q) && !strings.Contains(strings.ToLower(f.Description), q) && !strings.Contains(strings.ToLower(f.FolderPath), q) {
 			continue
 		}
 		matched = append(matched, cloneFile(f))

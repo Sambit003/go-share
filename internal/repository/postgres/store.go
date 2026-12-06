@@ -168,10 +168,10 @@ func (r *FileRepo) Create(ctx context.Context, file *domain.File) error {
 		sp = string(domain.SyncPolicyLocal)
 	}
 	const q = `
-		INSERT INTO files (id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`
+		INSERT INTO files (id, owner_id, name, folder_path, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`
 	_, err := r.db.ExecContext(ctx, q,
-		file.ID, file.OwnerID, file.Name, file.ContentType, file.Size,
+		file.ID, file.OwnerID, file.Name, file.FolderPath, file.ContentType, file.Size,
 		file.SHA256, file.SHA384, file.Description, file.StorageKey, string(file.EncryptionMode),
 		file.WrappedDEK, file.OriginNodeID, string(repsJSON), sp, file.CreatedAt.UTC(), file.UpdatedAt.UTC(),
 	)
@@ -219,14 +219,14 @@ func (r *FileRepo) UpsertMeshMetadata(ctx context.Context, file *domain.File) er
 		sp = string(domain.SyncPolicyLocal)
 	}
 	const q = `
-		INSERT INTO files (id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+		INSERT INTO files (id, owner_id, name, folder_path, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 		ON CONFLICT (id) DO UPDATE SET
-			name = EXCLUDED.name, description = EXCLUDED.description, storage_key = EXCLUDED.storage_key,
+			name = EXCLUDED.name, folder_path = EXCLUDED.folder_path, description = EXCLUDED.description, storage_key = EXCLUDED.storage_key,
 			wrapped_dek = EXCLUDED.wrapped_dek, origin_node_id = EXCLUDED.origin_node_id,
 			replicas_json = EXCLUDED.replicas_json, sync_policy = EXCLUDED.sync_policy, updated_at = EXCLUDED.updated_at`
 	_, err = r.db.ExecContext(ctx, q,
-		merged.ID, merged.OwnerID, merged.Name, merged.ContentType, merged.Size,
+		merged.ID, merged.OwnerID, merged.Name, merged.FolderPath, merged.ContentType, merged.Size,
 		merged.SHA256, merged.SHA384, merged.Description, merged.StorageKey, string(merged.EncryptionMode),
 		merged.WrappedDEK, merged.OriginNodeID, string(repsJSON), sp, merged.CreatedAt.UTC(), merged.UpdatedAt.UTC(),
 	)
@@ -238,7 +238,7 @@ func (r *FileRepo) UpsertMeshMetadata(ctx context.Context, file *domain.File) er
 
 func (r *FileRepo) ListAll(ctx context.Context) ([]domain.File, error) {
 	const q = `
-		SELECT id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at
+		SELECT id, owner_id, name, folder_path, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at
 		FROM files ORDER BY created_at ASC`
 	rows, err := r.db.QueryContext(ctx, q)
 	if err != nil {
@@ -250,7 +250,7 @@ func (r *FileRepo) ListAll(ctx context.Context) ([]domain.File, error) {
 		var f domain.File
 		var encMode, repsJSON, syncPol string
 		if err := rows.Scan(
-			&f.ID, &f.OwnerID, &f.Name, &f.ContentType, &f.Size,
+			&f.ID, &f.OwnerID, &f.Name, &f.FolderPath, &f.ContentType, &f.Size,
 			&f.SHA256, &f.SHA384, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
 			&f.OriginNodeID, &repsJSON, &syncPol, &f.CreatedAt, &f.UpdatedAt,
 		); err != nil {
@@ -266,12 +266,12 @@ func (r *FileRepo) ListAll(ctx context.Context) ([]domain.File, error) {
 
 func (r *FileRepo) GetByID(ctx context.Context, id string) (*domain.File, error) {
 	const q = `
-		SELECT id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at
+		SELECT id, owner_id, name, folder_path, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at
 		FROM files WHERE id = $1`
 	var f domain.File
 	var encMode, repsJSON, syncPol string
 	err := r.db.QueryRowContext(ctx, q, id).Scan(
-		&f.ID, &f.OwnerID, &f.Name, &f.ContentType, &f.Size,
+		&f.ID, &f.OwnerID, &f.Name, &f.FolderPath, &f.ContentType, &f.Size,
 		&f.SHA256, &f.SHA384, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
 		&f.OriginNodeID, &repsJSON, &syncPol, &f.CreatedAt, &f.UpdatedAt,
 	)
@@ -306,38 +306,31 @@ func (r *FileRepo) List(ctx context.Context, filter domain.ListFilesFilter) (dom
 	var rows *sql.Rows
 	var err error
 
-	localClause := ""
+	where := "WHERE owner_id = $1"
+	args := []any{filter.OwnerID}
 	if filter.LocalOnly {
-		localClause = " AND storage_key <> ''"
+		where += " AND storage_key <> ''"
+	}
+	if filter.FolderPrefix != "" {
+		args = append(args, filter.FolderPrefix, filter.FolderPrefix+"/%")
+		where += fmt.Sprintf(" AND (folder_path = $%d OR folder_path LIKE $%d)", len(args)-1, len(args))
+	}
+	if filter.Query != "" {
+		args = append(args, "%"+filter.Query+"%")
+		where += fmt.Sprintf(" AND (name ILIKE $%d OR description ILIKE $%d OR folder_path ILIKE $%d)", len(args), len(args), len(args))
 	}
 
-	if filter.Query == "" {
-		if err = r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM files WHERE owner_id = $1`+localClause, filter.OwnerID).Scan(&total); err != nil {
-			return domain.Page[domain.File]{}, fmt.Errorf("count files: %w", err)
-		}
-		q := fmt.Sprintf(`
-			SELECT id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at
-			FROM files
-			WHERE owner_id = $1%s
-			ORDER BY %s %s, id ASC
-			LIMIT $2 OFFSET $3`, localClause, orderCol, orderDir)
-		rows, err = r.db.QueryContext(ctx, q, filter.OwnerID, filter.Limit, filter.Offset)
-	} else {
-		pattern := "%" + filter.Query + "%"
-		if err = r.db.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM files WHERE owner_id = $1`+localClause+` AND (name ILIKE $2 OR description ILIKE $2)`,
-			filter.OwnerID, pattern,
-		).Scan(&total); err != nil {
-			return domain.Page[domain.File]{}, fmt.Errorf("count filtered files: %w", err)
-		}
-		q := fmt.Sprintf(`
-			SELECT id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at
-			FROM files
-			WHERE owner_id = $1%s AND (name ILIKE $2 OR description ILIKE $2)
-			ORDER BY %s %s, id ASC
-			LIMIT $3 OFFSET $4`, localClause, orderCol, orderDir)
-		rows, err = r.db.QueryContext(ctx, q, filter.OwnerID, pattern, filter.Limit, filter.Offset)
+	if err = r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM files `+where, args...).Scan(&total); err != nil {
+		return domain.Page[domain.File]{}, fmt.Errorf("count files: %w", err)
 	}
+	qArgs := append(append([]any(nil), args...), filter.Limit, filter.Offset)
+	q := fmt.Sprintf(`
+		SELECT id, owner_id, name, folder_path, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at
+		FROM files
+		%s
+		ORDER BY %s %s, id ASC
+		LIMIT $%d OFFSET $%d`, where, orderCol, orderDir, len(args)+1, len(args)+2)
+	rows, err = r.db.QueryContext(ctx, q, qArgs...)
 	if err != nil {
 		return domain.Page[domain.File]{}, fmt.Errorf("list files: %w", err)
 	}
@@ -348,7 +341,7 @@ func (r *FileRepo) List(ctx context.Context, filter domain.ListFilesFilter) (dom
 		var f domain.File
 		var encMode, repsJSON, syncPol string
 		if err := rows.Scan(
-			&f.ID, &f.OwnerID, &f.Name, &f.ContentType, &f.Size,
+			&f.ID, &f.OwnerID, &f.Name, &f.FolderPath, &f.ContentType, &f.Size,
 			&f.SHA256, &f.SHA384, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
 			&f.OriginNodeID, &repsJSON, &syncPol, &f.CreatedAt, &f.UpdatedAt,
 		); err != nil {
