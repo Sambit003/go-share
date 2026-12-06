@@ -11,6 +11,7 @@ Zero-dependency core · Streaming Chunked AES-256-GCM (`GSHR` v2) · Hybrid PQC 
 [![Zero Dependencies](https://img.shields.io/badge/Core_Dependencies-0_(Pure_Stdlib)-2ECC71?style=flat)](go.mod)
 [![PQC](https://img.shields.io/badge/Cryptography-NSA_CNSA_2.0_%7C_Hybrid_ML--KEM-7057FF?style=flat)](https://github.com/Sambit003/go-share/discussions/17)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.1-6BA539?style=flat&logo=openapiinitiative&logoColor=white)](api/openapi.yaml)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Issues](https://img.shields.io/github/issues/Sambit003/go-share)](https://github.com/Sambit003/go-share/issues)
 [![Discussions](https://img.shields.io/github/discussions/Sambit003/go-share)](https://github.com/Sambit003/go-share/discussions)
 
@@ -280,3 +281,9 @@ Contributions, security reviews, and issue reports are welcome!
 1. Browse open issues in the [`v0.1.0` milestone](https://github.com/Sambit003/go-share/milestone/1) or join the [Discussions](https://github.com/Sambit003/go-share/discussions).
 2. Branch off `main` (`git checkout -b feat/<issue>-short-name`).
 3. Ensure `go vet ./...` and `go test -race ./...` pass cleanly before opening a Pull Request.
+
+---
+
+## License
+
+This project is licensed under the **GNU General Public License v3.0** — see the [LICENSE](LICENSE) file for full details.
