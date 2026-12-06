@@ -22,6 +22,12 @@ uploads/
 data/
 tmp/
 
+# Next.js frontend build & dependencies (embedded into internal/webui/dist during build)
+web/node_modules/
+web/.next/
+web/out/
+web/next-env.d.ts
+
 # IDE & OS files
 .idea/
 .vscode/

@@ -1,0 +1,412 @@
+"use client";
+
+export interface User {
+  id: string;
+  email: string;
+  name: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TokenPair {
+  access_token: string;
+  refresh_token: string;
+  token_type: string;
+  expires_in: number;
+}
+
+export interface AuthResult {
+  user: User;
+  tokens: TokenPair;
+}
+
+export type EncryptionMode = "none" | "managed" | "passphrase" | "pqc";
+export type SyncPolicy = "local" | "replicate";
+
+export interface FileRecord {
+  id: string;
+  owner_id: string;
+  name: string;
+  folder_path?: string;
+  content_type: string;
+  size: number;
+  sha256: string;
+  sha384?: string;
+  description: string;
+  encryption_mode: EncryptionMode;
+  origin_node_id?: string;
+  replicas?: string[];
+  sync_policy?: SyncPolicy;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Page<T> {
+  items: T[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface NodeInfo {
+  node_id: string;
+  name: string;
+  hostname: string;
+  os: string;
+  arch: string;
+  version?: string;
+  urls?: string[];
+  tls?: boolean;
+  signing_key_fp?: string;
+  paired?: boolean;
+  online?: boolean;
+  last_seen_at?: string;
+}
+
+export interface PairingOffer {
+  node_id: string;
+  name: string;
+  code: string;
+  url?: string;
+  fingerprint_sha384: string;
+  qr_payload?: string;
+  expires_at: string;
+}
+
+export interface MeshTransferJob {
+  id: string;
+  owner_id: string;
+  file_id: string;
+  file_name?: string;
+  file_sha384?: string;
+  target_node_id: string;
+  status: "pending" | "in_progress" | "completed" | "failed" | "cancelled";
+  attempts: number;
+  next_retry_at: string;
+  last_error?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ShareLink {
+  id: string;
+  file_id: string;
+  has_password: boolean;
+  expires_at?: string;
+  max_downloads?: number;
+  download_count: number;
+  revoked_at?: string;
+  created_at: string;
+}
+
+export interface PublicLinkPreview {
+  file_name: string;
+  size: number;
+  content_type: string;
+  sha256: string;
+  sha384?: string;
+  encryption_mode: EncryptionMode;
+  has_password: boolean;
+  expires_at?: string;
+  remaining_downloads?: number;
+}
+
+export interface ClipboardSnippet {
+  id: string;
+  text: string;
+  size: number;
+  origin_node_id?: string;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface DropSession {
+  id: string;
+  owner_id: string;
+  pin?: string;
+  description?: string;
+  max_files: number;
+  uploaded: number;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface AuditEntry {
+  seq: number;
+  timestamp: string;
+  actor_id?: string;
+  node_id?: string;
+  action: string;
+  target_id?: string;
+  remote_ip?: string;
+  detail?: string;
+  prev_hash_sha384: string;
+  entry_hash_sha384: string;
+  algorithm: string;
+  key_id: string;
+  signature: string;
+}
+
+export interface FileManifest {
+  version: number;
+  file_id?: string;
+  name: string;
+  size: number;
+  sha256: string;
+  sha384?: string;
+  encryption_mode: string;
+  signed_at: string;
+  algorithm: string;
+  key_id: string;
+  signature: string;
+}
+
+const ACCESS_TOKEN_KEY = "goshare_access_token";
+const REFRESH_TOKEN_KEY = "goshare_refresh_token";
+
+export function getAccessToken(): string {
+  if (typeof window === "undefined") return "";
+  return localStorage.getItem(ACCESS_TOKEN_KEY) || sessionStorage.getItem("goshare_token") || "";
+}
+
+export function getRefreshToken(): string {
+  if (typeof window === "undefined") return "";
+  return localStorage.getItem(REFRESH_TOKEN_KEY) || "";
+}
+
+export function saveTokens(tokens: TokenPair): void {
+  if (typeof window === "undefined") return;
+  localStorage.setItem(ACCESS_TOKEN_KEY, tokens.access_token);
+  if (tokens.refresh_token) {
+    localStorage.setItem(REFRESH_TOKEN_KEY, tokens.refresh_token);
+  }
+}
+
+export function clearTokens(): void {
+  if (typeof window === "undefined") return;
+  localStorage.removeItem(ACCESS_TOKEN_KEY);
+  localStorage.removeItem(REFRESH_TOKEN_KEY);
+  sessionStorage.removeItem("goshare_token");
+}
+
+export class APIError extends Error {
+  status: number;
+  code: string;
+  field?: string;
+  constructor(status: number, code: string, message: string, field?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.field = field;
+  }
+}
+
+let refreshPromise: Promise<boolean> | null = null;
+
+async function tryRefreshTokens(): Promise<boolean> {
+  if (refreshPromise) return refreshPromise;
+  const rt = getRefreshToken();
+  if (!rt) return false;
+  refreshPromise = (async () => {
+    try {
+      const resp = await fetch("/api/v1/auth/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: rt }),
+      });
+      if (!resp.ok) return false;
+      const data = await resp.json();
+      if (data?.tokens?.access_token) {
+        saveTokens(data.tokens);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      refreshPromise = null;
+    }
+  })();
+  return refreshPromise;
+}
+
+export async function apiFetch(path: string, init: RequestInit = {}, retryAuth = true): Promise<Response> {
+  const headers = new Headers(init.headers);
+  const token = getAccessToken();
+  if (token && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const resp = await fetch(path, { ...init, headers });
+  if (resp.status === 401 && retryAuth && getRefreshToken()) {
+    const ok = await tryRefreshTokens();
+    if (ok) {
+      headers.set("Authorization", `Bearer ${getAccessToken()}`);
+      return fetch(path, { ...init, headers });
+    }
+  }
+  return resp;
+}
+
+export async function apiJSON<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const resp = await apiFetch(path, init);
+  if (resp.status === 204) {
+    return undefined as T;
+  }
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new APIError(resp.status, data.code || "api_error", data.error || `HTTP ${resp.status}`, data.field);
+  }
+  return data as T;
+}
+
+export const api = {
+  // Public node identity
+  getSelfNode: () => fetch("/api/v1/mesh/self").then((r) => (r.ok ? (r.json() as Promise<NodeInfo>) : null)),
+
+  // Auth
+  login: (email: string, password: string) =>
+    apiJSON<AuthResult>("/api/v1/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, password }),
+    }),
+  register: (email: string, name: string, password: string) =>
+    apiJSON<AuthResult>("/api/v1/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, name, password }),
+    }),
+  me: async (): Promise<User> => {
+    const res = await apiJSON<{ user: User } | User>("/api/v1/auth/me");
+    return "user" in res ? res.user : res;
+  },
+
+  // Files & Folders
+  listFiles: (params: { q?: string; folder?: string; scope?: "mesh" | "local"; limit?: number; offset?: number }) => {
+    const qs = new URLSearchParams();
+    qs.set("limit", String(params.limit ?? 100));
+    if (params.offset) qs.set("offset", String(params.offset));
+    if (params.q) qs.set("q", params.q);
+    if (params.folder) qs.set("folder", params.folder);
+    if (params.scope === "local") qs.set("scope", "local");
+    return apiJSON<Page<FileRecord>>(`/api/v1/files?${qs.toString()}`);
+  },
+  updateFile: (id: string, body: { name?: string; description?: string }) =>
+    apiJSON<FileRecord>(`/api/v1/files/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteFile: (id: string) => apiJSON<void>(`/api/v1/files/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  getManifest: (id: string) => apiJSON<FileManifest>(`/api/v1/files/${encodeURIComponent(id)}/manifest`),
+
+  // Sharing
+  createShareLink: (
+    fileId: string,
+    body: { expires_in_seconds?: number; max_downloads?: number; password?: string }
+  ) =>
+    apiJSON<{ link: ShareLink; token: string }>(`/api/v1/files/${encodeURIComponent(fileId)}/links`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  listShareLinks: (fileId: string) =>
+    apiJSON<{ items: ShareLink[] }>(`/api/v1/files/${encodeURIComponent(fileId)}/links`),
+  revokeShareLink: (linkId: string) =>
+    apiJSON<void>(`/api/v1/links/${encodeURIComponent(linkId)}`, { method: "DELETE" }),
+  shareWithUser: (fileId: string, email: string, role: "viewer" | "editor") =>
+    apiJSON<unknown>(`/api/v1/files/${encodeURIComponent(fileId)}/shares`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, role }),
+    }),
+
+  // Public share link
+  inspectPublicLink: async (token: string): Promise<PublicLinkPreview> => {
+    const resp = await fetch(`/api/v1/s/${encodeURIComponent(token)}`);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new APIError(resp.status, data.code || "link_error", data.error || `HTTP ${resp.status}`);
+    return data as PublicLinkPreview;
+  },
+  getPublicManifest: async (token: string): Promise<FileManifest> => {
+    const resp = await fetch(`/api/v1/s/${encodeURIComponent(token)}/manifest`);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new APIError(resp.status, data.code || "manifest_error", data.error || `HTTP ${resp.status}`);
+    return data as FileManifest;
+  },
+
+  // LAN Mesh
+  listPeers: () => apiJSON<{ self: NodeInfo; peers: NodeInfo[] }>("/api/v1/mesh/peers"),
+  startPairing: (ttlSeconds = 300) =>
+    apiJSON<PairingOffer>("/api/v1/mesh/pair/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ttl_seconds: ttlSeconds }),
+    }),
+  acceptPairing: (peer_url: string, code: string, expected_fingerprint?: string) =>
+    apiJSON<NodeInfo>("/api/v1/mesh/pair/accept", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ peer_url, code, expected_fingerprint }),
+    }),
+  unpairPeer: (nodeId: string) =>
+    apiJSON<void>(`/api/v1/mesh/peers/${encodeURIComponent(nodeId)}`, { method: "DELETE" }),
+  pushFile: async (
+    file_id: string,
+    target_node_id: string
+  ): Promise<{ queued: boolean; file?: FileRecord; job?: MeshTransferJob }> => {
+    const resp = await apiFetch("/api/v1/mesh/push", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file_id, target_node_id, queue_if_offline: true }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new APIError(resp.status, data.code || "push_error", data.error || `HTTP ${resp.status}`);
+    if (resp.status === 202) return { queued: true, job: data.job };
+    return { queued: false, file: data as FileRecord };
+  },
+  listTransfers: () => apiJSON<{ items: MeshTransferJob[] }>("/api/v1/mesh/transfers"),
+  cancelTransfer: (id: string) =>
+    apiJSON<void>(`/api/v1/mesh/transfers/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  // RAM Clipboard
+  getClipboard: async (): Promise<ClipboardSnippet | null> => {
+    const resp = await apiFetch("/api/v1/clipboard");
+    if (resp.status === 404) return null;
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new APIError(resp.status, data.code || "clipboard_error", data.error || `HTTP ${resp.status}`);
+    return data as ClipboardSnippet;
+  },
+  setClipboard: (text: string, ttl_seconds: number, gossip: boolean) =>
+    apiJSON<ClipboardSnippet>("/api/v1/clipboard", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, ttl_seconds, gossip }),
+    }),
+  deleteClipboard: () => apiJSON<void>("/api/v1/clipboard", { method: "DELETE" }),
+
+  // Quick-Drop PIN
+  createDropSession: (ttl_seconds: number, max_files: number) =>
+    apiJSON<DropSession>("/api/v1/drop-sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ttl_seconds, max_files }),
+    }),
+  listDropSessions: () => apiJSON<{ items: DropSession[] }>("/api/v1/drop-sessions"),
+  closeDropSession: (id: string) =>
+    apiJSON<void>(`/api/v1/drop-sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  guestDropUpload: async (pin: string, file: File): Promise<FileRecord> => {
+    const fd = new FormData();
+    fd.append("file", file, file.name);
+    const resp = await fetch(`/api/v1/drop/${encodeURIComponent(pin)}`, { method: "POST", body: fd });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new APIError(resp.status, data.code || "drop_error", data.error || `HTTP ${resp.status}`);
+    return data as FileRecord;
+  },
+
+  // System & Audit
+  getNetworkInfo: () => apiJSON<Record<string, unknown>>("/api/v1/system/network"),
+  getCryptoInfo: () => apiJSON<Record<string, unknown>>("/api/v1/system/crypto"),
+  getAuditLog: (limit = 50, offset = 0) =>
+    apiJSON<Page<AuditEntry>>(`/api/v1/system/audit?limit=${limit}&offset=${offset}`),
+};

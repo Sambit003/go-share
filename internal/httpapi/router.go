@@ -80,6 +80,11 @@ func (rt *router) handle(method, pattern string, handler http.Handler) {
 }
 
 func (rt *router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(r.URL.Path, "/_next/") {
+		webui.ServeNextAsset(w, r)
+		return
+	}
+
 	reqSegs := splitPath(r.URL.Path)
 	var allowedMethods []string
 
@@ -235,13 +240,22 @@ func NewHandler(deps Dependencies) http.Handler {
 	dropLimiter := NewRateLimiter(deps.DropRateLimitRPS, deps.DropRateLimitBurst)
 	dropLimitMW := dropLimiter.Middleware(deps.TrustedProxies)
 
-	// Embedded air-gapped LAN Web UI & friendly share landing pages
+	// Embedded air-gapped Next.js + shadcn/ui LAN Web Portal & public share landing pages
 	rt.handle(http.MethodGet, "/", http.HandlerFunc(webui.ServeIndex))
 	rt.handle(http.MethodGet, "/app", http.HandlerFunc(webui.ServeIndex))
+	rt.handle(http.MethodGet, "/nodes", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServePage(w, r, "nodes") }))
+	rt.handle(http.MethodGet, "/clipboard", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServePage(w, r, "clipboard") }))
+	rt.handle(http.MethodGet, "/drop", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServePage(w, r, "drop") }))
+	rt.handle(http.MethodGet, "/security", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServePage(w, r, "security") }))
+	rt.handle(http.MethodGet, "/logo.svg", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServeAsset(w, r, "logo.svg") }))
+	rt.handle(http.MethodGet, "/icon.svg", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServeAsset(w, r, "icon.svg") }))
 	rt.handle(http.MethodGet, "/app/assets/{name}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		webui.ServeAsset(w, r, PathParam(r, "name"))
 	}))
-	rt.handle(http.MethodGet, "/app/{page}", http.HandlerFunc(webui.ServeIndex))
+	rt.handle(http.MethodGet, "/app/{page}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webui.ServePage(w, r, PathParam(r, "page"))
+	}))
+	rt.handle(http.MethodGet, "/s", http.HandlerFunc(webui.ServeSharePage))
 	rt.handle(http.MethodGet, "/s/{token}", http.HandlerFunc(webui.ServeSharePage))
 	rt.handle(http.MethodGet, "/manifest.webmanifest", http.HandlerFunc(webui.ServeManifest))
 	rt.handle(http.MethodGet, "/sw.js", http.HandlerFunc(webui.ServeServiceWorker))

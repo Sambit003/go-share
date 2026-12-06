@@ -1,5 +1,12 @@
 # syntax=docker/dockerfile:1
 
+FROM node:22-alpine AS web-builder
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/ ./
+RUN npm run typecheck && npm run build
+
 FROM golang:1.27-alpine AS builder
 WORKDIR /src
 
@@ -11,6 +18,7 @@ ARG BUILD_DATE=unknown
 
 COPY go.mod ./
 COPY . .
+COPY --from=web-builder /web/out ./internal/webui/dist
 RUN go get github.com/jackc/pgx/v5/stdlib@v5.7.5 && \
     CGO_ENABLED=0 GOOS=linux go build -tags postgres -trimpath \
       -ldflags="-s -w -X go-share/internal/buildinfo.Version=${VERSION} -X go-share/internal/buildinfo.Commit=${COMMIT} -X go-share/internal/buildinfo.Date=${BUILD_DATE}" \
