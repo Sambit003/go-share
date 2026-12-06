@@ -1,0 +1,3 @@
+ALTER TABLE files DROP COLUMN IF EXISTS sync_policy;
+ALTER TABLE files DROP COLUMN IF EXISTS replicas_json;
+ALTER TABLE files DROP COLUMN IF EXISTS origin_node_id;

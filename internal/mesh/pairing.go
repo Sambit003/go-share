@@ -86,9 +86,9 @@ type PairingService struct {
 	signer         crypto.Signer
 	caCertPEM      []byte
 	now            func() time.Time
-	offer          *activePairingOffer
-	onPeerPaired   func(domain.TrustedPeer)
-	onPeerUnpaired func(nodeID string)
+	offer            *activePairingOffer
+	onPairedHooks    []func(domain.TrustedPeer)
+	onUnpairedHooks  []func(nodeID string)
 }
 
 // NewPairingService constructs a PairingService and hydrates the PeerRegistry with existing paired peers.
@@ -123,11 +123,15 @@ func (s *PairingService) SetClock(fn func() time.Time) {
 	}
 }
 
-// SetHooks registers optional callbacks invoked whenever a peer is paired or unpaired.
+// SetHooks appends optional callbacks invoked whenever a peer is paired or unpaired.
 func (s *PairingService) SetHooks(onPaired func(domain.TrustedPeer), onUnpaired func(nodeID string)) {
 	s.mu.Lock()
-	s.onPeerPaired = onPaired
-	s.onPeerUnpaired = onUnpaired
+	if onPaired != nil {
+		s.onPairedHooks = append(s.onPairedHooks, onPaired)
+	}
+	if onUnpaired != nil {
+		s.onUnpairedHooks = append(s.onUnpairedHooks, onUnpaired)
+	}
 	s.mu.Unlock()
 }
 
@@ -371,9 +375,10 @@ func (s *PairingService) Unpair(ctx context.Context, nodeID string) error {
 		s.registry.SetPaired(nodeID, false)
 	}
 	s.mu.Lock()
-	fn := s.onPeerUnpaired
+	hooks := make([]func(string), len(s.onUnpairedHooks))
+	copy(hooks, s.onUnpairedHooks)
 	s.mu.Unlock()
-	if fn != nil {
+	for _, fn := range hooks {
 		fn(nodeID)
 	}
 	return nil
@@ -407,9 +412,10 @@ func (s *PairingService) PingPeer(ctx context.Context, nodeID string) (*NodeInfo
 
 func (s *PairingService) firePaired(peer domain.TrustedPeer) {
 	s.mu.Lock()
-	fn := s.onPeerPaired
+	hooks := make([]func(domain.TrustedPeer), len(s.onPairedHooks))
+	copy(hooks, s.onPairedHooks)
 	s.mu.Unlock()
-	if fn != nil {
+	for _, fn := range hooks {
 		fn(peer.Clone())
 	}
 }

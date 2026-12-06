@@ -22,7 +22,12 @@ var PQCKeysUp string
 //go:embed 004_mesh_peers.up.sql
 var MeshPeersUp string
 
+// MeshCatalogUp adds multi-node origin, replica, and sync policy columns to files.
+//
+//go:embed 005_mesh_catalog.up.sql
+var MeshCatalogUp string
+
 // AllUp returns the ordered, idempotent SQL migration statements.
 func AllUp() []string {
-	return []string{InitialSchemaUp, SHA384DigestUp, PQCKeysUp, MeshPeersUp}
+	return []string{InitialSchemaUp, SHA384DigestUp, PQCKeysUp, MeshPeersUp, MeshCatalogUp}
 }

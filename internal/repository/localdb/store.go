@@ -180,6 +180,11 @@ func (s *Store) applyRecordLocked(rec walRecord) error {
 		}
 		f := rec.File.toDomain()
 		s.files[f.ID] = f
+	case opFileUpsertMesh:
+		if rec.File == nil {
+			return errors.New("missing file in wal record")
+		}
+		s.applyFileMeshUpsertLocked(rec.File.toDomain())
 	case opFileUpdate:
 		if rec.FileUpdate == nil {
 			return errors.New("missing file_update in wal record")
@@ -536,6 +541,68 @@ func (r *fileRepo) Create(ctx context.Context, file *domain.File) error {
 	return r.s.maybeCompactLocked()
 }
 
+func (s *Store) applyFileMeshUpsertLocked(inc domain.File) {
+	if cur, ok := s.files[inc.ID]; ok {
+		merged := cur
+		if inc.StorageKey != "" {
+			merged.StorageKey = inc.StorageKey
+		}
+		if len(inc.WrappedDEK) > 0 {
+			merged.WrappedDEK = append([]byte(nil), inc.WrappedDEK...)
+		}
+		if inc.OriginNodeID != "" && merged.OriginNodeID == "" {
+			merged.OriginNodeID = inc.OriginNodeID
+		}
+		merged.Replicas = domain.MergeReplicas(cur.Replicas, inc.Replicas)
+		if inc.UpdatedAt.After(cur.UpdatedAt) {
+			if inc.Name != "" {
+				merged.Name = inc.Name
+			}
+			merged.Description = inc.Description
+			if inc.SyncPolicy != "" {
+				merged.SyncPolicy = inc.SyncPolicy
+			}
+			merged.UpdatedAt = inc.UpdatedAt
+		} else if merged.SyncPolicy == "" && inc.SyncPolicy != "" {
+			merged.SyncPolicy = inc.SyncPolicy
+		}
+		s.files[merged.ID] = merged
+		return
+	}
+	s.files[inc.ID] = cloneFile(inc)
+}
+
+func (r *fileRepo) UpsertMeshMetadata(ctx context.Context, file *domain.File) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	cp := cloneFile(*file)
+	sf := toStoredFile(cp)
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opFileUpsertMesh, File: &sf}); err != nil {
+		return err
+	}
+	r.s.applyFileMeshUpsertLocked(cp)
+	return r.s.maybeCompactLocked()
+}
+
+func (r *fileRepo) ListAll(ctx context.Context) ([]domain.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	out := make([]domain.File, 0, len(r.s.files))
+	for _, f := range r.s.files {
+		out = append(out, cloneFile(f))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
+}
+
 func (r *fileRepo) GetByID(ctx context.Context, id string) (*domain.File, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -564,6 +631,9 @@ func (r *fileRepo) List(ctx context.Context, filter domain.ListFilesFilter) (dom
 	matched := make([]domain.File, 0)
 	for _, f := range r.s.files {
 		if f.OwnerID != filter.OwnerID {
+			continue
+		}
+		if filter.LocalOnly && f.StorageKey == "" {
 			continue
 		}
 		if q != "" && !strings.Contains(strings.ToLower(f.Name), q) && !strings.Contains(strings.ToLower(f.Description), q) {
@@ -932,6 +1002,9 @@ func (r *shareRepo) DeleteFileShare(ctx context.Context, id string) error {
 func cloneFile(f domain.File) domain.File {
 	if f.WrappedDEK != nil {
 		f.WrappedDEK = append([]byte(nil), f.WrappedDEK...)
+	}
+	if f.Replicas != nil {
+		f.Replicas = append([]string(nil), f.Replicas...)
 	}
 	return f
 }

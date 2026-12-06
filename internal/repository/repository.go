@@ -19,8 +19,10 @@ type UserRepository interface {
 // FileRepository manages persistence of file metadata.
 type FileRepository interface {
 	Create(ctx context.Context, file *domain.File) error
+	UpsertMeshMetadata(ctx context.Context, file *domain.File) error
 	GetByID(ctx context.Context, id string) (*domain.File, error)
 	List(ctx context.Context, filter domain.ListFilesFilter) (domain.Page[domain.File], error)
+	ListAll(ctx context.Context) ([]domain.File, error)
 	UpdateMetadata(ctx context.Context, id, name, description string, updatedAt time.Time) (*domain.File, error)
 	Delete(ctx context.Context, id string) error
 }

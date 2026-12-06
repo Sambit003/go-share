@@ -514,17 +514,30 @@ func runServe(args []string, errOut io.Writer) error {
 	}
 
 	meshRegistry := mesh.NewPeerRegistry(localNode, logger)
+	fileSvc.SetLocalNodeID(localNode.NodeID)
 	meshPairing, err := mesh.NewPairingService(ctx, meshRegistry, peerRepo, pqcSigner, caCertPEM)
 	if err != nil {
 		return fmt.Errorf("initialize mesh pairing service: %w", err)
 	}
 	meshIdentitySync := mesh.NewIdentitySyncService(ctx, meshPairing, userRepo, pqcKeyRepo, tokens, logger)
+	meshCatalog, err := mesh.NewCatalogService(meshPairing, meshRegistry, fileRepo, fileSvc, logger)
+	if err != nil {
+		return fmt.Errorf("initialize mesh catalog service: %w", err)
+	}
 	authSvc.SetOnUserRegistered(func(u domain.User) {
 		go meshIdentitySync.BroadcastUser(context.Background(), u)
 	})
 	pqcSvc.SetOnKeyRegistered(func(k domain.UserPQCKey) {
 		go meshIdentitySync.BroadcastPQCKey(context.Background(), k)
 	})
+	fileSvc.SetMeshHooks(
+		func(f domain.File) {
+			go meshCatalog.BroadcastFile(context.Background(), f)
+		},
+		func(fileID string) {
+			go meshCatalog.BroadcastDelete(context.Background(), fileID)
+		},
+	)
 	if cfg.MDNSEnabled {
 		meshRegistry.StartWatcher(ctx, mesh.DefaultBrowseInterval, mesh.DefaultBrowseTimeout, mesh.DefaultPeerTTL)
 	}
@@ -561,6 +574,7 @@ func runServe(args []string, errOut io.Writer) error {
 		MeshRegistry:       meshRegistry,
 		MeshPairing:        meshPairing,
 		MeshIdentitySync:   meshIdentitySync,
+		MeshCatalog:        meshCatalog,
 	})
 
 	srv := &http.Server{
