@@ -45,9 +45,10 @@ type Store struct {
 	links        map[string]domain.ShareLink
 	linksByHash  map[string]string
 	shares       map[string]domain.FileShare
-	pqcKeys      map[string]domain.UserPQCKey
-	envelopes    map[string]domain.FileKeyEnvelope
-	trustedPeers map[string]domain.TrustedPeer
+	pqcKeys       map[string]domain.UserPQCKey
+	envelopes     map[string]domain.FileKeyEnvelope
+	trustedPeers  map[string]domain.TrustedPeer
+	meshTransfers map[string]domain.MeshTransferJob
 }
 
 // Open replays the latest snapshot + WAL, verifies record checksums, acquires an
@@ -99,6 +100,7 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		pqcKeys:         make(map[string]domain.UserPQCKey),
 		envelopes:       make(map[string]domain.FileKeyEnvelope),
 		trustedPeers:    make(map[string]domain.TrustedPeer),
+		meshTransfers:   make(map[string]domain.MeshTransferJob),
 	}
 
 	snap, err := readSnapshot(absDir)
@@ -157,6 +159,9 @@ func (s *Store) loadSnapshot(snap *snapshotPayload) {
 	}
 	for id, p := range snap.TrustedPeers {
 		s.trustedPeers[id] = p.Clone()
+	}
+	for id, j := range snap.MeshTransfers {
+		s.meshTransfers[id] = j
 	}
 }
 
@@ -243,6 +248,13 @@ func (s *Store) applyRecordLocked(rec walRecord) error {
 		s.trustedPeers[rec.TrustedPeer.NodeID] = rec.TrustedPeer.Clone()
 	case opPeerDelete:
 		delete(s.trustedPeers, rec.ID)
+	case opTransferUpsert:
+		if rec.TransferJob == nil {
+			return errors.New("missing transfer_job in wal record")
+		}
+		s.meshTransfers[rec.TransferJob.ID] = *rec.TransferJob
+	case opTransferDelete:
+		delete(s.meshTransfers, rec.ID)
 	default:
 		return fmt.Errorf("unknown wal op %q", rec.Op)
 	}
@@ -320,9 +332,10 @@ func (s *Store) compactLocked() error {
 		Files:     make(map[string]storedFile, len(s.files)),
 		Links:     make(map[string]storedLink, len(s.links)),
 		Shares:    make(map[string]domain.FileShare, len(s.shares)),
-		PQCKeys:      make(map[string]domain.UserPQCKey, len(s.pqcKeys)),
-		Envelopes:    make(map[string]domain.FileKeyEnvelope, len(s.envelopes)),
-		TrustedPeers: make(map[string]domain.TrustedPeer, len(s.trustedPeers)),
+		PQCKeys:       make(map[string]domain.UserPQCKey, len(s.pqcKeys)),
+		Envelopes:     make(map[string]domain.FileKeyEnvelope, len(s.envelopes)),
+		TrustedPeers:  make(map[string]domain.TrustedPeer, len(s.trustedPeers)),
+		MeshTransfers: make(map[string]domain.MeshTransferJob, len(s.meshTransfers)),
 	}
 	for k, v := range s.users {
 		snap.Users[k] = toStoredUser(v)
@@ -344,6 +357,9 @@ func (s *Store) compactLocked() error {
 	}
 	for k, v := range s.trustedPeers {
 		snap.TrustedPeers[k] = v.Clone()
+	}
+	for k, v := range s.meshTransfers {
+		snap.MeshTransfers[k] = v
 	}
 
 	if err := writeSnapshotAtomic(s.dir, snap); err != nil {
@@ -402,7 +418,8 @@ func (s *Store) Users() repository.UserRepository               { return &userRe
 func (s *Store) Files() repository.FileRepository               { return &fileRepo{s: s} }
 func (s *Store) Shares() repository.ShareRepository             { return &shareRepo{s: s} }
 func (s *Store) PQCKeys() repository.PQCKeyRepository           { return &pqcKeyRepo{s: s} }
-func (s *Store) TrustedPeers() repository.TrustedPeerRepository { return &trustedPeerRepo{s: s} }
+func (s *Store) TrustedPeers() repository.TrustedPeerRepository   { return &trustedPeerRepo{s: s} }
+func (s *Store) MeshTransfers() repository.MeshTransferRepository { return &meshTransferRepo{s: s} }
 
 // --- UserRepository ---
 
@@ -1221,11 +1238,78 @@ func (r *trustedPeerRepo) Delete(ctx context.Context, nodeID string) error {
 	return r.s.maybeCompactLocked()
 }
 
+// --- MeshTransferRepository ---
+
+type meshTransferRepo struct{ s *Store }
+
+func (r *meshTransferRepo) Upsert(ctx context.Context, job *domain.MeshTransferJob) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	cp := *job
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opTransferUpsert, TransferJob: &cp}); err != nil {
+		return err
+	}
+	r.s.meshTransfers[cp.ID] = cp
+	return r.s.maybeCompactLocked()
+}
+
+func (r *meshTransferRepo) GetByID(ctx context.Context, id string) (*domain.MeshTransferJob, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	j, ok := r.s.meshTransfers[id]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	cp := j
+	return &cp, nil
+}
+
+func (r *meshTransferRepo) List(ctx context.Context) ([]domain.MeshTransferJob, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	out := make([]domain.MeshTransferJob, 0, len(r.s.meshTransfers))
+	for _, j := range r.s.meshTransfers {
+		out = append(out, j)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (r *meshTransferRepo) Delete(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	if _, ok := r.s.meshTransfers[id]; !ok {
+		return domain.ErrNotFound
+	}
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opTransferDelete, ID: id}); err != nil {
+		return err
+	}
+	delete(r.s.meshTransfers, id)
+	return r.s.maybeCompactLocked()
+}
+
 var (
-	_ repository.UserRepository        = (*userRepo)(nil)
-	_ repository.FileRepository        = (*fileRepo)(nil)
-	_ repository.ShareRepository       = (*shareRepo)(nil)
-	_ repository.PQCKeyRepository      = (*pqcKeyRepo)(nil)
-	_ repository.TrustedPeerRepository = (*trustedPeerRepo)(nil)
-	_ repository.HealthChecker         = (*Store)(nil)
+	_ repository.UserRepository         = (*userRepo)(nil)
+	_ repository.FileRepository         = (*fileRepo)(nil)
+	_ repository.ShareRepository        = (*shareRepo)(nil)
+	_ repository.PQCKeyRepository       = (*pqcKeyRepo)(nil)
+	_ repository.TrustedPeerRepository  = (*trustedPeerRepo)(nil)
+	_ repository.MeshTransferRepository = (*meshTransferRepo)(nil)
+	_ repository.HealthChecker          = (*Store)(nil)
 )

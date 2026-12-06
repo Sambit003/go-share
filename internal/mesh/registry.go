@@ -29,10 +29,10 @@ type PeerRegistry struct {
 	mu           sync.RWMutex
 	self         NodeInfo
 	peers        map[string]*NodeInfo // keyed by NodeID (or fallback URL/instance key for legacy v0.1.0 peers)
-	now          func() time.Time
-	browseFn     BrowseFunc
-	logger       *slog.Logger
-	onPeerOnline func(NodeInfo)
+	now               func() time.Time
+	browseFn          BrowseFunc
+	logger            *slog.Logger
+	onPeerOnlineHooks []func(NodeInfo)
 }
 
 // NewPeerRegistry creates a PeerRegistry initialized with the local node's identity.
@@ -65,9 +65,13 @@ func (r *PeerRegistry) SetBrowseFunc(fn BrowseFunc) {
 }
 
 // SetOnPeerOnline registers an optional callback fired whenever a peer transitions to online.
+// Multiple subscribers may be registered; each non-nil callback is appended.
 func (r *PeerRegistry) SetOnPeerOnline(fn func(NodeInfo)) {
+	if fn == nil {
+		return
+	}
 	r.mu.Lock()
-	r.onPeerOnline = fn
+	r.onPeerOnlineHooks = append(r.onPeerOnlineHooks, fn)
 	r.mu.Unlock()
 }
 
@@ -95,7 +99,7 @@ func (r *PeerRegistry) UpsertDiscovered(info NodeInfo) {
 		return
 	}
 
-	var notifyFn func(NodeInfo)
+	var notifyFns []func(NodeInfo)
 	var snapshot NodeInfo
 	becameOnline := false
 
@@ -145,11 +149,14 @@ func (r *PeerRegistry) UpsertDiscovered(info NodeInfo) {
 			snapshot = cloneNodeInfo(*existing)
 		}
 	}
-	notifyFn = r.onPeerOnline
+	if becameOnline && len(r.onPeerOnlineHooks) > 0 {
+		notifyFns = make([]func(NodeInfo), len(r.onPeerOnlineHooks))
+		copy(notifyFns, r.onPeerOnlineHooks)
+	}
 	r.mu.Unlock()
 
-	if becameOnline && notifyFn != nil {
-		notifyFn(snapshot)
+	for _, fn := range notifyFns {
+		fn(cloneNodeInfo(snapshot))
 	}
 }
 

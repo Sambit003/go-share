@@ -41,6 +41,8 @@ const (
 	opEnvelopeDelete opType = "envelope_delete"
 	opPeerUpsert     opType = "peer_upsert"
 	opPeerDelete     opType = "peer_delete"
+	opTransferUpsert opType = "transfer_upsert"
+	opTransferDelete opType = "transfer_delete"
 )
 
 // Explicit persistence DTOs include security-sensitive fields marked json:"-" on domain structs.
@@ -211,6 +213,7 @@ type walRecord struct {
 	Envelope     *domain.FileKeyEnvelope `json:"envelope,omitempty"`
 	EnvelopePair *envelopePairOp         `json:"envelope_pair,omitempty"`
 	TrustedPeer  *domain.TrustedPeer     `json:"trusted_peer,omitempty"`
+	TransferJob  *domain.MeshTransferJob `json:"transfer_job,omitempty"`
 }
 
 type envelopePairOp struct {
@@ -232,9 +235,10 @@ type snapshotPayload struct {
 	Files     map[string]storedFile             `json:"files"`
 	Links     map[string]storedLink             `json:"links"`
 	Shares    map[string]domain.FileShare       `json:"shares"`
-	PQCKeys      map[string]domain.UserPQCKey      `json:"pqc_keys,omitempty"`
-	Envelopes    map[string]domain.FileKeyEnvelope `json:"envelopes,omitempty"`
-	TrustedPeers map[string]domain.TrustedPeer     `json:"trusted_peers,omitempty"`
+	PQCKeys       map[string]domain.UserPQCKey      `json:"pqc_keys,omitempty"`
+	Envelopes     map[string]domain.FileKeyEnvelope `json:"envelopes,omitempty"`
+	TrustedPeers  map[string]domain.TrustedPeer     `json:"trusted_peers,omitempty"`
+	MeshTransfers map[string]domain.MeshTransferJob `json:"mesh_transfers,omitempty"`
 }
 
 func appendWALRecord(f *os.File, rec walRecord, syncCommit bool) error {

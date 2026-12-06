@@ -245,12 +245,13 @@ func runServe(args []string, errOut io.Writer) error {
 
 	// Initialize repositories
 	var (
-		userRepo   repository.UserRepository
-		fileRepo   repository.FileRepository
-		shareRepo  repository.ShareRepository
-		pqcKeyRepo repository.PQCKeyRepository
-		peerRepo   repository.TrustedPeerRepository
-		dbHealth   repository.HealthChecker
+		userRepo     repository.UserRepository
+		fileRepo     repository.FileRepository
+		shareRepo    repository.ShareRepository
+		pqcKeyRepo   repository.PQCKeyRepository
+		peerRepo     repository.TrustedPeerRepository
+		transferRepo repository.MeshTransferRepository
+		dbHealth     repository.HealthChecker
 	)
 
 	switch cfg.DBDriver {
@@ -268,6 +269,7 @@ func runServe(args []string, errOut io.Writer) error {
 		shareRepo = ldb.Shares()
 		pqcKeyRepo = ldb.PQCKeys()
 		peerRepo = ldb.TrustedPeers()
+		transferRepo = ldb.MeshTransfers()
 		dbHealth = ldb
 		logger.Info("opened durable embedded local database", "dir", cfg.DBLocalDir, "sync", cfg.DBLocalSync)
 	case "memory":
@@ -277,6 +279,7 @@ func runServe(args []string, errOut io.Writer) error {
 		shareRepo = mem.Shares()
 		pqcKeyRepo = mem.PQCKeys()
 		peerRepo = mem.TrustedPeers()
+		transferRepo = mem.MeshTransfers()
 		dbHealth = mem
 		logger.Warn("running with in-memory database (data is ephemeral); set DB_DRIVER=postgres for persistence")
 	case "postgres":
@@ -295,6 +298,7 @@ func runServe(args []string, errOut io.Writer) error {
 		shareRepo = pg.Shares()
 		pqcKeyRepo = pg.PQCKeys()
 		peerRepo = pg.TrustedPeers()
+		transferRepo = pg.MeshTransfers()
 		dbHealth = pg
 		logger.Info("connected to PostgreSQL database")
 	default:
@@ -524,6 +528,8 @@ func runServe(args []string, errOut io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("initialize mesh catalog service: %w", err)
 	}
+	meshTransfers := mesh.NewTransferQueue(transferRepo, meshCatalog, meshPairing, meshRegistry, fileRepo, logger)
+	meshTransfers.Start(ctx)
 	authSvc.SetOnUserRegistered(func(u domain.User) {
 		go meshIdentitySync.BroadcastUser(context.Background(), u)
 	})
@@ -533,6 +539,7 @@ func runServe(args []string, errOut io.Writer) error {
 	fileSvc.SetMeshHooks(
 		func(f domain.File) {
 			go meshCatalog.BroadcastFile(context.Background(), f)
+			go meshTransfers.EnqueueForReplicatePolicy(context.Background(), f)
 		},
 		func(fileID string) {
 			go meshCatalog.BroadcastDelete(context.Background(), fileID)
@@ -575,6 +582,7 @@ func runServe(args []string, errOut io.Writer) error {
 		MeshPairing:        meshPairing,
 		MeshIdentitySync:   meshIdentitySync,
 		MeshCatalog:        meshCatalog,
+		MeshTransfers:      meshTransfers,
 	})
 
 	srv := &http.Server{

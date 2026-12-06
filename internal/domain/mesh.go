@@ -30,3 +30,30 @@ func (p TrustedPeer) Clone() TrustedPeer {
 	}
 	return p
 }
+
+// MeshTransferStatus represents the lifecycle state of a durable peer transfer job.
+type MeshTransferStatus string
+
+const (
+	TransferStatusPending    MeshTransferStatus = "pending"
+	TransferStatusInProgress MeshTransferStatus = "in_progress"
+	TransferStatusCompleted  MeshTransferStatus = "completed"
+	TransferStatusFailed     MeshTransferStatus = "failed"
+	TransferStatusCancelled  MeshTransferStatus = "cancelled"
+)
+
+// MeshTransferJob persists an outbound encrypted peer file transfer across offline windows and restarts.
+type MeshTransferJob struct {
+	ID           string             `json:"id"`
+	OwnerID      string             `json:"owner_id"`
+	FileID       string             `json:"file_id"`
+	FileName     string             `json:"file_name,omitempty"`
+	FileSHA384   string             `json:"file_sha384,omitempty"`
+	TargetNodeID string             `json:"target_node_id"`
+	Status       MeshTransferStatus `json:"status"`
+	Attempts     int                `json:"attempts"`
+	NextRetryAt  time.Time          `json:"next_retry_at"`
+	LastError    string             `json:"last_error,omitempty"`
+	CreatedAt    time.Time          `json:"created_at"`
+	UpdatedAt    time.Time          `json:"updated_at"`
+}

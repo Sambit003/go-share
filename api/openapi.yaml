@@ -303,7 +303,7 @@ paths:
         "200": { description: File headers }
   /api/v1/mesh/push:
     post:
-      summary: Push a locally stored encrypted file blob directly to a paired LAN peer node
+      summary: Push a locally stored encrypted file blob directly to a paired LAN peer node (auto-queues on offline peers)
       requestBody:
         required: true
         content:
@@ -314,10 +314,27 @@ paths:
               properties:
                 file_id: { type: string, format: uuid }
                 target_node_id: { type: string }
+                queue_if_offline: { type: boolean, default: true }
       responses:
         "200": { description: Updated File metadata including new replica node }
+        "202": { description: Target peer is currently offline; durable MeshTransferJob enqueued for sync-on-reconnect }
         "403": { description: Forbidden }
         "404": { description: File or peer not found }
+  /api/v1/mesh/transfers:
+    get:
+      summary: List durable outbound peer transfer jobs owned by the caller
+      responses:
+        "200": { description: List of MeshTransferJob records }
+  /api/v1/mesh/transfers/{id}:
+    delete:
+      summary: Cancel a pending or failed peer transfer job
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204": { description: Transfer job cancelled }
   /api/v1/auth/register:
     post:
       summary: Register a new user account

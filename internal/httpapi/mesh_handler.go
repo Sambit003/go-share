@@ -29,6 +29,7 @@ type meshHandler struct {
 	pairing      *mesh.PairingService
 	identitySync *mesh.IdentitySyncService
 	catalog      *mesh.CatalogService
+	queue        *mesh.TransferQueue
 	fileSvc      *service.FileService
 	logger       *slog.Logger
 }
@@ -286,14 +287,17 @@ func (h *meshHandler) rpcDownloadFile(w http.ResponseWriter, r *http.Request) {
 }
 
 // pushFile serves POST /api/v1/mesh/push (Bearer), pushing a local file blob to a paired peer.
+// If the target peer is temporarily offline and queue_if_offline is enabled (default true),
+// the transfer is durably enqueued and 202 Accepted is returned with the queued job.
 func (h *meshHandler) pushFile(w http.ResponseWriter, r *http.Request) {
 	if h.catalog == nil {
 		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh catalog service is not configured", "")
 		return
 	}
 	var in struct {
-		FileID       string `json:"file_id"`
-		TargetNodeID string `json:"target_node_id"`
+		FileID         string `json:"file_id"`
+		TargetNodeID   string `json:"target_node_id"`
+		QueueIfOffline *bool  `json:"queue_if_offline,omitempty"`
 	}
 	if err := decodeJSON(r, &in, 32<<10); err != nil {
 		writeDomainError(w, r, h.logger, err)
@@ -303,16 +307,61 @@ func (h *meshHandler) pushFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid file_id", "file_id")
 		return
 	}
-	if strings.TrimSpace(in.TargetNodeID) == "" {
+	targetID := strings.TrimSpace(in.TargetNodeID)
+	if targetID == "" {
 		writeError(w, r, http.StatusBadRequest, "validation_error", "target_node_id is required", "target_node_id")
 		return
 	}
-	updated, err := h.catalog.PushFileToPeer(r.Context(), UserIDFromContext(r.Context()), in.FileID, strings.TrimSpace(in.TargetNodeID))
+	ownerID := UserIDFromContext(r.Context())
+	updated, err := h.catalog.PushFileToPeer(r.Context(), ownerID, in.FileID, targetID)
 	if err != nil {
+		queueAllowed := in.QueueIfOffline == nil || *in.QueueIfOffline
+		if h.queue != nil && queueAllowed && mesh.IsTransientTransferError(err) {
+			job, qErr := h.queue.Enqueue(r.Context(), ownerID, in.FileID, targetID)
+			if qErr == nil {
+				writeJSON(w, http.StatusAccepted, map[string]any{
+					"queued": true,
+					"job":    job,
+				})
+				return
+			}
+		}
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// listTransfers serves GET /api/v1/mesh/transfers (Bearer).
+func (h *meshHandler) listTransfers(w http.ResponseWriter, r *http.Request) {
+	if h.queue == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh transfer queue is not configured", "")
+		return
+	}
+	jobs, err := h.queue.ListByOwner(r.Context(), UserIDFromContext(r.Context()))
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": jobs})
+}
+
+// cancelTransfer serves DELETE /api/v1/mesh/transfers/{id} (Bearer).
+func (h *meshHandler) cancelTransfer(w http.ResponseWriter, r *http.Request) {
+	if h.queue == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh transfer queue is not configured", "")
+		return
+	}
+	jobID := PathParam(r, "id")
+	if !domain.IsValidUUID(jobID) {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid transfer job id", "id")
+		return
+	}
+	if err := h.queue.Cancel(r.Context(), UserIDFromContext(r.Context()), jobID); err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // PeerAuthMiddleware verifies ML-DSA-87 signed node-to-node RPC headers and body integrity
