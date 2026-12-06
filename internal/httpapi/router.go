@@ -50,6 +50,7 @@ type Dependencies struct {
 	PQCSigner          crypto.Signer
 	MeshRegistry       *mesh.PeerRegistry
 	MeshPairing        *mesh.PairingService
+	MeshIdentitySync   *mesh.IdentitySyncService
 }
 
 type route struct {
@@ -189,9 +190,10 @@ func NewHandler(deps Dependencies) http.Handler {
 		trustedProxies: deps.TrustedProxies,
 	}
 	meshH := &meshHandler{
-		registry: deps.MeshRegistry,
-		pairing:  deps.MeshPairing,
-		logger:   deps.Logger,
+		registry:     deps.MeshRegistry,
+		pairing:      deps.MeshPairing,
+		identitySync: deps.MeshIdentitySync,
+		logger:       deps.Logger,
 	}
 
 	requireAuth := AuthMiddleware(deps.Tokens)
@@ -226,6 +228,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodPost, "/api/v1/mesh/pair/complete", limitMW(http.HandlerFunc(meshH.completePairing)))
 	rt.handle(http.MethodDelete, "/api/v1/mesh/peers/{nodeId}", limitMW(requireAuth(http.HandlerFunc(meshH.unpairPeer))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/rpc/ping", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.rpcPing))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/sync/users", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.syncUsers))))
 
 	// Auth endpoints
 	rt.handle(http.MethodPost, "/api/v1/auth/register", limitMW(http.HandlerFunc(authH.register)))

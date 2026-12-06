@@ -249,6 +249,14 @@ paths:
         "200": { description: Verified peer pong }
         "401": { description: Invalid ML-DSA-87 signature or expired timestamp }
         "403": { description: Untrusted / unpaired peer }
+  /api/v1/mesh/sync/users:
+    post:
+      summary: Bidirectional ML-DSA-87 signed user identity and PQC public key gossip between paired LAN nodes
+      security: []
+      responses:
+        "200": { description: Reconciled UserSyncPayload from remote peer }
+        "401": { description: Invalid ML-DSA-87 peer RPC signature }
+        "403": { description: Untrusted / unpaired peer }
   /api/v1/auth/register:
     post:
       summary: Register a new user account

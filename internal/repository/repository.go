@@ -10,8 +10,10 @@ import (
 // UserRepository manages persistence of user accounts.
 type UserRepository interface {
 	Create(ctx context.Context, user *domain.User) error
+	UpsertSynced(ctx context.Context, user *domain.User) error
 	GetByID(ctx context.Context, id string) (*domain.User, error)
 	GetByEmail(ctx context.Context, email string) (*domain.User, error)
+	ListAll(ctx context.Context) ([]domain.User, error)
 }
 
 // FileRepository manages persistence of file metadata.

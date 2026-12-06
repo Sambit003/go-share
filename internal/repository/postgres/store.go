@@ -94,6 +94,42 @@ func (r *UserRepo) Create(ctx context.Context, user *domain.User) error {
 	return nil
 }
 
+func (r *UserRepo) UpsertSynced(ctx context.Context, user *domain.User) error {
+	const q = `
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (email) DO UPDATE SET
+			name = CASE WHEN EXCLUDED.updated_at > users.updated_at THEN EXCLUDED.name ELSE users.name END,
+			password_hash = CASE WHEN EXCLUDED.updated_at > users.updated_at THEN EXCLUDED.password_hash ELSE users.password_hash END,
+			updated_at = GREATEST(users.updated_at, EXCLUDED.updated_at)`
+	_, err := r.db.ExecContext(ctx, q,
+		user.ID, domain.NormalizeEmail(user.Email), user.Name, user.PasswordHash,
+		user.CreatedAt.UTC(), user.UpdatedAt.UTC(),
+	)
+	if err != nil {
+		return fmt.Errorf("upsert synced user: %w", err)
+	}
+	return nil
+}
+
+func (r *UserRepo) ListAll(ctx context.Context) ([]domain.User, error) {
+	const q = `SELECT id, email, name, password_hash, created_at, updated_at FROM users ORDER BY created_at ASC`
+	rows, err := r.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("list users: %w", err)
+	}
+	defer rows.Close()
+	out := make([]domain.User, 0)
+	for rows.Next() {
+		var u domain.User
+		if err := rows.Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.CreatedAt, &u.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan user: %w", err)
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
 func (r *UserRepo) GetByID(ctx context.Context, id string) (*domain.User, error) {
 	const q = `SELECT id, email, name, password_hash, created_at, updated_at FROM users WHERE id = $1`
 	var u domain.User

@@ -33,11 +33,18 @@ type AuthResult struct {
 
 // AuthService coordinates user registration, login, and token refresh.
 type AuthService struct {
-	users       repository.UserRepository
-	hasher      *crypto.PasswordHasher
-	tokens      *auth.TokenManager
-	dummyHash   string
-	now         func() time.Time
+	users            repository.UserRepository
+	hasher           *crypto.PasswordHasher
+	tokens           *auth.TokenManager
+	dummyHash        string
+	now              func() time.Time
+	onUserRegistered func(domain.User)
+}
+
+// SetOnUserRegistered attaches an optional callback fired after a new user account is created
+// (used by mesh identity gossip to replicate accounts across paired LAN nodes).
+func (s *AuthService) SetOnUserRegistered(fn func(domain.User)) {
+	s.onUserRegistered = fn
 }
 
 // NewAuthService constructs an AuthService.
@@ -86,6 +93,9 @@ func (s *AuthService) Register(ctx context.Context, in RegisterInput) (*AuthResu
 	}
 	if err := s.users.Create(ctx, user); err != nil {
 		return nil, err
+	}
+	if s.onUserRegistered != nil {
+		s.onUserRegistered(*user)
 	}
 
 	pair, err := s.tokens.IssuePair(user.ID, user.Email)

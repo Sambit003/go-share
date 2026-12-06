@@ -101,6 +101,56 @@ func (s *Store) GetByEmail(ctx context.Context, email string) (*domain.User, err
 	return &u, nil
 }
 
+// UpsertSynced merges a federated user record deterministically by email:
+// keeps earliest CreatedAt (tie-broken by smaller ID) as canonical ID, and adopts newer UpdatedAt fields.
+func (s *Store) UpsertSynced(ctx context.Context, user *domain.User) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	email := domain.NormalizeEmail(user.Email)
+	incoming := *user
+	incoming.Email = email
+
+	if existingID, exists := s.usersByEmail[email]; exists {
+		cur := s.users[existingID]
+		canonical := cur
+		if incoming.CreatedAt.Before(cur.CreatedAt) || (incoming.CreatedAt.Equal(cur.CreatedAt) && incoming.ID < cur.ID) {
+			delete(s.users, cur.ID)
+			canonical.ID = incoming.ID
+			canonical.CreatedAt = incoming.CreatedAt
+		}
+		if incoming.UpdatedAt.After(cur.UpdatedAt) {
+			canonical.Name = incoming.Name
+			canonical.PasswordHash = incoming.PasswordHash
+			canonical.UpdatedAt = incoming.UpdatedAt
+		}
+		s.users[canonical.ID] = canonical
+		s.usersByEmail[email] = canonical.ID
+		return nil
+	}
+	s.users[incoming.ID] = incoming
+	s.usersByEmail[email] = incoming.ID
+	return nil
+}
+
+func (s *Store) ListAll(ctx context.Context) ([]domain.User, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make([]domain.User, 0, len(s.users))
+	for _, u := range s.users {
+		out = append(out, u)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
+}
+
 // --- FileRepository ---
 
 // FileRepo wraps Store to satisfy repository.FileRepository without method name collisions on Create/GetByID.

@@ -81,6 +81,13 @@ func (r *PeerRegistry) Self() NodeInfo {
 	return cp
 }
 
+// SetSelfURLs updates the local node's advertised reachable URLs.
+func (r *PeerRegistry) SetSelfURLs(urls []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.self.URLs = append([]string(nil), urls...)
+}
+
 // UpsertDiscovered records a peer discovered via mDNS, ignoring self announcements.
 func (r *PeerRegistry) UpsertDiscovered(info NodeInfo) {
 	key := peerKey(info)

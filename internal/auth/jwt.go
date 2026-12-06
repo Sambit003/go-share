@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"strings"
+	"sync"
 	"time"
 
 	"go-share/internal/crypto"
@@ -55,12 +56,19 @@ type TokenManagerOptions struct {
 	RefreshTTL time.Duration
 }
 
+type peerVerifyKey struct {
+	alg    crypto.SignAlgorithm
+	pubKey []byte
+}
+
 // TokenManager issues and verifies JWTs using the configured pinned algorithm.
 type TokenManager struct {
+	mu         sync.RWMutex
 	alg        string
 	secret     []byte
 	signer     crypto.Signer
 	verifyKeys map[string]crypto.Signer
+	peerKeys   map[string]peerVerifyKey
 	issuer     string
 	accessTTL  time.Duration
 	refreshTTL time.Duration
@@ -112,6 +120,7 @@ func NewTokenManagerWithOptions(opts TokenManagerOptions) (*TokenManager, error)
 		}
 		tm.signer = opts.Signer
 		tm.verifyKeys = make(map[string]crypto.Signer, 1+len(opts.VerifyKeys))
+		tm.peerKeys = make(map[string]peerVerifyKey)
 		tm.verifyKeys[opts.Signer.KeyID()] = opts.Signer
 		for _, vk := range opts.VerifyKeys {
 			if vk != nil && vk.Algorithm() == crypto.SignMLDSA87 {
@@ -128,6 +137,34 @@ func NewTokenManagerWithOptions(opts TokenManagerOptions) (*TokenManager, error)
 // Algorithm returns the active pinned JWT signing algorithm.
 func (m *TokenManager) Algorithm() string {
 	return m.alg
+}
+
+// AddMLDSAPublicKey dynamically registers a trusted peer node's ML-DSA-87 public key
+// so JWTs signed by that paired peer validate on this node (thread-safe).
+func (m *TokenManager) AddMLDSAPublicKey(kid string, alg crypto.SignAlgorithm, pubKeyBytes []byte) error {
+	if kid == "" || len(pubKeyBytes) == 0 {
+		return errors.New("kid and public key bytes are required")
+	}
+	if alg != crypto.SignMLDSA87 {
+		return fmt.Errorf("federated JWT verification requires ML-DSA-87, got %s", alg)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.peerKeys == nil {
+		m.peerKeys = make(map[string]peerVerifyKey)
+	}
+	m.peerKeys[kid] = peerVerifyKey{
+		alg:    alg,
+		pubKey: append([]byte(nil), pubKeyBytes...),
+	}
+	return nil
+}
+
+// RemoveVerifyKey revokes a dynamically registered peer verification key immediately.
+func (m *TokenManager) RemoveVerifyKey(kid string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.peerKeys, kid)
 }
 
 // SetClock overrides the time source (intended for deterministic tests).
@@ -195,8 +232,18 @@ func (m *TokenManager) Verify(tokenString, expectedType string) (*Claims, error)
 		if header.Kid == "" {
 			return nil, domain.ErrInvalidToken
 		}
-		vk, ok := m.verifyKeys[header.Kid]
-		if !ok || !vk.Verify(crypto.ContextJWT, []byte(signingInput), sigBytes) {
+		m.mu.RLock()
+		vk, okSigner := m.verifyKeys[header.Kid]
+		pk, okPeer := m.peerKeys[header.Kid]
+		m.mu.RUnlock()
+
+		verified := false
+		if okSigner {
+			verified = vk.Verify(crypto.ContextJWT, []byte(signingInput), sigBytes)
+		} else if okPeer {
+			verified = crypto.VerifyMLDSA(pk.alg, pk.pubKey, crypto.ContextJWT, []byte(signingInput), sigBytes) == nil
+		}
+		if !verified {
 			return nil, domain.ErrInvalidToken
 		}
 	default:

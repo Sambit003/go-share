@@ -169,6 +169,11 @@ func (s *Store) applyRecordLocked(rec walRecord) error {
 		u := rec.User.toDomain()
 		s.users[u.ID] = u
 		s.usersByEmail[u.Email] = u.ID
+	case opUserUpsert:
+		if rec.User == nil {
+			return errors.New("missing user in wal record")
+		}
+		s.applyUserUpsertLocked(rec.User.toDomain())
 	case opFileCreate:
 		if rec.File == nil {
 			return errors.New("missing file in wal record")
@@ -422,6 +427,61 @@ func (r *userRepo) Create(ctx context.Context, user *domain.User) error {
 	r.s.users[cp.ID] = cp
 	r.s.usersByEmail[email] = cp.ID
 	return r.s.maybeCompactLocked()
+}
+
+func (s *Store) applyUserUpsertLocked(incoming domain.User) {
+	incoming.Email = domain.NormalizeEmail(incoming.Email)
+	if existingID, exists := s.usersByEmail[incoming.Email]; exists {
+		cur := s.users[existingID]
+		canonical := cur
+		if incoming.CreatedAt.Before(cur.CreatedAt) || (incoming.CreatedAt.Equal(cur.CreatedAt) && incoming.ID < cur.ID) {
+			delete(s.users, cur.ID)
+			canonical.ID = incoming.ID
+			canonical.CreatedAt = incoming.CreatedAt
+		}
+		if incoming.UpdatedAt.After(cur.UpdatedAt) {
+			canonical.Name = incoming.Name
+			canonical.PasswordHash = incoming.PasswordHash
+			canonical.UpdatedAt = incoming.UpdatedAt
+		}
+		s.users[canonical.ID] = canonical
+		s.usersByEmail[incoming.Email] = canonical.ID
+		return
+	}
+	s.users[incoming.ID] = incoming
+	s.usersByEmail[incoming.Email] = incoming.ID
+}
+
+func (r *userRepo) UpsertSynced(ctx context.Context, user *domain.User) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	cp := *user
+	cp.Email = domain.NormalizeEmail(cp.Email)
+	su := toStoredUser(cp)
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opUserUpsert, User: &su}); err != nil {
+		return err
+	}
+	r.s.applyUserUpsertLocked(cp)
+	return r.s.maybeCompactLocked()
+}
+
+func (r *userRepo) ListAll(ctx context.Context) ([]domain.User, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	out := make([]domain.User, 0, len(r.s.users))
+	for _, u := range r.s.users {
+		out = append(out, u)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
 }
 
 func (r *userRepo) GetByID(ctx context.Context, id string) (*domain.User, error) {

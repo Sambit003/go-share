@@ -27,10 +27,16 @@ type RecipientEnvelopeInput struct {
 
 // PQCService manages user post-quantum identity keys and per-recipient file key envelopes.
 type PQCService struct {
-	keys   repository.PQCKeyRepository
-	files  repository.FileRepository
-	shares repository.ShareRepository
-	now    func() time.Time
+	keys            repository.PQCKeyRepository
+	files           repository.FileRepository
+	shares          repository.ShareRepository
+	now             func() time.Time
+	onKeyRegistered func(domain.UserPQCKey)
+}
+
+// SetOnKeyRegistered attaches an optional callback fired after a user's PQC key is registered/rotated.
+func (s *PQCService) SetOnKeyRegistered(fn func(domain.UserPQCKey)) {
+	s.onKeyRegistered = fn
 }
 
 // NewPQCService constructs a PQCService.
@@ -72,6 +78,9 @@ func (s *PQCService) RegisterKey(ctx context.Context, userID string, in Register
 	}
 	if err := s.keys.UpsertUserKey(ctx, key); err != nil {
 		return nil, err
+	}
+	if s.onKeyRegistered != nil {
+		s.onKeyRegistered(key.PublicView())
 	}
 	return key, nil
 }

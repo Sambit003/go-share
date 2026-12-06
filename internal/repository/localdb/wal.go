@@ -26,6 +26,7 @@ type opType string
 
 const (
 	opUserCreate  opType = "user_create"
+	opUserUpsert  opType = "user_upsert"
 	opFileCreate  opType = "file_create"
 	opFileUpdate  opType = "file_update"
 	opFileDelete  opType = "file_delete"
