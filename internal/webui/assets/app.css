@@ -81,16 +81,17 @@ header {
 .stack { display: flex; flex-direction: column; gap: 0.65rem; }
 .hidden { display: none !important; }
 
-input, select, button {
+input, select, textarea, button {
   font: inherit;
   border-radius: 8px;
   padding: 0.5rem 0.75rem;
   border: 1px solid var(--border);
 }
-input, select {
+input, select, textarea {
   background: var(--surface-2);
   color: var(--text);
 }
+textarea { width: 100%; resize: vertical; }
 button {
   background: var(--accent-strong);
   color: #fff;

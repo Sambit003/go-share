@@ -22,10 +22,12 @@ import (
 	"go-share/internal/auth"
 	"go-share/internal/bootstrap"
 	"go-share/internal/buildinfo"
+	"go-share/internal/clipboard"
 	"go-share/internal/config"
 	"go-share/internal/crypto"
 	"go-share/internal/discovery/mdns"
 	"go-share/internal/domain"
+	"go-share/internal/events"
 	"go-share/internal/httpapi"
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
@@ -517,7 +519,31 @@ func runServe(args []string, errOut io.Writer) error {
 		}
 	}
 
+	eventBroker := events.NewBroker()
+	clipboardStore, err := clipboard.NewStore()
+	if err != nil {
+		return fmt.Errorf("initialize encrypted RAM clipboard: %w", err)
+	}
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				clipboardStore.SweepExpired()
+			}
+		}
+	}()
+
 	meshRegistry := mesh.NewPeerRegistry(localNode, logger)
+	meshRegistry.SetOnPeerOnline(func(n mesh.NodeInfo) {
+		eventBroker.Publish(events.Event{
+			Type: events.TypeMeshPeerOnline,
+			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "urls": n.URLs},
+		})
+	})
 	fileSvc.SetLocalNodeID(localNode.NodeID)
 	meshPairing, err := mesh.NewPairingService(ctx, meshRegistry, peerRepo, pqcSigner, caCertPEM)
 	if err != nil {
@@ -538,10 +564,19 @@ func runServe(args []string, errOut io.Writer) error {
 	})
 	fileSvc.SetMeshHooks(
 		func(f domain.File) {
+			eventBroker.Publish(events.Event{
+				Type:   events.TypeFileCreated,
+				UserID: f.OwnerID,
+				Data:   map[string]any{"file_id": f.ID, "name": f.Name, "size": f.Size},
+			})
 			go meshCatalog.BroadcastFile(context.Background(), f)
 			go meshTransfers.EnqueueForReplicatePolicy(context.Background(), f)
 		},
 		func(fileID string) {
+			eventBroker.Publish(events.Event{
+				Type: events.TypeFileDeleted,
+				Data: map[string]any{"file_id": fileID},
+			})
 			go meshCatalog.BroadcastDelete(context.Background(), fileID)
 		},
 	)
@@ -583,6 +618,8 @@ func runServe(args []string, errOut io.Writer) error {
 		MeshIdentitySync:   meshIdentitySync,
 		MeshCatalog:        meshCatalog,
 		MeshTransfers:      meshTransfers,
+		EventBroker:        eventBroker,
+		Clipboard:          clipboardStore,
 	})
 
 	srv := &http.Server{

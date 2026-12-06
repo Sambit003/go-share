@@ -4,6 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Go-Share — LAN Encrypted File Sharing</title>
+  <meta name="theme-color" content="#0f172a">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/app/assets/icon.svg">
   <link rel="stylesheet" href="/app/assets/app.css">
 </head>
 <body>
@@ -22,6 +25,7 @@
     <div class="tabs">
       <button class="tab active" data-tab="files" type="button">Files &amp; Resumable Upload</button>
       <button class="tab" data-tab="nodes" type="button">LAN Nodes</button>
+      <button class="tab" data-tab="clipboard" type="button">LAN Clipboard</button>
       <button class="tab" data-tab="drop" type="button">Quick-Drop PIN</button>
       <button class="tab" data-tab="security" type="button">LAN &amp; Security</button>
     </div>
@@ -154,6 +158,28 @@
             </thead>
             <tbody id="transfers-tbody"></tbody>
           </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- LAN Clipboard Tab -->
+    <section id="tab-clipboard" class="stack hidden">
+      <div class="card">
+        <h2>Encrypted RAM-Only LAN Clipboard</h2>
+        <p class="muted">Share URLs, commands, or snippets across paired devices. Stored exclusively in volatile RAM encrypted with an ephemeral AES-256-GCM key (max 64 KiB, auto-expires, never written to disk).</p>
+        <div class="stack mt-md">
+          <textarea id="clipboard-text" rows="5" placeholder="Paste a URL, command, or text snippet to share across your LAN..."></textarea>
+          <div class="row">
+            <select id="clipboard-ttl">
+              <option value="300">Expires in 5 minutes</option>
+              <option value="900">Expires in 15 minutes</option>
+              <option value="1800">Expires in 30 minutes</option>
+            </select>
+            <button id="clipboard-save-btn" type="button">Send to LAN Clipboard</button>
+            <button id="clipboard-copy-btn" class="secondary" type="button">Copy Local</button>
+            <button id="clipboard-clear-btn" class="danger" type="button">Wipe RAM</button>
+          </div>
+          <div id="clipboard-meta" class="mono muted"></div>
         </div>
       </div>
     </section>

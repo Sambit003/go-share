@@ -9,7 +9,9 @@ import (
 	"strings"
 
 	"go-share/internal/auth"
+	"go-share/internal/clipboard"
 	"go-share/internal/crypto"
+	"go-share/internal/events"
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/repository"
@@ -53,6 +55,8 @@ type Dependencies struct {
 	MeshIdentitySync   *mesh.IdentitySyncService
 	MeshCatalog        *mesh.CatalogService
 	MeshTransfers      *mesh.TransferQueue
+	EventBroker        *events.Broker
+	Clipboard          *clipboard.Store
 }
 
 type route struct {
@@ -188,9 +192,22 @@ func NewHandler(deps Dependencies) http.Handler {
 	dropH := &dropHandler{
 		dropSvc:        deps.DropService,
 		shareSvc:       deps.ShareService,
+		broker:         deps.EventBroker,
 		logger:         deps.Logger,
 		maxUploadBytes: deps.MaxUploadBytes,
 		trustedProxies: deps.TrustedProxies,
+	}
+	eventsH := &eventsHandler{
+		broker: deps.EventBroker,
+		tokens: deps.Tokens,
+		logger: deps.Logger,
+	}
+	clipH := &clipboardHandler{
+		store:    deps.Clipboard,
+		broker:   deps.EventBroker,
+		pairing:  deps.MeshPairing,
+		registry: deps.MeshRegistry,
+		logger:   deps.Logger,
 	}
 	meshH := &meshHandler{
 		registry:     deps.MeshRegistry,
@@ -216,6 +233,8 @@ func NewHandler(deps Dependencies) http.Handler {
 	}))
 	rt.handle(http.MethodGet, "/app/{page}", http.HandlerFunc(webui.ServeIndex))
 	rt.handle(http.MethodGet, "/s/{token}", http.HandlerFunc(webui.ServeSharePage))
+	rt.handle(http.MethodGet, "/manifest.webmanifest", http.HandlerFunc(webui.ServeManifest))
+	rt.handle(http.MethodGet, "/sw.js", http.HandlerFunc(webui.ServeServiceWorker))
 
 	// Health & OpenAPI docs (unauthenticated, unthrottled)
 	rt.handle(http.MethodGet, "/healthz", http.HandlerFunc(healthH.liveness))
@@ -243,6 +262,13 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodPost, "/api/v1/mesh/push", limitMW(requireAuth(http.HandlerFunc(meshH.pushFile))))
 	rt.handle(http.MethodGet, "/api/v1/mesh/transfers", limitMW(requireAuth(http.HandlerFunc(meshH.listTransfers))))
 	rt.handle(http.MethodDelete, "/api/v1/mesh/transfers/{id}", limitMW(requireAuth(http.HandlerFunc(meshH.cancelTransfer))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/sync/clipboard", limitMW(meshH.requireSignedPeer(http.HandlerFunc(clipH.syncFromPeer))))
+
+	// Real-time SSE events & RAM-only encrypted LAN clipboard
+	rt.handle(http.MethodGet, "/api/v1/events", http.HandlerFunc(eventsH.stream))
+	rt.handle(http.MethodPost, "/api/v1/clipboard", limitMW(requireAuth(http.HandlerFunc(clipH.set))))
+	rt.handle(http.MethodGet, "/api/v1/clipboard", limitMW(requireAuth(http.HandlerFunc(clipH.get))))
+	rt.handle(http.MethodDelete, "/api/v1/clipboard", limitMW(requireAuth(http.HandlerFunc(clipH.delete))))
 
 	// Auth endpoints
 	rt.handle(http.MethodPost, "/api/v1/auth/register", limitMW(http.HandlerFunc(authH.register)))

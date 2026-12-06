@@ -31,6 +31,17 @@ func ServeSharePage(w http.ResponseWriter, r *http.Request) {
 	serveEmbeddedFile(w, "assets/share.html", "text/html; charset=utf-8")
 }
 
+// ServeManifest serves the air-gapped PWA manifest (GET /manifest.webmanifest).
+func ServeManifest(w http.ResponseWriter, r *http.Request) {
+	serveEmbeddedFile(w, "assets/manifest.webmanifest", "application/manifest+json; charset=utf-8")
+}
+
+// ServeServiceWorker serves the air-gapped PWA service worker (GET /sw.js).
+func ServeServiceWorker(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Service-Worker-Allowed", "/")
+	serveEmbeddedFile(w, "assets/sw.js", "application/javascript; charset=utf-8")
+}
+
 // ServeAsset serves static CSS/JS assets under /app/assets/{name}.
 func ServeAsset(w http.ResponseWriter, r *http.Request, name string) {
 	clean := path.Clean("/" + strings.TrimSpace(name))

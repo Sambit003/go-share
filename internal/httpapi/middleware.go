@@ -119,6 +119,16 @@ func (sr *statusRecorder) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func (sr *statusRecorder) Flush() {
+	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
 // LoggingMiddleware logs structured HTTP request telemetry via slog.
 func LoggingMiddleware(logger *slog.Logger, trustedProxies []netip.Prefix) Middleware {
 	return func(next http.Handler) http.Handler {

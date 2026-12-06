@@ -1,7 +1,9 @@
 package httpapi_test
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -23,8 +25,10 @@ import (
 	"time"
 
 	"go-share/internal/auth"
+	"go-share/internal/clipboard"
 	"go-share/internal/crypto"
 	"go-share/internal/domain"
+	"go-share/internal/events"
 	"go-share/internal/httpapi"
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
@@ -48,6 +52,8 @@ type testEnv struct {
 	meshIDSync    *mesh.IdentitySyncService
 	meshCatalog   *mesh.CatalogService
 	meshTransfers *mesh.TransferQueue
+	eventBroker   *events.Broker
+	clipboard     *clipboard.Store
 	pqcSigner     crypto.Signer
 	now        time.Time
 	mu         sync.Mutex
@@ -148,6 +154,14 @@ func newTestEnvWithJWTAlg(t *testing.T, rps float64, burst int, jwtAlg string) *
 	meshTransfers := mesh.NewTransferQueue(mem.MeshTransfers(), meshCatalog, meshPair, meshReg, mem.Files(), logger)
 	meshTransfers.SetClock(clock)
 	env.meshTransfers = meshTransfers
+	eventBroker := events.NewBroker()
+	env.eventBroker = eventBroker
+	clipStore, err := clipboard.NewStore()
+	if err != nil {
+		t.Fatalf("clipboard.NewStore: %v", err)
+	}
+	clipStore.SetClock(clock)
+	env.clipboard = clipStore
 	authSvc.SetOnUserRegistered(func(u domain.User) {
 		meshIDSync.BroadcastUser(t.Context(), u)
 	})
@@ -156,10 +170,19 @@ func newTestEnvWithJWTAlg(t *testing.T, rps float64, burst int, jwtAlg string) *
 	})
 	fileSvc.SetMeshHooks(
 		func(f domain.File) {
+			eventBroker.Publish(events.Event{
+				Type:   events.TypeFileCreated,
+				UserID: f.OwnerID,
+				Data:   map[string]any{"file_id": f.ID, "name": f.Name},
+			})
 			meshCatalog.BroadcastFile(t.Context(), f)
 			meshTransfers.EnqueueForReplicatePolicy(t.Context(), f)
 		},
 		func(fileID string) {
+			eventBroker.Publish(events.Event{
+				Type: events.TypeFileDeleted,
+				Data: map[string]any{"file_id": fileID},
+			})
 			meshCatalog.BroadcastDelete(t.Context(), fileID)
 		},
 	)
@@ -192,6 +215,8 @@ func newTestEnvWithJWTAlg(t *testing.T, rps float64, burst int, jwtAlg string) *
 		MeshIdentitySync:   meshIDSync,
 		MeshCatalog:        meshCatalog,
 		MeshTransfers:      meshTransfers,
+		EventBroker:        eventBroker,
+		Clipboard:          clipStore,
 	})
 
 	env.server = httptest.NewServer(handler)
@@ -1989,5 +2014,154 @@ func TestMeshOfflineTransferQueueAndWakeOnReconnect(t *testing.T) {
 	_ = dl2.Body.Close()
 	if dl2.StatusCode != http.StatusOK || !bytes.Equal(got2, payload2) || dl2.Header.Get("X-GoShare-Served-By") != "" {
 		t.Fatalf("Node B local download of auto-replicated file 2 failed: status=%d servedBy=%q", dl2.StatusCode, dl2.Header.Get("X-GoShare-Served-By"))
+	}
+}
+
+func TestSSEEventsClipboardGossipAndPWAAssets(t *testing.T) {
+	nodeA := newTestEnvWithJWTAlg(t, 0, 0, auth.AlgMLDSA87)
+	nodeB := newTestEnvWithJWTAlg(t, 0, 0, auth.AlgMLDSA87)
+
+	_, aliceTokenA, _ := nodeA.registerUser(t, "alice-sse@lan.local", "Alice", "Password123!")
+	_, bobTokenB, _ := nodeB.registerUser(t, "bob-sse@lan.local", "Bob", "Password123!")
+
+	// Pair Node A <-> Node B
+	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nil)
+	var offer mesh.PairingOffer
+	_ = json.NewDecoder(startResp.Body).Decode(&offer)
+	_ = startResp.Body.Close()
+
+	accResp := nodeB.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/accept", bobTokenB, mesh.AcceptPairingInput{
+		PeerURL:             nodeA.server.URL,
+		Code:                offer.Code,
+		ExpectedFingerprint: offer.FingerprintSHA384,
+	}, nil)
+	_ = accResp.Body.Close()
+	if accResp.StatusCode != http.StatusCreated {
+		t.Fatalf("pair accept failed: status=%d", accResp.StatusCode)
+	}
+
+	// 1. PWA assets (manifest, service worker, SVG icon) with strict CSP
+	manResp := nodeA.doJSON(t, http.MethodGet, "/manifest.webmanifest", "", nil, nil)
+	var manifest map[string]any
+	_ = json.NewDecoder(manResp.Body).Decode(&manifest)
+	_ = manResp.Body.Close()
+	if manResp.StatusCode != http.StatusOK || !strings.Contains(manResp.Header.Get("Content-Type"), "application/manifest+json") ||
+		manResp.Header.Get("Content-Security-Policy") != webui.CSPHeader || manifest["short_name"] != "Go-Share" {
+		t.Fatalf("unexpected manifest response: status=%d ct=%q csp=%q body=%+v",
+			manResp.StatusCode, manResp.Header.Get("Content-Type"), manResp.Header.Get("Content-Security-Policy"), manifest)
+	}
+
+	swResp := nodeA.doJSON(t, http.MethodGet, "/sw.js", "", nil, nil)
+	swBody, _ := io.ReadAll(swResp.Body)
+	_ = swResp.Body.Close()
+	if swResp.StatusCode != http.StatusOK || swResp.Header.Get("Service-Worker-Allowed") != "/" || !strings.Contains(string(swBody), "goshare-shell") {
+		t.Fatalf("unexpected sw.js response: status=%d sw-allowed=%q", swResp.StatusCode, swResp.Header.Get("Service-Worker-Allowed"))
+	}
+
+	iconResp := nodeA.doJSON(t, http.MethodGet, "/app/assets/icon.svg", "", nil, nil)
+	iconBody, _ := io.ReadAll(iconResp.Body)
+	_ = iconResp.Body.Close()
+	if iconResp.StatusCode != http.StatusOK || !strings.Contains(iconResp.Header.Get("Content-Type"), "image/svg+xml") || !strings.Contains(string(iconBody), "<svg") {
+		t.Fatalf("unexpected icon.svg response: status=%d ct=%q", iconResp.StatusCode, iconResp.Header.Get("Content-Type"))
+	}
+
+	// 2. Unauthenticated SSE stream is rejected with 401
+	unauthSSE := nodeA.doJSON(t, http.MethodGet, "/api/v1/events", "", nil, nil)
+	_ = unauthSSE.Body.Close()
+	if unauthSSE.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /api/v1/events, got %d", unauthSSE.StatusCode)
+	}
+
+	// 3. Connect live SSE stream on Node B as Alice (using Node A's federated ML-DSA-87 JWT!)
+	sseCtx, sseCancel := context.WithCancel(t.Context())
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, nodeB.server.URL+"/api/v1/events?access_token="+aliceTokenA, nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("connect SSE on Node B: %v", err)
+	}
+	if sseResp.StatusCode != http.StatusOK || !strings.Contains(sseResp.Header.Get("Content-Type"), "text/event-stream") {
+		_ = sseResp.Body.Close()
+		t.Fatalf("unexpected SSE headers: status=%d ct=%q", sseResp.StatusCode, sseResp.Header.Get("Content-Type"))
+	}
+
+	lineCh := make(chan string, 32)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		for sc.Scan() {
+			lineCh <- sc.Text()
+		}
+		close(lineCh)
+	}()
+
+	waitForLine := func(substr string) {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case line, ok := <-lineCh:
+				if !ok {
+					t.Fatalf("SSE stream closed before seeing %q", substr)
+				}
+				if strings.Contains(line, substr) {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for SSE line containing %q", substr)
+			}
+		}
+	}
+
+	waitForLine("event: connected")
+
+	// 4. Set RAM-only encrypted clipboard on Node A -> gossips over ML-DSA-87 peer RPC to Node B AND triggers SSE event on Node B!
+	secretSnippet := "https://goshare-win.local:8443/s/demo-lan-snippet"
+	clipSet := nodeA.doJSON(t, http.MethodPost, "/api/v1/clipboard", aliceTokenA, map[string]any{
+		"text":        secretSnippet,
+		"ttl_seconds": 120,
+		"gossip":      true,
+	}, nil)
+	_ = clipSet.Body.Close()
+	if clipSet.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/v1/clipboard failed: %d", clipSet.StatusCode)
+	}
+
+	// Node B receives real-time clipboard.updated SSE event from gossip!
+	waitForLine("event: clipboard.updated")
+
+	// Verify GET /api/v1/clipboard on Node B returns the exact decrypted snippet
+	clipGetB := nodeB.doJSON(t, http.MethodGet, "/api/v1/clipboard", aliceTokenA, nil, nil)
+	var gotClip clipboard.Snippet
+	_ = json.NewDecoder(clipGetB.Body).Decode(&gotClip)
+	_ = clipGetB.Body.Close()
+	if clipGetB.StatusCode != http.StatusOK || gotClip.Text != secretSnippet {
+		t.Fatalf("gossiped clipboard mismatch on Node B: status=%d clip=%+v", clipGetB.StatusCode, gotClip)
+	}
+
+	// Confirm ZERO files were written to Node A's storage dir for the RAM-only clipboard!
+	entries, _ := os.ReadDir(nodeA.storageDir)
+	for _, ent := range entries {
+		if ent.Name() != ".staging" {
+			t.Fatalf("RAM-only clipboard should never write to disk, found %q", ent.Name())
+		}
+	}
+
+	// Advance clock past TTL -> clipboard automatically vanishes (404)
+	nodeA.advanceClock(3 * time.Minute)
+	expiredGet := nodeA.doJSON(t, http.MethodGet, "/api/v1/clipboard", aliceTokenA, nil, nil)
+	_ = expiredGet.Body.Close()
+	if expiredGet.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for expired RAM clipboard, got %d", expiredGet.StatusCode)
+	}
+
+	// Close SSE client and verify subscriber count drops to 0 cleanly
+	sseCancel()
+	_ = sseResp.Body.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && nodeB.eventBroker.SubscriberCount() > 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if nodeB.eventBroker.SubscriberCount() != 0 {
+		t.Fatalf("expected 0 active SSE subscribers after disconnect, got %d", nodeB.eventBroker.SubscriberCount())
 	}
 }
