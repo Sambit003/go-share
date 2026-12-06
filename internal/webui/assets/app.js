@@ -36,7 +36,7 @@ async function apiFetch(path, opts = {}) {
 
 function setTab(name) {
   document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
-  ['files', 'drop', 'security'].forEach((t) => {
+  ['files', 'nodes', 'drop', 'security'].forEach((t) => {
     const el = $('tab-' + t);
     if (!el) return;
     if (t === name && (t !== 'files' || accessToken)) {
@@ -45,6 +45,7 @@ function setTab(name) {
       el.classList.add('hidden');
     }
   });
+  if (name === 'nodes') loadMeshNodes();
   if (name === 'security' && accessToken) loadSystemInfo();
   if (name === 'drop' && accessToken) loadDropSessions();
 }
@@ -348,6 +349,80 @@ async function guestDropUpload() {
   $('guest-drop-status').textContent = 'Delivered securely: ' + data.name + ' (' + fmtBytes(data.size) + ')';
 }
 
+async function loadMeshNodes() {
+  const selfEl = $('self-node-info');
+  const tbody = $('peers-tbody');
+  try {
+    const selfResp = await fetch('/api/v1/mesh/self');
+    if (selfResp.ok) {
+      const s = await selfResp.json();
+      const fpShort = s.signing_key_fp ? s.signing_key_fp.slice(0, 24) + '...' : 'n/a';
+      selfEl.textContent = `${s.name} (${s.hostname}) · ${s.os}/${s.arch} · id=${s.node_id} · ML-DSA-87=${fpShort}`;
+    }
+  } catch (_) {}
+
+  tbody.innerHTML = '';
+  if (!accessToken) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 5;
+    td.className = 'muted';
+    td.textContent = 'Sign in to inspect discovered LAN peers.';
+    tr.append(td);
+    tbody.append(tr);
+    return;
+  }
+
+  const resp = await apiFetch('/api/v1/mesh/peers');
+  if (!resp.ok) return;
+  const data = await resp.json();
+  const peers = data.peers || [];
+  if (peers.length === 0) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 5;
+    td.className = 'muted';
+    td.textContent = 'No other Go-Share nodes discovered on this LAN yet.';
+    tr.append(td);
+    tbody.append(tr);
+    return;
+  }
+
+  for (const p of peers) {
+    const tr = document.createElement('tr');
+    const tdName = document.createElement('td');
+    tdName.textContent = p.name || p.hostname || p.node_id;
+
+    const tdOS = document.createElement('td');
+    tdOS.textContent = (p.os && p.arch) ? `${p.os}/${p.arch}` : 'unknown';
+
+    const tdURL = document.createElement('td');
+    const primaryURL = (p.urls && p.urls[0]) ? p.urls[0] : '';
+    if (primaryURL) {
+      const a = document.createElement('a');
+      a.href = primaryURL;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.textContent = primaryURL;
+      tdURL.append(a);
+    } else {
+      tdURL.textContent = p.hostname || 'n/a';
+    }
+
+    const tdStatus = document.createElement('td');
+    const statusText = (p.online ? 'Online' : 'Offline') + (p.paired ? ' · Paired' : '');
+    tdStatus.className = p.online ? 'status-ok' : 'muted';
+    tdStatus.textContent = statusText;
+
+    const tdFP = document.createElement('td');
+    tdFP.className = 'mono muted';
+    tdFP.textContent = p.signing_key_fp ? p.signing_key_fp.slice(0, 16) + '...' : 'n/a';
+
+    tr.append(tdName, tdOS, tdURL, tdStatus, tdFP);
+    tbody.append(tr);
+  }
+}
+
 async function loadSystemInfo() {
   const [netR, cryR] = await Promise.all([
     apiFetch('/api/v1/system/network'),
@@ -411,6 +486,7 @@ $('upload-cancel-btn').addEventListener('click', async () => {
   showFlash('Upload cancelled');
 });
 $('refresh-files-btn').addEventListener('click', loadFiles);
+$('refresh-nodes-btn').addEventListener('click', loadMeshNodes);
 $('search-input').addEventListener('input', loadFiles);
 $('create-link-btn').addEventListener('click', createShareLink);
 $('close-share-btn').addEventListener('click', () => $('share-modal').classList.add('hidden'));

@@ -1,0 +1,333 @@
+package mesh
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"go-share/internal/discovery/mdns"
+)
+
+const (
+	DefaultBrowseInterval = 15 * time.Second
+	DefaultBrowseTimeout  = 2 * time.Second
+	DefaultPeerTTL        = 45 * time.Second
+)
+
+// BrowseFunc queries the local network for active Go-Share mDNS peers.
+type BrowseFunc func(ctx context.Context, serviceType string, timeout time.Duration) ([]mdns.DiscoveredPeer, error)
+
+// PeerRegistry maintains a live, thread-safe view of discovered and paired Go-Share LAN nodes.
+type PeerRegistry struct {
+	mu           sync.RWMutex
+	self         NodeInfo
+	peers        map[string]*NodeInfo // keyed by NodeID (or fallback URL/instance key for legacy v0.1.0 peers)
+	now          func() time.Time
+	browseFn     BrowseFunc
+	logger       *slog.Logger
+	onPeerOnline func(NodeInfo)
+}
+
+// NewPeerRegistry creates a PeerRegistry initialized with the local node's identity.
+func NewPeerRegistry(self NodeInfo, logger *slog.Logger) *PeerRegistry {
+	return &PeerRegistry{
+		self:     self,
+		peers:    make(map[string]*NodeInfo),
+		now:      time.Now,
+		browseFn: mdns.Browse,
+		logger:   logger,
+	}
+}
+
+// SetClock overrides the time source (intended for deterministic tests).
+func (r *PeerRegistry) SetClock(fn func() time.Time) {
+	if fn != nil {
+		r.mu.Lock()
+		r.now = fn
+		r.mu.Unlock()
+	}
+}
+
+// SetBrowseFunc overrides the mDNS discovery function (intended for deterministic tests).
+func (r *PeerRegistry) SetBrowseFunc(fn BrowseFunc) {
+	if fn != nil {
+		r.mu.Lock()
+		r.browseFn = fn
+		r.mu.Unlock()
+	}
+}
+
+// SetOnPeerOnline registers an optional callback fired whenever a peer transitions to online.
+func (r *PeerRegistry) SetOnPeerOnline(fn func(NodeInfo)) {
+	r.mu.Lock()
+	r.onPeerOnline = fn
+	r.mu.Unlock()
+}
+
+// Self returns a snapshot of the local node's identity with a current timestamp.
+func (r *PeerRegistry) Self() NodeInfo {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	cp := cloneNodeInfo(r.self)
+	cp.Online = true
+	cp.LastSeenAt = r.now().UTC()
+	return cp
+}
+
+// UpsertDiscovered records a peer discovered via mDNS, ignoring self announcements.
+func (r *PeerRegistry) UpsertDiscovered(info NodeInfo) {
+	key := peerKey(info)
+	if key == "" {
+		return
+	}
+
+	var notifyFn func(NodeInfo)
+	var snapshot NodeInfo
+	becameOnline := false
+
+	r.mu.Lock()
+	if r.isSelfLocked(info) {
+		r.mu.Unlock()
+		return
+	}
+
+	now := r.now().UTC()
+	existing, ok := r.peers[key]
+	if !ok {
+		cp := cloneNodeInfo(info)
+		cp.Online = true
+		cp.LastSeenAt = now
+		r.peers[key] = &cp
+		becameOnline = true
+		snapshot = cloneNodeInfo(cp)
+	} else {
+		wasOnline := existing.Online
+		if info.Name != "" {
+			existing.Name = info.Name
+		}
+		if info.Hostname != "" {
+			existing.Hostname = info.Hostname
+		}
+		if info.OS != "" {
+			existing.OS = info.OS
+		}
+		if info.Arch != "" {
+			existing.Arch = info.Arch
+		}
+		if info.Version != "" {
+			existing.Version = info.Version
+		}
+		if len(info.URLs) > 0 {
+			existing.URLs = append([]string(nil), info.URLs...)
+		}
+		existing.TLS = info.TLS
+		if info.SigningKeyFP != "" {
+			existing.SigningKeyFP = info.SigningKeyFP
+		}
+		existing.Online = true
+		existing.LastSeenAt = now
+		if !wasOnline {
+			becameOnline = true
+			snapshot = cloneNodeInfo(*existing)
+		}
+	}
+	notifyFn = r.onPeerOnline
+	r.mu.Unlock()
+
+	if becameOnline && notifyFn != nil {
+		notifyFn(snapshot)
+	}
+}
+
+// MarkStaleOffline transitions peers not seen within ttl to Online=false and evicts
+// unpaired peers that have been offline longer than 3*ttl.
+func (r *PeerRegistry) MarkStaleOffline(ttl time.Duration) int {
+	if ttl <= 0 {
+		ttl = DefaultPeerTTL
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := r.now().UTC()
+	changed := 0
+	for k, p := range r.peers {
+		age := now.Sub(p.LastSeenAt)
+		if age >= ttl && p.Online {
+			p.Online = false
+			changed++
+		}
+		if !p.Paired && age >= 3*ttl {
+			delete(r.peers, k)
+		}
+	}
+	return changed
+}
+
+// ListPeers returns all known LAN peers sorted with paired & online peers first.
+func (r *PeerRegistry) ListPeers() []NodeInfo {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	out := make([]NodeInfo, 0, len(r.peers))
+	for _, p := range r.peers {
+		out = append(out, cloneNodeInfo(*p))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Paired != out[j].Paired {
+			return out[i].Paired
+		}
+		if out[i].Online != out[j].Online {
+			return out[i].Online
+		}
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].NodeID < out[j].NodeID
+	})
+	return out
+}
+
+// ScanOnce runs a single mDNS discovery pass and updates peer online/offline state.
+func (r *PeerRegistry) ScanOnce(ctx context.Context, browseTimeout, peerTTL time.Duration) error {
+	if browseTimeout <= 0 {
+		browseTimeout = DefaultBrowseTimeout
+	}
+	if peerTTL <= 0 {
+		peerTTL = DefaultPeerTTL
+	}
+
+	r.mu.RLock()
+	browse := r.browseFn
+	r.mu.RUnlock()
+
+	discovered, err := browse(ctx, mdns.DefaultServiceType, browseTimeout)
+	if err != nil {
+		r.MarkStaleOffline(peerTTL)
+		return err
+	}
+	for _, p := range discovered {
+		r.UpsertDiscovered(nodeInfoFromMDNSPeer(p))
+	}
+	r.MarkStaleOffline(peerTTL)
+	return nil
+}
+
+// StartWatcher launches a background goroutine that periodically scans the LAN via mDNS
+// until ctx is cancelled.
+func (r *PeerRegistry) StartWatcher(ctx context.Context, interval, browseTimeout, peerTTL time.Duration) {
+	if interval <= 0 {
+		interval = DefaultBrowseInterval
+	}
+	if browseTimeout <= 0 {
+		browseTimeout = DefaultBrowseTimeout
+	}
+	if peerTTL <= 0 {
+		peerTTL = DefaultPeerTTL
+	}
+
+	go func() {
+		// Initial immediate discovery pass.
+		scanCtx, cancel := context.WithTimeout(ctx, browseTimeout+time.Second)
+		if err := r.ScanOnce(scanCtx, browseTimeout, peerTTL); err != nil && r.logger != nil {
+			r.logger.Debug("initial LAN peer scan unavailable", "error", err)
+		}
+		cancel()
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				sctx, scancel := context.WithTimeout(ctx, browseTimeout+time.Second)
+				if err := r.ScanOnce(sctx, browseTimeout, peerTTL); err != nil && r.logger != nil {
+					r.logger.Debug("periodic LAN peer scan error", "error", err)
+				}
+				scancel()
+			}
+		}
+	}()
+}
+
+func (r *PeerRegistry) isSelfLocked(info NodeInfo) bool {
+	if r.self.NodeID != "" && info.NodeID != "" && strings.EqualFold(r.self.NodeID, info.NodeID) {
+		return true
+	}
+	if r.self.Hostname != "" && info.Hostname != "" && strings.EqualFold(r.self.Hostname, info.Hostname) {
+		// Only match by hostname when NodeID wasn't provided (legacy v0.1.0 peers).
+		if info.NodeID == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func peerKey(info NodeInfo) string {
+	if info.NodeID != "" {
+		return "id:" + strings.ToLower(info.NodeID)
+	}
+	if len(info.URLs) > 0 {
+		return "url:" + strings.ToLower(info.URLs[0])
+	}
+	if info.Hostname != "" {
+		return "host:" + strings.ToLower(info.Hostname)
+	}
+	return ""
+}
+
+func nodeInfoFromMDNSPeer(p mdns.DiscoveredPeer) NodeInfo {
+	tlsEnabled := strings.EqualFold(p.TXT["tls"], "true")
+	scheme := "http"
+	if tlsEnabled {
+		scheme = "https"
+	}
+
+	urls := make([]string, 0, len(p.Addrs)+1)
+	if host := strings.TrimSuffix(strings.TrimSpace(p.Hostname), "."); host != "" && p.Port > 0 {
+		urls = append(urls, fmt.Sprintf("%s://%s:%d", scheme, host, p.Port))
+	}
+	for _, addr := range p.Addrs {
+		if p.Port > 0 {
+			urls = append(urls, fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(addr.String(), strconv.Itoa(int(p.Port)))))
+		}
+	}
+	if len(urls) == 0 {
+		if u := p.URL(); u != "" {
+			urls = append(urls, u)
+		}
+	}
+
+	name := strings.TrimSpace(p.TXT["node_name"])
+	if name == "" {
+		name = strings.TrimSpace(p.InstanceName)
+	}
+	return NodeInfo{
+		NodeID:       strings.TrimSpace(p.TXT["node_id"]),
+		Name:         name,
+		Hostname:     strings.TrimSuffix(strings.TrimSpace(p.Hostname), "."),
+		OS:           strings.TrimSpace(p.TXT["os"]),
+		Arch:         strings.TrimSpace(p.TXT["arch"]),
+		Version:      strings.TrimSpace(p.TXT["version"]),
+		URLs:         urls,
+		TLS:          tlsEnabled,
+		SigningKeyFP: strings.TrimSpace(p.TXT["pqc_fp"]),
+		Online:       true,
+	}
+}
+
+func cloneNodeInfo(n NodeInfo) NodeInfo {
+	cp := n
+	if n.URLs != nil {
+		cp.URLs = append([]string(nil), n.URLs...)
+	} else {
+		cp.URLs = []string{}
+	}
+	return cp
+}

@@ -27,6 +27,7 @@ import (
 	"go-share/internal/discovery/mdns"
 	"go-share/internal/httpapi"
 	"go-share/internal/lan"
+	"go-share/internal/mesh"
 	"go-share/internal/qr"
 	"go-share/internal/repository"
 	"go-share/internal/repository/localdb"
@@ -185,8 +186,8 @@ func runDiscover(args []string, out, errOut io.Writer) error {
 	}
 	fmt.Fprintf(out, "Discovered %d go-share node(s) on the local network:\n", len(peers))
 	for _, p := range peers {
-		fmt.Fprintf(out, "  - %s  %s  (addrs=%v version=%s tls=%s)\n",
-			p.InstanceName, p.URL(), p.Addrs, p.TXT["version"], p.TXT["tls"])
+		fmt.Fprintf(out, "  - %s  %s  (addrs=%v node_id=%s os=%s/%s version=%s tls=%s)\n",
+			p.InstanceName, p.URL(), p.Addrs, p.TXT["node_id"], p.TXT["os"], p.TXT["arch"], p.TXT["version"], p.TXT["tls"])
 	}
 	return nil
 }
@@ -456,6 +457,7 @@ func runServe(args []string, errOut io.Writer) error {
 	}
 
 	reachableURLs := lan.ReachableURLs(scheme, listenAddr, endpoints, cfg.PublicBaseURL)
+	localNode := mesh.BuildLocalNodeInfo(pqcSigner, cfg.NodeName, cfg.MDNSHostname, reachableURLs, tlsConfig != nil)
 
 	// Start mDNS / DNS-SD LAN advertisement (degrades gracefully if UDP 5353 is blocked)
 	if cfg.MDNSEnabled {
@@ -466,6 +468,10 @@ func runServe(args []string, errOut io.Writer) error {
 					lanIPs = append(lanIPs, ep.Addr)
 				}
 			}
+			pqcFPShort := localNode.SigningKeyFP
+			if len(pqcFPShort) > 32 {
+				pqcFPShort = pqcFPShort[:32]
+			}
 			adv, err := mdns.NewAdvertiser(mdns.ServiceConfig{
 				InstanceName: cfg.MDNSInstanceName,
 				ServiceType:  mdns.DefaultServiceType,
@@ -473,9 +479,14 @@ func runServe(args []string, errOut io.Writer) error {
 				Port:         port,
 				IPs:          lanIPs,
 				TXT: map[string]string{
-					"version": buildinfo.Version,
-					"tls":     strconv.FormatBool(tlsConfig != nil),
-					"api":     "/api/v1",
+					"version":   buildinfo.Version,
+					"tls":       strconv.FormatBool(tlsConfig != nil),
+					"api":       "/api/v1",
+					"node_id":   localNode.NodeID,
+					"node_name": localNode.Name,
+					"os":        localNode.OS,
+					"arch":      localNode.Arch,
+					"pqc_fp":    pqcFPShort,
 				},
 				Logger: logger,
 			})
@@ -491,9 +502,15 @@ func runServe(args []string, errOut io.Writer) error {
 				}()
 				mdnsURL := fmt.Sprintf("%s://%s.local:%d", scheme, strings.TrimSuffix(cfg.MDNSHostname, ".local"), port)
 				reachableURLs = append([]string{mdnsURL}, reachableURLs...)
-				logger.Info("advertising go-share via mDNS/DNS-SD", "url", mdnsURL, "service", mdns.DefaultServiceType)
+				localNode.URLs = append([]string(nil), reachableURLs...)
+				logger.Info("advertising go-share via mDNS/DNS-SD", "url", mdnsURL, "node_id", localNode.NodeID, "service", mdns.DefaultServiceType)
 			}
 		}
+	}
+
+	meshRegistry := mesh.NewPeerRegistry(localNode, logger)
+	if cfg.MDNSEnabled {
+		meshRegistry.StartWatcher(ctx, mesh.DefaultBrowseInterval, mesh.DefaultBrowseTimeout, mesh.DefaultPeerTTL)
 	}
 
 	// Wire HTTP API
@@ -525,6 +542,7 @@ func runServe(args []string, errOut io.Writer) error {
 		CACertPEM:          caCertPEM,
 		TLSCertInfo:        tlsCertInfo,
 		PQCSigner:          pqcSigner,
+		MeshRegistry:       meshRegistry,
 	})
 
 	srv := &http.Server{

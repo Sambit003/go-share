@@ -21,6 +21,7 @@
 
     <div class="tabs">
       <button class="tab active" data-tab="files" type="button">Files &amp; Resumable Upload</button>
+      <button class="tab" data-tab="nodes" type="button">LAN Nodes</button>
       <button class="tab" data-tab="drop" type="button">Quick-Drop PIN</button>
       <button class="tab" data-tab="security" type="button">LAN &amp; Security</button>
     </div>
@@ -99,6 +100,30 @@
         <div id="share-link-result" class="stack hidden mt-lg">
           <div class="mono" id="share-link-url"></div>
           <div class="qr-wrap"><img id="share-link-qr" alt="Share QR code"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- LAN Nodes Tab -->
+    <section id="tab-nodes" class="stack hidden">
+      <div class="card">
+        <div class="row space-between">
+          <h2 class="m-0">This Node</h2>
+          <button id="refresh-nodes-btn" class="secondary" type="button">Refresh Peers</button>
+        </div>
+        <div id="self-node-info" class="mono muted mt-md">Loading local node identity...</div>
+      </div>
+
+      <div class="card">
+        <h2>Discovered LAN Peers</h2>
+        <p class="muted">Active Go-Share servers discovered automatically on your local network via mDNS/DNS-SD.</p>
+        <div class="scroll-x mt-md">
+          <table>
+            <thead>
+              <tr><th>Node</th><th>Platform</th><th>Address</th><th>Status</th><th>ML-DSA-87 Fingerprint</th></tr>
+            </thead>
+            <tbody id="peers-tbody"></tbody>
+          </table>
         </div>
       </div>
     </section>
