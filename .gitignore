@@ -1,6 +1,6 @@
 # Binaries & build artifacts
-bin/
-dist/
+/bin/
+/dist/
 *.exe
 *.exe~
 *.dll
@@ -27,6 +27,7 @@ web/node_modules/
 web/.next/
 web/out/
 web/next-env.d.ts
+*.tsbuildinfo
 
 # IDE & OS files
 .idea/
