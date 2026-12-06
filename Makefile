@@ -1,39 +1,23 @@
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
-DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)
-LDFLAGS := -s -w \
-	-X go-share/internal/buildinfo.Version=$(VERSION) \
-	-X go-share/internal/buildinfo.Commit=$(COMMIT) \
-	-X go-share/internal/buildinfo.Date=$(DATE)
+.PHONY: web-install web-build build test vet dev-web dev-api
 
-.PHONY: run build build-postgres test test-race vet docker-up docker-lan-up docker-down clean
+web-install:
+	cd web && npm ci
 
-run:
-	go run ./cmd/server
+web-build:
+	cd web && npm run typecheck && npm run build:embed
 
-build:
-	go build -trimpath -ldflags "$(LDFLAGS)" -o bin/go-share ./cmd/server
-
-build-postgres:
-	go build -tags postgres -trimpath -ldflags "$(LDFLAGS)" -o bin/go-share ./cmd/server
-
-test:
-	go test -v ./...
-
-test-race:
-	go test -race -cover ./...
+build: web-build
+	go build -trimpath -o bin/go-share ./cmd/server
 
 vet:
 	go vet ./...
 
-docker-up:
-	docker compose up --build -d
+test: web-build
+	go vet ./...
+	go test -race -count=1 ./...
 
-docker-lan-up:
-	docker compose -f docker-compose.lan.yml up --build -d
+dev-web:
+	cd web && npm run dev
 
-docker-down:
-	docker compose down -v
-
-clean:
-	rm -rf bin uploads coverage.txt
+dev-api:
+	go run ./cmd/server serve --auto-init

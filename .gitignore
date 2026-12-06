@@ -1,6 +1,6 @@
 # Binaries & build artifacts
-bin/
-dist/
+/bin/
+/dist/
 *.exe
 *.exe~
 *.dll
@@ -21,6 +21,13 @@ config.local.yaml
 uploads/
 data/
 tmp/
+
+# Next.js frontend build & dependencies (embedded into internal/webui/dist during build)
+web/node_modules/
+web/.next/
+web/out/
+web/next-env.d.ts
+*.tsbuildinfo
 
 # IDE & OS files
 .idea/
