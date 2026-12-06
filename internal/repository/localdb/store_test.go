@@ -510,3 +510,52 @@ func TestLocalDBMeshCatalogMetadataDurability(t *testing.T) {
 		t.Fatalf("expected LocalOnly=true to return 1 file, got=%+v err=%v", localPage, err)
 	}
 }
+
+func TestLocalDBMeshTransferQueueDurability(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 6, 21, 0, 0, 0, time.UTC)
+
+	s, err := localdb.Open(ctx, localdb.Options{Dir: dir, SyncMode: "full"})
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+	job := &domain.MeshTransferJob{
+		ID:           "job-1",
+		OwnerID:      "u-1",
+		FileID:       "f-1",
+		FileName:     "notes.pdf",
+		FileSHA384:   "abc123",
+		TargetNodeID: "node-linux",
+		Status:       domain.TransferStatusPending,
+		Attempts:     2,
+		NextRetryAt:  now.Add(45 * time.Second),
+		LastError:    "dial tcp: connection refused",
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := s.MeshTransfers().Upsert(ctx, job); err != nil {
+		t.Fatalf("Upsert job: %v", err)
+	}
+	if err := s.Compact(ctx); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	_ = s.Close()
+
+	s2, err := localdb.Open(ctx, localdb.Options{Dir: dir, SyncMode: "full"})
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	defer s2.Close()
+
+	got, err := s2.MeshTransfers().GetByID(ctx, "job-1")
+	if err != nil || got.Status != domain.TransferStatusPending || got.Attempts != 2 || got.FileSHA384 != "abc123" {
+		t.Fatalf("transfer job corrupted across reopen: got=%+v err=%v", got, err)
+	}
+	if err := s2.MeshTransfers().Delete(ctx, "job-1"); err != nil {
+		t.Fatalf("Delete job: %v", err)
+	}
+	if _, err := s2.MeshTransfers().GetByID(ctx, "job-1"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
+}

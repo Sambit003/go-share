@@ -29,22 +29,24 @@ type Store struct {
 	linksByHash  map[string]string
 	shares       map[string]domain.FileShare
 	pqcKeys      map[string]domain.UserPQCKey      // keyID -> key
-	envelopes    map[string]domain.FileKeyEnvelope // fileID|recipientID -> envelope
-	trustedPeers map[string]domain.TrustedPeer     // nodeID -> trusted peer
+	envelopes     map[string]domain.FileKeyEnvelope // fileID|recipientID -> envelope
+	trustedPeers  map[string]domain.TrustedPeer     // nodeID -> trusted peer
+	meshTransfers map[string]domain.MeshTransferJob // jobID -> transfer job
 }
 
 // NewStore creates a new empty in-memory Store.
 func NewStore() *Store {
 	return &Store{
-		users:        make(map[string]domain.User),
-		usersByEmail: make(map[string]string),
-		files:        make(map[string]domain.File),
-		links:        make(map[string]domain.ShareLink),
-		linksByHash:  make(map[string]string),
-		shares:       make(map[string]domain.FileShare),
-		pqcKeys:      make(map[string]domain.UserPQCKey),
-		envelopes:    make(map[string]domain.FileKeyEnvelope),
-		trustedPeers: make(map[string]domain.TrustedPeer),
+		users:         make(map[string]domain.User),
+		usersByEmail:  make(map[string]string),
+		files:         make(map[string]domain.File),
+		links:         make(map[string]domain.ShareLink),
+		linksByHash:   make(map[string]string),
+		shares:        make(map[string]domain.FileShare),
+		pqcKeys:       make(map[string]domain.UserPQCKey),
+		envelopes:     make(map[string]domain.FileKeyEnvelope),
+		trustedPeers:  make(map[string]domain.TrustedPeer),
+		meshTransfers: make(map[string]domain.MeshTransferJob),
 	}
 }
 
@@ -160,7 +162,8 @@ func (s *Store) Files() repository.FileRepository               { return &FileRe
 func (s *Store) Users() repository.UserRepository               { return s }
 func (s *Store) Shares() repository.ShareRepository             { return s }
 func (s *Store) PQCKeys() repository.PQCKeyRepository           { return s }
-func (s *Store) TrustedPeers() repository.TrustedPeerRepository { return &TrustedPeerRepo{s: s} }
+func (s *Store) TrustedPeers() repository.TrustedPeerRepository   { return &TrustedPeerRepo{s: s} }
+func (s *Store) MeshTransfers() repository.MeshTransferRepository { return &MeshTransferRepo{s: s} }
 
 func cloneFile(f domain.File) domain.File {
 	if f.WrappedDEK != nil {
@@ -810,8 +813,64 @@ func (r *TrustedPeerRepo) Delete(ctx context.Context, nodeID string) error {
 	return nil
 }
 
+// --- MeshTransferRepository ---
+
+type MeshTransferRepo struct{ s *Store }
+
+func (r *MeshTransferRepo) Upsert(ctx context.Context, job *domain.MeshTransferJob) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	r.s.meshTransfers[job.ID] = *job
+	return nil
+}
+
+func (r *MeshTransferRepo) GetByID(ctx context.Context, id string) (*domain.MeshTransferJob, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+	j, ok := r.s.meshTransfers[id]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	cp := j
+	return &cp, nil
+}
+
+func (r *MeshTransferRepo) List(ctx context.Context) ([]domain.MeshTransferJob, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+	out := make([]domain.MeshTransferJob, 0, len(r.s.meshTransfers))
+	for _, j := range r.s.meshTransfers {
+		out = append(out, j)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (r *MeshTransferRepo) Delete(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	if _, ok := r.s.meshTransfers[id]; !ok {
+		return domain.ErrNotFound
+	}
+	delete(r.s.meshTransfers, id)
+	return nil
+}
+
 // Compile-time checks.
 var (
-	_ repository.FileRepository        = (*FileRepo)(nil)
-	_ repository.TrustedPeerRepository = (*TrustedPeerRepo)(nil)
+	_ repository.FileRepository         = (*FileRepo)(nil)
+	_ repository.TrustedPeerRepository  = (*TrustedPeerRepo)(nil)
+	_ repository.MeshTransferRepository = (*MeshTransferRepo)(nil)
 )

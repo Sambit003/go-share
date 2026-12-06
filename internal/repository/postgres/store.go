@@ -59,7 +59,8 @@ func (s *Store) Users() repository.UserRepository               { return &UserRe
 func (s *Store) Files() repository.FileRepository               { return &FileRepo{db: s.db} }
 func (s *Store) Shares() repository.ShareRepository             { return &ShareRepo{db: s.db} }
 func (s *Store) PQCKeys() repository.PQCKeyRepository           { return &PQCKeyRepo{db: s.db} }
-func (s *Store) TrustedPeers() repository.TrustedPeerRepository { return &TrustedPeerRepo{db: s.db} }
+func (s *Store) TrustedPeers() repository.TrustedPeerRepository   { return &TrustedPeerRepo{db: s.db} }
+func (s *Store) MeshTransfers() repository.MeshTransferRepository { return &MeshTransferRepo{db: s.db} }
 
 func isUniqueViolation(err error) bool {
 	if err == nil {
@@ -887,11 +888,93 @@ func (r *TrustedPeerRepo) Delete(ctx context.Context, nodeID string) error {
 	return nil
 }
 
+// --- MeshTransferRepo ---
+
+type MeshTransferRepo struct{ db *sql.DB }
+
+func (r *MeshTransferRepo) Upsert(ctx context.Context, job *domain.MeshTransferJob) error {
+	const q = `
+		INSERT INTO mesh_transfer_jobs (id, owner_id, file_id, file_name, file_sha384, target_node_id, status, attempts, next_retry_at, last_error, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		ON CONFLICT (id) DO UPDATE SET
+			status = EXCLUDED.status, attempts = EXCLUDED.attempts,
+			next_retry_at = EXCLUDED.next_retry_at, last_error = EXCLUDED.last_error,
+			updated_at = EXCLUDED.updated_at`
+	_, err := r.db.ExecContext(ctx, q,
+		job.ID, job.OwnerID, job.FileID, job.FileName, job.FileSHA384, job.TargetNodeID,
+		string(job.Status), job.Attempts, job.NextRetryAt.UTC(), job.LastError,
+		job.CreatedAt.UTC(), job.UpdatedAt.UTC(),
+	)
+	if err != nil {
+		return fmt.Errorf("upsert mesh transfer job: %w", err)
+	}
+	return nil
+}
+
+func (r *MeshTransferRepo) GetByID(ctx context.Context, id string) (*domain.MeshTransferJob, error) {
+	const q = `
+		SELECT id, owner_id, file_id, file_name, file_sha384, target_node_id, status, attempts, next_retry_at, last_error, created_at, updated_at
+		FROM mesh_transfer_jobs WHERE id = $1`
+	var j domain.MeshTransferJob
+	var status string
+	err := r.db.QueryRowContext(ctx, q, id).Scan(
+		&j.ID, &j.OwnerID, &j.FileID, &j.FileName, &j.FileSHA384, &j.TargetNodeID,
+		&status, &j.Attempts, &j.NextRetryAt, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get mesh transfer job: %w", err)
+	}
+	j.Status = domain.MeshTransferStatus(status)
+	return &j, nil
+}
+
+func (r *MeshTransferRepo) List(ctx context.Context) ([]domain.MeshTransferJob, error) {
+	const q = `
+		SELECT id, owner_id, file_id, file_name, file_sha384, target_node_id, status, attempts, next_retry_at, last_error, created_at, updated_at
+		FROM mesh_transfer_jobs ORDER BY created_at DESC`
+	rows, err := r.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("list mesh transfer jobs: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]domain.MeshTransferJob, 0)
+	for rows.Next() {
+		var j domain.MeshTransferJob
+		var status string
+		if err := rows.Scan(
+			&j.ID, &j.OwnerID, &j.FileID, &j.FileName, &j.FileSHA384, &j.TargetNodeID,
+			&status, &j.Attempts, &j.NextRetryAt, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan mesh transfer job: %w", err)
+		}
+		j.Status = domain.MeshTransferStatus(status)
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+func (r *MeshTransferRepo) Delete(ctx context.Context, id string) error {
+	res, err := r.db.ExecContext(ctx, `DELETE FROM mesh_transfer_jobs WHERE id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("delete mesh transfer job: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
 var (
-	_ repository.UserRepository        = (*UserRepo)(nil)
-	_ repository.FileRepository        = (*FileRepo)(nil)
-	_ repository.ShareRepository       = (*ShareRepo)(nil)
-	_ repository.PQCKeyRepository      = (*PQCKeyRepo)(nil)
-	_ repository.TrustedPeerRepository = (*TrustedPeerRepo)(nil)
-	_ repository.HealthChecker         = (*Store)(nil)
+	_ repository.UserRepository         = (*UserRepo)(nil)
+	_ repository.FileRepository         = (*FileRepo)(nil)
+	_ repository.ShareRepository        = (*ShareRepo)(nil)
+	_ repository.PQCKeyRepository       = (*PQCKeyRepo)(nil)
+	_ repository.TrustedPeerRepository  = (*TrustedPeerRepo)(nil)
+	_ repository.MeshTransferRepository = (*MeshTransferRepo)(nil)
+	_ repository.HealthChecker          = (*Store)(nil)
 )

@@ -27,7 +27,12 @@ var MeshPeersUp string
 //go:embed 005_mesh_catalog.up.sql
 var MeshCatalogUp string
 
+// MeshTransfersUp adds durable offline-resilient peer transfer job queue storage.
+//
+//go:embed 006_mesh_transfers.up.sql
+var MeshTransfersUp string
+
 // AllUp returns the ordered, idempotent SQL migration statements.
 func AllUp() []string {
-	return []string{InitialSchemaUp, SHA384DigestUp, PQCKeysUp, MeshPeersUp, MeshCatalogUp}
+	return []string{InitialSchemaUp, SHA384DigestUp, PQCKeysUp, MeshPeersUp, MeshCatalogUp, MeshTransfersUp}
 }

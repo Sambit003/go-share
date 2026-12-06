@@ -43,11 +43,12 @@ type testEnv struct {
 	shareSvc   *service.ShareService
 	uploadMgr  *service.UploadSessionManager
 	dropSvc    *service.DropService
-	meshReg     *mesh.PeerRegistry
-	meshPair    *mesh.PairingService
-	meshIDSync  *mesh.IdentitySyncService
-	meshCatalog *mesh.CatalogService
-	pqcSigner   crypto.Signer
+	meshReg       *mesh.PeerRegistry
+	meshPair      *mesh.PairingService
+	meshIDSync    *mesh.IdentitySyncService
+	meshCatalog   *mesh.CatalogService
+	meshTransfers *mesh.TransferQueue
+	pqcSigner     crypto.Signer
 	now        time.Time
 	mu         sync.Mutex
 }
@@ -144,6 +145,9 @@ func newTestEnvWithJWTAlg(t *testing.T, rps float64, burst int, jwtAlg string) *
 		t.Fatalf("NewCatalogService: %v", err)
 	}
 	env.meshCatalog = meshCatalog
+	meshTransfers := mesh.NewTransferQueue(mem.MeshTransfers(), meshCatalog, meshPair, meshReg, mem.Files(), logger)
+	meshTransfers.SetClock(clock)
+	env.meshTransfers = meshTransfers
 	authSvc.SetOnUserRegistered(func(u domain.User) {
 		meshIDSync.BroadcastUser(t.Context(), u)
 	})
@@ -153,6 +157,7 @@ func newTestEnvWithJWTAlg(t *testing.T, rps float64, burst int, jwtAlg string) *
 	fileSvc.SetMeshHooks(
 		func(f domain.File) {
 			meshCatalog.BroadcastFile(t.Context(), f)
+			meshTransfers.EnqueueForReplicatePolicy(t.Context(), f)
 		},
 		func(fileID string) {
 			meshCatalog.BroadcastDelete(t.Context(), fileID)
@@ -186,6 +191,7 @@ func newTestEnvWithJWTAlg(t *testing.T, rps float64, burst int, jwtAlg string) *
 		MeshPairing:        meshPair,
 		MeshIdentitySync:   meshIDSync,
 		MeshCatalog:        meshCatalog,
+		MeshTransfers:      meshTransfers,
 	})
 
 	env.server = httptest.NewServer(handler)
@@ -1820,5 +1826,168 @@ func TestMeshUnifiedCatalogProxyDownloadAndHPKEPush(t *testing.T) {
 	_ = offlineDL.Body.Close()
 	if offlineDL.StatusCode != http.StatusOK || !bytes.Equal(gotOffline, payload) || offlineDL.Header.Get("X-GoShare-Served-By") != "" {
 		t.Fatalf("offline download on Node B after push failed: status=%d len=%d servedBy=%q", offlineDL.StatusCode, len(gotOffline), offlineDL.Header.Get("X-GoShare-Served-By"))
+	}
+}
+
+func TestMeshOfflineTransferQueueAndWakeOnReconnect(t *testing.T) {
+	nodeA := newTestEnvWithJWTAlg(t, 0, 0, auth.AlgMLDSA87)
+	nodeB := newTestEnvWithJWTAlg(t, 0, 0, auth.AlgMLDSA87)
+
+	_, aliceTokenA, _ := nodeA.registerUser(t, "alice-queue@lan.local", "Alice", "Password123!")
+	_, bobTokenB, _ := nodeB.registerUser(t, "bob-queue@lan.local", "Bob", "Password123!")
+
+	// Pair Node A <-> Node B
+	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nil)
+	var offer mesh.PairingOffer
+	_ = json.NewDecoder(startResp.Body).Decode(&offer)
+	_ = startResp.Body.Close()
+
+	accResp := nodeB.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/accept", bobTokenB, mesh.AcceptPairingInput{
+		PeerURL:             nodeA.server.URL,
+		Code:                offer.Code,
+		ExpectedFingerprint: offer.FingerprintSHA384,
+	}, nil)
+	_ = accResp.Body.Close()
+	if accResp.StatusCode != http.StatusCreated {
+		t.Fatalf("pair accept failed: status=%d", accResp.StatusCode)
+	}
+
+	nodeBID := nodeB.meshReg.Self().NodeID
+
+	// Simulate Node B going offline (unreachable endpoint + stale in mDNS PeerRegistry)
+	peerB, err := nodeA.memStore.TrustedPeers().GetByNodeID(t.Context(), nodeBID)
+	if err != nil {
+		t.Fatalf("GetByNodeID: %v", err)
+	}
+	peerB.BaseURLs = []string{"http://127.0.0.1:1"}
+	if err := nodeA.memStore.TrustedPeers().Upsert(t.Context(), peerB); err != nil {
+		t.Fatalf("Upsert offline peer URL: %v", err)
+	}
+	nodeA.advanceClock(2 * time.Minute)
+	nodeB.advanceClock(2 * time.Minute)
+	nodeA.meshReg.MarkStaleOffline(mesh.DefaultPeerTTL)
+
+	// 1. Upload offline-notes.pdf and push while Node B is offline -> 202 Accepted with durable queued job
+	payload1 := []byte("queued-while-laptop-asleep-pqc-encrypted-payload")
+	up1, f1 := nodeA.uploadFile(t, aliceTokenA, "offline-notes.pdf", payload1, map[string]string{"encryption_mode": "managed"}, nil)
+	_ = up1.Body.Close()
+	if up1.StatusCode != http.StatusCreated {
+		t.Fatalf("upload 1 failed: %d", up1.StatusCode)
+	}
+
+	push1 := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/push", aliceTokenA, map[string]string{
+		"file_id":        f1.ID,
+		"target_node_id": nodeBID,
+	}, nil)
+	var queued1 struct {
+		Queued bool                   `json:"queued"`
+		Job    domain.MeshTransferJob `json:"job"`
+	}
+	_ = json.NewDecoder(push1.Body).Decode(&queued1)
+	_ = push1.Body.Close()
+	if push1.StatusCode != http.StatusAccepted || !queued1.Queued || queued1.Job.Status != domain.TransferStatusPending {
+		t.Fatalf("expected 202 queued transfer, got status=%d resp=%+v", push1.StatusCode, queued1)
+	}
+
+	// Duplicate push deduplicates to the EXACT same pending job ID
+	push1Dup := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/push", aliceTokenA, map[string]string{
+		"file_id":        f1.ID,
+		"target_node_id": nodeBID,
+	}, nil)
+	var queued1Dup struct {
+		Queued bool                   `json:"queued"`
+		Job    domain.MeshTransferJob `json:"job"`
+	}
+	_ = json.NewDecoder(push1Dup.Body).Decode(&queued1Dup)
+	_ = push1Dup.Body.Close()
+	if push1Dup.StatusCode != http.StatusAccepted || queued1Dup.Job.ID != queued1.Job.ID {
+		t.Fatalf("expected duplicate push to deduplicate to job %s, got %+v", queued1.Job.ID, queued1Dup)
+	}
+
+	// 2. Upload with sync_policy=replicate -> auto-enqueues durable transfer job
+	payload2 := []byte("auto-replicated-policy-file-contents")
+	up2, f2 := nodeA.uploadFile(t, aliceTokenA, "auto-sync.txt", payload2, map[string]string{
+		"encryption_mode": "managed",
+		"sync_policy":     "replicate",
+	}, nil)
+	_ = up2.Body.Close()
+	if up2.StatusCode != http.StatusCreated {
+		t.Fatalf("upload 2 failed: %d", up2.StatusCode)
+	}
+
+	// 3. Upload a 3rd file, queue it, and test DELETE /api/v1/mesh/transfers/{id} cancellation
+	up3, f3 := nodeA.uploadFile(t, aliceTokenA, "cancel-me.txt", []byte("cancel"), map[string]string{"encryption_mode": "managed"}, nil)
+	_ = up3.Body.Close()
+	push3 := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/push", aliceTokenA, map[string]string{
+		"file_id":        f3.ID,
+		"target_node_id": nodeBID,
+	}, nil)
+	var queued3 struct {
+		Job domain.MeshTransferJob `json:"job"`
+	}
+	_ = json.NewDecoder(push3.Body).Decode(&queued3)
+	_ = push3.Body.Close()
+
+	delJob := nodeA.doJSON(t, http.MethodDelete, "/api/v1/mesh/transfers/"+queued3.Job.ID, aliceTokenA, nil, nil)
+	_ = delJob.Body.Close()
+	if delJob.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 cancelling queued transfer, got %d", delJob.StatusCode)
+	}
+
+	// 4. Worker attempt while still offline applies exponential backoff (remains pending with Attempts=1)
+	if n := nodeA.meshTransfers.ProcessDue(t.Context()); n != 2 {
+		t.Fatalf("expected 2 pending jobs processed while offline, got %d", n)
+	}
+	afterFail, _ := nodeA.memStore.MeshTransfers().GetByID(t.Context(), queued1.Job.ID)
+	if afterFail.Status != domain.TransferStatusPending || afterFail.Attempts != 1 || !afterFail.NextRetryAt.After(nodeA.now) {
+		t.Fatalf("expected exponential backoff after offline attempt, got %+v", afterFail)
+	}
+
+	// 5. Wake-on-mDNS: Node B reconnects on the LAN -> updates peer URL, clears backoff immediately!
+	nodeA.meshReg.UpsertDiscovered(mesh.NodeInfo{
+		NodeID: nodeBID,
+		Name:   "Node-B-Reconnected",
+		URLs:   []string{nodeB.server.URL},
+	})
+	if n := nodeA.meshTransfers.ProcessDue(t.Context()); n != 2 {
+		t.Fatalf("expected wake-on-mDNS to make both backed-off jobs immediately due, processed=%d", n)
+	}
+
+	// Verify GET /api/v1/mesh/transfers shows 2 completed + 1 cancelled
+	listT := nodeA.doJSON(t, http.MethodGet, "/api/v1/mesh/transfers", aliceTokenA, nil, nil)
+	var tResp struct {
+		Items []domain.MeshTransferJob `json:"items"`
+	}
+	_ = json.NewDecoder(listT.Body).Decode(&tResp)
+	_ = listT.Body.Close()
+	if listT.StatusCode != http.StatusOK || len(tResp.Items) != 3 {
+		t.Fatalf("unexpected transfers list: status=%d items=%+v", listT.StatusCode, tResp.Items)
+	}
+	completedCount, cancelledCount := 0, 0
+	for _, j := range tResp.Items {
+		switch j.Status {
+		case domain.TransferStatusCompleted:
+			completedCount++
+		case domain.TransferStatusCancelled:
+			cancelledCount++
+		}
+	}
+	if completedCount != 2 || cancelledCount != 1 {
+		t.Fatalf("expected 2 completed and 1 cancelled jobs, got %+v", tResp.Items)
+	}
+
+	// Verify Node B now holds BOTH local encrypted replicas and decrypts both byte-for-byte!
+	dl1 := nodeB.doJSON(t, http.MethodGet, "/api/v1/files/"+f1.ID+"/download", aliceTokenA, nil, nil)
+	got1, _ := io.ReadAll(dl1.Body)
+	_ = dl1.Body.Close()
+	if dl1.StatusCode != http.StatusOK || !bytes.Equal(got1, payload1) || dl1.Header.Get("X-GoShare-Served-By") != "" {
+		t.Fatalf("Node B local download of queued file 1 failed: status=%d servedBy=%q", dl1.StatusCode, dl1.Header.Get("X-GoShare-Served-By"))
+	}
+
+	dl2 := nodeB.doJSON(t, http.MethodGet, "/api/v1/files/"+f2.ID+"/download", aliceTokenA, nil, nil)
+	got2, _ := io.ReadAll(dl2.Body)
+	_ = dl2.Body.Close()
+	if dl2.StatusCode != http.StatusOK || !bytes.Equal(got2, payload2) || dl2.Header.Get("X-GoShare-Served-By") != "" {
+		t.Fatalf("Node B local download of auto-replicated file 2 failed: status=%d servedBy=%q", dl2.StatusCode, dl2.Header.Get("X-GoShare-Served-By"))
 	}
 }

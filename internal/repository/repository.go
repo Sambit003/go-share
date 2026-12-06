@@ -62,6 +62,14 @@ type TrustedPeerRepository interface {
 	Delete(ctx context.Context, nodeID string) error
 }
 
+// MeshTransferRepository persists offline-resilient peer transfer jobs.
+type MeshTransferRepository interface {
+	Upsert(ctx context.Context, job *domain.MeshTransferJob) error
+	GetByID(ctx context.Context, id string) (*domain.MeshTransferJob, error)
+	List(ctx context.Context) ([]domain.MeshTransferJob, error)
+	Delete(ctx context.Context, id string) error
+}
+
 // HealthChecker checks backing store readiness.
 type HealthChecker interface {
 	Ping(ctx context.Context) error

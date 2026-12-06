@@ -47,7 +47,10 @@ function setTab(name) {
       el.classList.add('hidden');
     }
   });
-  if (name === 'nodes') loadMeshNodes();
+  if (name === 'nodes') {
+    loadMeshNodes();
+    loadMeshTransfers();
+  }
   if (name === 'security' && accessToken) loadSystemInfo();
   if (name === 'drop' && accessToken) loadDropSessions();
 }
@@ -107,6 +110,10 @@ async function pushFileToPeer(file, targetPeer) {
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     showFlash(data.error || 'Failed to push file to ' + (targetPeer.name || targetPeer.node_id), true);
+    return;
+  }
+  if (resp.status === 202 && data.queued) {
+    showFlash('Peer offline \u2014 queued ' + file.name + ' for automatic delivery when ' + (targetPeer.name || targetPeer.node_id) + ' reconnects');
     return;
   }
   showFlash('Sent ' + file.name + ' to ' + (targetPeer.name || targetPeer.node_id));
@@ -522,6 +529,52 @@ async function loadMeshNodes() {
     }
 
     tr.append(tdName, tdOS, tdURL, tdStatus, tdFP, tdAct);
+    tbody.append(tr);
+  }
+  await loadMeshTransfers();
+}
+
+async function loadMeshTransfers() {
+  const tbody = $('transfers-tbody');
+  if (!tbody) return;
+  tbody.innerHTML = '';
+  if (!accessToken) return;
+  const resp = await apiFetch('/api/v1/mesh/transfers');
+  if (!resp.ok) return;
+  const data = await resp.json();
+  const items = data.items || [];
+  if (items.length === 0) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 5;
+    td.className = 'muted';
+    td.textContent = 'No pending or recent peer transfers.';
+    tr.append(td);
+    tbody.append(tr);
+    return;
+  }
+  for (const j of items) {
+    const tr = document.createElement('tr');
+    const tdFile = document.createElement('td');
+    tdFile.textContent = j.file_name || j.file_id;
+    const tdTarget = document.createElement('td');
+    tdTarget.textContent = peerDisplayName(j.target_node_id);
+    const tdStatus = document.createElement('td');
+    tdStatus.textContent = j.status + (j.last_error ? ' (' + j.last_error + ')' : '');
+    const tdAtt = document.createElement('td');
+    tdAtt.textContent = String(j.attempts || 0);
+    const tdAct = document.createElement('td');
+    if (j.status === 'pending' || j.status === 'failed') {
+      const cancelBtn = document.createElement('button');
+      cancelBtn.className = 'danger';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.onclick = async () => {
+        const r = await apiFetch('/api/v1/mesh/transfers/' + encodeURIComponent(j.id), { method: 'DELETE' });
+        if (r.ok) loadMeshTransfers();
+      };
+      tdAct.append(cancelBtn);
+    }
+    tr.append(tdFile, tdTarget, tdStatus, tdAtt, tdAct);
     tbody.append(tr);
   }
 }
