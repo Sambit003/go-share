@@ -43,6 +43,7 @@ type File struct {
 	ID             string         `json:"id"`
 	OwnerID        string         `json:"owner_id"`
 	Name           string         `json:"name"`
+	FolderPath     string         `json:"folder_path,omitempty"`
 	ContentType    string         `json:"content_type"`
 	Size           int64          `json:"size"`
 	SHA256         string         `json:"sha256"`
@@ -104,15 +105,62 @@ func SanitizeFilename(name string) string {
 	return cleaned
 }
 
+// SanitizeFolderPath normalizes a POSIX-style relative folder path (e.g. "projects/go-share/docs"),
+// rejecting path traversal ("..", "."), control characters, drive prefixes, and excessive depth.
+// Empty or "/" input returns ("", nil) representing the root folder.
+func SanitizeFolderPath(raw string) (string, error) {
+	s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	s = strings.Trim(s, "/")
+	if s == "" {
+		return "", nil
+	}
+	if len(s) > 512 {
+		return "", NewValidationError("folder_path", "folder path exceeds 512 characters")
+	}
+	parts := strings.Split(s, "/")
+	if len(parts) > 32 {
+		return "", NewValidationError("folder_path", "folder path exceeds maximum depth of 32")
+	}
+	clean := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		if seg == "." || seg == ".." || strings.Contains(seg, "..") || strings.ContainsRune(seg, ':') {
+			return "", NewValidationError("folder_path", "folder path must not contain traversal segments or drive letters")
+		}
+		for _, r := range seg {
+			if r < 0x20 || r == 0x7f || r == 0 {
+				return "", NewValidationError("folder_path", "folder path contains invalid control characters")
+			}
+		}
+		if len(seg) > 128 {
+			return "", NewValidationError("folder_path", "folder segment exceeds 128 characters")
+		}
+		clean = append(clean, seg)
+	}
+	return strings.Join(clean, "/"), nil
+}
+
+// MatchesFolderPrefix reports whether fileFolder resides inside prefix (exact match or descendant).
+func MatchesFolderPrefix(fileFolder, prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	return fileFolder == prefix || strings.HasPrefix(fileFolder, prefix+"/")
+}
+
 // ListFilesFilter controls listing, searching, sorting, and pagination of files.
 type ListFilesFilter struct {
-	OwnerID   string
-	Query     string
-	SortBy    string // "created_at", "name", "size"
-	Order     string // "asc", "desc"
-	Limit     int
-	Offset    int
-	LocalOnly bool
+	OwnerID      string
+	Query        string
+	FolderPrefix string
+	SortBy       string // "created_at", "name", "size"
+	Order        string // "asc", "desc"
+	Limit        int
+	Offset       int
+	LocalOnly    bool
 }
 
 // Normalize clamps pagination and sort fields to safe defaults.

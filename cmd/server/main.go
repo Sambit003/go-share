@@ -63,6 +63,10 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runDoctor(args[1:], out, errOut)
 	case "discover":
 		return runDiscover(args[1:], out, errOut)
+	case "send":
+		return runSend(args[1:], out, errOut)
+	case "watch":
+		return runWatch(args[1:], out, errOut)
 	case "verify":
 		return runVerify(args[1:], out, errOut)
 	case "sign-file":
@@ -95,6 +99,8 @@ Usage:
   go-share init     [--config PATH] [--data-dir PATH] [--http-addr ADDR] [--non-interactive] [--force]
   go-share doctor   [--config PATH]
   go-share discover  [--timeout 2s] [--service _goshare._tcp]
+  go-share send      <file-or-dir> --to <node-name-or-url> [--token JWT | --email E --password P]
+  go-share watch     <dir> --to <node-name-or-url> [--interval 2s] [--once]
   go-share verify    --file PATH --manifest PATH --pubkey PATH_OR_URL
   go-share sign-file --file PATH [--key PATH] [--out PATH]
   go-share backup    --output ARCHIVE.tar.gz [--config PATH] [--data-dir PATH] [--include-blobs=true]
@@ -107,6 +113,8 @@ Commands:
   init      Generate a secure first-run configuration file with random 256-bit secrets
   doctor    Validate configuration, file permissions, key strength, and storage writability
   discover  Browse the local network for active go-share nodes via mDNS/DNS-SD
+  send      Upload a file or directory to a LAN node via verified resumable chunks
+  watch     Watch a local directory and automatically upload new/modified files to a LAN node
   verify    Verify a local file against its ML-DSA-87 signed provenance manifest offline
   sign-file Sign a local file or release checksum list with ML-DSA-87 (FIPS 204)
   backup    Create a verified tar.gz backup of config, local DB state, certs, and blobs

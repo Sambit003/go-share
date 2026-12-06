@@ -32,7 +32,12 @@ var MeshCatalogUp string
 //go:embed 006_mesh_transfers.up.sql
 var MeshTransfersUp string
 
+// FolderPathsUp adds relative folder hierarchy paths to files.
+//
+//go:embed 007_folder_paths.up.sql
+var FolderPathsUp string
+
 // AllUp returns the ordered, idempotent SQL migration statements.
 func AllUp() []string {
-	return []string{InitialSchemaUp, SHA384DigestUp, PQCKeysUp, MeshPeersUp, MeshCatalogUp, MeshTransfersUp}
+	return []string{InitialSchemaUp, SHA384DigestUp, PQCKeysUp, MeshPeersUp, MeshCatalogUp, MeshTransfersUp, FolderPathsUp}
 }

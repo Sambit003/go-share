@@ -23,6 +23,7 @@ type UploadSession struct {
 	ID             string                `json:"id"`
 	OwnerID        string                `json:"owner_id"`
 	FileName       string                `json:"file_name"`
+	FolderPath     string                `json:"folder_path,omitempty"`
 	ContentType    string                `json:"content_type"`
 	Description    string                `json:"description"`
 	EncryptionMode domain.EncryptionMode `json:"encryption_mode"`
@@ -35,6 +36,7 @@ type UploadSession struct {
 // CreateUploadRequest initializes a new resumable upload session.
 type CreateUploadRequest struct {
 	FileName       string                `json:"file_name"`
+	FolderPath     string                `json:"folder_path,omitempty"`
 	ContentType    string                `json:"content_type"`
 	Description    string                `json:"description"`
 	EncryptionMode domain.EncryptionMode `json:"encryption_mode"`
@@ -219,6 +221,11 @@ func (m *UploadSessionManager) Create(ctx context.Context, ownerID string, req C
 		return nil, err
 	}
 
+	folderPath, err := domain.SanitizeFolderPath(req.FolderPath)
+	if err != nil {
+		return nil, err
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -227,6 +234,7 @@ func (m *UploadSessionManager) Create(ctx context.Context, ownerID string, req C
 		ID:             id,
 		OwnerID:        ownerID,
 		FileName:       name,
+		FolderPath:     folderPath,
 		ContentType:    strings.TrimSpace(req.ContentType),
 		Description:    desc,
 		EncryptionMode: mode,
@@ -351,6 +359,7 @@ func (m *UploadSessionManager) Complete(ctx context.Context, ownerID, sessionID,
 	uploaded, upErr := m.fileSvc.Upload(ctx, UploadInput{
 		OwnerID:        snap.OwnerID,
 		FileName:       snap.FileName,
+		FolderPath:     snap.FolderPath,
 		ContentType:    snap.ContentType,
 		Description:    snap.Description,
 		EncryptionMode: snap.EncryptionMode,

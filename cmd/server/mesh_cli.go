@@ -1,0 +1,485 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha512"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"os/signal"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"go-share/internal/discovery/mdns"
+	"go-share/internal/domain"
+	"go-share/internal/service"
+)
+
+type meshCLIOptions struct {
+	target          string
+	token           string
+	email           string
+	password        string
+	folderPrefix    string
+	encryptionMode  string
+	discoverTimeout time.Duration
+	chunkSize       int64
+}
+
+func runSend(args []string, out, errOut io.Writer) error {
+	flags := flag.NewFlagSet("send", flag.ContinueOnError)
+	flags.SetOutput(errOut)
+
+	var opts meshCLIOptions
+	flags.StringVar(&opts.target, "to", "", "Target peer URL (http(s)://...) or mDNS node name/ID")
+	flags.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN)")
+	flags.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token is not set")
+	flags.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token is not set")
+	flags.StringVar(&opts.folderPrefix, "folder", "", "Optional remote destination folder prefix")
+	flags.StringVar(&opts.encryptionMode, "encryption", "managed", "Encryption mode (managed or none)")
+	flags.DurationVar(&opts.discoverTimeout, "discover-timeout", 2*time.Second, "mDNS browse timeout when --to is a node name")
+	flags.Int64Var(&opts.chunkSize, "chunk-size", 256<<10, "Resumable upload chunk size in bytes")
+
+	if err := flags.Parse(reorderPositionalAfterFlags(args, flags)); err != nil {
+		return err
+	}
+	if flags.NArg() < 1 {
+		return errors.New("usage: go-share send <file-or-dir> --to <node-name-or-url> [--token JWT | --email E --password P]")
+	}
+	srcPath := flags.Arg(0)
+
+	ctx := context.Background()
+	baseURL, err := resolveSendTarget(ctx, opts.target, opts.discoverTimeout)
+	if err != nil {
+		return err
+	}
+	client := newLANHTTPClient(5 * time.Minute)
+	token, err := resolveAuthToken(ctx, client, baseURL, opts)
+	if err != nil {
+		return err
+	}
+
+	return sendPath(ctx, client, baseURL, token, srcPath, opts, out)
+}
+
+func runWatch(args []string, out, errOut io.Writer) error {
+	flags := flag.NewFlagSet("watch", flag.ContinueOnError)
+	flags.SetOutput(errOut)
+
+	var opts meshCLIOptions
+	var interval time.Duration
+	var once bool
+	flags.StringVar(&opts.target, "to", "", "Target peer URL (http(s)://...) or mDNS node name/ID")
+	flags.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN)")
+	flags.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token is not set")
+	flags.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token is not set")
+	flags.StringVar(&opts.folderPrefix, "folder", "", "Optional remote destination folder prefix")
+	flags.StringVar(&opts.encryptionMode, "encryption", "managed", "Encryption mode (managed or none)")
+	flags.DurationVar(&opts.discoverTimeout, "discover-timeout", 2*time.Second, "mDNS browse timeout when --to is a node name")
+	flags.Int64Var(&opts.chunkSize, "chunk-size", 256<<10, "Resumable upload chunk size in bytes")
+	flags.DurationVar(&interval, "interval", 2*time.Second, "Directory polling interval")
+	flags.BoolVar(&once, "once", false, "Run a single watch sync pass and exit")
+
+	if err := flags.Parse(reorderPositionalAfterFlags(args, flags)); err != nil {
+		return err
+	}
+	if flags.NArg() < 1 {
+		return errors.New("usage: go-share watch <dir> --to <node-name-or-url> [--interval 2s] [--once]")
+	}
+	dirPath := flags.Arg(0)
+	info, err := os.Stat(dirPath)
+	if err != nil {
+		return fmt.Errorf("stat watch directory: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("watch target %q must be a directory", dirPath)
+	}
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	baseURL, err := resolveSendTarget(ctx, opts.target, opts.discoverTimeout)
+	if err != nil {
+		return err
+	}
+	client := newLANHTTPClient(5 * time.Minute)
+	token, err := resolveAuthToken(ctx, client, baseURL, opts)
+	if err != nil {
+		return err
+	}
+
+	type fileStamp struct {
+		size    int64
+		modNano int64
+	}
+	seen := make(map[string]fileStamp)
+	rootBase := filepath.Base(filepath.Clean(dirPath))
+
+	scanAndSync := func() error {
+		return filepath.WalkDir(dirPath, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				if strings.HasPrefix(d.Name(), ".") && p != dirPath {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !d.Type().IsRegular() || strings.HasPrefix(d.Name(), ".") {
+				return nil
+			}
+			fi, err := d.Info()
+			if err != nil {
+				return err
+			}
+			st := fileStamp{size: fi.Size(), modNano: fi.ModTime().UnixNano()}
+			if prev, ok := seen[p]; ok && prev == st {
+				return nil
+			}
+			rel, err := filepath.Rel(dirPath, p)
+			if err != nil {
+				return err
+			}
+			relDir := filepath.ToSlash(filepath.Dir(rel))
+			if relDir == "." {
+				relDir = ""
+			}
+			folder := joinRemoteFolder(opts.folderPrefix, rootBase, relDir)
+			if err := uploadFileResumable(ctx, client, baseURL, token, p, folder, opts, out); err != nil {
+				return err
+			}
+			seen[p] = st
+			return nil
+		})
+	}
+
+	fmt.Fprintf(out, "Watching %s -> %s (interval=%s)\n", dirPath, baseURL, interval)
+	if err := scanAndSync(); err != nil {
+		return err
+	}
+	if once {
+		return nil
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			fmt.Fprintln(out, "Watch stopped.")
+			return nil
+		case <-ticker.C:
+			if err := scanAndSync(); err != nil {
+				fmt.Fprintf(errOut, "watch sync warning: %v\n", err)
+			}
+		}
+	}
+}
+
+func sendPath(ctx context.Context, client *http.Client, baseURL, token, srcPath string, opts meshCLIOptions, out io.Writer) error {
+	info, err := os.Stat(srcPath)
+	if err != nil {
+		return fmt.Errorf("stat %q: %w", srcPath, err)
+	}
+	if !info.IsDir() {
+		folder, err := domain.SanitizeFolderPath(opts.folderPrefix)
+		if err != nil {
+			return err
+		}
+		return uploadFileResumable(ctx, client, baseURL, token, srcPath, folder, opts, out)
+	}
+
+	rootBase := filepath.Base(filepath.Clean(srcPath))
+	count := 0
+	err = filepath.WalkDir(srcPath, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), ".") && p != srcPath {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(srcPath, p)
+		if err != nil {
+			return err
+		}
+		relDir := filepath.ToSlash(filepath.Dir(rel))
+		if relDir == "." {
+			relDir = ""
+		}
+		folder := joinRemoteFolder(opts.folderPrefix, rootBase, relDir)
+		if err := uploadFileResumable(ctx, client, baseURL, token, p, folder, opts, out); err != nil {
+			return err
+		}
+		count++
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Sent %d file(s) from %s to %s.\n", count, srcPath, baseURL)
+	return nil
+}
+
+func uploadFileResumable(ctx context.Context, client *http.Client, baseURL, token, localPath, folderPath string, opts meshCLIOptions, out io.Writer) error {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return fmt.Errorf("open %q: %w", localPath, err)
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	totalSize := fi.Size()
+	fileName := filepath.Base(localPath)
+
+	createBody, err := json.Marshal(service.CreateUploadRequest{
+		FileName:       fileName,
+		FolderPath:     folderPath,
+		ContentType:    "application/octet-stream",
+		EncryptionMode: domain.EncryptionMode(strings.ToLower(strings.TrimSpace(opts.encryptionMode))),
+		TotalSize:      totalSize,
+	})
+	if err != nil {
+		return err
+	}
+	createReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/api/v1/uploads", bytes.NewReader(createBody))
+	if err != nil {
+		return err
+	}
+	createReq.Header.Set("Content-Type", "application/json")
+	createReq.Header.Set("Authorization", "Bearer "+token)
+
+	createResp, err := client.Do(createReq)
+	if err != nil {
+		return fmt.Errorf("start resumable upload: %w", err)
+	}
+	defer createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		msg, _ := io.ReadAll(io.LimitReader(createResp.Body, 4096))
+		return fmt.Errorf("create upload session failed (HTTP %d): %s", createResp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	var sess service.UploadSession
+	if err := json.NewDecoder(createResp.Body).Decode(&sess); err != nil {
+		return fmt.Errorf("decode upload session: %w", err)
+	}
+
+	chunkSize := opts.chunkSize
+	if chunkSize <= 0 {
+		chunkSize = 256 << 10
+	}
+	buf := make([]byte, chunkSize)
+	hasher384 := sha512.New384()
+	var offset int64
+	started := time.Now()
+
+	for offset < totalSize {
+		n, readErr := f.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			_, _ = hasher384.Write(chunk)
+
+			patchURL := strings.TrimRight(baseURL, "/") + "/api/v1/uploads/" + sess.ID
+			patchReq, err := http.NewRequestWithContext(ctx, http.MethodPatch, patchURL, bytes.NewReader(chunk))
+			if err != nil {
+				return err
+			}
+			patchReq.Header.Set("Authorization", "Bearer "+token)
+			patchReq.Header.Set("Content-Type", "application/offset+octet-stream")
+			patchReq.Header.Set("Upload-Offset", strconv.FormatInt(offset, 10))
+			patchResp, err := client.Do(patchReq)
+			if err != nil {
+				return fmt.Errorf("upload chunk at offset %d: %w", offset, err)
+			}
+			_, _ = io.Copy(io.Discard, patchResp.Body)
+			_ = patchResp.Body.Close()
+			if patchResp.StatusCode != http.StatusOK {
+				return fmt.Errorf("patch upload chunk failed (HTTP %d)", patchResp.StatusCode)
+			}
+			offset += int64(n)
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return fmt.Errorf("read local file %q: %w", localPath, readErr)
+		}
+	}
+
+	compURL := strings.TrimRight(baseURL, "/") + "/api/v1/uploads/" + sess.ID + "/complete"
+	compReq, err := http.NewRequestWithContext(ctx, http.MethodPost, compURL, nil)
+	if err != nil {
+		return err
+	}
+	compReq.Header.Set("Authorization", "Bearer "+token)
+	compResp, err := client.Do(compReq)
+	if err != nil {
+		return fmt.Errorf("complete upload: %w", err)
+	}
+	defer compResp.Body.Close()
+	if compResp.StatusCode != http.StatusCreated {
+		msg, _ := io.ReadAll(io.LimitReader(compResp.Body, 4096))
+		return fmt.Errorf("complete upload failed (HTTP %d): %s", compResp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	var uploaded domain.File
+	if err := json.NewDecoder(compResp.Body).Decode(&uploaded); err != nil {
+		return fmt.Errorf("decode completed file: %w", err)
+	}
+
+	localSHA384 := hex.EncodeToString(hasher384.Sum(nil))
+	if uploaded.SHA384 != "" && !strings.EqualFold(uploaded.SHA384, localSHA384) {
+		return fmt.Errorf("SHA-384 verification mismatch for %s (local=%s remote=%s)", fileName, localSHA384, uploaded.SHA384)
+	}
+
+	elapsed := time.Since(started).Seconds()
+	if elapsed < 0.001 {
+		elapsed = 0.001
+	}
+	mbps := (float64(totalSize) / (1024 * 1024)) / elapsed
+	displayPath := fileName
+	if folderPath != "" {
+		displayPath = folderPath + "/" + fileName
+	}
+	fmt.Fprintf(out, "  [OK] %s (%d bytes, %.2f MiB/s, SHA-384 verified)\n", displayPath, totalSize, mbps)
+	return nil
+}
+
+func resolveSendTarget(ctx context.Context, target string, timeout time.Duration) (string, error) {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return "", errors.New("--to target URL or LAN node name is required")
+	}
+	if strings.HasPrefix(t, "http://") || strings.HasPrefix(t, "https://") {
+		return strings.TrimRight(t, "/"), nil
+	}
+	peers, err := mdns.Browse(ctx, mdns.DefaultServiceType, timeout)
+	if err != nil {
+		return "", fmt.Errorf("mDNS discovery for %q failed: %w", t, err)
+	}
+	needle := strings.ToLower(t)
+	for _, p := range peers {
+		if strings.EqualFold(p.InstanceName, t) ||
+			strings.EqualFold(p.Hostname, t) ||
+			strings.EqualFold(strings.TrimSuffix(p.Hostname, ".local"), needle) ||
+			strings.EqualFold(p.TXT["node_name"], t) ||
+			strings.EqualFold(p.TXT["node_id"], t) {
+			if u := p.URL(); u != "" {
+				return strings.TrimRight(u, "/"), nil
+			}
+		}
+	}
+	return "", fmt.Errorf("no LAN peer matching %q discovered (pass a full http(s):// URL if mDNS is blocked)", t)
+}
+
+func resolveAuthToken(ctx context.Context, client *http.Client, baseURL string, opts meshCLIOptions) (string, error) {
+	if strings.TrimSpace(opts.token) != "" {
+		return strings.TrimSpace(opts.token), nil
+	}
+	if strings.TrimSpace(opts.email) == "" || opts.password == "" {
+		return "", errors.New("authentication required: provide --token (GOSHARE_TOKEN) or --email and --password")
+	}
+	body, err := json.Marshal(service.LoginInput{
+		Email:    strings.TrimSpace(opts.email),
+		Password: opts.password,
+	})
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/api/v1/auth/login", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("login to %s: %w", baseURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("login failed with HTTP %d", resp.StatusCode)
+	}
+	var out service.AuthResult
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", fmt.Errorf("decode login response: %w", err)
+	}
+	return out.Tokens.AccessToken, nil
+}
+
+func joinRemoteFolder(parts ...string) string {
+	cleaned := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.Trim(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"), "/")
+		if p != "" && p != "." {
+			cleaned = append(cleaned, p)
+		}
+	}
+	joined := path.Clean(strings.Join(cleaned, "/"))
+	if joined == "." || joined == "/" {
+		return ""
+	}
+	if s, err := domain.SanitizeFolderPath(joined); err == nil {
+		return s
+	}
+	return ""
+}
+
+func newLANHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy: nil, // Direct LAN/loopback transport
+		},
+	}
+}
+
+// reorderPositionalAfterFlags moves positional args after known flags so users can run
+// `go-share send ./file.pdf --to http://...` naturally.
+func reorderPositionalAfterFlags(args []string, fs *flag.FlagSet) []string {
+	var flagsPart, posPart []string
+	boolFlags := map[string]bool{}
+	fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			boolFlags[f.Name] = true
+		}
+	})
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			posPart = append(posPart, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			flagsPart = append(flagsPart, a)
+			name := strings.TrimLeft(a, "-")
+			if !strings.Contains(name, "=") && !boolFlags[name] && i+1 < len(args) {
+				i++
+				flagsPart = append(flagsPart, args[i])
+			}
+			continue
+		}
+		posPart = append(posPart, a)
+	}
+	return append(flagsPart, posPart...)
+}

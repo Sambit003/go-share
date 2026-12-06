@@ -82,6 +82,7 @@ type storedFile struct {
 	ID             string                `json:"id"`
 	OwnerID        string                `json:"owner_id"`
 	Name           string                `json:"name"`
+	FolderPath     string                `json:"folder_path,omitempty"`
 	ContentType    string                `json:"content_type"`
 	Size           int64                 `json:"size"`
 	SHA256         string                `json:"sha256"`
@@ -110,6 +111,7 @@ func toStoredFile(f domain.File) storedFile {
 		ID:             f.ID,
 		OwnerID:        f.OwnerID,
 		Name:           f.Name,
+		FolderPath:     f.FolderPath,
 		ContentType:    f.ContentType,
 		Size:           f.Size,
 		SHA256:         f.SHA256,
@@ -139,6 +141,7 @@ func (f storedFile) toDomain() domain.File {
 		ID:             f.ID,
 		OwnerID:        f.OwnerID,
 		Name:           f.Name,
+		FolderPath:     f.FolderPath,
 		ContentType:    f.ContentType,
 		Size:           f.Size,
 		SHA256:         f.SHA256,

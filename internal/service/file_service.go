@@ -22,6 +22,7 @@ import (
 type UploadInput struct {
 	OwnerID        string
 	FileName       string
+	FolderPath     string
 	ContentType    string
 	Description    string
 	EncryptionMode domain.EncryptionMode
@@ -118,6 +119,10 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 	name := domain.SanitizeFilename(in.FileName)
 	if name == "" {
 		return nil, domain.NewValidationError("file", "valid filename is required")
+	}
+	folderPath, err := domain.SanitizeFolderPath(in.FolderPath)
+	if err != nil {
+		return nil, err
 	}
 	desc := strings.TrimSpace(in.Description)
 	if len(desc) > 2000 {
@@ -242,6 +247,7 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 		ID:             fileID,
 		OwnerID:        in.OwnerID,
 		Name:           name,
+		FolderPath:     folderPath,
 		ContentType:    contentType,
 		Size:           counter.n,
 		SHA256:         hex.EncodeToString(hasher256.Sum(nil)),
@@ -299,6 +305,28 @@ func (s *FileService) putEncrypted(ctx context.Context, key string, src io.Reade
 // List returns a paginated list of files owned by filter.OwnerID.
 func (s *FileService) List(ctx context.Context, filter domain.ListFilesFilter) (domain.Page[domain.File], error) {
 	return s.files.List(ctx, filter)
+}
+
+// ListFolderFiles returns all locally stored files owned by ownerID under the sanitized folder prefix.
+func (s *FileService) ListFolderFiles(ctx context.Context, ownerID, prefix string) ([]domain.File, error) {
+	cleanPrefix, err := domain.SanitizeFolderPath(prefix)
+	if err != nil {
+		return nil, err
+	}
+	all, err := s.files.ListAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]domain.File, 0)
+	for _, f := range all {
+		if f.OwnerID != ownerID || f.StorageKey == "" {
+			continue
+		}
+		if domain.MatchesFolderPrefix(f.FolderPath, cleanPrefix) {
+			out = append(out, f)
+		}
+	}
+	return out, nil
 }
 
 // GetMetadata retrieves file metadata if userID is the owner or an authorized collaborator.
