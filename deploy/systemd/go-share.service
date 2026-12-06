@@ -1,0 +1,46 @@
+[Unit]
+Description=Go-Share Encrypted Local-Network File Sharing Server
+Documentation=https://github.com/Sambit003/go-share/blob/main/docs/LAN_DEPLOYMENT.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/go-share serve --auto-init --config /var/lib/go-share/go-share.env --data-dir /var/lib/go-share
+Restart=on-failure
+RestartSec=3
+
+# Dedicated unprivileged runtime identity & persistent state directory
+DynamicUser=yes
+StateDirectory=go-share
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/go-share
+
+# Optional: allow binding privileged ports (e.g. :443 / :80) without running as root
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Defense-in-depth systemd sandboxing
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+UMask=0077
+
+# Graceful file descriptor budget for concurrent LAN streams
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

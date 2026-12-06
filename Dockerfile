@@ -5,10 +5,16 @@ WORKDIR /src
 
 RUN apk add --no-cache ca-certificates git
 
+ARG VERSION=dev
+ARG COMMIT=none
+ARG BUILD_DATE=unknown
+
 COPY go.mod ./
 COPY . .
 RUN go get github.com/jackc/pgx/v5/stdlib@v5.7.5 && \
-    CGO_ENABLED=0 GOOS=linux go build -tags postgres -trimpath -ldflags="-s -w" -o /out/go-share ./cmd/server
+    CGO_ENABLED=0 GOOS=linux go build -tags postgres -trimpath \
+      -ldflags="-s -w -X go-share/internal/buildinfo.Version=${VERSION} -X go-share/internal/buildinfo.Commit=${COMMIT} -X go-share/internal/buildinfo.Date=${BUILD_DATE}" \
+      -o /out/go-share ./cmd/server
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata && \
