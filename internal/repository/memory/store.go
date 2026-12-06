@@ -12,9 +12,10 @@ import (
 )
 
 var (
-	_ repository.UserRepository  = (*Store)(nil)
-	_ repository.ShareRepository = (*Store)(nil)
-	_ repository.HealthChecker   = (*Store)(nil)
+	_ repository.UserRepository   = (*Store)(nil)
+	_ repository.ShareRepository  = (*Store)(nil)
+	_ repository.PQCKeyRepository = (*Store)(nil)
+	_ repository.HealthChecker    = (*Store)(nil)
 )
 
 // Store is a thread-safe in-memory implementation of all repository interfaces
@@ -27,6 +28,8 @@ type Store struct {
 	links        map[string]domain.ShareLink
 	linksByHash  map[string]string
 	shares       map[string]domain.FileShare
+	pqcKeys      map[string]domain.UserPQCKey      // keyID -> key
+	envelopes    map[string]domain.FileKeyEnvelope // fileID|recipientID -> envelope
 }
 
 // NewStore creates a new empty in-memory Store.
@@ -38,6 +41,8 @@ func NewStore() *Store {
 		links:        make(map[string]domain.ShareLink),
 		linksByHash:  make(map[string]string),
 		shares:       make(map[string]domain.FileShare),
+		pqcKeys:      make(map[string]domain.UserPQCKey),
+		envelopes:    make(map[string]domain.FileKeyEnvelope),
 	}
 }
 
@@ -99,9 +104,10 @@ func (s *Store) GetByEmail(ctx context.Context, email string) (*domain.User, err
 // FileRepo wraps Store to satisfy repository.FileRepository without method name collisions on Create/GetByID.
 type FileRepo struct{ s *Store }
 
-func (s *Store) Files() repository.FileRepository { return &FileRepo{s: s} }
-func (s *Store) Users() repository.UserRepository { return s }
-func (s *Store) Shares() repository.ShareRepository { return s }
+func (s *Store) Files() repository.FileRepository     { return &FileRepo{s: s} }
+func (s *Store) Users() repository.UserRepository     { return s }
+func (s *Store) Shares() repository.ShareRepository   { return s }
+func (s *Store) PQCKeys() repository.PQCKeyRepository { return s }
 
 func cloneFile(f domain.File) domain.File {
 	if f.WrappedDEK != nil {
@@ -237,6 +243,11 @@ func (r *FileRepo) Delete(ctx context.Context, id string) error {
 	for sid, sh := range r.s.shares {
 		if sh.FileID == id {
 			delete(r.s.shares, sid)
+		}
+	}
+	for ek, env := range r.s.envelopes {
+		if env.FileID == id {
+			delete(r.s.envelopes, ek)
 		}
 	}
 	return nil
@@ -507,6 +518,128 @@ func (s *Store) DeleteFileShare(ctx context.Context, id string) error {
 	}
 	delete(s.shares, id)
 	return nil
+}
+
+// --- PQCKeyRepository ---
+
+func clonePQCKey(k domain.UserPQCKey) domain.UserPQCKey {
+	if k.PublicKey != nil {
+		k.PublicKey = append([]byte(nil), k.PublicKey...)
+	}
+	if k.EncryptedPrivateKey != nil {
+		k.EncryptedPrivateKey = append([]byte(nil), k.EncryptedPrivateKey...)
+	}
+	if k.RevokedAt != nil {
+		t := *k.RevokedAt
+		k.RevokedAt = &t
+	}
+	return k
+}
+
+func cloneEnvelope(e domain.FileKeyEnvelope) domain.FileKeyEnvelope {
+	if e.Encap != nil {
+		e.Encap = append([]byte(nil), e.Encap...)
+	}
+	if e.WrappedDEK != nil {
+		e.WrappedDEK = append([]byte(nil), e.WrappedDEK...)
+	}
+	return e
+}
+
+func (s *Store) UpsertUserKey(ctx context.Context, key *domain.UserPQCKey) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := key.CreatedAt.UTC()
+	for id, existing := range s.pqcKeys {
+		if existing.UserID == key.UserID && existing.RevokedAt == nil && id != key.ID {
+			t := now
+			existing.RevokedAt = &t
+			s.pqcKeys[id] = existing
+		}
+	}
+	s.pqcKeys[key.ID] = clonePQCKey(*key)
+	return nil
+}
+
+func (s *Store) GetActiveUserKey(ctx context.Context, userID string) (*domain.UserPQCKey, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var latest *domain.UserPQCKey
+	for _, k := range s.pqcKeys {
+		if k.UserID != userID || k.RevokedAt != nil {
+			continue
+		}
+		if latest == nil || k.CreatedAt.After(latest.CreatedAt) {
+			cp := clonePQCKey(k)
+			latest = &cp
+		}
+	}
+	if latest == nil {
+		return nil, domain.ErrNotFound
+	}
+	return latest, nil
+}
+
+func (s *Store) UpsertFileEnvelope(ctx context.Context, env *domain.FileKeyEnvelope) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	k := env.FileID + "|" + env.RecipientID
+	s.envelopes[k] = cloneEnvelope(*env)
+	return nil
+}
+
+func (s *Store) GetFileEnvelope(ctx context.Context, fileID, recipientID string) (*domain.FileKeyEnvelope, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	env, ok := s.envelopes[fileID+"|"+recipientID]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	cp := cloneEnvelope(env)
+	return &cp, nil
+}
+
+func (s *Store) DeleteFileEnvelope(ctx context.Context, fileID, recipientID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	delete(s.envelopes, fileID+"|"+recipientID)
+	return nil
+}
+
+func (s *Store) ListFileEnvelopes(ctx context.Context, fileID string) ([]domain.FileKeyEnvelope, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make([]domain.FileKeyEnvelope, 0)
+	for _, env := range s.envelopes {
+		if env.FileID == fileID {
+			out = append(out, cloneEnvelope(env))
+		}
+	}
+	return out, nil
 }
 
 // Compile-time check for FileRepo.

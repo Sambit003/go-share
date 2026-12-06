@@ -54,9 +54,10 @@ func (s *Store) ApplySchema(ctx context.Context, schemaSQL string) error {
 func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 func (s *Store) Close() error                   { return s.db.Close() }
 
-func (s *Store) Users() repository.UserRepository   { return &UserRepo{db: s.db} }
-func (s *Store) Files() repository.FileRepository   { return &FileRepo{db: s.db} }
-func (s *Store) Shares() repository.ShareRepository { return &ShareRepo{db: s.db} }
+func (s *Store) Users() repository.UserRepository     { return &UserRepo{db: s.db} }
+func (s *Store) Files() repository.FileRepository     { return &FileRepo{db: s.db} }
+func (s *Store) Shares() repository.ShareRepository   { return &ShareRepo{db: s.db} }
+func (s *Store) PQCKeys() repository.PQCKeyRepository { return &PQCKeyRepo{db: s.db} }
 
 func isUniqueViolation(err error) bool {
 	if err == nil {
@@ -555,9 +556,124 @@ func (r *ShareRepo) DeleteFileShare(ctx context.Context, id string) error {
 	return nil
 }
 
+// --- PQCKeyRepo ---
+
+type PQCKeyRepo struct{ db *sql.DB }
+
+func (r *PQCKeyRepo) UpsertUserKey(ctx context.Context, key *domain.UserPQCKey) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin pqc key tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE user_pqc_keys SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL`,
+		key.CreatedAt.UTC(), key.UserID,
+	); err != nil {
+		return fmt.Errorf("revoke prior pqc keys: %w", err)
+	}
+
+	const q = `
+		INSERT INTO user_pqc_keys (id, user_id, algorithm, public_key, encrypted_private_key, key_fingerprint, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)`
+	if _, err := tx.ExecContext(ctx, q,
+		key.ID, key.UserID, key.Algorithm, key.PublicKey, key.EncryptedPrivateKey, key.KeyFingerprint, key.CreatedAt.UTC(),
+	); err != nil {
+		return fmt.Errorf("insert pqc key: %w", err)
+	}
+	return tx.Commit()
+}
+
+func (r *PQCKeyRepo) GetActiveUserKey(ctx context.Context, userID string) (*domain.UserPQCKey, error) {
+	const q = `
+		SELECT id, user_id, algorithm, public_key, encrypted_private_key, key_fingerprint, created_at, revoked_at
+		FROM user_pqc_keys
+		WHERE user_id = $1 AND revoked_at IS NULL
+		ORDER BY created_at DESC LIMIT 1`
+	var k domain.UserPQCKey
+	var revoked sql.NullTime
+	err := r.db.QueryRowContext(ctx, q, userID).Scan(
+		&k.ID, &k.UserID, &k.Algorithm, &k.PublicKey, &k.EncryptedPrivateKey, &k.KeyFingerprint, &k.CreatedAt, &revoked,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get active pqc key: %w", err)
+	}
+	if revoked.Valid {
+		t := revoked.Time
+		k.RevokedAt = &t
+	}
+	return &k, nil
+}
+
+func (r *PQCKeyRepo) UpsertFileEnvelope(ctx context.Context, env *domain.FileKeyEnvelope) error {
+	const q = `
+		INSERT INTO file_key_envelopes (id, file_id, recipient_id, key_id, algorithm, encap, wrapped_dek, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (file_id, recipient_id)
+		DO UPDATE SET key_id = EXCLUDED.key_id, algorithm = EXCLUDED.algorithm, encap = EXCLUDED.encap, wrapped_dek = EXCLUDED.wrapped_dek, created_at = EXCLUDED.created_at`
+	_, err := r.db.ExecContext(ctx, q,
+		env.ID, env.FileID, env.RecipientID, env.KeyID, env.Algorithm, env.Encap, env.WrappedDEK, env.CreatedAt.UTC(),
+	)
+	if err != nil {
+		return fmt.Errorf("upsert file key envelope: %w", err)
+	}
+	return nil
+}
+
+func (r *PQCKeyRepo) GetFileEnvelope(ctx context.Context, fileID, recipientID string) (*domain.FileKeyEnvelope, error) {
+	const q = `
+		SELECT id, file_id, recipient_id, key_id, algorithm, encap, wrapped_dek, created_at
+		FROM file_key_envelopes WHERE file_id = $1 AND recipient_id = $2`
+	var e domain.FileKeyEnvelope
+	err := r.db.QueryRowContext(ctx, q, fileID, recipientID).Scan(
+		&e.ID, &e.FileID, &e.RecipientID, &e.KeyID, &e.Algorithm, &e.Encap, &e.WrappedDEK, &e.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get file key envelope: %w", err)
+	}
+	return &e, nil
+}
+
+func (r *PQCKeyRepo) DeleteFileEnvelope(ctx context.Context, fileID, recipientID string) error {
+	_, err := r.db.ExecContext(ctx, `DELETE FROM file_key_envelopes WHERE file_id = $1 AND recipient_id = $2`, fileID, recipientID)
+	if err != nil {
+		return fmt.Errorf("delete file key envelope: %w", err)
+	}
+	return nil
+}
+
+func (r *PQCKeyRepo) ListFileEnvelopes(ctx context.Context, fileID string) ([]domain.FileKeyEnvelope, error) {
+	const q = `
+		SELECT id, file_id, recipient_id, key_id, algorithm, encap, wrapped_dek, created_at
+		FROM file_key_envelopes WHERE file_id = $1 ORDER BY created_at DESC`
+	rows, err := r.db.QueryContext(ctx, q, fileID)
+	if err != nil {
+		return nil, fmt.Errorf("list file key envelopes: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]domain.FileKeyEnvelope, 0)
+	for rows.Next() {
+		var e domain.FileKeyEnvelope
+		if err := rows.Scan(&e.ID, &e.FileID, &e.RecipientID, &e.KeyID, &e.Algorithm, &e.Encap, &e.WrappedDEK, &e.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan file key envelope: %w", err)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 var (
-	_ repository.UserRepository  = (*UserRepo)(nil)
-	_ repository.FileRepository  = (*FileRepo)(nil)
-	_ repository.ShareRepository = (*ShareRepo)(nil)
-	_ repository.HealthChecker   = (*Store)(nil)
+	_ repository.UserRepository   = (*UserRepo)(nil)
+	_ repository.FileRepository   = (*FileRepo)(nil)
+	_ repository.ShareRepository  = (*ShareRepo)(nil)
+	_ repository.PQCKeyRepository = (*PQCKeyRepo)(nil)
+	_ repository.HealthChecker    = (*Store)(nil)
 )

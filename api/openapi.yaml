@@ -56,7 +56,7 @@ components:
         sha256: { type: string }
         sha384: { type: string }
         description: { type: string }
-        encryption_mode: { type: string, enum: [none, managed, passphrase] }
+        encryption_mode: { type: string, enum: [none, managed, passphrase, pqc] }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
     ShareLink:
@@ -70,6 +70,27 @@ components:
         max_downloads: { type: integer, nullable: true }
         download_count: { type: integer }
         revoked_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+    UserPQCKey:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        algorithm: { type: string, enum: [ml-kem-1024, x25519-ml-kem-768, p384-ml-kem-1024] }
+        public_key: { type: string, format: byte }
+        key_fingerprint: { type: string }
+        encrypted_private_key: { type: string, format: byte, description: Present only on the owner's /auth/keys endpoints }
+        created_at: { type: string, format: date-time }
+    FileKeyEnvelope:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        file_id: { type: string, format: uuid }
+        recipient_id: { type: string, format: uuid }
+        key_id: { type: string, format: uuid }
+        algorithm: { type: string, enum: [ml-kem-1024, x25519-ml-kem-768, p384-ml-kem-1024] }
+        encap: { type: string, format: byte }
+        wrapped_dek: { type: string, format: byte }
         created_at: { type: string, format: date-time }
     FileShare:
       type: object
@@ -179,6 +200,39 @@ paths:
       responses:
         "200": { description: User profile }
         "401": { description: Unauthorized }
+  /api/v1/auth/keys:
+    post:
+      summary: Register or rotate the authenticated user's PQC recipient public key (ML-KEM-1024 / hybrid HPKE)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [algorithm, public_key]
+              properties:
+                algorithm: { type: string, enum: [ml-kem-1024, x25519-ml-kem-768, p384-ml-kem-1024] }
+                public_key: { type: string, format: byte }
+                encrypted_private_key: { type: string, format: byte }
+      responses:
+        "201": { description: PQC recipient key registered }
+        "400": { description: Invalid algorithm or malformed public key }
+    get:
+      summary: Retrieve the authenticated user's active PQC key (including optional encrypted private key backup)
+      responses:
+        "200": { description: Active user PQC key }
+        "404": { description: No PQC key registered }
+  /api/v1/users/{id}/public-key:
+    get:
+      summary: Retrieve another user's public PQC encapsulation key (never exposes encrypted private key)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Recipient public PQC key }
+        "404": { description: Recipient has no active PQC key }
   /api/v1/files:
     post:
       summary: Upload a file (supports streaming chunked AES-256-GCM encryption)
@@ -192,7 +246,7 @@ paths:
               properties:
                 file: { type: string, format: binary }
                 description: { type: string }
-                encryption_mode: { type: string, enum: [none, managed, passphrase] }
+                encryption_mode: { type: string, enum: [none, managed, passphrase, pqc] }
                 passphrase: { type: string, description: Required when encryption_mode is passphrase }
       responses:
         "201": { description: File uploaded }
@@ -270,8 +324,50 @@ paths:
         - name: X-File-Passphrase
           in: header
           schema: { type: string }
+        - name: X-PQC-Decap-Key
+          in: header
+          schema: { type: string, description: Base64-encoded PQC private decapsulation key for encryption_mode=pqc files }
       responses:
         "200": { description: Binary file stream }
+        "403": { description: Forbidden }
+  /api/v1/files/{id}/envelope:
+    get:
+      summary: Fetch the caller's HPKE recipient key envelope for a PQC-encrypted file
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Recipient FileKeyEnvelope }
+        "403": { description: Forbidden }
+        "404": { description: Envelope not found }
+  /api/v1/files/{id}/envelopes/{recipientId}:
+    put:
+      summary: Upload or update a recipient's HPKE-encapsulated DEK envelope (file owner only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: recipientId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [algorithm, encap, wrapped_dek]
+              properties:
+                key_id: { type: string, format: uuid }
+                algorithm: { type: string, enum: [ml-kem-1024, x25519-ml-kem-768, p384-ml-kem-1024] }
+                encap: { type: string, format: byte }
+                wrapped_dek: { type: string, format: byte }
+      responses:
+        "200": { description: Recipient envelope stored }
         "403": { description: Forbidden }
   /api/v1/files/{id}/links:
     post:
@@ -329,6 +425,14 @@ paths:
               properties:
                 email: { type: string, format: email }
                 role: { type: string, enum: [viewer, editor], default: viewer }
+                wrapped_envelope:
+                  type: object
+                  description: Optional recipient HPKE DEK envelope for encryption_mode=pqc files
+                  properties:
+                    key_id: { type: string, format: uuid }
+                    algorithm: { type: string, enum: [ml-kem-1024, x25519-ml-kem-768, p384-ml-kem-1024] }
+                    encap: { type: string, format: byte }
+                    wrapped_dek: { type: string, format: byte }
       responses:
         "201": { description: Share created or updated }
     get:

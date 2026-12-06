@@ -47,8 +47,9 @@ type PublicLinkPreview struct {
 
 // ShareWithUserInput grants another registered user direct access to a file.
 type ShareWithUserInput struct {
-	Email string           `json:"email"`
-	Role  domain.ShareRole `json:"role"`
+	Email           string                  `json:"email"`
+	Role            domain.ShareRole        `json:"role"`
+	WrappedEnvelope *RecipientEnvelopeInput `json:"wrapped_envelope,omitempty"`
 }
 
 // ShareService manages public share links and direct user-to-user sharing.
@@ -56,6 +57,7 @@ type ShareService struct {
 	files   repository.FileRepository
 	users   repository.UserRepository
 	shares  repository.ShareRepository
+	pqcSvc  *PQCService
 	fileSvc *FileService
 	hasher  *crypto.PasswordHasher
 	now     func() time.Time
@@ -84,6 +86,11 @@ func (s *ShareService) SetClock(fn func() time.Time) {
 	if fn != nil {
 		s.now = fn
 	}
+}
+
+// SetPQCService attaches PQCService for atomic recipient DEK envelope management on share/revoke.
+func (s *ShareService) SetPQCService(pqcSvc *PQCService) {
+	s.pqcSvc = pqcSvc
 }
 
 // CreateLink creates a cryptographically random public share link for an owned file.
@@ -244,7 +251,7 @@ func (s *ShareService) DownloadPublicLink(ctx context.Context, rawToken, linkPas
 	}
 
 	// Verify file decryption key before consuming a download slot.
-	dek, err := s.fileSvc.resolveFileDEK(file, filePassphrase)
+	dek, err := s.fileSvc.resolveFileDEK(ctx, file, file.OwnerID, filePassphrase)
 	if err != nil {
 		return nil, err
 	}
@@ -304,6 +311,11 @@ func (s *ShareService) ShareWithUser(ctx context.Context, ownerID, fileID string
 	if err := s.shares.UpsertFileShare(ctx, share); err != nil {
 		return nil, err
 	}
+	if in.WrappedEnvelope != nil && s.pqcSvc != nil && file.EncryptionMode == domain.EncryptionPQC {
+		if _, err := s.pqcSvc.saveEnvelope(ctx, file.ID, recipient.ID, *in.WrappedEnvelope); err != nil {
+			return nil, err
+		}
+	}
 	return share, nil
 }
 
@@ -336,7 +348,13 @@ func (s *ShareService) RevokeFileShare(ctx context.Context, actorID, fileID, sha
 	if sh.OwnerID != actorID && sh.RecipientID != actorID {
 		return domain.ErrForbidden
 	}
-	return s.shares.DeleteFileShare(ctx, sh.ID)
+	if err := s.shares.DeleteFileShare(ctx, sh.ID); err != nil {
+		return err
+	}
+	if s.pqcSvc != nil {
+		_ = s.pqcSvc.keys.DeleteFileEnvelope(ctx, sh.FileID, sh.RecipientID)
+	}
+	return nil
 }
 
 func generateShareToken() (raw string, hash string, err error) {

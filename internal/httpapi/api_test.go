@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -75,7 +76,10 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 
 	authSvc := service.NewAuthService(mem.Users(), hasher, tokens)
 	fileSvc := service.NewFileService(mem.Files(), mem.Shares(), localStore, envelope)
+	fileSvc.SetPQCKeyRepository(mem.PQCKeys())
+	pqcSvc := service.NewPQCService(mem.PQCKeys(), mem.Files(), mem.Shares())
 	shareSvc := service.NewShareService(mem.Files(), mem.Users(), mem.Shares(), fileSvc, hasher)
+	shareSvc.SetPQCService(pqcSvc)
 	shareSvc.SetClock(clock)
 	env.shareSvc = shareSvc
 
@@ -86,6 +90,7 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 		AuthService:        authSvc,
 		FileService:        fileSvc,
 		ShareService:       shareSvc,
+		PQCService:         pqcSvc,
 		DBHealth:           mem,
 		Storage:            localStore,
 		MaxUploadBytes:     5 << 20,
@@ -721,5 +726,190 @@ func TestSystemNetworkEndpointRequiresAuth(t *testing.T) {
 	}
 	if posture.StreamFormat != "GSHR-v2" || posture.SymmetricCipher != "AES-256-GCM" || posture.PasswordKDF != "PBKDF2-HMAC-SHA512" {
 		t.Fatalf("unexpected crypto posture: %+v", posture)
+	}
+}
+
+func TestPQCEndToEndRecipientSharing(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+	aliceID, aliceToken, _ := env.registerUser(t, "alice-pqc@example.com", "Alice", "Password123!")
+	bobID, bobToken, _ := env.registerUser(t, "bob-pqc@example.com", "Bob", "Password123!")
+	_, eveToken, _ := env.registerUser(t, "eve-pqc@example.com", "Eve", "Password123!")
+
+	// 1. Alice and Bob each generate ML-KEM-1024 recipient key pairs locally
+	aliceKP, err := crypto.GenerateRecipientKeyPair(crypto.KEM_MLKEM1024)
+	if err != nil {
+		t.Fatalf("GenerateRecipientKeyPair(alice): %v", err)
+	}
+	bobKP, err := crypto.GenerateRecipientKeyPair(crypto.KEM_MLKEM1024)
+	if err != nil {
+		t.Fatalf("GenerateRecipientKeyPair(bob): %v", err)
+	}
+
+	// Register Alice's key (with encrypted private key backup)
+	regAlice := env.doJSON(t, http.MethodPost, "/api/v1/auth/keys", aliceToken, service.RegisterPQCKeyInput{
+		Algorithm:           string(crypto.KEM_MLKEM1024),
+		PublicKey:           aliceKP.EncapsulationKey,
+		EncryptedPrivateKey: []byte("alice-client-encrypted-sk-blob"),
+	}, nil)
+	var aliceKeyResp domain.UserPQCKey
+	_ = json.NewDecoder(regAlice.Body).Decode(&aliceKeyResp)
+	_ = regAlice.Body.Close()
+	if regAlice.StatusCode != http.StatusCreated || aliceKeyResp.ID == "" || len(aliceKeyResp.EncryptedPrivateKey) == 0 {
+		t.Fatalf("register Alice PQC key failed: status=%d key=%+v", regAlice.StatusCode, aliceKeyResp)
+	}
+
+	// Register Bob's key (with encrypted private key backup)
+	regBob := env.doJSON(t, http.MethodPost, "/api/v1/auth/keys", bobToken, service.RegisterPQCKeyInput{
+		Algorithm:           string(crypto.KEM_MLKEM1024),
+		PublicKey:           bobKP.EncapsulationKey,
+		EncryptedPrivateKey: []byte("bob-client-encrypted-sk-blob"),
+	}, nil)
+	_ = regBob.Body.Close()
+	if regBob.StatusCode != http.StatusCreated {
+		t.Fatalf("register Bob PQC key failed: status=%d", regBob.StatusCode)
+	}
+
+	// 2. Alice uploads a multi-chunk file (~180 KiB) with encryption_mode=pqc
+	payload := make([]byte, 180*1024+77)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	upResp, file := env.uploadFile(t, aliceToken, "quantum-blueprint.bin", payload, map[string]string{
+		"encryption_mode": "pqc",
+		"description":     "ML-KEM-1024 recipient-encrypted file",
+	}, nil)
+	if upResp.StatusCode != http.StatusCreated || file.EncryptionMode != domain.EncryptionPQC {
+		t.Fatalf("pqc upload failed: status=%d mode=%s", upResp.StatusCode, file.EncryptionMode)
+	}
+
+	// Verify blob on disk is encrypted (no plaintext prefix leaked)
+	storedMeta, err := env.memStore.Files().GetByID(t.Context(), file.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	diskBytes, err := os.ReadFile(filepath.Join(env.storageDir, filepath.FromSlash(storedMeta.StorageKey)))
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if !bytes.HasPrefix(diskBytes, []byte("GSHR")) || bytes.Contains(diskBytes, payload[:64]) {
+		t.Fatal("expected GSHR encrypted blob on disk for encryption_mode=pqc")
+	}
+
+	// 3. Alice downloads her own file using X-PQC-Decap-Key -> byte-for-byte match
+	alicePrivB64 := base64.StdEncoding.EncodeToString(aliceKP.DecapsulationKey)
+	aliceDL := env.doJSON(t, http.MethodGet, "/api/v1/files/"+file.ID+"/download", aliceToken, nil, map[string]string{
+		"X-PQC-Decap-Key": alicePrivB64,
+	})
+	gotAlice, _ := io.ReadAll(aliceDL.Body)
+	_ = aliceDL.Body.Close()
+	if aliceDL.StatusCode != http.StatusOK || !bytes.Equal(gotAlice, payload) {
+		t.Fatalf("Alice PQC download mismatch: status=%d len=%d", aliceDL.StatusCode, len(gotAlice))
+	}
+
+	// Missing or wrong decapsulation key MUST fail with 401
+	noKeyDL := env.doJSON(t, http.MethodGet, "/api/v1/files/"+file.ID+"/download", aliceToken, nil, nil)
+	_ = noKeyDL.Body.Close()
+	if noKeyDL.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without X-PQC-Decap-Key, got %d", noKeyDL.StatusCode)
+	}
+	wrongKeyDL := env.doJSON(t, http.MethodGet, "/api/v1/files/"+file.ID+"/download", aliceToken, nil, map[string]string{
+		"X-PQC-Decap-Key": base64.StdEncoding.EncodeToString(bobKP.DecapsulationKey),
+	})
+	_ = wrongKeyDL.Body.Close()
+	if wrongKeyDL.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong X-PQC-Decap-Key, got %d", wrongKeyDL.StatusCode)
+	}
+
+	// 4. Alice fetches her own envelope, decapsulates DEK locally, fetches Bob's public key,
+	//    verifies Bob's EncryptedPrivateKey is stripped, and re-encapsulates DEK for Bob.
+	envResp := env.doJSON(t, http.MethodGet, "/api/v1/files/"+file.ID+"/envelope", aliceToken, nil, nil)
+	var aliceEnv domain.FileKeyEnvelope
+	_ = json.NewDecoder(envResp.Body).Decode(&aliceEnv)
+	_ = envResp.Body.Close()
+	if envResp.StatusCode != http.StatusOK {
+		t.Fatalf("get Alice envelope failed: status=%d", envResp.StatusCode)
+	}
+
+	aliceAAD := crypto.BuildRecipientEnvelopeAAD(file.ID, aliceID, crypto.KEMAlgorithm(aliceEnv.Algorithm))
+	dek, err := crypto.DecapsulateDEK(aliceKP.DecapsulationKey, &crypto.WrappedRecipientDEK{
+		Algorithm:  crypto.KEMAlgorithm(aliceEnv.Algorithm),
+		Encap:      aliceEnv.Encap,
+		Ciphertext: aliceEnv.WrappedDEK,
+	}, aliceAAD)
+	if err != nil {
+		t.Fatalf("Alice local DecapsulateDEK failed: %v", err)
+	}
+
+	bobPubResp := env.doJSON(t, http.MethodGet, "/api/v1/users/"+bobID+"/public-key", aliceToken, nil, nil)
+	var bobPubKey domain.UserPQCKey
+	_ = json.NewDecoder(bobPubResp.Body).Decode(&bobPubKey)
+	_ = bobPubResp.Body.Close()
+	if bobPubResp.StatusCode != http.StatusOK {
+		t.Fatalf("get Bob public key failed: status=%d", bobPubResp.StatusCode)
+	}
+	if len(bobPubKey.EncryptedPrivateKey) != 0 {
+		t.Fatal("SECURITY VIOLATION: public key endpoint leaked EncryptedPrivateKey")
+	}
+
+	bobAAD := crypto.BuildRecipientEnvelopeAAD(file.ID, bobID, crypto.KEMAlgorithm(bobPubKey.Algorithm))
+	bobWrapped, err := crypto.EncapsulateDEK(crypto.KEMAlgorithm(bobPubKey.Algorithm), bobPubKey.PublicKey, dek, bobAAD)
+	if err != nil {
+		t.Fatalf("EncapsulateDEK to Bob failed: %v", err)
+	}
+
+	// 5. Alice shares the file + Bob's HPKE envelope atomically via POST /api/v1/files/{id}/shares
+	shareResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+file.ID+"/shares", aliceToken, service.ShareWithUserInput{
+		Email: "bob-pqc@example.com",
+		Role:  domain.ShareRoleViewer,
+		WrappedEnvelope: &service.RecipientEnvelopeInput{
+			KeyID:      bobPubKey.ID,
+			Algorithm:  string(bobWrapped.Algorithm),
+			Encap:      bobWrapped.Encap,
+			WrappedDEK: bobWrapped.Ciphertext,
+		},
+	}, nil)
+	var share domain.FileShare
+	_ = json.NewDecoder(shareResp.Body).Decode(&share)
+	_ = shareResp.Body.Close()
+	if shareResp.StatusCode != http.StatusCreated {
+		t.Fatalf("share with PQC envelope failed: status=%d", shareResp.StatusCode)
+	}
+
+	// 6. Bob downloads & decrypts using his own ML-KEM-1024 private key -> exact byte-for-byte match!
+	bobDL := env.doJSON(t, http.MethodGet, "/api/v1/files/"+file.ID+"/download", bobToken, nil, map[string]string{
+		"X-PQC-Decap-Key": base64.StdEncoding.EncodeToString(bobKP.DecapsulationKey),
+	})
+	gotBob, _ := io.ReadAll(bobDL.Body)
+	_ = bobDL.Body.Close()
+	if bobDL.StatusCode != http.StatusOK || !bytes.Equal(gotBob, payload) {
+		t.Fatalf("Bob PQC download failed: status=%d len=%d", bobDL.StatusCode, len(gotBob))
+	}
+
+	// 7. Eve cannot fetch envelope or download (403 Forbidden)
+	eveEnv := env.doJSON(t, http.MethodGet, "/api/v1/files/"+file.ID+"/envelope", eveToken, nil, nil)
+	_ = eveEnv.Body.Close()
+	if eveEnv.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for Eve fetching envelope, got %d", eveEnv.StatusCode)
+	}
+	eveDL := env.doJSON(t, http.MethodGet, "/api/v1/files/"+file.ID+"/download", eveToken, nil, map[string]string{
+		"X-PQC-Decap-Key": base64.StdEncoding.EncodeToString(bobKP.DecapsulationKey),
+	})
+	_ = eveDL.Body.Close()
+	if eveDL.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for Eve downloading, got %d", eveDL.StatusCode)
+	}
+
+	// 8. Revoking Bob's share deletes Bob's recipient envelope and denies future downloads
+	revResp := env.doJSON(t, http.MethodDelete, "/api/v1/files/"+file.ID+"/shares/"+share.ID, aliceToken, nil, nil)
+	_ = revResp.Body.Close()
+	if revResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 revoking Bob's share, got %d", revResp.StatusCode)
+	}
+	bobAfterRev := env.doJSON(t, http.MethodGet, "/api/v1/files/"+file.ID+"/download", bobToken, nil, map[string]string{
+		"X-PQC-Decap-Key": base64.StdEncoding.EncodeToString(bobKP.DecapsulationKey),
+	})
+	_ = bobAfterRev.Body.Close()
+	if bobAfterRev.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for Bob after revocation, got %d", bobAfterRev.StatusCode)
 	}
 }

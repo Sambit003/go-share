@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -44,6 +45,7 @@ type DownloadResult struct {
 type FileService struct {
 	files       repository.FileRepository
 	shares      repository.ShareRepository
+	pqcKeys     repository.PQCKeyRepository
 	storage     storage.Backend
 	envelope    *crypto.EnvelopeCipher
 	streamSuite crypto.SuiteID
@@ -74,6 +76,11 @@ func (s *FileService) SetStreamSuite(suite crypto.SuiteID) {
 	}
 }
 
+// SetPQCKeyRepository wires per-user PQC key and DEK envelope storage for encryption_mode=pqc.
+func (s *FileService) SetPQCKeyRepository(repo repository.PQCKeyRepository) {
+	s.pqcKeys = repo
+}
+
 // Upload streams the file to storage (computing SHA-256 and optionally encrypting on the fly)
 // and persists metadata. On DB failure, the stored blob is cleaned up.
 func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File, error) {
@@ -102,13 +109,28 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 		}
 	}
 	if !mode.IsValid() {
-		return nil, domain.NewValidationError("encryption_mode", "must be none, managed, or passphrase")
+		return nil, domain.NewValidationError("encryption_mode", "must be none, managed, passphrase, or pqc")
 	}
 	if mode == domain.EncryptionManaged && (s.envelope == nil || !s.envelope.HasMasterKey()) {
 		return nil, domain.ErrEncryptionDisabled
 	}
 	if mode == domain.EncryptionPassphrase && len(in.Passphrase) < 8 {
 		return nil, domain.NewValidationError("passphrase", "must be at least 8 characters when encryption_mode is passphrase")
+	}
+
+	var ownerPQCKey *domain.UserPQCKey
+	if mode == domain.EncryptionPQC {
+		if s.pqcKeys == nil {
+			return nil, domain.ErrEncryptionDisabled
+		}
+		var err error
+		ownerPQCKey, err = s.pqcKeys.GetActiveUserKey(ctx, in.OwnerID)
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				return nil, domain.NewValidationError("encryption_mode", "register a PQC public key via POST /api/v1/auth/keys before using encryption_mode=pqc")
+			}
+			return nil, err
+		}
 	}
 
 	fileID, err := domain.NewUUID()
@@ -119,6 +141,7 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 
 	var dek []byte
 	var wrappedDEK []byte
+	var ownerEnvelope *domain.FileKeyEnvelope
 	if mode != domain.EncryptionNone {
 		dek, err = crypto.GenerateDEK()
 		if err != nil {
@@ -131,6 +154,27 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 			wrappedDEK, err = s.envelope.WrapManaged(dek, []byte(fileID))
 		case domain.EncryptionPassphrase:
 			wrappedDEK, err = s.envelope.WrapWithPassphrase(dek, in.Passphrase, []byte(fileID))
+		case domain.EncryptionPQC:
+			alg := crypto.KEMAlgorithm(ownerPQCKey.Algorithm)
+			aad := crypto.BuildRecipientEnvelopeAAD(fileID, in.OwnerID, alg)
+			wrapped, encErr := crypto.EncapsulateDEK(alg, ownerPQCKey.PublicKey, dek, aad)
+			if encErr != nil {
+				return nil, fmt.Errorf("pqc encapsulate DEK: %w", encErr)
+			}
+			envID, idErr := domain.NewUUID()
+			if idErr != nil {
+				return nil, idErr
+			}
+			ownerEnvelope = &domain.FileKeyEnvelope{
+				ID:          envID,
+				FileID:      fileID,
+				RecipientID: in.OwnerID,
+				KeyID:       ownerPQCKey.ID,
+				Algorithm:   string(alg),
+				Encap:       wrapped.Encap,
+				WrappedDEK:  wrapped.Ciphertext,
+				CreatedAt:   s.now().UTC(),
+			}
 		}
 		if err != nil {
 			return nil, fmt.Errorf("wrap file key: %w", err)
@@ -172,6 +216,13 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 	if err := s.files.Create(ctx, file); err != nil {
 		_ = s.storage.Delete(context.Background(), storageKey)
 		return nil, err
+	}
+	if ownerEnvelope != nil {
+		if err := s.pqcKeys.UpsertFileEnvelope(ctx, ownerEnvelope); err != nil {
+			_ = s.files.Delete(context.Background(), file.ID)
+			_ = s.storage.Delete(context.Background(), storageKey)
+			return nil, err
+		}
 	}
 	return file, nil
 }
@@ -248,7 +299,9 @@ func (s *FileService) UpdateMetadata(ctx context.Context, userID, fileID string,
 }
 
 // Download streams a file's plaintext contents for the owner or an authorized collaborator.
-func (s *FileService) Download(ctx context.Context, userID, fileID, passphrase string) (*DownloadResult, error) {
+// For passphrase-encrypted files, secret is the passphrase; for pqc-encrypted files,
+// secret is the base64-encoded recipient PQC private decapsulation key.
+func (s *FileService) Download(ctx context.Context, userID, fileID, secret string) (*DownloadResult, error) {
 	file, err := s.files.GetByID(ctx, fileID)
 	if err != nil {
 		return nil, err
@@ -256,7 +309,7 @@ func (s *FileService) Download(ctx context.Context, userID, fileID, passphrase s
 	if err := s.authorizeRead(ctx, userID, file); err != nil {
 		return nil, err
 	}
-	return s.openFileStream(ctx, file, passphrase)
+	return s.openFileStream(ctx, file, userID, secret)
 }
 
 // Delete removes the file metadata (cascading shares/links) and deletes the blob from storage.
@@ -303,7 +356,7 @@ func (s *FileService) authorizeEdit(ctx context.Context, userID string, file *do
 }
 
 // resolveFileDEK unwraps a file's DEK (or returns nil for unencrypted files).
-func (s *FileService) resolveFileDEK(file *domain.File, passphrase string) ([]byte, error) {
+func (s *FileService) resolveFileDEK(ctx context.Context, file *domain.File, recipientID, secret string) ([]byte, error) {
 	switch file.EncryptionMode {
 	case "", domain.EncryptionNone:
 		return nil, nil
@@ -317,10 +370,10 @@ func (s *FileService) resolveFileDEK(file *domain.File, passphrase string) ([]by
 		}
 		return dek, nil
 	case domain.EncryptionPassphrase:
-		if passphrase == "" {
+		if secret == "" {
 			return nil, domain.ErrPassphraseRequired
 		}
-		dek, err := s.envelope.UnwrapWithPassphrase(file.WrappedDEK, passphrase, []byte(file.ID))
+		dek, err := s.envelope.UnwrapWithPassphrase(file.WrappedDEK, secret, []byte(file.ID))
 		if err != nil {
 			if errors.Is(err, crypto.ErrAuthentication) {
 				return nil, domain.ErrInvalidPassphrase
@@ -328,14 +381,58 @@ func (s *FileService) resolveFileDEK(file *domain.File, passphrase string) ([]by
 			return nil, fmt.Errorf("unwrap passphrase file key: %w", err)
 		}
 		return dek, nil
+	case domain.EncryptionPQC:
+		if s.pqcKeys == nil {
+			return nil, domain.ErrEncryptionDisabled
+		}
+		if strings.TrimSpace(secret) == "" {
+			return nil, domain.ErrPassphraseRequired
+		}
+		privBytes, err := decodeBase64Flexible(secret)
+		if err != nil {
+			return nil, domain.ErrInvalidPassphrase
+		}
+		defer zeroBytes(privBytes)
+
+		env, err := s.pqcKeys.GetFileEnvelope(ctx, file.ID, recipientID)
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				return nil, domain.ErrForbidden
+			}
+			return nil, err
+		}
+		alg := crypto.KEMAlgorithm(env.Algorithm)
+		aad := crypto.BuildRecipientEnvelopeAAD(file.ID, recipientID, alg)
+		dek, err := crypto.DecapsulateDEK(privBytes, &crypto.WrappedRecipientDEK{
+			Algorithm:  alg,
+			Encap:      env.Encap,
+			Ciphertext: env.WrappedDEK,
+		}, aad)
+		if err != nil {
+			if errors.Is(err, crypto.ErrAuthentication) {
+				return nil, domain.ErrInvalidPassphrase
+			}
+			return nil, fmt.Errorf("pqc decapsulate file key: %w", err)
+		}
+		return dek, nil
 	default:
 		return nil, fmt.Errorf("unsupported encryption mode %q", file.EncryptionMode)
 	}
 }
 
+func decodeBase64Flexible(raw string) ([]byte, error) {
+	raw = strings.TrimSpace(raw)
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if b, err := enc.DecodeString(raw); err == nil && len(b) > 0 {
+			return b, nil
+		}
+	}
+	return nil, errors.New("invalid base64 key")
+}
+
 // openFileStream opens the underlying blob and wraps it in a streaming decryptor if encrypted.
-func (s *FileService) openFileStream(ctx context.Context, file *domain.File, passphrase string) (*DownloadResult, error) {
-	dek, err := s.resolveFileDEK(file, passphrase)
+func (s *FileService) openFileStream(ctx context.Context, file *domain.File, recipientID, secret string) (*DownloadResult, error) {
+	dek, err := s.resolveFileDEK(ctx, file, recipientID, secret)
 	if err != nil {
 		return nil, err
 	}

@@ -330,3 +330,85 @@ func TestLocalDBExclusiveLockAndConcurrentConsume(t *testing.T) {
 		t.Fatalf("expected persisted DownloadCount=3, got %+v err=%v", l, err)
 	}
 }
+
+func TestLocalDBPQCKeysAndEnvelopesDurabilityAndCascade(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	s, err := localdb.Open(ctx, localdb.Options{Dir: dir, SyncMode: "full", CompactAfterOps: 3})
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+
+	_ = s.Users().Create(ctx, &domain.User{ID: "u-alice", Email: "alice@lan.local", PasswordHash: "h", CreatedAt: now, UpdatedAt: now})
+	_ = s.Users().Create(ctx, &domain.User{ID: "u-bob", Email: "bob@lan.local", PasswordHash: "h", CreatedAt: now, UpdatedAt: now})
+	_ = s.Files().Create(ctx, &domain.File{
+		ID: "f-pqc", OwnerID: "u-alice", Name: "secret.bin", Size: 42, StorageKey: "u-alice/f-pqc",
+		EncryptionMode: domain.EncryptionPQC, CreatedAt: now, UpdatedAt: now,
+	})
+
+	// Register v1 and rotate to v2 for Alice
+	if err := s.PQCKeys().UpsertUserKey(ctx, &domain.UserPQCKey{
+		ID: "k-v1", UserID: "u-alice", Algorithm: "ml-kem-1024",
+		PublicKey: []byte("pk-v1"), KeyFingerprint: "fp-v1", EncryptedPrivateKey: []byte("enc-sk-v1"), CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertUserKey v1: %v", err)
+	}
+	if err := s.PQCKeys().UpsertUserKey(ctx, &domain.UserPQCKey{
+		ID: "k-v2", UserID: "u-alice", Algorithm: "ml-kem-1024",
+		PublicKey: []byte("pk-v2"), KeyFingerprint: "fp-v2", EncryptedPrivateKey: []byte("enc-sk-v2"), CreatedAt: now.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("UpsertUserKey v2: %v", err)
+	}
+	if err := s.PQCKeys().UpsertFileEnvelope(ctx, &domain.FileKeyEnvelope{
+		ID: "e-alice", FileID: "f-pqc", RecipientID: "u-alice", KeyID: "k-v2", Algorithm: "ml-kem-1024",
+		Encap: []byte("encap-alice"), WrappedDEK: []byte("ct-alice"), CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertFileEnvelope alice: %v", err)
+	}
+	if err := s.PQCKeys().UpsertFileEnvelope(ctx, &domain.FileKeyEnvelope{
+		ID: "e-bob", FileID: "f-pqc", RecipientID: "u-bob", KeyID: "k-bob", Algorithm: "ml-kem-1024",
+		Encap: []byte("encap-bob"), WrappedDEK: []byte("ct-bob"), CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertFileEnvelope bob: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+
+	// Reopen and verify active key + both envelopes survive snapshot + WAL replay
+	s2, err := localdb.Open(ctx, localdb.Options{Dir: dir, SyncMode: "full"})
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	defer s2.Close()
+
+	activeKey, err := s2.PQCKeys().GetActiveUserKey(ctx, "u-alice")
+	if err != nil || activeKey.ID != "k-v2" || !bytes.Equal(activeKey.PublicKey, []byte("pk-v2")) || !bytes.Equal(activeKey.EncryptedPrivateKey, []byte("enc-sk-v2")) {
+		t.Fatalf("unexpected active key after reopen: %+v err=%v", activeKey, err)
+	}
+	envBob, err := s2.PQCKeys().GetFileEnvelope(ctx, "f-pqc", "u-bob")
+	if err != nil || !bytes.Equal(envBob.Encap, []byte("encap-bob")) || !bytes.Equal(envBob.WrappedDEK, []byte("ct-bob")) {
+		t.Fatalf("unexpected bob envelope after reopen: %+v err=%v", envBob, err)
+	}
+
+	// Deleting Bob's envelope removes only Bob's
+	if err := s2.PQCKeys().DeleteFileEnvelope(ctx, "f-pqc", "u-bob"); err != nil {
+		t.Fatalf("DeleteFileEnvelope bob: %v", err)
+	}
+	if _, err := s2.PQCKeys().GetFileEnvelope(ctx, "f-pqc", "u-bob"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for deleted bob envelope, got %v", err)
+	}
+	if _, err := s2.PQCKeys().GetFileEnvelope(ctx, "f-pqc", "u-alice"); err != nil {
+		t.Fatalf("alice envelope should remain intact: %v", err)
+	}
+
+	// Deleting file cascades remaining envelopes
+	if err := s2.Files().Delete(ctx, "f-pqc"); err != nil {
+		t.Fatalf("Delete file: %v", err)
+	}
+	if _, err := s2.PQCKeys().GetFileEnvelope(ctx, "f-pqc", "u-alice"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected cascade delete of alice envelope, got %v", err)
+	}
+}

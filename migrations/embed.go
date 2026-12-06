@@ -12,7 +12,12 @@ var InitialSchemaUp string
 //go:embed 002_sha384_digest.up.sql
 var SHA384DigestUp string
 
+// PQCKeysUp adds user PQC public keys and per-recipient DEK envelopes.
+//
+//go:embed 003_pqc_keys.up.sql
+var PQCKeysUp string
+
 // AllUp returns the ordered, idempotent SQL migration statements.
 func AllUp() []string {
-	return []string{InitialSchemaUp, SHA384DigestUp}
+	return []string{InitialSchemaUp, SHA384DigestUp, PQCKeysUp}
 }
