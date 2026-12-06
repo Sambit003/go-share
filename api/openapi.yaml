@@ -257,6 +257,67 @@ paths:
         "200": { description: Reconciled UserSyncPayload from remote peer }
         "401": { description: Invalid ML-DSA-87 peer RPC signature }
         "403": { description: Untrusted / unpaired peer }
+  /api/v1/mesh/sync/catalog:
+    post:
+      summary: Bidirectional ML-DSA-87 signed file catalog and deletion tombstone gossip between paired LAN nodes
+      security: []
+      responses:
+        "200": { description: Reconciled CatalogSyncPayload }
+        "401": { description: Invalid ML-DSA-87 peer RPC signature }
+        "403": { description: Untrusted / unpaired peer }
+  /api/v1/mesh/rpc/kem-key:
+    post:
+      summary: Retrieve a paired node's ML-KEM-1024 transfer encapsulation key for encrypted peer pushes
+      security: []
+      responses:
+        "200": { description: Node ML-KEM-1024 public transfer key }
+  /api/v1/mesh/rpc/receive-blob:
+    post:
+      summary: Streaming ML-DSA-87 signed encrypted blob transfer endpoint with ML-KEM-1024 HPKE DEK re-wrapping
+      security: []
+      responses:
+        "201": { description: Encrypted blob verified, re-wrapped under local master key, and replicated }
+        "401": { description: Invalid ML-DSA-87 signature or body SHA-384 mismatch }
+        "403": { description: Untrusted / unpaired peer }
+  /api/v1/mesh/rpc/files/{id}/download:
+    get:
+      summary: Signed peer RPC proxy download endpoint supporting HTTP Range / 206 Partial Content
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Binary file stream }
+        "206": { description: Partial binary file stream }
+    head:
+      summary: Signed peer RPC HEAD probe for remote file downloads
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: File headers }
+  /api/v1/mesh/push:
+    post:
+      summary: Push a locally stored encrypted file blob directly to a paired LAN peer node
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [file_id, target_node_id]
+              properties:
+                file_id: { type: string, format: uuid }
+                target_node_id: { type: string }
+      responses:
+        "200": { description: Updated File metadata including new replica node }
+        "403": { description: Forbidden }
+        "404": { description: File or peer not found }
   /api/v1/auth/register:
     post:
       summary: Register a new user account

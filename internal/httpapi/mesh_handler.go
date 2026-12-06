@@ -3,6 +3,8 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -11,6 +13,7 @@ import (
 
 	"go-share/internal/domain"
 	"go-share/internal/mesh"
+	"go-share/internal/service"
 )
 
 type meshPeerCtxKey struct{}
@@ -25,6 +28,8 @@ type meshHandler struct {
 	registry     *mesh.PeerRegistry
 	pairing      *mesh.PairingService
 	identitySync *mesh.IdentitySyncService
+	catalog      *mesh.CatalogService
+	fileSvc      *service.FileService
 	logger       *slog.Logger
 }
 
@@ -167,6 +172,147 @@ func (h *meshHandler) syncUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, mesh.UserSyncPayload{Users: localRecords})
+}
+
+// syncCatalog serves POST /api/v1/mesh/sync/catalog authenticated via PeerAuthMiddleware.
+func (h *meshHandler) syncCatalog(w http.ResponseWriter, r *http.Request) {
+	if h.catalog == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh catalog service is not configured", "")
+		return
+	}
+	var payload mesh.CatalogSyncPayload
+	if err := decodeJSON(r, &payload, 8<<20); err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	localPayload, err := h.catalog.HandleSyncCatalog(r.Context(), payload)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, localPayload)
+}
+
+// rpcKEMKey serves POST /api/v1/mesh/rpc/kem-key authenticated via PeerAuthMiddleware,
+// returning this node's ML-KEM-1024 transfer encapsulation key for encrypted peer pushes.
+func (h *meshHandler) rpcKEMKey(w http.ResponseWriter, r *http.Request) {
+	if h.catalog == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh catalog service is not configured", "")
+		return
+	}
+	alg, pub := h.catalog.TransferKEMPublicKey()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"algorithm":  string(alg),
+		"public_key": pub,
+	})
+}
+
+// rpcReceiveBlob serves POST /api/v1/mesh/rpc/receive-blob as a streaming ML-DSA-87 signed RPC.
+func (h *meshHandler) rpcReceiveBlob(w http.ResponseWriter, r *http.Request) {
+	if h.pairing == nil || h.pairing.Peers() == nil || h.catalog == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh catalog service is not configured", "")
+		return
+	}
+	nodeID := strings.TrimSpace(r.Header.Get(mesh.HeaderNodeID))
+	if nodeID == "" {
+		writeError(w, r, http.StatusUnauthorized, "unauthorized", "missing X-GoShare-Node-ID header", "")
+		return
+	}
+	peer, err := h.pairing.Peers().GetByNodeID(r.Context(), nodeID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			writeError(w, r, http.StatusForbidden, "untrusted_peer", "peer node is not paired", "")
+			return
+		}
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	bodySHA384 := strings.TrimSpace(r.Header.Get(mesh.HeaderBodySHA384))
+	if bodySHA384 == "" {
+		writeError(w, r, http.StatusUnauthorized, "invalid_peer_signature", "missing X-GoShare-Body-SHA384 header", "")
+		return
+	}
+	if err := mesh.VerifyPeerRequestHash(peer, r, bodySHA384, h.pairing.Now()); err != nil {
+		writeError(w, r, http.StatusUnauthorized, "invalid_peer_signature", "invalid or expired ML-DSA-87 peer RPC signature", "")
+		return
+	}
+
+	rawMeta, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(r.Header.Get(mesh.HeaderBlobMeta)))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid X-GoShare-Blob-Meta header", "")
+		return
+	}
+	var meta mesh.ReceiveBlobMeta
+	if err := json.Unmarshal(rawMeta, &meta); err != nil {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid blob metadata JSON", "")
+		return
+	}
+
+	stored, err := h.catalog.ReceiveBlob(r.Context(), meta, bodySHA384, r.Body)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, stored)
+}
+
+// rpcDownloadFile serves GET/HEAD /api/v1/mesh/rpc/files/{id}/download authenticated via PeerAuthMiddleware,
+// streaming decrypted bytes (with full Range support) to a paired peer proxying a user download.
+func (h *meshHandler) rpcDownloadFile(w http.ResponseWriter, r *http.Request) {
+	if h.fileSvc == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "file service is not configured", "")
+		return
+	}
+	fileID := PathParam(r, "id")
+	if !domain.IsValidUUID(fileID) {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid file id", "id")
+		return
+	}
+	actorID := strings.TrimSpace(r.Header.Get(mesh.HeaderActorID))
+	if !domain.IsValidUUID(actorID) {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "missing or invalid X-GoShare-Actor-ID header", "")
+		return
+	}
+	secret := r.Header.Get("X-File-Passphrase")
+	if decapKey := strings.TrimSpace(r.Header.Get("X-PQC-Decap-Key")); decapKey != "" {
+		secret = decapKey
+	}
+	res, err := h.fileSvc.Download(r.Context(), actorID, fileID, secret)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	streamDownload(w, r, h.logger, res)
+}
+
+// pushFile serves POST /api/v1/mesh/push (Bearer), pushing a local file blob to a paired peer.
+func (h *meshHandler) pushFile(w http.ResponseWriter, r *http.Request) {
+	if h.catalog == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh catalog service is not configured", "")
+		return
+	}
+	var in struct {
+		FileID       string `json:"file_id"`
+		TargetNodeID string `json:"target_node_id"`
+	}
+	if err := decodeJSON(r, &in, 32<<10); err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if !domain.IsValidUUID(in.FileID) {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid file_id", "file_id")
+		return
+	}
+	if strings.TrimSpace(in.TargetNodeID) == "" {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "target_node_id is required", "target_node_id")
+		return
+	}
+	updated, err := h.catalog.PushFileToPeer(r.Context(), UserIDFromContext(r.Context()), in.FileID, strings.TrimSpace(in.TargetNodeID))
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
 }
 
 // PeerAuthMiddleware verifies ML-DSA-87 signed node-to-node RPC headers and body integrity

@@ -460,3 +460,53 @@ func TestLocalDBTrustedPeersDurability(t *testing.T) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
 }
+
+func TestLocalDBMeshCatalogMetadataDurability(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 6, 20, 0, 0, 0, time.UTC)
+
+	s, err := localdb.Open(ctx, localdb.Options{Dir: dir, SyncMode: "full"})
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+	// Remote-only catalog entry
+	if err := s.Files().UpsertMeshMetadata(ctx, &domain.File{
+		ID: "f-remote", OwnerID: "u-1", Name: "slides.pdf", Size: 1024,
+		OriginNodeID: "node-win", Replicas: []string{"node-win"}, SyncPolicy: domain.SyncPolicyLocal,
+		EncryptionMode: domain.EncryptionManaged, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertMeshMetadata 1: %v", err)
+	}
+	// Receive local replica -> merges replicas and sets StorageKey
+	if err := s.Files().UpsertMeshMetadata(ctx, &domain.File{
+		ID: "f-remote", OwnerID: "u-1", Name: "slides.pdf", Size: 1024,
+		StorageKey: "u-1/f-remote", WrappedDEK: []byte("local-dek"),
+		OriginNodeID: "node-win", Replicas: []string{"node-linux"}, SyncPolicy: domain.SyncPolicyReplicate,
+		EncryptionMode: domain.EncryptionManaged, CreatedAt: now, UpdatedAt: now.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("UpsertMeshMetadata 2: %v", err)
+	}
+	if err := s.Compact(ctx); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	_ = s.Close()
+
+	s2, err := localdb.Open(ctx, localdb.Options{Dir: dir, SyncMode: "full"})
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	defer s2.Close()
+
+	got, err := s2.Files().GetByID(ctx, "f-remote")
+	if err != nil {
+		t.Fatalf("GetByID after reopen: %v", err)
+	}
+	if got.OriginNodeID != "node-win" || len(got.Replicas) != 2 || got.StorageKey != "u-1/f-remote" || got.SyncPolicy != domain.SyncPolicyReplicate {
+		t.Fatalf("mesh metadata corrupted across reopen: %+v", got)
+	}
+	localPage, err := s2.Files().List(ctx, domain.ListFilesFilter{OwnerID: "u-1", LocalOnly: true})
+	if err != nil || len(localPage.Items) != 1 {
+		t.Fatalf("expected LocalOnly=true to return 1 file, got=%+v err=%v", localPage, err)
+	}
+}

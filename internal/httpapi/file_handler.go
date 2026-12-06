@@ -8,11 +8,13 @@ import (
 	"strings"
 
 	"go-share/internal/domain"
+	"go-share/internal/mesh"
 	"go-share/internal/service"
 )
 
 type fileHandler struct {
 	svc            *service.FileService
+	meshCatalog    *mesh.CatalogService
 	logger         *slog.Logger
 	maxUploadBytes int64
 }
@@ -58,6 +60,7 @@ func (h *fileHandler) upload(w http.ResponseWriter, r *http.Request) {
 		Description:    r.FormValue("description"),
 		EncryptionMode: domain.EncryptionMode(strings.ToLower(strings.TrimSpace(r.FormValue("encryption_mode")))),
 		Passphrase:     passphrase,
+		SyncPolicy:     domain.SyncPolicy(strings.ToLower(strings.TrimSpace(r.FormValue("sync_policy")))),
 		Content:        src,
 	})
 	if err != nil {
@@ -73,12 +76,13 @@ func (h *fileHandler) list(w http.ResponseWriter, r *http.Request) {
 	offset, _ := strconv.Atoi(q.Get("offset"))
 
 	page, err := h.svc.List(r.Context(), domain.ListFilesFilter{
-		OwnerID: UserIDFromContext(r.Context()),
-		Query:   q.Get("q"),
-		SortBy:  q.Get("sort_by"),
-		Order:   q.Get("order"),
-		Limit:   limit,
-		Offset:  offset,
+		OwnerID:   UserIDFromContext(r.Context()),
+		Query:     q.Get("q"),
+		SortBy:    q.Get("sort_by"),
+		Order:     q.Get("order"),
+		Limit:     limit,
+		Offset:    offset,
+		LocalOnly: strings.EqualFold(strings.TrimSpace(q.Get("scope")), "local"),
 	})
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
@@ -126,11 +130,27 @@ func (h *fileHandler) download(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid file id", "id")
 		return
 	}
+	userID := UserIDFromContext(r.Context())
+	file, err := h.svc.GetMetadata(r.Context(), userID, fileID)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if file.StorageKey == "" {
+		if h.meshCatalog == nil {
+			writeDomainError(w, r, h.logger, domain.ErrNotFound)
+			return
+		}
+		if err := h.meshCatalog.ProxyDownload(r.Context(), w, r, userID, file); err != nil {
+			writeDomainError(w, r, h.logger, err)
+		}
+		return
+	}
 	secret := r.Header.Get("X-File-Passphrase")
 	if decapKey := strings.TrimSpace(r.Header.Get("X-PQC-Decap-Key")); decapKey != "" {
 		secret = decapKey
 	}
-	res, err := h.svc.Download(r.Context(), UserIDFromContext(r.Context()), fileID, secret)
+	res, err := h.svc.Download(r.Context(), userID, fileID, secret)
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return

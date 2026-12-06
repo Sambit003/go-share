@@ -166,6 +166,9 @@ func cloneFile(f domain.File) domain.File {
 	if f.WrappedDEK != nil {
 		f.WrappedDEK = append([]byte(nil), f.WrappedDEK...)
 	}
+	if f.Replicas != nil {
+		f.Replicas = append([]string(nil), f.Replicas...)
+	}
 	return f
 }
 
@@ -181,6 +184,60 @@ func (r *FileRepo) Create(ctx context.Context, file *domain.File) error {
 	}
 	r.s.files[file.ID] = cloneFile(*file)
 	return nil
+}
+
+func (r *FileRepo) UpsertMeshMetadata(ctx context.Context, file *domain.File) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	inc := cloneFile(*file)
+	if cur, ok := r.s.files[inc.ID]; ok {
+		merged := cur
+		if inc.StorageKey != "" {
+			merged.StorageKey = inc.StorageKey
+		}
+		if len(inc.WrappedDEK) > 0 {
+			merged.WrappedDEK = append([]byte(nil), inc.WrappedDEK...)
+		}
+		if inc.OriginNodeID != "" && merged.OriginNodeID == "" {
+			merged.OriginNodeID = inc.OriginNodeID
+		}
+		merged.Replicas = domain.MergeReplicas(cur.Replicas, inc.Replicas)
+		if inc.UpdatedAt.After(cur.UpdatedAt) {
+			if inc.Name != "" {
+				merged.Name = inc.Name
+			}
+			merged.Description = inc.Description
+			if inc.SyncPolicy != "" {
+				merged.SyncPolicy = inc.SyncPolicy
+			}
+			merged.UpdatedAt = inc.UpdatedAt
+		} else if merged.SyncPolicy == "" && inc.SyncPolicy != "" {
+			merged.SyncPolicy = inc.SyncPolicy
+		}
+		r.s.files[merged.ID] = merged
+		return nil
+	}
+	r.s.files[inc.ID] = inc
+	return nil
+}
+
+func (r *FileRepo) ListAll(ctx context.Context) ([]domain.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	out := make([]domain.File, 0, len(r.s.files))
+	for _, f := range r.s.files {
+		out = append(out, cloneFile(f))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
 }
 
 func (r *FileRepo) GetByID(ctx context.Context, id string) (*domain.File, error) {
@@ -211,6 +268,9 @@ func (r *FileRepo) List(ctx context.Context, filter domain.ListFilesFilter) (dom
 	matched := make([]domain.File, 0)
 	for _, f := range r.s.files {
 		if f.OwnerID != filter.OwnerID {
+			continue
+		}
+		if filter.LocalOnly && f.StorageKey == "" {
 			continue
 		}
 		if q != "" && !strings.Contains(strings.ToLower(f.Name), q) && !strings.Contains(strings.ToLower(f.Description), q) {

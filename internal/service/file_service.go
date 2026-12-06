@@ -26,6 +26,7 @@ type UploadInput struct {
 	Description    string
 	EncryptionMode domain.EncryptionMode
 	Passphrase     string
+	SyncPolicy     domain.SyncPolicy
 	Content        io.Reader
 }
 
@@ -46,13 +47,16 @@ type DownloadResult struct {
 
 // FileService orchestrates file storage, streaming encryption, and authorization.
 type FileService struct {
-	files       repository.FileRepository
-	shares      repository.ShareRepository
-	pqcKeys     repository.PQCKeyRepository
-	storage     storage.Backend
-	envelope    *crypto.EnvelopeCipher
-	streamSuite crypto.SuiteID
-	now         func() time.Time
+	files        repository.FileRepository
+	shares       repository.ShareRepository
+	pqcKeys      repository.PQCKeyRepository
+	storage      storage.Backend
+	envelope     *crypto.EnvelopeCipher
+	streamSuite  crypto.SuiteID
+	localNodeID  string
+	onFileChange func(domain.File)
+	onFileDelete func(fileID string)
+	now          func() time.Time
 }
 
 // NewFileService creates a FileService defaulting to CNSA 2.0-aligned GSHR v2 (HKDF-SHA384).
@@ -82,6 +86,27 @@ func (s *FileService) SetStreamSuite(suite crypto.SuiteID) {
 // SetPQCKeyRepository wires per-user PQC key and DEK envelope storage for encryption_mode=pqc.
 func (s *FileService) SetPQCKeyRepository(repo repository.PQCKeyRepository) {
 	s.pqcKeys = repo
+}
+
+// SetLocalNodeID stamps new uploads with this LAN mesh node's persistent identifier.
+func (s *FileService) SetLocalNodeID(nodeID string) {
+	s.localNodeID = strings.TrimSpace(nodeID)
+}
+
+// SetMeshHooks registers callbacks invoked when files are created/updated or deleted.
+func (s *FileService) SetMeshHooks(onChange func(domain.File), onDelete func(fileID string)) {
+	s.onFileChange = onChange
+	s.onFileDelete = onDelete
+}
+
+// Storage exposes the underlying blob storage backend for mesh peer transfers.
+func (s *FileService) Storage() storage.Backend {
+	return s.storage
+}
+
+// Envelope exposes the server-managed envelope cipher for ML-KEM peer DEK re-wrapping.
+func (s *FileService) Envelope() *crypto.EnvelopeCipher {
+	return s.envelope
 }
 
 // Upload streams the file to storage (computing SHA-256 and optionally encrypting on the fly)
@@ -199,6 +224,19 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 		}
 	}
 
+	syncPolicy := in.SyncPolicy
+	if syncPolicy == "" {
+		syncPolicy = domain.SyncPolicyLocal
+	}
+	if !syncPolicy.IsValid() {
+		return nil, domain.NewValidationError("sync_policy", "must be local or replicate")
+	}
+
+	var replicas []string
+	if s.localNodeID != "" {
+		replicas = []string{s.localNodeID}
+	}
+
 	now := s.now().UTC()
 	file := &domain.File{
 		ID:             fileID,
@@ -212,6 +250,9 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 		StorageKey:     storageKey,
 		EncryptionMode: mode,
 		WrappedDEK:     wrappedDEK,
+		OriginNodeID:   s.localNodeID,
+		Replicas:       replicas,
+		SyncPolicy:     syncPolicy,
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
@@ -226,6 +267,9 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 			_ = s.storage.Delete(context.Background(), storageKey)
 			return nil, err
 		}
+	}
+	if s.onFileChange != nil {
+		s.onFileChange(*file)
 	}
 	return file, nil
 }
@@ -298,7 +342,14 @@ func (s *FileService) UpdateMetadata(ctx context.Context, userID, fileID string,
 		newDesc = d
 	}
 
-	return s.files.UpdateMetadata(ctx, file.ID, newName, newDesc, s.now().UTC())
+	updated, err := s.files.UpdateMetadata(ctx, file.ID, newName, newDesc, s.now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	if s.onFileChange != nil && updated != nil {
+		s.onFileChange(*updated)
+	}
+	return updated, nil
 }
 
 // Download streams a file's plaintext contents for the owner or an authorized collaborator.
@@ -328,8 +379,13 @@ func (s *FileService) Delete(ctx context.Context, userID, fileID string) error {
 	if err := s.files.Delete(ctx, file.ID); err != nil {
 		return err
 	}
-	if err := s.storage.Delete(ctx, file.StorageKey); err != nil {
-		return fmt.Errorf("delete stored blob: %w", err)
+	if file.StorageKey != "" {
+		if err := s.storage.Delete(ctx, file.StorageKey); err != nil {
+			return fmt.Errorf("delete stored blob: %w", err)
+		}
+	}
+	if s.onFileDelete != nil {
+		s.onFileDelete(file.ID)
 	}
 	return nil
 }

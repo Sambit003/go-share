@@ -43,10 +43,11 @@ type testEnv struct {
 	shareSvc   *service.ShareService
 	uploadMgr  *service.UploadSessionManager
 	dropSvc    *service.DropService
-	meshReg    *mesh.PeerRegistry
-	meshPair   *mesh.PairingService
-	meshIDSync *mesh.IdentitySyncService
-	pqcSigner  crypto.Signer
+	meshReg     *mesh.PeerRegistry
+	meshPair    *mesh.PairingService
+	meshIDSync  *mesh.IdentitySyncService
+	meshCatalog *mesh.CatalogService
+	pqcSigner   crypto.Signer
 	now        time.Time
 	mu         sync.Mutex
 }
@@ -65,14 +66,14 @@ func newTestEnvWithJWTAlg(t *testing.T, rps float64, burst int, jwtAlg string) *
 	}
 	mem := memory.NewStore()
 	hasher := crypto.NewPasswordHasher(1000) // fast deterministic iterations for tests
-	masterKey := bytes.Repeat([]byte{0xAB}, 32)
-	envelope, err := crypto.NewEnvelopeCipher(masterKey, 1000)
-	if err != nil {
-		t.Fatalf("NewEnvelopeCipher: %v", err)
-	}
 	pqcSigner, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
 	if err != nil {
 		t.Fatalf("GenerateMLDSASigner: %v", err)
+	}
+	masterKey := append([]byte(nil), pqcSigner.PublicKeyBytes()[:32]...)
+	envelope, err := crypto.NewEnvelopeCipher(masterKey, 1000)
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher: %v", err)
 	}
 	jwtSecret := []byte("integration-test-jwt-secret-key-at-least-32-bytes")
 	tokens, err := auth.NewTokenManagerWithOptions(auth.TokenManagerOptions{
@@ -137,12 +138,26 @@ func newTestEnvWithJWTAlg(t *testing.T, rps float64, burst int, jwtAlg string) *
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	meshIDSync := mesh.NewIdentitySyncService(t.Context(), meshPair, mem.Users(), mem.PQCKeys(), tokens, logger)
 	env.meshIDSync = meshIDSync
+	fileSvc.SetLocalNodeID(localNode.NodeID)
+	meshCatalog, err := mesh.NewCatalogService(meshPair, meshReg, mem.Files(), fileSvc, logger)
+	if err != nil {
+		t.Fatalf("NewCatalogService: %v", err)
+	}
+	env.meshCatalog = meshCatalog
 	authSvc.SetOnUserRegistered(func(u domain.User) {
 		meshIDSync.BroadcastUser(t.Context(), u)
 	})
 	pqcSvc.SetOnKeyRegistered(func(k domain.UserPQCKey) {
 		meshIDSync.BroadcastPQCKey(t.Context(), k)
 	})
+	fileSvc.SetMeshHooks(
+		func(f domain.File) {
+			meshCatalog.BroadcastFile(t.Context(), f)
+		},
+		func(fileID string) {
+			meshCatalog.BroadcastDelete(t.Context(), fileID)
+		},
+	)
 
 	handler := httpapi.NewHandler(httpapi.Dependencies{
 		Logger:             logger,
@@ -170,6 +185,7 @@ func newTestEnvWithJWTAlg(t *testing.T, rps float64, burst int, jwtAlg string) *
 		MeshRegistry:       meshReg,
 		MeshPairing:        meshPair,
 		MeshIdentitySync:   meshIDSync,
+		MeshCatalog:        meshCatalog,
 	})
 
 	env.server = httptest.NewServer(handler)
@@ -1681,5 +1697,128 @@ func TestMeshFederatedSingleAccountAndMLDSA87JWTs(t *testing.T) {
 	_ = afterUnpair.Body.Close()
 	if afterUnpair.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for Node A JWT after unpairing, got %d", afterUnpair.StatusCode)
+	}
+}
+
+func TestMeshUnifiedCatalogProxyDownloadAndHPKEPush(t *testing.T) {
+	nodeA := newTestEnvWithJWTAlg(t, 0, 0, auth.AlgMLDSA87)
+	nodeB := newTestEnvWithJWTAlg(t, 0, 0, auth.AlgMLDSA87)
+
+	_, aliceTokenA, _ := nodeA.registerUser(t, "alice-mesh@lan.local", "Alice", "Password123!")
+	_, bobTokenB, _ := nodeB.registerUser(t, "bob-mesh@lan.local", "Bob", "Password123!")
+
+	// Pair Node A <-> Node B
+	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nil)
+	var offer mesh.PairingOffer
+	_ = json.NewDecoder(startResp.Body).Decode(&offer)
+	_ = startResp.Body.Close()
+
+	accResp := nodeB.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/accept", bobTokenB, mesh.AcceptPairingInput{
+		PeerURL:             nodeA.server.URL,
+		Code:                offer.Code,
+		ExpectedFingerprint: offer.FingerprintSHA384,
+	}, nil)
+	_ = accResp.Body.Close()
+	if accResp.StatusCode != http.StatusCreated {
+		t.Fatalf("pair accept failed: status=%d", accResp.StatusCode)
+	}
+
+	nodeAID := nodeA.meshReg.Self().NodeID
+	nodeBID := nodeB.meshReg.Self().NodeID
+
+	// 1. Alice uploads a 150 KiB managed-encrypted file on Node A
+	payload := make([]byte, 150*1024)
+	for i := range payload {
+		payload[i] = byte((i*31 + 17) & 0xFF)
+	}
+	upResp, uploaded := nodeA.uploadFile(t, aliceTokenA, "algo-midsems.pdf", payload, map[string]string{"encryption_mode": "managed"}, nil)
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusCreated || uploaded == nil {
+		t.Fatalf("upload failed: status=%d", upResp.StatusCode)
+	}
+	if uploaded.OriginNodeID != nodeAID || len(uploaded.Replicas) != 1 || uploaded.Replicas[0] != nodeAID {
+		t.Fatalf("unexpected origin/replicas on Node A upload: %+v", uploaded)
+	}
+
+	// 2. Unified mesh catalog on Node B immediately shows algo-midsems.pdf; ?scope=local excludes it
+	listMeshB := nodeB.doJSON(t, http.MethodGet, "/api/v1/files", aliceTokenA, nil, nil)
+	var pageMesh domain.Page[domain.File]
+	_ = json.NewDecoder(listMeshB.Body).Decode(&pageMesh)
+	_ = listMeshB.Body.Close()
+	if listMeshB.StatusCode != http.StatusOK || len(pageMesh.Items) != 1 || pageMesh.Items[0].ID != uploaded.ID {
+		t.Fatalf("expected unified catalog on Node B to include Node A file: status=%d page=%+v", listMeshB.StatusCode, pageMesh)
+	}
+
+	listLocalB := nodeB.doJSON(t, http.MethodGet, "/api/v1/files?scope=local", aliceTokenA, nil, nil)
+	var pageLocal domain.Page[domain.File]
+	_ = json.NewDecoder(listLocalB.Body).Decode(&pageLocal)
+	_ = listLocalB.Body.Close()
+	if listLocalB.StatusCode != http.StatusOK || len(pageLocal.Items) != 0 {
+		t.Fatalf("expected ?scope=local on Node B to be empty before push, got %+v", pageLocal.Items)
+	}
+
+	// 3. Transparent proxy download from Node B (full 200 OK AND Range 206 Partial Content)
+	fullDL := nodeB.doJSON(t, http.MethodGet, "/api/v1/files/"+uploaded.ID+"/download", aliceTokenA, nil, nil)
+	gotFull, _ := io.ReadAll(fullDL.Body)
+	_ = fullDL.Body.Close()
+	if fullDL.StatusCode != http.StatusOK || !bytes.Equal(gotFull, payload) || fullDL.Header.Get("X-GoShare-Served-By") != nodeAID {
+		t.Fatalf("proxy full download failed: status=%d len=%d servedBy=%q", fullDL.StatusCode, len(gotFull), fullDL.Header.Get("X-GoShare-Served-By"))
+	}
+
+	rangeDL := nodeB.doJSON(t, http.MethodGet, "/api/v1/files/"+uploaded.ID+"/download", aliceTokenA, nil, map[string]string{
+		"Range": "bytes=20000-90000",
+	})
+	gotRange, _ := io.ReadAll(rangeDL.Body)
+	_ = rangeDL.Body.Close()
+	if rangeDL.StatusCode != http.StatusPartialContent || !bytes.Equal(gotRange, payload[20000:90001]) {
+		t.Fatalf("proxy range download failed: status=%d len=%d", rangeDL.StatusCode, len(gotRange))
+	}
+
+	// 4. Delete propagation tombstone check on a second temporary file
+	tmpResp, tempFile := nodeA.uploadFile(t, aliceTokenA, "ephemeral.txt", []byte("bye"), map[string]string{"encryption_mode": "managed"}, nil)
+	_ = tmpResp.Body.Close()
+	if tmpResp.StatusCode != http.StatusCreated || tempFile == nil {
+		t.Fatalf("upload temp file failed: status=%d", tmpResp.StatusCode)
+	}
+	delResp := nodeA.doJSON(t, http.MethodDelete, "/api/v1/files/"+tempFile.ID, aliceTokenA, nil, nil)
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 deleting temp file, got %d", delResp.StatusCode)
+	}
+	checkDelB := nodeB.doJSON(t, http.MethodGet, "/api/v1/files/"+tempFile.ID, aliceTokenA, nil, nil)
+	_ = checkDelB.Body.Close()
+	if checkDelB.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected deleted file tombstone to remove metadata on Node B (404), got %d", checkDelB.StatusCode)
+	}
+
+	// 5. One-click encrypted push (ML-KEM-1024 HPKE DEK re-wrapping across different STORAGE_MASTER_KEYs!)
+	pushResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/push", aliceTokenA, map[string]string{
+		"file_id":        uploaded.ID,
+		"target_node_id": nodeBID,
+	}, nil)
+	var pushed domain.File
+	_ = json.NewDecoder(pushResp.Body).Decode(&pushed)
+	_ = pushResp.Body.Close()
+	if pushResp.StatusCode != http.StatusOK || len(pushed.Replicas) != 2 {
+		t.Fatalf("mesh push failed: status=%d replicas=%v", pushResp.StatusCode, pushed.Replicas)
+	}
+
+	// Node B ?scope=local now has the replica locally
+	listLocalBAfter := nodeB.doJSON(t, http.MethodGet, "/api/v1/files?scope=local", aliceTokenA, nil, nil)
+	var pageLocalAfter domain.Page[domain.File]
+	_ = json.NewDecoder(listLocalBAfter.Body).Decode(&pageLocalAfter)
+	_ = listLocalBAfter.Body.Close()
+	if len(pageLocalAfter.Items) != 1 || pageLocalAfter.Items[0].ID != uploaded.ID {
+		t.Fatalf("expected ?scope=local on Node B to contain pushed file, got %+v", pageLocalAfter.Items)
+	}
+
+	// 6. Shut down Node A completely — Node B serves the decrypted file locally using its OWN master key!
+	nodeA.server.Close()
+
+	offlineDL := nodeB.doJSON(t, http.MethodGet, "/api/v1/files/"+uploaded.ID+"/download", aliceTokenA, nil, nil)
+	gotOffline, _ := io.ReadAll(offlineDL.Body)
+	_ = offlineDL.Body.Close()
+	if offlineDL.StatusCode != http.StatusOK || !bytes.Equal(gotOffline, payload) || offlineDL.Header.Get("X-GoShare-Served-By") != "" {
+		t.Fatalf("offline download on Node B after push failed: status=%d len=%d servedBy=%q", offlineDL.StatusCode, len(gotOffline), offlineDL.Header.Get("X-GoShare-Served-By"))
 	}
 }

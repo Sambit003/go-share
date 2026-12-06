@@ -161,13 +161,18 @@ func (r *UserRepo) GetByEmail(ctx context.Context, email string) (*domain.User, 
 type FileRepo struct{ db *sql.DB }
 
 func (r *FileRepo) Create(ctx context.Context, file *domain.File) error {
+	repsJSON, _ := json.Marshal(file.Replicas)
+	sp := string(file.SyncPolicy)
+	if sp == "" {
+		sp = string(domain.SyncPolicyLocal)
+	}
 	const q = `
-		INSERT INTO files (id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`
+		INSERT INTO files (id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`
 	_, err := r.db.ExecContext(ctx, q,
 		file.ID, file.OwnerID, file.Name, file.ContentType, file.Size,
 		file.SHA256, file.SHA384, file.Description, file.StorageKey, string(file.EncryptionMode),
-		file.WrappedDEK, file.CreatedAt.UTC(), file.UpdatedAt.UTC(),
+		file.WrappedDEK, file.OriginNodeID, string(repsJSON), sp, file.CreatedAt.UTC(), file.UpdatedAt.UTC(),
 	)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -178,16 +183,96 @@ func (r *FileRepo) Create(ctx context.Context, file *domain.File) error {
 	return nil
 }
 
+func (r *FileRepo) UpsertMeshMetadata(ctx context.Context, file *domain.File) error {
+	existing, err := r.GetByID(ctx, file.ID)
+	if err != nil && !errors.Is(err, domain.ErrNotFound) {
+		return err
+	}
+	merged := *file
+	if existing != nil {
+		merged = *existing
+		if file.StorageKey != "" {
+			merged.StorageKey = file.StorageKey
+		}
+		if len(file.WrappedDEK) > 0 {
+			merged.WrappedDEK = append([]byte(nil), file.WrappedDEK...)
+		}
+		if file.OriginNodeID != "" && merged.OriginNodeID == "" {
+			merged.OriginNodeID = file.OriginNodeID
+		}
+		merged.Replicas = domain.MergeReplicas(existing.Replicas, file.Replicas)
+		if file.UpdatedAt.After(existing.UpdatedAt) {
+			if file.Name != "" {
+				merged.Name = file.Name
+			}
+			merged.Description = file.Description
+			if file.SyncPolicy != "" {
+				merged.SyncPolicy = file.SyncPolicy
+			}
+			merged.UpdatedAt = file.UpdatedAt
+		}
+	}
+	repsJSON, _ := json.Marshal(merged.Replicas)
+	sp := string(merged.SyncPolicy)
+	if sp == "" {
+		sp = string(domain.SyncPolicyLocal)
+	}
+	const q = `
+		INSERT INTO files (id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+		ON CONFLICT (id) DO UPDATE SET
+			name = EXCLUDED.name, description = EXCLUDED.description, storage_key = EXCLUDED.storage_key,
+			wrapped_dek = EXCLUDED.wrapped_dek, origin_node_id = EXCLUDED.origin_node_id,
+			replicas_json = EXCLUDED.replicas_json, sync_policy = EXCLUDED.sync_policy, updated_at = EXCLUDED.updated_at`
+	_, err = r.db.ExecContext(ctx, q,
+		merged.ID, merged.OwnerID, merged.Name, merged.ContentType, merged.Size,
+		merged.SHA256, merged.SHA384, merged.Description, merged.StorageKey, string(merged.EncryptionMode),
+		merged.WrappedDEK, merged.OriginNodeID, string(repsJSON), sp, merged.CreatedAt.UTC(), merged.UpdatedAt.UTC(),
+	)
+	if err != nil {
+		return fmt.Errorf("upsert mesh file metadata: %w", err)
+	}
+	return nil
+}
+
+func (r *FileRepo) ListAll(ctx context.Context) ([]domain.File, error) {
+	const q = `
+		SELECT id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at
+		FROM files ORDER BY created_at ASC`
+	rows, err := r.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("list all files: %w", err)
+	}
+	defer rows.Close()
+	out := make([]domain.File, 0)
+	for rows.Next() {
+		var f domain.File
+		var encMode, repsJSON, syncPol string
+		if err := rows.Scan(
+			&f.ID, &f.OwnerID, &f.Name, &f.ContentType, &f.Size,
+			&f.SHA256, &f.SHA384, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
+			&f.OriginNodeID, &repsJSON, &syncPol, &f.CreatedAt, &f.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan file: %w", err)
+		}
+		f.EncryptionMode = domain.EncryptionMode(encMode)
+		f.SyncPolicy = domain.SyncPolicy(syncPol)
+		_ = json.Unmarshal([]byte(repsJSON), &f.Replicas)
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
 func (r *FileRepo) GetByID(ctx context.Context, id string) (*domain.File, error) {
 	const q = `
-		SELECT id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at
+		SELECT id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at
 		FROM files WHERE id = $1`
 	var f domain.File
-	var encMode string
+	var encMode, repsJSON, syncPol string
 	err := r.db.QueryRowContext(ctx, q, id).Scan(
 		&f.ID, &f.OwnerID, &f.Name, &f.ContentType, &f.Size,
 		&f.SHA256, &f.SHA384, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
-		&f.CreatedAt, &f.UpdatedAt,
+		&f.OriginNodeID, &repsJSON, &syncPol, &f.CreatedAt, &f.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, domain.ErrNotFound
@@ -196,6 +281,8 @@ func (r *FileRepo) GetByID(ctx context.Context, id string) (*domain.File, error)
 		return nil, fmt.Errorf("get file by id: %w", err)
 	}
 	f.EncryptionMode = domain.EncryptionMode(encMode)
+	f.SyncPolicy = domain.SyncPolicy(syncPol)
+	_ = json.Unmarshal([]byte(repsJSON), &f.Replicas)
 	return &f, nil
 }
 
@@ -218,31 +305,36 @@ func (r *FileRepo) List(ctx context.Context, filter domain.ListFilesFilter) (dom
 	var rows *sql.Rows
 	var err error
 
+	localClause := ""
+	if filter.LocalOnly {
+		localClause = " AND storage_key <> ''"
+	}
+
 	if filter.Query == "" {
-		if err = r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM files WHERE owner_id = $1`, filter.OwnerID).Scan(&total); err != nil {
+		if err = r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM files WHERE owner_id = $1`+localClause, filter.OwnerID).Scan(&total); err != nil {
 			return domain.Page[domain.File]{}, fmt.Errorf("count files: %w", err)
 		}
 		q := fmt.Sprintf(`
-			SELECT id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at
+			SELECT id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at
 			FROM files
-			WHERE owner_id = $1
+			WHERE owner_id = $1%s
 			ORDER BY %s %s, id ASC
-			LIMIT $2 OFFSET $3`, orderCol, orderDir)
+			LIMIT $2 OFFSET $3`, localClause, orderCol, orderDir)
 		rows, err = r.db.QueryContext(ctx, q, filter.OwnerID, filter.Limit, filter.Offset)
 	} else {
 		pattern := "%" + filter.Query + "%"
 		if err = r.db.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM files WHERE owner_id = $1 AND (name ILIKE $2 OR description ILIKE $2)`,
+			`SELECT COUNT(*) FROM files WHERE owner_id = $1`+localClause+` AND (name ILIKE $2 OR description ILIKE $2)`,
 			filter.OwnerID, pattern,
 		).Scan(&total); err != nil {
 			return domain.Page[domain.File]{}, fmt.Errorf("count filtered files: %w", err)
 		}
 		q := fmt.Sprintf(`
-			SELECT id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, created_at, updated_at
+			SELECT id, owner_id, name, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at
 			FROM files
-			WHERE owner_id = $1 AND (name ILIKE $2 OR description ILIKE $2)
+			WHERE owner_id = $1%s AND (name ILIKE $2 OR description ILIKE $2)
 			ORDER BY %s %s, id ASC
-			LIMIT $3 OFFSET $4`, orderCol, orderDir)
+			LIMIT $3 OFFSET $4`, localClause, orderCol, orderDir)
 		rows, err = r.db.QueryContext(ctx, q, filter.OwnerID, pattern, filter.Limit, filter.Offset)
 	}
 	if err != nil {
@@ -253,15 +345,17 @@ func (r *FileRepo) List(ctx context.Context, filter domain.ListFilesFilter) (dom
 	items := make([]domain.File, 0)
 	for rows.Next() {
 		var f domain.File
-		var encMode string
+		var encMode, repsJSON, syncPol string
 		if err := rows.Scan(
 			&f.ID, &f.OwnerID, &f.Name, &f.ContentType, &f.Size,
 			&f.SHA256, &f.SHA384, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
-			&f.CreatedAt, &f.UpdatedAt,
+			&f.OriginNodeID, &repsJSON, &syncPol, &f.CreatedAt, &f.UpdatedAt,
 		); err != nil {
 			return domain.Page[domain.File]{}, fmt.Errorf("scan file row: %w", err)
 		}
 		f.EncryptionMode = domain.EncryptionMode(encMode)
+		f.SyncPolicy = domain.SyncPolicy(syncPol)
+		_ = json.Unmarshal([]byte(repsJSON), &f.Replicas)
 		items = append(items, f)
 	}
 	if err := rows.Err(); err != nil {

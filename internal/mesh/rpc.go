@@ -24,9 +24,12 @@ const (
 	// ContextMeshRPC is the FIPS 204 domain-separation context for node-to-node RPC signatures.
 	ContextMeshRPC = "go-share-mesh-rpc-v1"
 
-	HeaderNodeID    = "X-GoShare-Node-ID"
-	HeaderTimestamp = "X-GoShare-Timestamp"
-	HeaderSignature = "X-GoShare-Signature"
+	HeaderNodeID      = "X-GoShare-Node-ID"
+	HeaderTimestamp   = "X-GoShare-Timestamp"
+	HeaderSignature   = "X-GoShare-Signature"
+	HeaderBodySHA384  = "X-GoShare-Body-SHA384"
+	HeaderActorID     = "X-GoShare-Actor-ID"
+	HeaderBlobMeta    = "X-GoShare-Blob-Meta"
 
 	// MaxRPCTimestampSkew limits replay attacks on signed peer-to-peer requests.
 	MaxRPCTimestampSkew = 60 * time.Second
@@ -35,12 +38,72 @@ const (
 // BuildRPCSigningPayload constructs the canonical message signed by a mesh peer.
 func BuildRPCSigningPayload(method, pathWithQuery string, unixTS int64, body []byte) []byte {
 	sum := sha512.Sum384(body)
+	return BuildRPCSigningPayloadHash(method, pathWithQuery, unixTS, hex.EncodeToString(sum[:]))
+}
+
+// BuildRPCSigningPayloadHash builds the canonical RPC signing message from a precomputed SHA-384 hex digest.
+func BuildRPCSigningPayloadHash(method, pathWithQuery string, unixTS int64, bodySHA384Hex string) []byte {
 	return []byte(fmt.Sprintf("%s\n%s\n%d\n%s",
 		strings.ToUpper(method),
 		pathWithQuery,
 		unixTS,
-		hex.EncodeToString(sum[:]),
+		strings.ToLower(bodySHA384Hex),
 	))
+}
+
+// SignPeerRequestHash signs an outbound streaming peer RPC using a precomputed SHA-384 digest of the body.
+func SignPeerRequestHash(signer crypto.Signer, req *http.Request, bodySHA384Hex string, now time.Time) error {
+	if signer == nil {
+		return errors.New("ML-DSA signer is required for peer RPC")
+	}
+	ts := now.UTC().Unix()
+	payload := BuildRPCSigningPayloadHash(req.Method, req.URL.RequestURI(), ts, bodySHA384Hex)
+	sig, err := signer.Sign(ContextMeshRPC, payload)
+	if err != nil {
+		return fmt.Errorf("sign peer RPC request: %w", err)
+	}
+	req.Header.Set(HeaderNodeID, signer.KeyID())
+	req.Header.Set(HeaderTimestamp, strconv.FormatInt(ts, 10))
+	req.Header.Set(HeaderBodySHA384, strings.ToLower(bodySHA384Hex))
+	req.Header.Set(HeaderSignature, base64.RawURLEncoding.EncodeToString(sig))
+	return nil
+}
+
+// VerifyPeerRequestHash validates ML-DSA-87 headers against a precomputed body SHA-384 digest.
+func VerifyPeerRequestHash(peer *domain.TrustedPeer, r *http.Request, bodySHA384Hex string, now time.Time) error {
+	if peer == nil {
+		return domain.ErrUnauthorized
+	}
+	nodeID := strings.TrimSpace(r.Header.Get(HeaderNodeID))
+	if nodeID == "" || !strings.EqualFold(nodeID, peer.NodeID) {
+		return domain.ErrUnauthorized
+	}
+	tsRaw := strings.TrimSpace(r.Header.Get(HeaderTimestamp))
+	ts, err := strconv.ParseInt(tsRaw, 10, 64)
+	if err != nil {
+		return domain.ErrUnauthorized
+	}
+	skew := now.UTC().Sub(time.Unix(ts, 0).UTC())
+	if skew < -MaxRPCTimestampSkew || skew > MaxRPCTimestampSkew {
+		return domain.ErrUnauthorized
+	}
+	sigRaw := strings.TrimSpace(r.Header.Get(HeaderSignature))
+	if sigRaw == "" {
+		return domain.ErrUnauthorized
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(sigRaw)
+	if err != nil {
+		return domain.ErrUnauthorized
+	}
+	alg, err := crypto.ParseSignAlgorithm(peer.SigningAlgorithm)
+	if err != nil {
+		return domain.ErrUnauthorized
+	}
+	payload := BuildRPCSigningPayloadHash(r.Method, r.URL.RequestURI(), ts, bodySHA384Hex)
+	if err := crypto.VerifyMLDSA(alg, peer.SigningPublicKey, ContextMeshRPC, payload, sig); err != nil {
+		return domain.ErrUnauthorized
+	}
+	return nil
 }
 
 // SignPeerRequest attaches ML-DSA-87 authentication headers to an outbound peer RPC request.

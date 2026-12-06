@@ -25,6 +25,19 @@ func (m EncryptionMode) IsValid() bool {
 	}
 }
 
+// SyncPolicy governs whether a file stays on its origin node (fetched on demand)
+// or replicates automatically across paired LAN nodes.
+type SyncPolicy string
+
+const (
+	SyncPolicyLocal     SyncPolicy = "local"
+	SyncPolicyReplicate SyncPolicy = "replicate"
+)
+
+func (p SyncPolicy) IsValid() bool {
+	return p == "" || p == SyncPolicyLocal || p == SyncPolicyReplicate
+}
+
 // File represents stored file metadata. Internal storage paths and wrapped keys are never serialized to JSON.
 type File struct {
 	ID             string         `json:"id"`
@@ -38,8 +51,30 @@ type File struct {
 	StorageKey     string         `json:"-"`
 	EncryptionMode EncryptionMode `json:"encryption_mode"`
 	WrappedDEK     []byte         `json:"-"`
+	OriginNodeID   string         `json:"origin_node_id,omitempty"`
+	Replicas       []string       `json:"replicas,omitempty"`
+	SyncPolicy     SyncPolicy     `json:"sync_policy,omitempty"`
 	CreatedAt      time.Time      `json:"created_at"`
 	UpdatedAt      time.Time      `json:"updated_at"`
+}
+
+// MergeReplicas returns the deduplicated union of two replica node-ID slices.
+func MergeReplicas(a, b []string) []string {
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, list := range [][]string{a, b} {
+		for _, id := range list {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				out = append(out, id)
+			}
+		}
+	}
+	return out
 }
 
 // IsEncrypted reports whether the file contents are encrypted at rest.
@@ -71,12 +106,13 @@ func SanitizeFilename(name string) string {
 
 // ListFilesFilter controls listing, searching, sorting, and pagination of files.
 type ListFilesFilter struct {
-	OwnerID string
-	Query   string
-	SortBy  string // "created_at", "name", "size"
-	Order   string // "asc", "desc"
-	Limit   int
-	Offset  int
+	OwnerID   string
+	Query     string
+	SortBy    string // "created_at", "name", "size"
+	Order     string // "asc", "desc"
+	Limit     int
+	Offset    int
+	LocalOnly bool
 }
 
 // Normalize clamps pagination and sort fields to safe defaults.

@@ -27,8 +27,9 @@ type opType string
 const (
 	opUserCreate  opType = "user_create"
 	opUserUpsert  opType = "user_upsert"
-	opFileCreate  opType = "file_create"
-	opFileUpdate  opType = "file_update"
+	opFileCreate     opType = "file_create"
+	opFileUpsertMesh opType = "file_upsert_mesh"
+	opFileUpdate     opType = "file_update"
 	opFileDelete  opType = "file_delete"
 	opLinkCreate  opType = "link_create"
 	opLinkRevoke  opType = "link_revoke"
@@ -87,6 +88,9 @@ type storedFile struct {
 	StorageKey     string                `json:"storage_key"`
 	EncryptionMode domain.EncryptionMode `json:"encryption_mode"`
 	WrappedDEK     []byte                `json:"wrapped_dek,omitempty"`
+	OriginNodeID   string                `json:"origin_node_id,omitempty"`
+	Replicas       []string              `json:"replicas,omitempty"`
+	SyncPolicy     domain.SyncPolicy     `json:"sync_policy,omitempty"`
 	CreatedAt      time.Time             `json:"created_at"`
 	UpdatedAt      time.Time             `json:"updated_at"`
 }
@@ -95,6 +99,10 @@ func toStoredFile(f domain.File) storedFile {
 	var dek []byte
 	if f.WrappedDEK != nil {
 		dek = append([]byte(nil), f.WrappedDEK...)
+	}
+	var reps []string
+	if f.Replicas != nil {
+		reps = append([]string(nil), f.Replicas...)
 	}
 	return storedFile{
 		ID:             f.ID,
@@ -108,6 +116,9 @@ func toStoredFile(f domain.File) storedFile {
 		StorageKey:     f.StorageKey,
 		EncryptionMode: f.EncryptionMode,
 		WrappedDEK:     dek,
+		OriginNodeID:   f.OriginNodeID,
+		Replicas:       reps,
+		SyncPolicy:     f.SyncPolicy,
 		CreatedAt:      f.CreatedAt,
 		UpdatedAt:      f.UpdatedAt,
 	}
@@ -117,6 +128,10 @@ func (f storedFile) toDomain() domain.File {
 	var dek []byte
 	if f.WrappedDEK != nil {
 		dek = append([]byte(nil), f.WrappedDEK...)
+	}
+	var reps []string
+	if f.Replicas != nil {
+		reps = append([]string(nil), f.Replicas...)
 	}
 	return domain.File{
 		ID:             f.ID,
@@ -130,6 +145,9 @@ func (f storedFile) toDomain() domain.File {
 		StorageKey:     f.StorageKey,
 		EncryptionMode: f.EncryptionMode,
 		WrappedDEK:     dek,
+		OriginNodeID:   f.OriginNodeID,
+		Replicas:       reps,
+		SyncPolicy:     f.SyncPolicy,
 		CreatedAt:      f.CreatedAt,
 		UpdatedAt:      f.UpdatedAt,
 	}

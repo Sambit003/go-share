@@ -51,6 +51,7 @@ type Dependencies struct {
 	MeshRegistry       *mesh.PeerRegistry
 	MeshPairing        *mesh.PairingService
 	MeshIdentitySync   *mesh.IdentitySyncService
+	MeshCatalog        *mesh.CatalogService
 }
 
 type route struct {
@@ -161,6 +162,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	}
 	fileH := &fileHandler{
 		svc:            deps.FileService,
+		meshCatalog:    deps.MeshCatalog,
 		logger:         deps.Logger,
 		maxUploadBytes: deps.MaxUploadBytes,
 	}
@@ -193,6 +195,8 @@ func NewHandler(deps Dependencies) http.Handler {
 		registry:     deps.MeshRegistry,
 		pairing:      deps.MeshPairing,
 		identitySync: deps.MeshIdentitySync,
+		catalog:      deps.MeshCatalog,
+		fileSvc:      deps.FileService,
 		logger:       deps.Logger,
 	}
 
@@ -229,6 +233,12 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodDelete, "/api/v1/mesh/peers/{nodeId}", limitMW(requireAuth(http.HandlerFunc(meshH.unpairPeer))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/rpc/ping", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.rpcPing))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/sync/users", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.syncUsers))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/sync/catalog", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.syncCatalog))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/rpc/kem-key", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.rpcKEMKey))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/rpc/receive-blob", limitMW(http.HandlerFunc(meshH.rpcReceiveBlob)))
+	rt.handle(http.MethodGet, "/api/v1/mesh/rpc/files/{id}/download", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.rpcDownloadFile))))
+	rt.handle(http.MethodHead, "/api/v1/mesh/rpc/files/{id}/download", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.rpcDownloadFile))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/push", limitMW(requireAuth(http.HandlerFunc(meshH.pushFile))))
 
 	// Auth endpoints
 	rt.handle(http.MethodPost, "/api/v1/auth/register", limitMW(http.HandlerFunc(authH.register)))

@@ -4,6 +4,8 @@ let accessToken = sessionStorage.getItem('goshare_token') || '';
 let selectedFile = null;
 let activeUpload = null;
 let activeShareFileID = '';
+let selfNodeID = '';
+let knownPeers = [];
 
 const $ = (id) => document.getElementById(id);
 
@@ -67,11 +69,47 @@ async function syncAuthState() {
     return;
   }
   const user = await resp.json();
+  const profile = user.user || user;
   $('auth-section').classList.add('hidden');
   $('owner-drop-card').classList.remove('hidden');
   $('logout-btn').classList.remove('hidden');
-  $('user-label').textContent = user.email;
+  $('user-label').textContent = profile.email || '';
+  await refreshPeerCache();
   setTab('files');
+  await loadFiles();
+}
+
+async function refreshPeerCache() {
+  if (!accessToken) return;
+  try {
+    const r = await apiFetch('/api/v1/mesh/peers');
+    if (r.ok) {
+      const data = await r.json();
+      if (data.self && data.self.node_id) selfNodeID = data.self.node_id;
+      knownPeers = data.peers || [];
+    }
+  } catch (_) {}
+}
+
+function peerDisplayName(nodeID) {
+  if (!nodeID) return 'This Node';
+  if (nodeID === selfNodeID) return 'This Node';
+  const match = knownPeers.find((p) => p.node_id === nodeID);
+  return match ? (match.name || match.hostname || nodeID.slice(0, 8)) : nodeID.slice(0, 8);
+}
+
+async function pushFileToPeer(file, targetPeer) {
+  const resp = await apiFetch('/api/v1/mesh/push', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ file_id: file.id, target_node_id: targetPeer.node_id }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    showFlash(data.error || 'Failed to push file to ' + (targetPeer.name || targetPeer.node_id), true);
+    return;
+  }
+  showFlash('Sent ' + file.name + ' to ' + (targetPeer.name || targetPeer.node_id));
   await loadFiles();
 }
 
@@ -99,12 +137,14 @@ async function doAuth(endpoint) {
 }
 
 async function loadFiles() {
+  if (!selfNodeID) await refreshPeerCache();
   const q = encodeURIComponent($('search-input').value.trim());
   const resp = await apiFetch('/api/v1/files?limit=50&q=' + q);
   if (!resp.ok) return;
   const page = await resp.json();
   const tbody = $('files-tbody');
   tbody.innerHTML = '';
+  const pairedPeers = knownPeers.filter((p) => p.paired);
   for (const f of page.items || []) {
     const tr = document.createElement('tr');
     const tdName = document.createElement('td');
@@ -113,6 +153,23 @@ async function loadFiles() {
     tdSize.textContent = fmtBytes(f.size);
     const tdMode = document.createElement('td');
     tdMode.textContent = f.encryption_mode;
+
+    const reps = Array.isArray(f.replicas) && f.replicas.length > 0
+      ? f.replicas
+      : (f.origin_node_id ? [f.origin_node_id] : (selfNodeID ? [selfNodeID] : []));
+    const isLocal = !selfNodeID || reps.includes(selfNodeID);
+    const tdLoc = document.createElement('td');
+    const badge = document.createElement('span');
+    badge.className = 'pill';
+    if (isLocal && reps.length > 1) {
+      badge.textContent = 'This Node +' + (reps.length - 1);
+    } else if (isLocal) {
+      badge.textContent = 'This Node';
+    } else {
+      badge.textContent = peerDisplayName(reps[0] || f.origin_node_id);
+    }
+    tdLoc.append(badge);
+
     const tdAct = document.createElement('td');
     tdAct.className = 'row';
 
@@ -134,8 +191,30 @@ async function loadFiles() {
       if (r.ok) loadFiles();
     };
 
-    tdAct.append(dlBtn, shBtn, delBtn);
-    tr.append(tdName, tdSize, tdMode, tdAct);
+    tdAct.append(dlBtn, shBtn);
+    if (isLocal && pairedPeers.length > 0) {
+      const targetPeers = pairedPeers.filter((p) => !reps.includes(p.node_id));
+      if (targetPeers.length > 0) {
+        const pushBtn = document.createElement('button');
+        pushBtn.textContent = targetPeers.length === 1 ? ('Send \u2192 ' + (targetPeers[0].name || 'Peer')) : 'Send \u2192';
+        pushBtn.className = 'secondary';
+        pushBtn.onclick = async () => {
+          let chosen = targetPeers[0];
+          if (targetPeers.length > 1) {
+            const list = targetPeers.map((p, idx) => `${idx + 1}. ${p.name || p.node_id}`).join('\n');
+            const pick = prompt('Send ' + f.name + ' to which paired node?\n' + list, '1');
+            if (!pick) return;
+            const i = parseInt(pick, 10) - 1;
+            if (isNaN(i) || i < 0 || i >= targetPeers.length) return;
+            chosen = targetPeers[i];
+          }
+          await pushFileToPeer(f, chosen);
+        };
+        tdAct.append(pushBtn);
+      }
+    }
+    tdAct.append(delBtn);
+    tr.append(tdName, tdSize, tdMode, tdLoc, tdAct);
     tbody.append(tr);
   }
 }
