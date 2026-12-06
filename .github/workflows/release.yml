@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test -race ./...
+
+  build-and-publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+
+      - name: Cross-compile release binaries
+        env:
+          VERSION: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          SHORT_COMMIT="${COMMIT:0:7}"
+          LDFLAGS="-s -w -X go-share/internal/buildinfo.Version=${VERSION} -X go-share/internal/buildinfo.Commit=${SHORT_COMMIT} -X go-share/internal/buildinfo.Date=${BUILD_DATE}"
+
+          mkdir -p dist
+
+          targets=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+          )
+
+          for target in "${targets[@]}"; do
+            read -r GOOS GOARCH <<< "${target}"
+            EXT=""
+            if [ "${GOOS}" = "windows" ]; then
+              EXT=".exe"
+            fi
+            PKG_DIR="dist/go-share_${VERSION}_${GOOS}_${GOARCH}"
+            mkdir -p "${PKG_DIR}"
+
+            echo "Building ${GOOS}/${GOARCH}..."
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+              go build -trimpath -ldflags "${LDFLAGS}" -o "${PKG_DIR}/go-share${EXT}" ./cmd/server
+
+            cp README.md LICENSE "${PKG_DIR}/"
+
+            if [ "${GOOS}" = "windows" ]; then
+              (cd dist && zip -qr "go-share_${VERSION}_${GOOS}_${GOARCH}.zip" "go-share_${VERSION}_${GOOS}_${GOARCH}")
+            else
+              tar -C dist -czf "dist/go-share_${VERSION}_${GOOS}_${GOARCH}.tar.gz" "go-share_${VERSION}_${GOOS}_${GOARCH}"
+            fi
+            rm -rf "${PKG_DIR}"
+          done
+
+          (
+            cd dist
+            sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+            sha384sum *.tar.gz *.zip > SHA384SUMS.txt
+          )
+
+      - name: Sign SHA384SUMS.txt with ML-DSA-87 (optional secret)
+        if: ${{ secrets.RELEASE_SIGNING_KEY_JSON != '' }}
+        env:
+          RELEASE_SIGNING_KEY_JSON: ${{ secrets.RELEASE_SIGNING_KEY_JSON }}
+        run: |
+          set -euo pipefail
+          go build -o /tmp/go-share-host ./cmd/server
+          printf '%s' "${RELEASE_SIGNING_KEY_JSON}" > /tmp/release-mldsa87.key
+          chmod 600 /tmp/release-mldsa87.key
+          /tmp/go-share-host sign-file --file dist/SHA384SUMS.txt --key /tmp/release-mldsa87.key --out dist/SHA384SUMS.manifest.json
+          rm -f /tmp/release-mldsa87.key /tmp/go-share-host
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "Go-Share ${GITHUB_REF_NAME}" \
+            --generate-notes

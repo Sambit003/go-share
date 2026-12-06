@@ -1,0 +1,43 @@
+# Single-container local-network appliance stack (zero Postgres/MinIO required).
+# Uses host networking on Linux so mDNS (UDP 5353) and LAN NIC discovery report real LAN IPs.
+# On Docker Desktop (macOS/Windows), see docs/LAN_DEPLOYMENT.md for port-publishing + PUBLIC_BASE_URL.
+
+services:
+  go-share:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: go-share-lan
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - serve
+      - --auto-init
+      - --config=/var/lib/go-share/go-share.env
+      - --data-dir=/var/lib/go-share
+    environment:
+      APP_ENV: production
+      HTTP_ADDR: ":8443"
+      BIND_MODE: lan
+      LAN_ONLY: "true"
+      TLS_MODE: auto
+      TLS_CERTS_DIR: /var/lib/go-share/certs
+      SIGNING_KEY_PATH: /var/lib/go-share/certs/signing-mldsa87.key
+      MDNS_ENABLED: "true"
+      MDNS_HOSTNAME: goshare
+      MDNS_INSTANCE_NAME: Go-Share LAN
+      DB_DRIVER: local
+      DB_LOCAL_DIR: /var/lib/go-share/state
+      DB_LOCAL_SYNC: full
+      STORAGE_DRIVER: local
+      STORAGE_BASE_PATH: /var/lib/go-share/uploads
+      PQC_PROFILE: hybrid
+      HASH_ALGORITHM: sha384
+      JWT_ALG: HS384
+      STARTUP_QR: "true"
+      LOG_FORMAT: json
+    volumes:
+      - goshare_lan_data:/var/lib/go-share
+
+volumes:
+  goshare_lan_data:

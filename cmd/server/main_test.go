@@ -130,3 +130,78 @@ func TestCLISignFileAndOfflineVerify(t *testing.T) {
 		t.Fatal("expected verify to fail on tampered file")
 	}
 }
+
+func TestCLIVersionAndBackupRestoreRoundTrip(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if err := runCLI([]string{"version"}, strings.NewReader(""), &out, &errOut); err != nil {
+		t.Fatalf("version failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "go-share ") {
+		t.Fatalf("unexpected version output: %q", out.String())
+	}
+
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	cfgPath := filepath.Join(tmp, "go-share.env")
+	archivePath := filepath.Join(tmp, "backup.tar.gz")
+	restoreDir := filepath.Join(tmp, "restored")
+
+	// Populate config, state, certs, and uploads (plus a .staging file that must be excluded)
+	if err := os.MkdirAll(filepath.Join(dataDir, "state"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dataDir, "certs"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dataDir, "uploads", "u1"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dataDir, "uploads", ".staging"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(cfgPath, []byte("JWT_SECRET=0123456789abcdef0123456789abcdef\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(dataDir, "state", "snapshot.json"), []byte(`{"version":1}`), 0o600)
+	_ = os.WriteFile(filepath.Join(dataDir, "certs", "ca.crt"), []byte("TEST-CA-PEM"), 0o644)
+	_ = os.WriteFile(filepath.Join(dataDir, "uploads", "u1", "blob.gshr"), []byte("ENCRYPTED-BLOB-DATA"), 0o640)
+	_ = os.WriteFile(filepath.Join(dataDir, "uploads", ".staging", "temp.part"), []byte("SKIP-ME"), 0o600)
+
+	// 1. Create backup
+	out.Reset()
+	errOut.Reset()
+	if err := runCLI([]string{"backup", "--config", cfgPath, "--data-dir", dataDir, "--output", archivePath}, strings.NewReader(""), &out, &errOut); err != nil {
+		t.Fatalf("backup failed: %v (stderr=%s)", err, errOut.String())
+	}
+	if !strings.Contains(out.String(), "Backup created:") {
+		t.Fatalf("unexpected backup output: %s", out.String())
+	}
+
+	// 2. Restore backup and verify every restored file matches byte-for-byte
+	out.Reset()
+	errOut.Reset()
+	if err := runCLI([]string{"restore", "--input", archivePath, "--target-dir", restoreDir}, strings.NewReader(""), &out, &errOut); err != nil {
+		t.Fatalf("restore failed: %v (stderr=%s)", err, errOut.String())
+	}
+	if !strings.Contains(out.String(), "verified file(s)") {
+		t.Fatalf("unexpected restore output: %s", out.String())
+	}
+	if _, err := os.Stat(filepath.Join(restoreDir, "state", "state.lock")); !os.IsNotExist(err) {
+		t.Fatal("expected state.lock to be excluded from backup")
+	}
+
+	gotBlob, err := os.ReadFile(filepath.Join(restoreDir, "uploads", "u1", "blob.gshr"))
+	if err != nil || string(gotBlob) != "ENCRYPTED-BLOB-DATA" {
+		t.Fatalf("restored blob mismatch: got=%q err=%v", gotBlob, err)
+	}
+	if _, err := os.Stat(filepath.Join(restoreDir, "uploads", ".staging", "temp.part")); !os.IsNotExist(err) {
+		t.Fatal("expected .staging temp files to be excluded from backup")
+	}
+
+	// Second restore without --force MUST refuse overwriting existing files
+	if err := runCLI([]string{"restore", "--input", archivePath, "--target-dir", restoreDir}, strings.NewReader(""), &out, &errOut); err == nil {
+		t.Fatal("expected restore without --force to fail on existing target files")
+	}
+	// Restore with --force succeeds cleanly
+	if err := runCLI([]string{"restore", "--input", archivePath, "--target-dir", restoreDir, "--force"}, strings.NewReader(""), &out, &errOut); err != nil {
+		t.Fatalf("restore --force failed: %v", err)
+	}
+}

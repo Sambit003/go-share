@@ -21,6 +21,7 @@ import (
 
 	"go-share/internal/auth"
 	"go-share/internal/bootstrap"
+	"go-share/internal/buildinfo"
 	"go-share/internal/config"
 	"go-share/internal/crypto"
 	"go-share/internal/discovery/mdns"
@@ -62,6 +63,13 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runVerify(args[1:], out, errOut)
 	case "sign-file":
 		return runSignFile(args[1:], out, errOut)
+	case "backup":
+		return runBackup(args[1:], out, errOut)
+	case "restore":
+		return runRestore(args[1:], out, errOut)
+	case "version", "--version", "-v":
+		fmt.Fprintln(out, buildinfo.String())
+		return nil
 	case "help", "-h", "--help":
 		printUsage(out)
 		return nil
@@ -85,6 +93,9 @@ Usage:
   go-share discover  [--timeout 2s] [--service _goshare._tcp]
   go-share verify    --file PATH --manifest PATH --pubkey PATH_OR_URL
   go-share sign-file --file PATH [--key PATH] [--out PATH]
+  go-share backup    --output ARCHIVE.tar.gz [--config PATH] [--data-dir PATH] [--include-blobs=true]
+  go-share restore   --input ARCHIVE.tar.gz --target-dir PATH [--force]
+  go-share version
   go-share help
 
 Commands:
@@ -94,6 +105,9 @@ Commands:
   discover  Browse the local network for active go-share nodes via mDNS/DNS-SD
   verify    Verify a local file against its ML-DSA-87 signed provenance manifest offline
   sign-file Sign a local file or release checksum list with ML-DSA-87 (FIPS 204)
+  backup    Create a verified tar.gz backup of config, local DB state, certs, and blobs
+  restore   Extract and SHA-256 verify a go-share backup archive
+  version   Print embedded version, commit, and Go toolchain build metadata
 `)
 }
 
@@ -459,7 +473,7 @@ func runServe(args []string, errOut io.Writer) error {
 				Port:         port,
 				IPs:          lanIPs,
 				TXT: map[string]string{
-					"version": "0.1.0",
+					"version": buildinfo.Version,
 					"tls":     strconv.FormatBool(tlsConfig != nil),
 					"api":     "/api/v1",
 				},

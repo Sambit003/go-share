@@ -7,7 +7,7 @@
 Zero-dependency core · Streaming Chunked AES-256-GCM (`GSHR` v2) · Hybrid PQC TLS 1.3 (`ML-KEM`) · mDNS/DNS-SD Discovery · Durable Embedded Storage
 
 [![CI](https://github.com/Sambit003/go-share/actions/workflows/ci.yml/badge.svg)](https://github.com/Sambit003/go-share/actions/workflows/ci.yml)
-[![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat&logo=go&logoColor=white)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=flat&logo=go&logoColor=white)](https://go.dev/)
 [![Zero Dependencies](https://img.shields.io/badge/Core_Dependencies-0_(Pure_Stdlib)-2ECC71?style=flat)](go.mod)
 [![PQC](https://img.shields.io/badge/Cryptography-NSA_CNSA_2.0_%7C_Hybrid_ML--KEM-7057FF?style=flat)](https://github.com/Sambit003/go-share/discussions/17)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.1-6BA539?style=flat&logo=openapiinitiative&logoColor=white)](api/openapi.yaml)
@@ -268,9 +268,9 @@ Tracked live in **[Discussion #17: Map: v0.1.0 Local-Network-First & Post-Quantu
 
 - **Phase 1 — Bootstrap, Embedded DB & PQC Foundation:** [#9](https://github.com/Sambit003/go-share/issues/9) · [#10](https://github.com/Sambit003/go-share/issues/10) · [#18](https://github.com/Sambit003/go-share/issues/18) *(Complete)*
 - **Phase 2 — LAN Networking, mDNS & Hybrid PQC TLS 1.3:** [#11](https://github.com/Sambit003/go-share/issues/11) · [#12](https://github.com/Sambit003/go-share/issues/12) · [#13](https://github.com/Sambit003/go-share/issues/13) *(Complete)*
-- **Phase 3 — End-to-End Post-Quantum Crypto (FIPS 203 & 204):** [#19](https://github.com/Sambit003/go-share/issues/19) (ML-KEM-1024 & HPKE recipient key wrapping) · [#20](https://github.com/Sambit003/go-share/issues/20) (ML-DSA-87 signatures for tokens, manifests & releases)
-- **Phase 4 — High-Speed LAN Transfer & Device Handoff:** [#14](https://github.com/Sambit003/go-share/issues/14) (Resumable chunked uploads & `O(1)` encrypted HTTP Range seeking) · [#15](https://github.com/Sambit003/go-share/issues/15) (Embedded LAN web portal, QR handoff & PIN quick-drop)
-- **Phase 5 — Packaging & Appliance Ops:** [#16](https://github.com/Sambit003/go-share/issues/16) (Cross-platform single-binary releases, hardened OS services, backup CLI & LAN Docker profile)
+- **Phase 3 — End-to-End Post-Quantum Crypto (FIPS 203 & 204):** [#19](https://github.com/Sambit003/go-share/issues/19) (ML-KEM-1024 & HPKE recipient key wrapping) · [#20](https://github.com/Sambit003/go-share/issues/20) (ML-DSA-87 signatures for tokens, manifests & releases) *(Complete)*
+- **Phase 4 — High-Speed LAN Transfer & Device Handoff:** [#14](https://github.com/Sambit003/go-share/issues/14) (Resumable chunked uploads & `O(1)` encrypted HTTP Range seeking) · [#15](https://github.com/Sambit003/go-share/issues/15) (Embedded LAN web portal, QR handoff & PIN quick-drop) *(Complete)*
+- **Phase 5 — Packaging & Appliance Ops:** [#16](https://github.com/Sambit003/go-share/issues/16) (Cross-platform single-binary releases, hardened OS services, backup/restore CLI, LAN Docker profile & [LAN Deployment Guide](docs/LAN_DEPLOYMENT.md)) *(Complete)*
 
 ---
 
