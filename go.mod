@@ -1,3 +1,3 @@
 module go-share
 
-go 1.26
+go 1.27

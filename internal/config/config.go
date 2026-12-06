@@ -44,10 +44,12 @@ type Config struct {
 	TLSKeyFile       string
 	HTTPRedirectAddr string
 
-	JWTSecret     []byte
-	JWTIssuer     string
-	JWTAccessTTL  time.Duration
-	JWTRefreshTTL time.Duration
+	JWTSecret      []byte
+	JWTAlg         string
+	JWTIssuer      string
+	JWTAccessTTL   time.Duration
+	JWTRefreshTTL  time.Duration
+	SigningKeyPath string
 
 	StorageMasterKey []byte
 	PQCProfile       crypto.SecurityProfile
@@ -107,7 +109,9 @@ func Load(envFiles ...string) (Config, error) {
 		TLSCertFile:      getEnv("TLS_CERT_FILE", ""),
 		TLSKeyFile:       getEnv("TLS_KEY_FILE", ""),
 		HTTPRedirectAddr: getEnv("HTTP_REDIRECT_ADDR", ""),
+		JWTAlg:           strings.ToUpper(getEnv("JWT_ALG", "HS384")),
 		JWTIssuer:        getEnv("JWT_ISSUER", "go-share"),
+		SigningKeyPath:   getEnv("SIGNING_KEY_PATH", "./data/certs/signing-mldsa87.key"),
 		DBDriver:        strings.ToLower(getEnv("DB_DRIVER", "local")),
 		DBLocalDir:      getEnv("DB_LOCAL_DIR", "./data/state"),
 		DBLocalSync:     strings.ToLower(getEnv("DB_LOCAL_SYNC", "full")),
@@ -204,8 +208,15 @@ func Load(envFiles ...string) (Config, error) {
 
 // Validate enforces invariants on the loaded configuration.
 func (c Config) Validate() error {
-	if len(c.JWTSecret) < 32 {
+	jwtAlg := strings.ToUpper(strings.TrimSpace(c.JWTAlg))
+	if jwtAlg != "" && jwtAlg != "HS256" && jwtAlg != "HS384" && jwtAlg != "MLDSA87" {
+		return fmt.Errorf("unsupported JWT_ALG %q (expected HS256, HS384, or MLDSA87)", c.JWTAlg)
+	}
+	if jwtAlg != "MLDSA87" && len(c.JWTSecret) < 32 {
 		return errors.New("JWT_SECRET is required and must be at least 32 bytes")
+	}
+	if jwtAlg == "MLDSA87" && strings.TrimSpace(c.SigningKeyPath) == "" {
+		return errors.New("SIGNING_KEY_PATH is required when JWT_ALG=MLDSA87")
 	}
 	if c.MaxUploadBytes <= 0 {
 		return errors.New("MAX_UPLOAD_BYTES must be positive")

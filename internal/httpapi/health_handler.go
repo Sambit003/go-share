@@ -24,6 +24,8 @@ type healthHandler struct {
 	tlsMode       tlsutil.Mode
 	caCertPEM     []byte
 	tlsCertInfo   *tlsutil.CertInfo
+	jwtAlg        string
+	pqcSigner     crypto.Signer
 }
 
 func (h *healthHandler) liveness(w http.ResponseWriter, r *http.Request) {
@@ -97,6 +99,13 @@ func (h *healthHandler) cryptoInfo(w http.ResponseWriter, r *http.Request) {
 		"preferred_tls_groups":       h.cryptoPosture.PreferredTLSGroups,
 		"standards":                  h.cryptoPosture.Standards,
 		"tls_mode":                   string(h.tlsMode),
+	}
+	if h.jwtAlg != "" {
+		resp["jwt_algorithm"] = h.jwtAlg
+	}
+	if h.pqcSigner != nil {
+		resp["signing_algorithm"] = string(h.pqcSigner.Algorithm())
+		resp["signing_key_id"] = h.pqcSigner.KeyID()
 	}
 	if h.tlsCertInfo != nil {
 		resp["tls_cert"] = h.tlsCertInfo

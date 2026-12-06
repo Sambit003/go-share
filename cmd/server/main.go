@@ -56,6 +56,10 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runDoctor(args[1:], out, errOut)
 	case "discover":
 		return runDiscover(args[1:], out, errOut)
+	case "verify":
+		return runVerify(args[1:], out, errOut)
+	case "sign-file":
+		return runSignFile(args[1:], out, errOut)
 	case "help", "-h", "--help":
 		printUsage(out)
 		return nil
@@ -76,14 +80,18 @@ Usage:
   go-share [serve] [--config PATH] [--auto-init]
   go-share init     [--config PATH] [--data-dir PATH] [--http-addr ADDR] [--non-interactive] [--force]
   go-share doctor   [--config PATH]
-  go-share discover [--timeout 2s] [--service _goshare._tcp]
+  go-share discover  [--timeout 2s] [--service _goshare._tcp]
+  go-share verify    --file PATH --manifest PATH --pubkey PATH_OR_URL
+  go-share sign-file --file PATH [--key PATH] [--out PATH]
   go-share help
 
 Commands:
-  serve    Start the HTTP API server (default command)
-  init     Generate a secure first-run configuration file with random 256-bit secrets
-  doctor   Validate configuration, file permissions, key strength, and storage writability
-  discover Browse the local network for active go-share nodes via mDNS/DNS-SD
+  serve     Start the HTTP API server (default command)
+  init      Generate a secure first-run configuration file with random 256-bit secrets
+  doctor    Validate configuration, file permissions, key strength, and storage writability
+  discover  Browse the local network for active go-share nodes via mDNS/DNS-SD
+  verify    Verify a local file against its ML-DSA-87 signed provenance manifest offline
+  sign-file Sign a local file or release checksum list with ML-DSA-87 (FIPS 204)
 `)
 }
 
@@ -312,7 +320,24 @@ func runServe(args []string, errOut io.Writer) error {
 		logger.Warn("STORAGE_MASTER_KEY not configured; server-managed encryption is disabled")
 	}
 
-	tokens, err := auth.NewTokenManager(cfg.JWTSecret, cfg.JWTIssuer, cfg.JWTAccessTTL, cfg.JWTRefreshTTL)
+	pqcSigner, err := crypto.LoadOrCreateMLDSASigner(cfg.SigningKeyPath, crypto.SignMLDSA87)
+	if err != nil {
+		return fmt.Errorf("initialize ML-DSA-87 signing key: %w", err)
+	}
+	logger.Info("loaded FIPS 204 ML-DSA-87 signing key",
+		"key_id", pqcSigner.KeyID(),
+		"algorithm", pqcSigner.Algorithm(),
+		"key_path", cfg.SigningKeyPath,
+	)
+
+	tokens, err := auth.NewTokenManagerWithOptions(auth.TokenManagerOptions{
+		Algorithm:  cfg.JWTAlg,
+		Secret:     cfg.JWTSecret,
+		Signer:     pqcSigner,
+		Issuer:     cfg.JWTIssuer,
+		AccessTTL:  cfg.JWTAccessTTL,
+		RefreshTTL: cfg.JWTRefreshTTL,
+	})
 	if err != nil {
 		return fmt.Errorf("initialize JWT manager: %w", err)
 	}
@@ -454,6 +479,7 @@ func runServe(args []string, errOut io.Writer) error {
 		TLSMode:            cfg.TLSMode,
 		CACertPEM:          caCertPEM,
 		TLSCertInfo:        tlsCertInfo,
+		PQCSigner:          pqcSigner,
 	})
 
 	srv := &http.Server{

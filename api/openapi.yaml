@@ -103,6 +103,33 @@ components:
         role: { type: string, enum: [viewer, editor] }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+    FileManifest:
+      type: object
+      properties:
+        version: { type: integer, example: 1 }
+        file_id: { type: string, format: uuid }
+        name: { type: string }
+        size: { type: integer, format: int64 }
+        sha256: { type: string }
+        sha384: { type: string }
+        encryption_mode: { type: string }
+        signed_at: { type: string, format: date-time }
+        key_id: { type: string }
+        algorithm: { type: string, enum: [ML-DSA-87, ML-DSA-65] }
+        signature: { type: string, description: Base64url-encoded FIPS 204 ML-DSA signature }
+    PQCPublicKeySet:
+      type: object
+      properties:
+        keys:
+          type: array
+          items:
+            type: object
+            properties:
+              kid: { type: string }
+              alg: { type: string, enum: [ML-DSA-87, ML-DSA-65] }
+              use: { type: string, example: sig }
+              public_key_b64: { type: string }
+              fingerprint_sha384: { type: string }
 paths:
   /healthz:
     get:
@@ -130,6 +157,12 @@ paths:
       responses:
         "200": { description: X.509 Root CA PEM certificate }
         "404": { description: Auto-TLS not enabled }
+  /.well-known/pqc-keys.json:
+    get:
+      summary: Publish active FIPS 204 ML-DSA-87 public signing keys for JWT and manifest verification
+      security: []
+      responses:
+        "200": { description: Post-quantum public key set }
   /api/v1/system/network:
     get:
       summary: List discovered LAN endpoints, bind mode, and reachable URLs
@@ -369,6 +402,18 @@ paths:
       responses:
         "200": { description: Recipient envelope stored }
         "403": { description: Forbidden }
+  /api/v1/files/{id}/manifest:
+    get:
+      summary: Download an ML-DSA-87 signed provenance manifest for a file (owner or collaborator)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Signed FileManifest JSON }
+        "403": { description: Forbidden }
+        "404": { description: Not found }
   /api/v1/files/{id}/links:
     post:
       summary: Create an expiring / download-capped / password-protected public share link
@@ -481,6 +526,19 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: Public link preview }
+        "404": { description: Link not found }
+        "410": { description: Link expired, revoked, or download limit reached }
+  /api/v1/s/{token}/manifest:
+    get:
+      summary: Retrieve an ML-DSA-87 signed provenance manifest for an active public share link
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Signed FileManifest JSON }
         "404": { description: Link not found }
         "410": { description: Link expired, revoked, or download limit reached }
   /api/v1/s/{token}/download:
