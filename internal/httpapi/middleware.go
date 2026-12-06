@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"crypto/tls"
 	"log/slog"
 	"net/http"
 	"net/netip"
@@ -66,12 +67,15 @@ func RequestIDMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// SecurityHeadersMiddleware adds baseline HTTP defense-in-depth headers.
+// SecurityHeadersMiddleware adds baseline HTTP defense-in-depth headers (including HSTS over TLS).
 func SecurityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		if r.TLS != nil {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -123,7 +127,7 @@ func LoggingMiddleware(logger *slog.Logger, trustedProxies []netip.Prefix) Middl
 			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 			next.ServeHTTP(rec, r)
 			if logger != nil {
-				logger.Info("http_request",
+				attrs := []any{
 					"request_id", RequestIDFromContext(r.Context()),
 					"method", r.Method,
 					"path", sanitizeLogPath(r.URL.Path),
@@ -131,7 +135,14 @@ func LoggingMiddleware(logger *slog.Logger, trustedProxies []netip.Prefix) Middl
 					"bytes", rec.bytes,
 					"duration_ms", time.Since(start).Milliseconds(),
 					"remote_ip", lan.ClientIPString(r, trustedProxies),
-				)
+				}
+				if r.TLS != nil {
+					attrs = append(attrs,
+						"tls_version", tls.VersionName(r.TLS.Version),
+						"tls_curve", r.TLS.CurveID.String(),
+					)
+				}
+				logger.Info("http_request", attrs...)
 			}
 		})
 	}

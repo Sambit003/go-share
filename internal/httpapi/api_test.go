@@ -28,6 +28,7 @@ import (
 	"go-share/internal/repository/memory"
 	"go-share/internal/service"
 	"go-share/internal/storage"
+	"go-share/internal/tlsutil"
 )
 
 type testEnv struct {
@@ -96,6 +97,8 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 		BindMode:           "lan",
 		ReachableURLs:      []string{"http://127.0.0.1:8080"},
 		CryptoPosture:      crypto.BuildPosture(crypto.ProfileHybrid, "sha384", true),
+		TLSMode:            tlsutil.ModeAuto,
+		CACertPEM:          []byte("-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----\n"),
 	})
 
 	env.server = httptest.NewServer(handler)
@@ -228,6 +231,13 @@ func TestHealthDocsAndCORS(t *testing.T) {
 	specBody, _ := io.ReadAll(specResp.Body)
 	if specResp.StatusCode != http.StatusOK || !strings.Contains(string(specBody), "openapi: 3.1.0") {
 		t.Fatalf("unexpected openapi response: %d", specResp.StatusCode)
+	}
+
+	caResp := env.doJSON(t, http.MethodGet, "/ca.crt", "", nil, nil)
+	defer caResp.Body.Close()
+	caBody, _ := io.ReadAll(caResp.Body)
+	if caResp.StatusCode != http.StatusOK || !strings.Contains(string(caBody), "BEGIN CERTIFICATE") {
+		t.Fatalf("unexpected /ca.crt response: %d", caResp.StatusCode)
 	}
 }
 

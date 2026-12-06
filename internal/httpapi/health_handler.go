@@ -9,6 +9,7 @@ import (
 	"go-share/internal/lan"
 	"go-share/internal/repository"
 	"go-share/internal/storage"
+	"go-share/internal/tlsutil"
 )
 
 type healthHandler struct {
@@ -20,6 +21,9 @@ type healthHandler struct {
 	lanEndpoints  []lan.Endpoint
 	reachableURLs []string
 	cryptoPosture crypto.CryptoPosture
+	tlsMode       tlsutil.Mode
+	caCertPEM     []byte
+	tlsCertInfo   *tlsutil.CertInfo
 }
 
 func (h *healthHandler) liveness(w http.ResponseWriter, r *http.Request) {
@@ -82,5 +86,34 @@ func (h *healthHandler) networkInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *healthHandler) cryptoInfo(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, h.cryptoPosture)
+	resp := map[string]any{
+		"profile":                    h.cryptoPosture.Profile,
+		"stream_format":              h.cryptoPosture.StreamFormat,
+		"stream_suite":               h.cryptoPosture.StreamSuite,
+		"symmetric_cipher":           h.cryptoPosture.SymmetricCipher,
+		"hash_algorithm":             h.cryptoPosture.HashAlgorithm,
+		"password_kdf":               h.cryptoPosture.PasswordKDF,
+		"managed_encryption_enabled": h.cryptoPosture.ManagedEncryption,
+		"preferred_tls_groups":       h.cryptoPosture.PreferredTLSGroups,
+		"standards":                  h.cryptoPosture.Standards,
+		"tls_mode":                   string(h.tlsMode),
+	}
+	if h.tlsCertInfo != nil {
+		resp["tls_cert"] = h.tlsCertInfo
+	}
+	if r.TLS != nil {
+		resp["connection_tls_curve"] = r.TLS.CurveID.String()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *healthHandler) caCert(w http.ResponseWriter, r *http.Request) {
+	if len(h.caCertPEM) == 0 {
+		writeError(w, r, http.StatusNotFound, "not_found", "local Root CA certificate is not enabled", "")
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-x509-ca-cert")
+	w.Header().Set("Content-Disposition", `attachment; filename="go-share-ca.crt"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(h.caCertPEM)
 }

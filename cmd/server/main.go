@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -30,6 +31,7 @@ import (
 	"go-share/internal/repository/postgres"
 	"go-share/internal/service"
 	"go-share/internal/storage"
+	"go-share/internal/tlsutil"
 	"go-share/migrations"
 )
 
@@ -328,7 +330,59 @@ func runServe(args []string, errOut io.Writer) error {
 		return fmt.Errorf("resolve listen address: %w", err)
 	}
 	allowedCIDRs := cfg.EffectiveAllowedCIDRs()
-	reachableURLs := lan.ReachableURLs("http", listenAddr, endpoints, cfg.PublicBaseURL)
+
+	// Configure transport security (TLS_MODE=off|auto|custom) with hybrid PQC TLS 1.3
+	var (
+		tlsConfig   *tls.Config
+		caCertPEM   []byte
+		tlsCertInfo *tlsutil.CertInfo
+		scheme      = "http"
+	)
+	switch cfg.TLSMode {
+	case tlsutil.ModeAuto:
+		lanIPs := make([]netip.Addr, 0, len(endpoints))
+		for _, ep := range endpoints {
+			if ep.Class == lan.ClassLAN || ep.Class == lan.ClassVPN || ep.Class == lan.ClassLoopback {
+				lanIPs = append(lanIPs, ep.Addr)
+			}
+		}
+		hostnames := []string{"localhost", strings.TrimSuffix(cfg.MDNSHostname, ".local") + ".local"}
+		if osHost, err := os.Hostname(); err == nil && strings.TrimSpace(osHost) != "" {
+			hostnames = append(hostnames, osHost, osHost+".local")
+		}
+		mgr, err := tlsutil.NewManager(tlsutil.ManagerOptions{
+			CertsDir:   cfg.TLSCertsDir,
+			Hostnames:  hostnames,
+			IPs:        lanIPs,
+			PQCProfile: cfg.PQCProfile,
+		})
+		if err != nil {
+			return fmt.Errorf("initialize local TLS manager: %w", err)
+		}
+		tlsConfig = mgr.TLSConfig()
+		caCertPEM = mgr.CACertPEM()
+		info := mgr.Info()
+		tlsCertInfo = &info
+		scheme = "https"
+		logger.Info("initialized automatic hybrid PQC LAN TLS",
+			"ca_sha256", info.CAFingerprintSHA256,
+			"ca_sha384", info.CAFingerprintSHA384,
+			"san_hosts", info.SANHostnames,
+			"san_ips", info.SANIPs,
+			"preferred_groups", info.PreferredGroups,
+			"ca_download_path", "/ca.crt",
+		)
+	case tlsutil.ModeCustom:
+		var err error
+		tlsConfig, err = tlsutil.NewCustomTLSConfig(cfg.TLSCertFile, cfg.TLSKeyFile, cfg.PQCProfile)
+		if err != nil {
+			return fmt.Errorf("initialize custom TLS: %w", err)
+		}
+		scheme = "https"
+		logger.Info("initialized custom hybrid PQC TLS", "cert_file", cfg.TLSCertFile)
+	}
+
+	reachableURLs := lan.ReachableURLs(scheme, listenAddr, endpoints, cfg.PublicBaseURL)
 
 	// Start mDNS / DNS-SD LAN advertisement (degrades gracefully if UDP 5353 is blocked)
 	if cfg.MDNSEnabled {
@@ -347,7 +401,7 @@ func runServe(args []string, errOut io.Writer) error {
 				IPs:          lanIPs,
 				TXT: map[string]string{
 					"version": "0.1.0",
-					"tls":     "false",
+					"tls":     strconv.FormatBool(tlsConfig != nil),
 					"api":     "/api/v1",
 				},
 				Logger: logger,
@@ -362,7 +416,7 @@ func runServe(args []string, errOut io.Writer) error {
 						logger.Warn("mDNS shutdown error", "error", err)
 					}
 				}()
-				mdnsURL := fmt.Sprintf("http://%s.local:%d", strings.TrimSuffix(cfg.MDNSHostname, ".local"), port)
+				mdnsURL := fmt.Sprintf("%s://%s.local:%d", scheme, strings.TrimSuffix(cfg.MDNSHostname, ".local"), port)
 				reachableURLs = append([]string{mdnsURL}, reachableURLs...)
 				logger.Info("advertising go-share via mDNS/DNS-SD", "url", mdnsURL, "service", mdns.DefaultServiceType)
 			}
@@ -389,21 +443,53 @@ func runServe(args []string, errOut io.Writer) error {
 		LANEndpoints:       endpoints,
 		ReachableURLs:      reachableURLs,
 		CryptoPosture:      posture,
+		TLSMode:            cfg.TLSMode,
+		CACertPEM:          caCertPEM,
+		TLSCertInfo:        tlsCertInfo,
 	})
 
 	srv := &http.Server{
 		Addr:              listenAddr,
 		Handler:           handler,
+		TLSConfig:         tlsConfig,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       5 * time.Minute,
 		WriteTimeout:      5 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
 	}
 
+	var redirectSrv *http.Server
+	if tlsConfig != nil && strings.TrimSpace(cfg.HTTPRedirectAddr) != "" {
+		_, httpsPort, _ := net.SplitHostPort(listenAddr)
+		redirectSrv = &http.Server{
+			Addr:              cfg.HTTPRedirectAddr,
+			ReadHeaderTimeout: 5 * time.Second,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				host := r.Host
+				if h, _, err := net.SplitHostPort(host); err == nil {
+					host = h
+				}
+				targetHost := host
+				if httpsPort != "" && httpsPort != "443" {
+					targetHost = net.JoinHostPort(host, httpsPort)
+				}
+				http.Redirect(w, r, "https://"+targetHost+r.URL.RequestURI(), http.StatusPermanentRedirect)
+			}),
+		}
+		go func() {
+			logger.Info("starting HTTP->HTTPS redirect listener", "addr", cfg.HTTPRedirectAddr)
+			if err := redirectSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Warn("HTTP redirect listener stopped", "error", err)
+			}
+		}()
+	}
+
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("starting go-share HTTP server",
+		logger.Info("starting go-share server",
 			"addr", listenAddr,
+			"scheme", scheme,
+			"tls_mode", cfg.TLSMode,
 			"bind_mode", cfg.BindMode,
 			"lan_only", len(allowedCIDRs) > 0,
 			"reachable_urls", reachableURLs,
@@ -413,8 +499,14 @@ func runServe(args []string, errOut io.Writer) error {
 			"jwt_secret_fp", "sha256:"+bootstrap.KeyFingerprint(cfg.JWTSecret),
 			"master_key_fp", "sha256:"+bootstrap.KeyFingerprint(cfg.StorageMasterKey),
 		)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+		var serveErr error
+		if tlsConfig != nil {
+			serveErr = srv.ListenAndServeTLS("", "")
+		} else {
+			serveErr = srv.ListenAndServe()
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
 			return
 		}
 		errCh <- nil
@@ -427,6 +519,9 @@ func runServe(args []string, errOut io.Writer) error {
 		logger.Info("shutdown signal received, draining connections")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
+		if redirectSrv != nil {
+			_ = redirectSrv.Shutdown(shutdownCtx)
+		}
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			return fmt.Errorf("graceful shutdown failed: %w", err)
 		}

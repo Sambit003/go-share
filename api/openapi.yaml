@@ -102,6 +102,13 @@ paths:
       security: []
       responses:
         "200": { description: OpenAPI YAML document }
+  /ca.crt:
+    get:
+      summary: Download public local Root CA certificate (when TLS_MODE=auto)
+      security: []
+      responses:
+        "200": { description: X.509 Root CA PEM certificate }
+        "404": { description: Auto-TLS not enabled }
   /api/v1/system/network:
     get:
       summary: List discovered LAN endpoints, bind mode, and reachable URLs
