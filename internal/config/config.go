@@ -38,6 +38,7 @@ type Config struct {
 	MDNSEnabled      bool
 	MDNSHostname     string
 	MDNSInstanceName string
+	StartupQR        bool
 
 	TLSMode          tlsutil.Mode
 	TLSCertsDir      string
@@ -170,6 +171,9 @@ func Load(envFiles ...string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.MDNSEnabled, err = getEnvBool("MDNS_ENABLED", true); err != nil {
+		return Config{}, err
+	}
+	if cfg.StartupQR, err = getEnvBool("STARTUP_QR", true); err != nil {
 		return Config{}, err
 	}
 	if rawCIDRs := strings.TrimSpace(os.Getenv("LAN_ALLOWED_CIDRS")); rawCIDRs != "" {

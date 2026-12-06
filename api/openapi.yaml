@@ -631,6 +631,70 @@ paths:
         "200": { description: Signed FileManifest JSON }
         "404": { description: Link not found }
         "410": { description: Link expired, revoked, or download limit reached }
+  /api/v1/s/{token}/qr:
+    get:
+      summary: Generate an SVG QR code encoding the public share link URL
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: image/svg+xml QR code }
+        "404": { description: Link not found }
+        "410": { description: Link expired, revoked, or download limit reached }
+  /api/v1/drop-sessions:
+    post:
+      summary: Open a time-boxed 6-digit PIN Quick-Drop inbox for guest LAN uploads
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ttl_seconds: { type: integer, default: 600, maximum: 3600 }
+                max_files: { type: integer, default: 10, maximum: 100 }
+                max_bytes: { type: integer, format: int64 }
+                description: { type: string }
+      responses:
+        "201": { description: Drop session created (6-digit PIN returned once) }
+    get:
+      summary: List active Quick-Drop sessions owned by the caller
+      responses:
+        "200": { description: Active drop sessions (PIN omitted) }
+  /api/v1/drop-sessions/{id}:
+    delete:
+      summary: Immediately close an active Quick-Drop session
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204": { description: Drop session closed }
+  /api/v1/drop/{pin}:
+    post:
+      summary: Guest upload directly into the PIN owner's encrypted storage (no account required)
+      security: []
+      parameters:
+        - name: pin
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[0-9]{6}$" }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        "201": { description: File stored in owner's encrypted vault }
+        "401": { description: Invalid PIN }
+        "429": { description: Rate limited or PIN locked out after repeated failed guesses }
   /api/v1/s/{token}/download:
     get:
       summary: Download a file via public share link (using headers for optional secrets)
