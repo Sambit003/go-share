@@ -14,6 +14,7 @@ import (
 
 	"go-share/internal/crypto"
 	"go-share/internal/lan"
+	"go-share/internal/mesh"
 	"go-share/internal/tlsutil"
 )
 
@@ -35,6 +36,7 @@ type Config struct {
 	TrustedProxies  []netip.Prefix
 	PublicBaseURL   string
 
+	NodeName         string
 	MDNSEnabled      bool
 	MDNSHostname     string
 	MDNSInstanceName string
@@ -97,16 +99,22 @@ func Load(envFiles ...string) (Config, error) {
 		}
 	}
 
+	nodeName := getEnv("NODE_NAME", mesh.DefaultNodeName())
+	defaultInstance := "Go-Share"
+	if nodeName != "" && nodeName != "Go-Share" {
+		defaultInstance = "Go-Share (" + nodeName + ")"
+	}
 	var err error
 	cfg := Config{
-		AppEnv:          getEnv("APP_ENV", "development"),
-		HTTPAddr:        getEnv("HTTP_ADDR", ":8080"),
-		LogLevel:        getEnv("LOG_LEVEL", "info"),
-		LogFormat:       getEnv("LOG_FORMAT", "text"),
+		AppEnv:           getEnv("APP_ENV", "development"),
+		HTTPAddr:         getEnv("HTTP_ADDR", ":8080"),
+		LogLevel:         getEnv("LOG_LEVEL", "info"),
+		LogFormat:        getEnv("LOG_FORMAT", "text"),
 		BindMode:         getEnv("BIND_MODE", "lan"),
 		PublicBaseURL:    getEnv("PUBLIC_BASE_URL", ""),
-		MDNSHostname:     getEnv("MDNS_HOSTNAME", "goshare"),
-		MDNSInstanceName: getEnv("MDNS_INSTANCE_NAME", "Go-Share"),
+		NodeName:         nodeName,
+		MDNSHostname:     getEnv("MDNS_HOSTNAME", mesh.DefaultMDNSHostname()),
+		MDNSInstanceName: getEnv("MDNS_INSTANCE_NAME", defaultInstance),
 		TLSCertsDir:      getEnv("TLS_CERTS_DIR", "./data/certs"),
 		TLSCertFile:      getEnv("TLS_CERT_FILE", ""),
 		TLSKeyFile:       getEnv("TLS_KEY_FILE", ""),

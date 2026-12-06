@@ -11,6 +11,7 @@ import (
 	"go-share/internal/auth"
 	"go-share/internal/crypto"
 	"go-share/internal/lan"
+	"go-share/internal/mesh"
 	"go-share/internal/repository"
 	"go-share/internal/service"
 	"go-share/internal/storage"
@@ -47,6 +48,7 @@ type Dependencies struct {
 	CACertPEM          []byte
 	TLSCertInfo        *tlsutil.CertInfo
 	PQCSigner          crypto.Signer
+	MeshRegistry       *mesh.PeerRegistry
 }
 
 type route struct {
@@ -185,6 +187,10 @@ func NewHandler(deps Dependencies) http.Handler {
 		maxUploadBytes: deps.MaxUploadBytes,
 		trustedProxies: deps.TrustedProxies,
 	}
+	meshH := &meshHandler{
+		registry: deps.MeshRegistry,
+		logger:   deps.Logger,
+	}
 
 	requireAuth := AuthMiddleware(deps.Tokens)
 	limiter := NewRateLimiter(deps.RateLimitRPS, deps.RateLimitBurst)
@@ -209,6 +215,10 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/.well-known/pqc-keys.json", http.HandlerFunc(manifestH.pqcKeys))
 	rt.handle(http.MethodGet, "/api/v1/system/network", limitMW(requireAuth(http.HandlerFunc(healthH.networkInfo))))
 	rt.handle(http.MethodGet, "/api/v1/system/crypto", limitMW(requireAuth(http.HandlerFunc(healthH.cryptoInfo))))
+
+	// Multi-node LAN mesh discovery & identity
+	rt.handle(http.MethodGet, "/api/v1/mesh/self", limitMW(http.HandlerFunc(meshH.self)))
+	rt.handle(http.MethodGet, "/api/v1/mesh/peers", limitMW(requireAuth(http.HandlerFunc(meshH.peers))))
 
 	// Auth endpoints
 	rt.handle(http.MethodPost, "/api/v1/auth/register", limitMW(http.HandlerFunc(authH.register)))

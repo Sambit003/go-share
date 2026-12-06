@@ -130,6 +130,21 @@ components:
               use: { type: string, example: sig }
               public_key_b64: { type: string }
               fingerprint_sha384: { type: string }
+    NodeInfo:
+      type: object
+      properties:
+        node_id: { type: string }
+        name: { type: string }
+        hostname: { type: string }
+        os: { type: string }
+        arch: { type: string }
+        version: { type: string }
+        urls: { type: array, items: { type: string } }
+        tls: { type: boolean }
+        signing_key_fp: { type: string }
+        paired: { type: boolean }
+        online: { type: boolean }
+        last_seen_at: { type: string, format: date-time }
 paths:
   /healthz:
     get:
@@ -174,6 +189,18 @@ paths:
       summary: Inspect active CNSA 2.0 / PQC cryptographic posture
       responses:
         "200": { description: Active non-sensitive cryptographic suite posture }
+        "401": { description: Unauthorized }
+  /api/v1/mesh/self:
+    get:
+      summary: Retrieve local Go-Share node identity, hostname, OS, URLs, and ML-DSA-87 fingerprint
+      security: []
+      responses:
+        "200": { description: Local NodeInfo }
+  /api/v1/mesh/peers:
+    get:
+      summary: List discovered and paired Go-Share LAN peer nodes with live online status
+      responses:
+        "200": { description: Local node and list of LAN peer NodeInfo records }
         "401": { description: Unauthorized }
   /api/v1/auth/register:
     post:

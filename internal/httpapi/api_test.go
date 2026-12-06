@@ -27,6 +27,7 @@ import (
 	"go-share/internal/domain"
 	"go-share/internal/httpapi"
 	"go-share/internal/lan"
+	"go-share/internal/mesh"
 	"go-share/internal/repository/memory"
 	"go-share/internal/service"
 	"go-share/internal/storage"
@@ -42,6 +43,7 @@ type testEnv struct {
 	shareSvc   *service.ShareService
 	uploadMgr  *service.UploadSessionManager
 	dropSvc    *service.DropService
+	meshReg    *mesh.PeerRegistry
 	now        time.Time
 	mu         sync.Mutex
 }
@@ -106,6 +108,11 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 		t.Fatalf("GenerateMLDSASigner: %v", err)
 	}
 
+	localNode := mesh.BuildLocalNodeInfo(pqcSigner, "Test-Node", "goshare-test", []string{"http://127.0.0.1:8080"}, false)
+	meshReg := mesh.NewPeerRegistry(localNode, nil)
+	meshReg.SetClock(clock)
+	env.meshReg = meshReg
+
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	handler := httpapi.NewHandler(httpapi.Dependencies{
 		Logger:             logger,
@@ -130,6 +137,7 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 		TLSMode:            tlsutil.ModeAuto,
 		CACertPEM:          []byte("-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----\n"),
 		PQCSigner:          pqcSigner,
+		MeshRegistry:       meshReg,
 	})
 
 	env.server = httptest.NewServer(handler)
@@ -1377,5 +1385,52 @@ func TestEmbeddedWebUIShareQRAndPINQuickDrop(t *testing.T) {
 	_ = afterLock.Body.Close()
 	if afterLock.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 after brute-force lockout, got %d", afterLock.StatusCode)
+	}
+}
+
+func TestMeshNodeIdentityAndPeerDiscoveryEndpoints(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+	_, token, _ := env.registerUser(t, "mesh-user@example.com", "MeshUser", "Password123!")
+
+	// 1. GET /api/v1/mesh/self is public and exposes node identity & ML-DSA-87 fingerprint
+	selfResp := env.doJSON(t, http.MethodGet, "/api/v1/mesh/self", "", nil, nil)
+	var selfInfo mesh.NodeInfo
+	if err := json.NewDecoder(selfResp.Body).Decode(&selfInfo); err != nil {
+		t.Fatalf("decode /mesh/self: %v", err)
+	}
+	_ = selfResp.Body.Close()
+	if selfResp.StatusCode != http.StatusOK || selfInfo.NodeID == "" || selfInfo.Hostname != "goshare-test.local" || len(selfInfo.SigningKeyFP) != 96 {
+		t.Fatalf("unexpected /mesh/self: status=%d info=%+v", selfResp.StatusCode, selfInfo)
+	}
+
+	// 2. GET /api/v1/mesh/peers requires authentication
+	unauthPeers := env.doJSON(t, http.MethodGet, "/api/v1/mesh/peers", "", nil, nil)
+	_ = unauthPeers.Body.Close()
+	if unauthPeers.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /mesh/peers, got %d", unauthPeers.StatusCode)
+	}
+
+	// Register a discovered remote peer and verify /mesh/peers returns it cleanly
+	env.meshReg.UpsertDiscovered(mesh.NodeInfo{
+		NodeID:       "linux-node-01",
+		Name:         "Linux-Box",
+		Hostname:     "goshare-linux.local",
+		OS:           "linux",
+		Arch:         "amd64",
+		URLs:         []string{"http://192.168.0.105:8080"},
+		SigningKeyFP: "abcd1234",
+	})
+
+	peersResp := env.doJSON(t, http.MethodGet, "/api/v1/mesh/peers", token, nil, nil)
+	var payload struct {
+		Self  mesh.NodeInfo   `json:"self"`
+		Peers []mesh.NodeInfo `json:"peers"`
+	}
+	if err := json.NewDecoder(peersResp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode /mesh/peers: %v", err)
+	}
+	_ = peersResp.Body.Close()
+	if peersResp.StatusCode != http.StatusOK || len(payload.Peers) != 1 || payload.Peers[0].NodeID != "linux-node-01" || !payload.Peers[0].Online {
+		t.Fatalf("unexpected /mesh/peers response: status=%d payload=%+v", peersResp.StatusCode, payload)
 	}
 }
