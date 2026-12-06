@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -54,10 +55,11 @@ func (s *Store) ApplySchema(ctx context.Context, schemaSQL string) error {
 func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 func (s *Store) Close() error                   { return s.db.Close() }
 
-func (s *Store) Users() repository.UserRepository     { return &UserRepo{db: s.db} }
-func (s *Store) Files() repository.FileRepository     { return &FileRepo{db: s.db} }
-func (s *Store) Shares() repository.ShareRepository   { return &ShareRepo{db: s.db} }
-func (s *Store) PQCKeys() repository.PQCKeyRepository { return &PQCKeyRepo{db: s.db} }
+func (s *Store) Users() repository.UserRepository               { return &UserRepo{db: s.db} }
+func (s *Store) Files() repository.FileRepository               { return &FileRepo{db: s.db} }
+func (s *Store) Shares() repository.ShareRepository             { return &ShareRepo{db: s.db} }
+func (s *Store) PQCKeys() repository.PQCKeyRepository           { return &PQCKeyRepo{db: s.db} }
+func (s *Store) TrustedPeers() repository.TrustedPeerRepository { return &TrustedPeerRepo{db: s.db} }
 
 func isUniqueViolation(err error) bool {
 	if err == nil {
@@ -670,10 +672,96 @@ func (r *PQCKeyRepo) ListFileEnvelopes(ctx context.Context, fileID string) ([]do
 	return out, rows.Err()
 }
 
+// --- TrustedPeerRepo ---
+
+type TrustedPeerRepo struct{ db *sql.DB }
+
+func (r *TrustedPeerRepo) Upsert(ctx context.Context, peer *domain.TrustedPeer) error {
+	urlsJSON, err := json.Marshal(peer.BaseURLs)
+	if err != nil {
+		return fmt.Errorf("marshal peer urls: %w", err)
+	}
+	const q = `
+		INSERT INTO mesh_trusted_peers (node_id, name, hostname, os, arch, base_urls_json, signing_algorithm, signing_public_key, fingerprint_sha384, ca_cert_pem, paired_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		ON CONFLICT (node_id)
+		DO UPDATE SET name = EXCLUDED.name, hostname = EXCLUDED.hostname, os = EXCLUDED.os, arch = EXCLUDED.arch,
+		              base_urls_json = EXCLUDED.base_urls_json, signing_algorithm = EXCLUDED.signing_algorithm,
+		              signing_public_key = EXCLUDED.signing_public_key, fingerprint_sha384 = EXCLUDED.fingerprint_sha384,
+		              ca_cert_pem = EXCLUDED.ca_cert_pem, paired_at = EXCLUDED.paired_at`
+	_, err = r.db.ExecContext(ctx, q,
+		peer.NodeID, peer.Name, peer.Hostname, peer.OS, peer.Arch, string(urlsJSON),
+		peer.SigningAlgorithm, peer.SigningPublicKey, peer.FingerprintSHA384, peer.CACertPEM, peer.PairedAt.UTC(),
+	)
+	if err != nil {
+		return fmt.Errorf("upsert trusted peer: %w", err)
+	}
+	return nil
+}
+
+func (r *TrustedPeerRepo) GetByNodeID(ctx context.Context, nodeID string) (*domain.TrustedPeer, error) {
+	const q = `
+		SELECT node_id, name, hostname, os, arch, base_urls_json, signing_algorithm, signing_public_key, fingerprint_sha384, ca_cert_pem, paired_at
+		FROM mesh_trusted_peers WHERE node_id = $1`
+	var p domain.TrustedPeer
+	var urlsJSON string
+	err := r.db.QueryRowContext(ctx, q, nodeID).Scan(
+		&p.NodeID, &p.Name, &p.Hostname, &p.OS, &p.Arch, &urlsJSON,
+		&p.SigningAlgorithm, &p.SigningPublicKey, &p.FingerprintSHA384, &p.CACertPEM, &p.PairedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get trusted peer: %w", err)
+	}
+	_ = json.Unmarshal([]byte(urlsJSON), &p.BaseURLs)
+	return &p, nil
+}
+
+func (r *TrustedPeerRepo) List(ctx context.Context) ([]domain.TrustedPeer, error) {
+	const q = `
+		SELECT node_id, name, hostname, os, arch, base_urls_json, signing_algorithm, signing_public_key, fingerprint_sha384, ca_cert_pem, paired_at
+		FROM mesh_trusted_peers ORDER BY paired_at ASC`
+	rows, err := r.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("list trusted peers: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]domain.TrustedPeer, 0)
+	for rows.Next() {
+		var p domain.TrustedPeer
+		var urlsJSON string
+		if err := rows.Scan(
+			&p.NodeID, &p.Name, &p.Hostname, &p.OS, &p.Arch, &urlsJSON,
+			&p.SigningAlgorithm, &p.SigningPublicKey, &p.FingerprintSHA384, &p.CACertPEM, &p.PairedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan trusted peer: %w", err)
+		}
+		_ = json.Unmarshal([]byte(urlsJSON), &p.BaseURLs)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (r *TrustedPeerRepo) Delete(ctx context.Context, nodeID string) error {
+	res, err := r.db.ExecContext(ctx, `DELETE FROM mesh_trusted_peers WHERE node_id = $1`, nodeID)
+	if err != nil {
+		return fmt.Errorf("delete trusted peer: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
 var (
-	_ repository.UserRepository   = (*UserRepo)(nil)
-	_ repository.FileRepository   = (*FileRepo)(nil)
-	_ repository.ShareRepository  = (*ShareRepo)(nil)
-	_ repository.PQCKeyRepository = (*PQCKeyRepo)(nil)
-	_ repository.HealthChecker    = (*Store)(nil)
+	_ repository.UserRepository        = (*UserRepo)(nil)
+	_ repository.FileRepository        = (*FileRepo)(nil)
+	_ repository.ShareRepository       = (*ShareRepo)(nil)
+	_ repository.PQCKeyRepository      = (*PQCKeyRepo)(nil)
+	_ repository.TrustedPeerRepository = (*TrustedPeerRepo)(nil)
+	_ repository.HealthChecker         = (*Store)(nil)
 )

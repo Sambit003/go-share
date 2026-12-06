@@ -115,12 +115,29 @@
       </div>
 
       <div class="card">
+        <h2>Pair a Trusted LAN Node (ML-DSA-87)</h2>
+        <p class="muted">Generate a 6-digit pairing code on one node and enter it on the other to form a zero-cloud trusted LAN cluster.</p>
+        <div class="row">
+          <button id="pair-start-btn" type="button">Generate Pairing Code</button>
+        </div>
+        <div id="pair-offer-box" class="stack hidden mt-md">
+          <div class="pin-box" id="pair-offer-code"></div>
+          <div class="mono muted" id="pair-offer-meta"></div>
+        </div>
+        <div class="row mt-md">
+          <input id="pair-peer-url" type="url" placeholder="Peer URL (e.g. http://192.168.0.105:8080)">
+          <input id="pair-peer-code" type="text" maxlength="6" placeholder="6-digit code">
+          <button id="pair-accept-btn" class="secondary" type="button">Pair With Peer</button>
+        </div>
+      </div>
+
+      <div class="card">
         <h2>Discovered LAN Peers</h2>
         <p class="muted">Active Go-Share servers discovered automatically on your local network via mDNS/DNS-SD.</p>
         <div class="scroll-x mt-md">
           <table>
             <thead>
-              <tr><th>Node</th><th>Platform</th><th>Address</th><th>Status</th><th>ML-DSA-87 Fingerprint</th></tr>
+              <tr><th>Node</th><th>Platform</th><th>Address</th><th>Status</th><th>ML-DSA-87 Fingerprint</th><th>Actions</th></tr>
             </thead>
             <tbody id="peers-tbody"></tbody>
           </table>

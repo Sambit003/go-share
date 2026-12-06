@@ -30,6 +30,7 @@ type Store struct {
 	shares       map[string]domain.FileShare
 	pqcKeys      map[string]domain.UserPQCKey      // keyID -> key
 	envelopes    map[string]domain.FileKeyEnvelope // fileID|recipientID -> envelope
+	trustedPeers map[string]domain.TrustedPeer     // nodeID -> trusted peer
 }
 
 // NewStore creates a new empty in-memory Store.
@@ -43,6 +44,7 @@ func NewStore() *Store {
 		shares:       make(map[string]domain.FileShare),
 		pqcKeys:      make(map[string]domain.UserPQCKey),
 		envelopes:    make(map[string]domain.FileKeyEnvelope),
+		trustedPeers: make(map[string]domain.TrustedPeer),
 	}
 }
 
@@ -104,10 +106,11 @@ func (s *Store) GetByEmail(ctx context.Context, email string) (*domain.User, err
 // FileRepo wraps Store to satisfy repository.FileRepository without method name collisions on Create/GetByID.
 type FileRepo struct{ s *Store }
 
-func (s *Store) Files() repository.FileRepository     { return &FileRepo{s: s} }
-func (s *Store) Users() repository.UserRepository     { return s }
-func (s *Store) Shares() repository.ShareRepository   { return s }
-func (s *Store) PQCKeys() repository.PQCKeyRepository { return s }
+func (s *Store) Files() repository.FileRepository               { return &FileRepo{s: s} }
+func (s *Store) Users() repository.UserRepository               { return s }
+func (s *Store) Shares() repository.ShareRepository             { return s }
+func (s *Store) PQCKeys() repository.PQCKeyRepository           { return s }
+func (s *Store) TrustedPeers() repository.TrustedPeerRepository { return &TrustedPeerRepo{s: s} }
 
 func cloneFile(f domain.File) domain.File {
 	if f.WrappedDEK != nil {
@@ -642,5 +645,63 @@ func (s *Store) ListFileEnvelopes(ctx context.Context, fileID string) ([]domain.
 	return out, nil
 }
 
-// Compile-time check for FileRepo.
-var _ repository.FileRepository = (*FileRepo)(nil)
+// --- TrustedPeerRepository ---
+
+type TrustedPeerRepo struct{ s *Store }
+
+func (r *TrustedPeerRepo) Upsert(ctx context.Context, peer *domain.TrustedPeer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	r.s.trustedPeers[peer.NodeID] = peer.Clone()
+	return nil
+}
+
+func (r *TrustedPeerRepo) GetByNodeID(ctx context.Context, nodeID string) (*domain.TrustedPeer, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+	p, ok := r.s.trustedPeers[nodeID]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	cp := p.Clone()
+	return &cp, nil
+}
+
+func (r *TrustedPeerRepo) List(ctx context.Context) ([]domain.TrustedPeer, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+	out := make([]domain.TrustedPeer, 0, len(r.s.trustedPeers))
+	for _, p := range r.s.trustedPeers {
+		out = append(out, p.Clone())
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PairedAt.Before(out[j].PairedAt) })
+	return out, nil
+}
+
+func (r *TrustedPeerRepo) Delete(ctx context.Context, nodeID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	if _, ok := r.s.trustedPeers[nodeID]; !ok {
+		return domain.ErrNotFound
+	}
+	delete(r.s.trustedPeers, nodeID)
+	return nil
+}
+
+// Compile-time checks.
+var (
+	_ repository.FileRepository        = (*FileRepo)(nil)
+	_ repository.TrustedPeerRepository = (*TrustedPeerRepo)(nil)
+)

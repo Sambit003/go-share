@@ -1,0 +1,497 @@
+package mesh
+
+import (
+	"bytes"
+	"context"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"go-share/internal/crypto"
+	"go-share/internal/domain"
+	"go-share/internal/repository"
+)
+
+const (
+	DefaultPairingTTL      = 5 * time.Minute
+	MaxPairingTTL          = 15 * time.Minute
+	PairingFailedLimit     = 5
+)
+
+// ErrPairingLockedOut is returned when too many invalid pairing codes are submitted.
+var ErrPairingLockedOut = errors.New("node pairing code locked after too many failed attempts")
+
+// PairingOffer is returned by Node A when initiating a time-boxed pairing window.
+type PairingOffer struct {
+	Code              string    `json:"code"`
+	NodeID            string    `json:"node_id"`
+	Name              string    `json:"name"`
+	URL               string    `json:"url"`
+	FingerprintSHA384 string    `json:"fingerprint_sha384"`
+	ExpiresAt         time.Time `json:"expires_at"`
+	QRPayload         string    `json:"qr_payload"`
+}
+
+// AcceptPairingInput is sent by an authenticated user on Node B to pair with Node A.
+type AcceptPairingInput struct {
+	PeerURL             string `json:"peer_url"`
+	Code                string `json:"code"`
+	ExpectedFingerprint string `json:"expected_fingerprint,omitempty"`
+	PeerCACertPEM       []byte `json:"peer_ca_cert_pem,omitempty"`
+}
+
+// PairingCompleteRequest is sent from Node B to Node A's /api/v1/mesh/pair/complete endpoint.
+type PairingCompleteRequest struct {
+	Code             string   `json:"code"`
+	Node             NodeInfo `json:"node"`
+	SigningAlgorithm string   `json:"signing_algorithm"`
+	SigningPublicKey []byte   `json:"signing_public_key"`
+	CACertPEM        []byte   `json:"ca_cert_pem,omitempty"`
+}
+
+// PairingCompleteResponse is returned by Node A upon successful mutual pairing.
+type PairingCompleteResponse struct {
+	Node             NodeInfo `json:"node"`
+	SigningAlgorithm string   `json:"signing_algorithm"`
+	SigningPublicKey []byte   `json:"signing_public_key"`
+	CACertPEM        []byte   `json:"ca_cert_pem,omitempty"`
+}
+
+type activePairingOffer struct {
+	salt           [16]byte
+	codeHash       [32]byte
+	expiresAt      time.Time
+	failedAttempts int
+	locked         bool
+}
+
+// PairingService orchestrates zero-cloud mutual ML-DSA-87 node pairing and trusted peer management.
+type PairingService struct {
+	mu             sync.Mutex
+	registry       *PeerRegistry
+	peers          repository.TrustedPeerRepository
+	signer         crypto.Signer
+	caCertPEM      []byte
+	now            func() time.Time
+	offer          *activePairingOffer
+	onPeerPaired   func(domain.TrustedPeer)
+	onPeerUnpaired func(nodeID string)
+}
+
+// NewPairingService constructs a PairingService and hydrates the PeerRegistry with existing paired peers.
+func NewPairingService(
+	ctx context.Context,
+	registry *PeerRegistry,
+	peers repository.TrustedPeerRepository,
+	signer crypto.Signer,
+	caCertPEM []byte,
+) (*PairingService, error) {
+	ps := &PairingService{
+		registry:  registry,
+		peers:     peers,
+		signer:    signer,
+		caCertPEM: append([]byte(nil), caCertPEM...),
+		now:       time.Now,
+	}
+	if peers != nil && registry != nil {
+		if existing, err := peers.List(ctx); err == nil {
+			registry.LoadTrustedPeers(existing)
+		}
+	}
+	return ps, nil
+}
+
+// SetClock overrides the time source (intended for deterministic tests).
+func (s *PairingService) SetClock(fn func() time.Time) {
+	if fn != nil {
+		s.mu.Lock()
+		s.now = fn
+		s.mu.Unlock()
+	}
+}
+
+// SetHooks registers optional callbacks invoked whenever a peer is paired or unpaired.
+func (s *PairingService) SetHooks(onPaired func(domain.TrustedPeer), onUnpaired func(nodeID string)) {
+	s.mu.Lock()
+	s.onPeerPaired = onPaired
+	s.onPeerUnpaired = onUnpaired
+	s.mu.Unlock()
+}
+
+// Signer returns the local node's ML-DSA-87 signer.
+func (s *PairingService) Signer() crypto.Signer { return s.signer }
+
+// Peers returns the backing TrustedPeerRepository.
+func (s *PairingService) Peers() repository.TrustedPeerRepository { return s.peers }
+
+// Now returns the current UTC timestamp using the service's clock.
+func (s *PairingService) Now() time.Time {
+	s.mu.Lock()
+	fn := s.now
+	s.mu.Unlock()
+	return fn().UTC()
+}
+
+// StartPairing opens a short-lived 6-digit pairing window on this node.
+func (s *PairingService) StartPairing(ctx context.Context, ttlSeconds int64) (*PairingOffer, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.signer == nil || s.registry == nil {
+		return nil, errors.New("mesh pairing requires ML-DSA-87 signer and peer registry")
+	}
+
+	ttl := DefaultPairingTTL
+	if ttlSeconds > 0 {
+		ttl = time.Duration(ttlSeconds) * time.Second
+		if ttl > MaxPairingTTL {
+			return nil, domain.NewValidationError("ttl_seconds", "must be at most 900 seconds (15 minutes)")
+		}
+	} else if ttlSeconds < 0 {
+		return nil, domain.NewValidationError("ttl_seconds", "must be positive")
+	}
+
+	code, err := generateSixDigitCode()
+	if err != nil {
+		return nil, err
+	}
+	var salt [16]byte
+	if _, err := io.ReadFull(rand.Reader, salt[:]); err != nil {
+		return nil, fmt.Errorf("generate pairing salt: %w", err)
+	}
+
+	s.mu.Lock()
+	now := s.now().UTC()
+	exp := now.Add(ttl)
+	s.offer = &activePairingOffer{
+		salt:      salt,
+		codeHash:  hashPairingCode(code, salt[:]),
+		expiresAt: exp,
+	}
+	s.mu.Unlock()
+
+	self := s.registry.Self()
+	primaryURL := ""
+	if len(self.URLs) > 0 {
+		primaryURL = self.URLs[0]
+	}
+	qrBytes, _ := json.Marshal(map[string]string{
+		"node_id": self.NodeID,
+		"url":     primaryURL,
+		"code":    code,
+		"pqc_fp":  self.SigningKeyFP,
+	})
+
+	return &PairingOffer{
+		Code:              code,
+		NodeID:            self.NodeID,
+		Name:              self.Name,
+		URL:               primaryURL,
+		FingerprintSHA384: self.SigningKeyFP,
+		ExpiresAt:         exp,
+		QRPayload:         string(qrBytes),
+	}, nil
+}
+
+// CompletePairing handles an incoming pairing handshake from a remote peer (Node B -> Node A).
+func (s *PairingService) CompletePairing(ctx context.Context, req PairingCompleteRequest) (*PairingCompleteResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.signer == nil || s.peers == nil || s.registry == nil {
+		return nil, errors.New("mesh pairing is not configured")
+	}
+
+	code := strings.TrimSpace(req.Code)
+	s.mu.Lock()
+	now := s.now().UTC()
+	if s.offer == nil || !now.Before(s.offer.expiresAt) {
+		s.offer = nil
+		s.mu.Unlock()
+		return nil, domain.ErrInvalidPassphrase
+	}
+	if s.offer.locked {
+		s.mu.Unlock()
+		return nil, ErrPairingLockedOut
+	}
+	h := hashPairingCode(code, s.offer.salt[:])
+	if subtle.ConstantTimeCompare(h[:], s.offer.codeHash[:]) != 1 {
+		s.offer.failedAttempts++
+		locked := s.offer.failedAttempts >= PairingFailedLimit
+		if locked {
+			s.offer.locked = true
+		}
+		s.mu.Unlock()
+		if locked {
+			return nil, ErrPairingLockedOut
+		}
+		return nil, domain.ErrInvalidPassphrase
+	}
+	// Consume one-time pairing offer before persisting
+	s.offer = nil
+	s.mu.Unlock()
+
+	peer, err := validateAndBuildTrustedPeer(req.Node, req.SigningAlgorithm, req.SigningPublicKey, req.CACertPEM, "", now)
+	if err != nil {
+		return nil, err
+	}
+	self := s.registry.Self()
+	if strings.EqualFold(peer.NodeID, self.NodeID) {
+		return nil, domain.NewValidationError("node_id", "cannot pair a node with itself")
+	}
+
+	if err := s.peers.Upsert(ctx, peer); err != nil {
+		return nil, err
+	}
+	s.registry.MarkTrustedPeer(*peer)
+	s.firePaired(*peer)
+
+	return &PairingCompleteResponse{
+		Node:             self,
+		SigningAlgorithm: string(s.signer.Algorithm()),
+		SigningPublicKey: s.signer.PublicKeyBytes(),
+		CACertPEM:        append([]byte(nil), s.caCertPEM...),
+	}, nil
+}
+
+// AcceptPairing initiates outbound mutual pairing from Node B to Node A using Node A's URL and 6-digit code.
+func (s *PairingService) AcceptPairing(ctx context.Context, in AcceptPairingInput) (*domain.TrustedPeer, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.signer == nil || s.peers == nil || s.registry == nil {
+		return nil, errors.New("mesh pairing is not configured")
+	}
+	peerURL := strings.TrimRight(strings.TrimSpace(in.PeerURL), "/")
+	if peerURL == "" {
+		return nil, domain.NewValidationError("peer_url", "is required")
+	}
+	parsed, err := url.Parse(peerURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return nil, domain.NewValidationError("peer_url", "must be a valid http:// or https:// URL")
+	}
+	code := strings.TrimSpace(in.Code)
+	if len(code) != 6 {
+		return nil, domain.NewValidationError("code", "must be a 6-digit pairing code")
+	}
+
+	self := s.registry.Self()
+	reqBody, err := json.Marshal(PairingCompleteRequest{
+		Code:             code,
+		Node:             self,
+		SigningAlgorithm: string(s.signer.Algorithm()),
+		SigningPublicKey: s.signer.PublicKeyBytes(),
+		CACertPEM:        append([]byte(nil), s.caCertPEM...),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	client := NewPeerHTTPClient(in.PeerCACertPEM, 15*time.Second)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, peerURL+"/api/v1/mesh/pair/complete", bytes.NewReader(reqBody))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("contact peer %s: %w", peerURL, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, ErrPairingLockedOut
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, domain.ErrInvalidPassphrase
+	}
+	if resp.StatusCode != http.StatusOK {
+		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("peer pairing rejected (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(rawErr)))
+	}
+
+	var pairResp PairingCompleteResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&pairResp); err != nil {
+		return nil, fmt.Errorf("decode peer pairing response: %w", err)
+	}
+
+	// Ensure the peer URL we just reached is included first in BaseURLs.
+	pairResp.Node.URLs = prependUniqueURL(peerURL, pairResp.Node.URLs)
+
+	now := s.Now()
+	peer, err := validateAndBuildTrustedPeer(
+		pairResp.Node,
+		pairResp.SigningAlgorithm,
+		pairResp.SigningPublicKey,
+		pairResp.CACertPEM,
+		strings.TrimSpace(in.ExpectedFingerprint),
+		now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(peer.NodeID, self.NodeID) {
+		return nil, domain.NewValidationError("peer_url", "cannot pair a node with itself")
+	}
+
+	if err := s.peers.Upsert(ctx, peer); err != nil {
+		return nil, err
+	}
+	s.registry.MarkTrustedPeer(*peer)
+	s.firePaired(*peer)
+	return peer, nil
+}
+
+// Unpair revokes local trust for nodeID immediately.
+func (s *PairingService) Unpair(ctx context.Context, nodeID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.peers == nil {
+		return domain.ErrNotFound
+	}
+	if err := s.peers.Delete(ctx, nodeID); err != nil {
+		return err
+	}
+	if s.registry != nil {
+		s.registry.SetPaired(nodeID, false)
+	}
+	s.mu.Lock()
+	fn := s.onPeerUnpaired
+	s.mu.Unlock()
+	if fn != nil {
+		fn(nodeID)
+	}
+	return nil
+}
+
+// PingPeer sends a signed ML-DSA-87 RPC ping to a paired peer and verifies its response.
+func (s *PairingService) PingPeer(ctx context.Context, nodeID string) (*NodeInfo, error) {
+	if s.peers == nil {
+		return nil, domain.ErrNotFound
+	}
+	peer, err := s.peers.GetByNodeID(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := DoSignedPeerJSON(ctx, s.signer, *peer, http.MethodPost, "/api/v1/mesh/rpc/ping", []byte(`{"ping":true}`), s.Now())
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("peer ping failed with HTTP %d", resp.StatusCode)
+	}
+	var out struct {
+		Node NodeInfo `json:"node"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out.Node, nil
+}
+
+func (s *PairingService) firePaired(peer domain.TrustedPeer) {
+	s.mu.Lock()
+	fn := s.onPeerPaired
+	s.mu.Unlock()
+	if fn != nil {
+		fn(peer.Clone())
+	}
+}
+
+func validateAndBuildTrustedPeer(
+	node NodeInfo,
+	algRaw string,
+	pubKey []byte,
+	caPEM []byte,
+	expectedFP string,
+	now time.Time,
+) (*domain.TrustedPeer, error) {
+	alg, err := crypto.ParseSignAlgorithm(algRaw)
+	if err != nil {
+		return nil, domain.NewValidationError("signing_algorithm", err.Error())
+	}
+	var params mldsa.Parameters
+	switch alg {
+	case crypto.SignMLDSA87:
+		params = mldsa.MLDSA87()
+	case crypto.SignMLDSA65:
+		params = mldsa.MLDSA65()
+	default:
+		return nil, domain.NewValidationError("signing_algorithm", "unsupported signing algorithm")
+	}
+	if _, err := mldsa.NewPublicKey(params, pubKey); err != nil {
+		return nil, domain.NewValidationError("signing_public_key", "invalid ML-DSA public key")
+	}
+
+	sum := sha512.Sum384(pubKey)
+	fp := hex.EncodeToString(sum[:])
+	derivedNodeID := hex.EncodeToString(sum[:8])
+	if expectedFP != "" && !strings.EqualFold(fp, expectedFP) {
+		return nil, domain.NewValidationError("expected_fingerprint", "peer ML-DSA-87 fingerprint mismatch")
+	}
+	if node.NodeID != "" && !strings.EqualFold(node.NodeID, derivedNodeID) {
+		return nil, domain.NewValidationError("node_id", "node_id does not match ML-DSA public key")
+	}
+
+	name := strings.TrimSpace(node.Name)
+	if name == "" {
+		name = derivedNodeID
+	}
+	return &domain.TrustedPeer{
+		NodeID:            derivedNodeID,
+		Name:              name,
+		Hostname:          node.Hostname,
+		OS:                node.OS,
+		Arch:              node.Arch,
+		BaseURLs:          append([]string(nil), node.URLs...),
+		SigningAlgorithm:  string(alg),
+		SigningPublicKey:  append([]byte(nil), pubKey...),
+		FingerprintSHA384: fp,
+		CACertPEM:         append([]byte(nil), caPEM...),
+		PairedAt:          now.UTC(),
+	}, nil
+}
+
+func prependUniqueURL(first string, rest []string) []string {
+	out := []string{first}
+	for _, u := range rest {
+		u = strings.TrimRight(strings.TrimSpace(u), "/")
+		if u != "" && !strings.EqualFold(u, first) {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+func generateSixDigitCode() (string, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%06d", n.Int64()), nil
+}
+
+func hashPairingCode(code string, salt []byte) [32]byte {
+	h := sha256.New()
+	h.Write([]byte(code))
+	h.Write(salt)
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum
+}
