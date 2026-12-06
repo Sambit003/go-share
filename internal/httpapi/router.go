@@ -25,6 +25,7 @@ type Dependencies struct {
 	FileService        *service.FileService
 	ShareService       *service.ShareService
 	PQCService         *service.PQCService
+	UploadService      service.UploadSessionService
 	DBHealth           repository.HealthChecker
 	Storage            storage.Backend
 	MaxUploadBytes     int64
@@ -169,6 +170,10 @@ func NewHandler(deps Dependencies) http.Handler {
 		signer: deps.PQCSigner,
 		logger: deps.Logger,
 	}
+	uploadH := &uploadHandler{
+		svc:    deps.UploadService,
+		logger: deps.Logger,
+	}
 
 	requireAuth := AuthMiddleware(deps.Tokens)
 	limiter := NewRateLimiter(deps.RateLimitRPS, deps.RateLimitBurst)
@@ -197,11 +202,20 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/files", limitMW(requireAuth(http.HandlerFunc(fileH.list))))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}", limitMW(requireAuth(http.HandlerFunc(fileH.getMetadata))))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/download", limitMW(requireAuth(http.HandlerFunc(fileH.download))))
+	rt.handle(http.MethodHead, "/api/v1/files/{id}/download", limitMW(requireAuth(http.HandlerFunc(fileH.download))))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/envelope", limitMW(requireAuth(http.HandlerFunc(pqcH.getFileEnvelope))))
 	rt.handle(http.MethodPut, "/api/v1/files/{id}/envelopes/{recipientId}", limitMW(requireAuth(http.HandlerFunc(pqcH.putRecipientEnvelope))))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/manifest", limitMW(requireAuth(http.HandlerFunc(manifestH.fileManifest))))
 	rt.handle(http.MethodPatch, "/api/v1/files/{id}", limitMW(requireAuth(http.HandlerFunc(fileH.updateMetadata))))
 	rt.handle(http.MethodDelete, "/api/v1/files/{id}", limitMW(requireAuth(http.HandlerFunc(fileH.delete))))
+
+	// Resumable chunked uploads (authenticated)
+	rt.handle(http.MethodPost, "/api/v1/uploads", limitMW(requireAuth(http.HandlerFunc(uploadH.create))))
+	rt.handle(http.MethodHead, "/api/v1/uploads/{id}", limitMW(requireAuth(http.HandlerFunc(uploadH.status))))
+	rt.handle(http.MethodGet, "/api/v1/uploads/{id}", limitMW(requireAuth(http.HandlerFunc(uploadH.status))))
+	rt.handle(http.MethodPatch, "/api/v1/uploads/{id}", limitMW(requireAuth(http.HandlerFunc(uploadH.appendChunk))))
+	rt.handle(http.MethodPost, "/api/v1/uploads/{id}/complete", limitMW(requireAuth(http.HandlerFunc(uploadH.complete))))
+	rt.handle(http.MethodDelete, "/api/v1/uploads/{id}", limitMW(requireAuth(http.HandlerFunc(uploadH.abort))))
 
 	// Share link management (authenticated, owner-only)
 	rt.handle(http.MethodPost, "/api/v1/files/{id}/links", limitMW(requireAuth(http.HandlerFunc(shareH.createLink))))

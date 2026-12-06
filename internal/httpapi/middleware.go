@@ -181,9 +181,9 @@ func CORSMiddleware(allowedOrigins []string) Middleware {
 					w.Header().Set("Access-Control-Allow-Origin", origin)
 					w.Header().Add("Vary", "Origin")
 				}
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-ID, X-File-Passphrase, X-Link-Password, X-PQC-Decap-Key")
-				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, ETag, X-Request-ID")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-ID, X-File-Passphrase, X-Link-Password, X-PQC-Decap-Key, Upload-Offset, Upload-Length, Range, If-Range")
+				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, ETag, X-Request-ID, Upload-Offset, Upload-Length, Content-Range, Accept-Ranges, Location")
 				w.Header().Set("Access-Control-Max-Age", "600")
 			}
 			if r.Method == http.MethodOptions {
