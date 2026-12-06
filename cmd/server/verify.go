@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"go-share/internal/audit"
 	"go-share/internal/crypto"
 )
 
@@ -165,6 +166,36 @@ func runSignFile(args []string, out, errOut io.Writer) error {
 	}
 	_, err = out.Write(encoded)
 	return err
+}
+
+func runAuditVerify(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("audit-verify", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+
+	var (
+		logPath      string
+		pubKeySource string
+	)
+	fs.StringVar(&logPath, "log", "", "Path to JSONL audit log file (e.g. ./data/audit/audit.jsonl)")
+	fs.StringVar(&pubKeySource, "pubkey", "", "Path to public key / pqc-keys.json file, or http(s) URL to /.well-known/pqc-keys.json")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(logPath) == "" || strings.TrimSpace(pubKeySource) == "" {
+		return errors.New("usage: go-share audit-verify --log PATH --pubkey PATH_OR_URL")
+	}
+
+	report, err := audit.VerifyFile(logPath, func(keyID string) ([]byte, error) {
+		return loadPublicKeyBytes(pubKeySource, keyID)
+	})
+	if err != nil {
+		return fmt.Errorf("audit log verification FAILED: %w", err)
+	}
+	fmt.Fprintf(out, "AUDIT LOG VERIFIED OK\n")
+	fmt.Fprintf(out, "  Entries:   %d (seq %d..%d)\n", report.VerifiedCount, report.FirstSeq, report.LastSeq)
+	fmt.Fprintf(out, "  Algorithm: %s (kid=%s)\n", report.Algorithm, report.KeyID)
+	fmt.Fprintf(out, "  Head Hash: %s\n", report.HeadHashSHA384)
+	return nil
 }
 
 func loadPublicKeyBytes(source, wantedKeyID string) ([]byte, error) {

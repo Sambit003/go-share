@@ -78,6 +78,8 @@ func writeDomainError(w http.ResponseWriter, r *http.Request, logger *slog.Logge
 		writeError(w, r, http.StatusBadRequest, "encryption_disabled", "server-managed encryption is not enabled", "")
 	case errors.Is(err, domain.ErrTooLarge):
 		writeError(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "file exceeds maximum allowed size", "")
+	case errors.Is(err, domain.ErrQuotaExceeded):
+		writeError(w, r, http.StatusInsufficientStorage, "quota_exceeded", "storage quota exceeded", "")
 	default:
 		if logger != nil {
 			logger.Error("internal request error",

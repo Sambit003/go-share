@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"go-share/internal/audit"
 	"go-share/internal/auth"
 	"go-share/internal/clipboard"
 	"go-share/internal/crypto"
@@ -45,6 +46,7 @@ type testEnv struct {
 	storageDir string
 	stagingDir string
 	memStore   *memory.Store
+	fileSvc    *service.FileService
 	shareSvc   *service.ShareService
 	uploadMgr  *service.UploadSessionManager
 	dropSvc    *service.DropService
@@ -55,6 +57,7 @@ type testEnv struct {
 	meshTransfers *mesh.TransferQueue
 	eventBroker   *events.Broker
 	clipboard     *clipboard.Store
+	auditLog      *audit.Logger
 	pqcSigner     crypto.Signer
 	now        time.Time
 	mu         sync.Mutex
@@ -111,6 +114,7 @@ func newTestEnvWithJWTAlg(t *testing.T, rps float64, burst int, jwtAlg string) *
 	authSvc := service.NewAuthService(mem.Users(), hasher, tokens)
 	fileSvc := service.NewFileService(mem.Files(), mem.Shares(), localStore, envelope)
 	fileSvc.SetPQCKeyRepository(mem.PQCKeys())
+	env.fileSvc = fileSvc
 	pqcSvc := service.NewPQCService(mem.PQCKeys(), mem.Files(), mem.Shares())
 	shareSvc := service.NewShareService(mem.Files(), mem.Users(), mem.Shares(), fileSvc, hasher)
 	shareSvc.SetPQCService(pqcSvc)
@@ -163,6 +167,13 @@ func newTestEnvWithJWTAlg(t *testing.T, rps float64, burst int, jwtAlg string) *
 	}
 	clipStore.SetClock(clock)
 	env.clipboard = clipStore
+	auditLog, err := audit.Open(filepath.Join(t.TempDir(), "audit.jsonl"), pqcSigner, localNode.NodeID)
+	if err != nil {
+		t.Fatalf("audit.Open: %v", err)
+	}
+	auditLog.SetClock(clock)
+	env.auditLog = auditLog
+	t.Cleanup(func() { _ = auditLog.Close() })
 	authSvc.SetOnUserRegistered(func(u domain.User) {
 		meshIDSync.BroadcastUser(t.Context(), u)
 	})
@@ -218,6 +229,7 @@ func newTestEnvWithJWTAlg(t *testing.T, rps float64, burst int, jwtAlg string) *
 		MeshTransfers:      meshTransfers,
 		EventBroker:        eventBroker,
 		Clipboard:          clipStore,
+		AuditLog:           auditLog,
 	})
 
 	env.server = httptest.NewServer(handler)
@@ -2241,5 +2253,97 @@ func TestFolderHierarchyUploadsAndStreamingZipArchive(t *testing.T) {
 	}
 	if !bytes.Equal(gotEntries["README.md"], p1) || !bytes.Equal(gotEntries["cmd/main.go"], p2) {
 		t.Fatalf("unexpected ZIP contents: %v", gotEntries)
+	}
+}
+
+func TestAuditLogChainAPIAndStorageQuotas(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+
+	// 1. Trigger audited operations: register, upload, download, delete
+	_, aliceToken, _ := env.registerUser(t, "audit-alice@lan.local", "Alice", "Password123!")
+	_, bobToken, _ := env.registerUser(t, "audit-bob@lan.local", "Bob", "Password123!")
+
+	upResp, uploaded := env.uploadFile(t, aliceToken, "audit-doc.txt", bytes.Repeat([]byte("A"), 200), map[string]string{"encryption_mode": "managed"}, nil)
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload failed: %d", upResp.StatusCode)
+	}
+	dlResp := env.doJSON(t, http.MethodGet, "/api/v1/files/"+uploaded.ID+"/download", aliceToken, nil, nil)
+	_, _ = io.Copy(io.Discard, dlResp.Body)
+	_ = dlResp.Body.Close()
+
+	delResp := env.doJSON(t, http.MethodDelete, "/api/v1/files/"+uploaded.ID, aliceToken, nil, nil)
+	_ = delResp.Body.Close()
+
+	// Query GET /api/v1/system/audit
+	auditResp := env.doJSON(t, http.MethodGet, "/api/v1/system/audit?limit=10", aliceToken, nil, nil)
+	var auditPage struct {
+		Items []audit.Entry `json:"items"`
+		Total int           `json:"total"`
+	}
+	_ = json.NewDecoder(auditResp.Body).Decode(&auditPage)
+	_ = auditResp.Body.Close()
+	if auditResp.StatusCode != http.StatusOK || auditPage.Total < 5 || len(auditPage.Items) < 5 {
+		t.Fatalf("expected >=5 audit entries, got status=%d total=%d items=%+v", auditResp.StatusCode, auditPage.Total, auditPage.Items)
+	}
+	if auditPage.Items[0].Action != "file.delete" || auditPage.Items[1].Action != "file.download" || auditPage.Items[2].Action != "file.upload" {
+		t.Fatalf("unexpected audit action order: %+v", auditPage.Items[:3])
+	}
+
+	// Verify the entire on-disk ML-DSA-87 hash-chained audit log offline
+	rep, err := audit.VerifyFile(env.auditLog.Path(), func(string) ([]byte, error) {
+		return env.pqcSigner.PublicKeyBytes(), nil
+	})
+	if err != nil || rep.VerifiedCount != auditPage.Total {
+		t.Fatalf("offline audit chain verification failed: rep=%+v err=%v", rep, err)
+	}
+
+	// 2. Per-user storage quota enforcement (1000 bytes per user)
+	env.fileSvc.SetQuotas(1000, 0)
+
+	r1, f1 := env.uploadFile(t, aliceToken, "part1.bin", bytes.Repeat([]byte("1"), 600), map[string]string{"encryption_mode": "managed"}, nil)
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 within quota, got %d", r1.StatusCode)
+	}
+
+	// Exceeding per-user quota via multipart returns 507 Insufficient Storage
+	r2, _ := env.uploadFile(t, aliceToken, "part2.bin", bytes.Repeat([]byte("2"), 500), map[string]string{"encryption_mode": "managed"}, nil)
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("expected 507 Insufficient Storage on multipart quota exceeded, got %d", r2.StatusCode)
+	}
+
+	// Exceeding per-user quota via resumable upload creation also fast-fails with 507
+	resCreate := env.doJSON(t, http.MethodPost, "/api/v1/uploads", aliceToken, service.CreateUploadRequest{
+		FileName:       "huge-resumable.bin",
+		EncryptionMode: domain.EncryptionManaged,
+		TotalSize:      500,
+	}, nil)
+	_ = resCreate.Body.Close()
+	if resCreate.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("expected 507 Insufficient Storage on resumable upload quota exceeded, got %d", resCreate.StatusCode)
+	}
+
+	// Deleting part1 frees Alice's quota so part2 now succeeds
+	del1 := env.doJSON(t, http.MethodDelete, "/api/v1/files/"+f1.ID, aliceToken, nil, nil)
+	_ = del1.Body.Close()
+	r2Ok, _ := env.uploadFile(t, aliceToken, "part2.bin", bytes.Repeat([]byte("2"), 500), map[string]string{"encryption_mode": "managed"}, nil)
+	_ = r2Ok.Body.Close()
+	if r2Ok.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 after freeing quota, got %d", r2Ok.StatusCode)
+	}
+
+	// 3. Node-wide total storage quota (700 bytes total across all users; Alice already holds 500 bytes)
+	env.fileSvc.SetQuotas(0, 700)
+	bobOver, _ := env.uploadFile(t, bobToken, "bob-big.bin", bytes.Repeat([]byte("B"), 300), map[string]string{"encryption_mode": "managed"}, nil)
+	_ = bobOver.Body.Close()
+	if bobOver.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("expected 507 Insufficient Storage on node-wide quota exceeded, got %d", bobOver.StatusCode)
+	}
+	bobFits, _ := env.uploadFile(t, bobToken, "bob-small.bin", bytes.Repeat([]byte("B"), 150), map[string]string{"encryption_mode": "managed"}, nil)
+	_ = bobFits.Body.Close()
+	if bobFits.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for Bob within node-wide quota, got %d", bobFits.StatusCode)
 	}
 }

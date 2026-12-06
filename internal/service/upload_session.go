@@ -225,6 +225,11 @@ func (m *UploadSessionManager) Create(ctx context.Context, ownerID string, req C
 	if err != nil {
 		return nil, err
 	}
+	if m.fileSvc != nil && req.TotalSize > 0 {
+		if err := m.fileSvc.CheckQuota(ctx, ownerID, req.TotalSize); err != nil {
+			return nil, err
+		}
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()

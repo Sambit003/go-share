@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"go-share/internal/audit"
 	"go-share/internal/auth"
 	"go-share/internal/bootstrap"
 	"go-share/internal/buildinfo"
@@ -69,6 +70,8 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runWatch(args[1:], out, errOut)
 	case "verify":
 		return runVerify(args[1:], out, errOut)
+	case "audit-verify":
+		return runAuditVerify(args[1:], out, errOut)
 	case "sign-file":
 		return runSignFile(args[1:], out, errOut)
 	case "backup":
@@ -101,8 +104,9 @@ Usage:
   go-share discover  [--timeout 2s] [--service _goshare._tcp]
   go-share send      <file-or-dir> --to <node-name-or-url> [--token JWT | --email E --password P]
   go-share watch     <dir> --to <node-name-or-url> [--interval 2s] [--once]
-  go-share verify    --file PATH --manifest PATH --pubkey PATH_OR_URL
-  go-share sign-file --file PATH [--key PATH] [--out PATH]
+  go-share verify       --file PATH --manifest PATH --pubkey PATH_OR_URL
+  go-share audit-verify --log PATH --pubkey PATH_OR_URL
+  go-share sign-file    --file PATH [--key PATH] [--out PATH]
   go-share backup    --output ARCHIVE.tar.gz [--config PATH] [--data-dir PATH] [--include-blobs=true]
   go-share restore   --input ARCHIVE.tar.gz --target-dir PATH [--force]
   go-share version
@@ -115,8 +119,9 @@ Commands:
   discover  Browse the local network for active go-share nodes via mDNS/DNS-SD
   send      Upload a file or directory to a LAN node via verified resumable chunks
   watch     Watch a local directory and automatically upload new/modified files to a LAN node
-  verify    Verify a local file against its ML-DSA-87 signed provenance manifest offline
-  sign-file Sign a local file or release checksum list with ML-DSA-87 (FIPS 204)
+  verify       Verify a local file against its ML-DSA-87 signed provenance manifest offline
+  audit-verify Verify a hash-chained, ML-DSA-87 signed audit log for tampering offline
+  sign-file    Sign a local file or release checksum list with ML-DSA-87 (FIPS 204)
   backup    Create a verified tar.gz backup of config, local DB state, certs, and blobs
   restore   Extract and SHA-256 verify a go-share backup archive
   version   Print embedded version, commit, and Go toolchain build metadata
@@ -383,6 +388,7 @@ func runServe(args []string, errOut io.Writer) error {
 	fileSvc := service.NewFileService(fileRepo, shareRepo, store, envelope)
 	fileSvc.SetStreamSuite(cfg.PQCProfile.DefaultStreamSuite(cfg.HashAlgorithm))
 	fileSvc.SetPQCKeyRepository(pqcKeyRepo)
+	fileSvc.SetQuotas(cfg.DefaultUserQuotaBytes, cfg.MaxTotalStorageBytes)
 	pqcSvc := service.NewPQCService(pqcKeyRepo, fileRepo, shareRepo)
 	shareSvc := service.NewShareService(fileRepo, userRepo, shareRepo, fileSvc, hasher)
 	shareSvc.SetPQCService(pqcSvc)
@@ -528,6 +534,15 @@ func runServe(args []string, errOut io.Writer) error {
 	}
 
 	eventBroker := events.NewBroker()
+	auditLog, err := audit.Open(cfg.AuditLogPath, pqcSigner, localNode.NodeID)
+	if err != nil {
+		return fmt.Errorf("initialize ML-DSA-87 audit log: %w", err)
+	}
+	defer func() {
+		if err := auditLog.Close(); err != nil {
+			logger.Error("error closing audit log", "error", err)
+		}
+	}()
 	clipboardStore, err := clipboard.NewStore()
 	if err != nil {
 		return fmt.Errorf("initialize encrypted RAM clipboard: %w", err)
@@ -628,6 +643,7 @@ func runServe(args []string, errOut io.Writer) error {
 		MeshTransfers:      meshTransfers,
 		EventBroker:        eventBroker,
 		Clipboard:          clipboardStore,
+		AuditLog:           auditLog,
 	})
 
 	srv := &http.Server{

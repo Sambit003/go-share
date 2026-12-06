@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"go-share/internal/audit"
 	"go-share/internal/auth"
 	"go-share/internal/crypto"
 	"go-share/internal/domain"
@@ -325,5 +327,52 @@ func TestCLISendAndWatchEndToEnd(t *testing.T) {
 		if !folders[want] {
 			t.Fatalf("missing expected remote path %q in %v", want, folders)
 		}
+	}
+}
+
+func TestCLIAuditVerifyAndTamperDetection(t *testing.T) {
+	signer, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner: %v", err)
+	}
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "audit.jsonl")
+	pubPath := filepath.Join(tmp, "pqc-keys.json")
+
+	keyDoc, _ := json.Marshal(map[string]any{"keys": []crypto.PublicKeyRecord{{
+		KeyID:        signer.KeyID(),
+		Algorithm:    string(signer.Algorithm()),
+		PublicKeyB64: base64.StdEncoding.EncodeToString(signer.PublicKeyBytes()),
+	}}})
+	if err := os.WriteFile(pubPath, keyDoc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	l, err := audit.Open(logPath, signer, "node-cli-test")
+	if err != nil {
+		t.Fatalf("audit.Open: %v", err)
+	}
+	_, _ = l.Record(audit.RecordInput{ActorID: "u-1", Action: "auth.login", RemoteIP: "127.0.0.1"})
+	_, _ = l.Record(audit.RecordInput{ActorID: "u-1", Action: "file.upload", TargetID: "f-1", RemoteIP: "127.0.0.1"})
+	_ = l.Close()
+
+	// 1. Clean log verifies cleanly via `go-share audit-verify`
+	var out, errOut bytes.Buffer
+	if err := runCLI([]string{"audit-verify", "--log", logPath, "--pubkey", pubPath}, strings.NewReader(""), &out, &errOut); err != nil {
+		t.Fatalf("audit-verify failed on clean log: %v (stderr=%s)", err, errOut.String())
+	}
+	if !strings.Contains(out.String(), "AUDIT LOG VERIFIED OK") || !strings.Contains(out.String(), "Entries:   2") {
+		t.Fatalf("unexpected audit-verify output: %s", out.String())
+	}
+
+	// 2. Tamper with 1 character -> `go-share audit-verify` MUST fail!
+	raw, _ := os.ReadFile(logPath)
+	tampered := strings.Replace(string(raw), "file.upload", "file.delete", 1)
+	_ = os.WriteFile(logPath, []byte(tampered), 0o600)
+
+	out.Reset()
+	errOut.Reset()
+	if err := runCLI([]string{"audit-verify", "--log", logPath, "--pubkey", pubPath}, strings.NewReader(""), &out, &errOut); err == nil {
+		t.Fatal("expected audit-verify to fail on tampered audit log")
 	}
 }

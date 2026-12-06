@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"go-share/internal/crypto"
@@ -28,6 +29,7 @@ type UploadInput struct {
 	EncryptionMode domain.EncryptionMode
 	Passphrase     string
 	SyncPolicy     domain.SyncPolicy
+	ExpectedSize   int64
 	Content        io.Reader
 }
 
@@ -48,16 +50,19 @@ type DownloadResult struct {
 
 // FileService orchestrates file storage, streaming encryption, and authorization.
 type FileService struct {
-	files        repository.FileRepository
-	shares       repository.ShareRepository
-	pqcKeys      repository.PQCKeyRepository
-	storage      storage.Backend
-	envelope     *crypto.EnvelopeCipher
-	streamSuite  crypto.SuiteID
-	localNodeID  string
-	onFileChange func(domain.File)
-	onFileDelete func(fileID string)
-	now          func() time.Time
+	files          repository.FileRepository
+	shares         repository.ShareRepository
+	pqcKeys        repository.PQCKeyRepository
+	storage        storage.Backend
+	envelope       *crypto.EnvelopeCipher
+	streamSuite    crypto.SuiteID
+	localNodeID    string
+	onFileChange   func(domain.File)
+	onFileDelete   func(fileID string)
+	quotaMu        sync.Mutex
+	userQuotaBytes int64
+	maxTotalBytes  int64
+	now            func() time.Time
 }
 
 // NewFileService creates a FileService defaulting to CNSA 2.0-aligned GSHR v2 (HKDF-SHA384).
@@ -110,6 +115,54 @@ func (s *FileService) Envelope() *crypto.EnvelopeCipher {
 	return s.envelope
 }
 
+// SetQuotas configures optional per-user and total-node storage limits in bytes (0 = unlimited).
+func (s *FileService) SetQuotas(userQuotaBytes, maxTotalBytes int64) {
+	s.quotaMu.Lock()
+	s.userQuotaBytes = userQuotaBytes
+	s.maxTotalBytes = maxTotalBytes
+	s.quotaMu.Unlock()
+}
+
+// StorageUsage returns current locally stored byte usage for ownerID and across the entire node.
+func (s *FileService) StorageUsage(ctx context.Context, ownerID string) (userUsed, totalUsed int64, err error) {
+	all, err := s.files.ListAll(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, f := range all {
+		if f.StorageKey == "" {
+			continue
+		}
+		totalUsed += f.Size
+		if f.OwnerID == ownerID {
+			userUsed += f.Size
+		}
+	}
+	return userUsed, totalUsed, nil
+}
+
+// CheckQuota verifies that adding additionalBytes for ownerID respects configured per-user and node-total quotas.
+func (s *FileService) CheckQuota(ctx context.Context, ownerID string, additionalBytes int64) error {
+	s.quotaMu.Lock()
+	userLimit := s.userQuotaBytes
+	totalLimit := s.maxTotalBytes
+	s.quotaMu.Unlock()
+	if (userLimit <= 0 && totalLimit <= 0) || additionalBytes < 0 {
+		return nil
+	}
+	userUsed, totalUsed, err := s.StorageUsage(ctx, ownerID)
+	if err != nil {
+		return err
+	}
+	if userLimit > 0 && userUsed+additionalBytes > userLimit {
+		return domain.ErrQuotaExceeded
+	}
+	if totalLimit > 0 && totalUsed+additionalBytes > totalLimit {
+		return domain.ErrQuotaExceeded
+	}
+	return nil
+}
+
 // Upload streams the file to storage (computing SHA-256 and optionally encrypting on the fly)
 // and persists metadata. On DB failure, the stored blob is cleaned up.
 func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File, error) {
@@ -123,6 +176,11 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 	folderPath, err := domain.SanitizeFolderPath(in.FolderPath)
 	if err != nil {
 		return nil, err
+	}
+	if in.ExpectedSize > 0 {
+		if err := s.CheckQuota(ctx, in.OwnerID, in.ExpectedSize); err != nil {
+			return nil, err
+		}
 	}
 	desc := strings.TrimSpace(in.Description)
 	if len(desc) > 2000 {
@@ -263,7 +321,24 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 		UpdatedAt:      now,
 	}
 
-	if err := s.files.Create(ctx, file); err != nil {
+	s.quotaMu.Lock()
+	if s.userQuotaBytes > 0 || s.maxTotalBytes > 0 {
+		userUsed, totalUsed, qErr := s.StorageUsage(ctx, in.OwnerID)
+		if qErr != nil {
+			s.quotaMu.Unlock()
+			_ = s.storage.Delete(context.Background(), storageKey)
+			return nil, qErr
+		}
+		if (s.userQuotaBytes > 0 && userUsed+counter.n > s.userQuotaBytes) ||
+			(s.maxTotalBytes > 0 && totalUsed+counter.n > s.maxTotalBytes) {
+			s.quotaMu.Unlock()
+			_ = s.storage.Delete(context.Background(), storageKey)
+			return nil, domain.ErrQuotaExceeded
+		}
+	}
+	err = s.files.Create(ctx, file)
+	s.quotaMu.Unlock()
+	if err != nil {
 		_ = s.storage.Delete(context.Background(), storageKey)
 		return nil, err
 	}
