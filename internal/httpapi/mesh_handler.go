@@ -22,9 +22,10 @@ func MeshPeerFromContext(ctx context.Context) *domain.TrustedPeer {
 }
 
 type meshHandler struct {
-	registry *mesh.PeerRegistry
-	pairing  *mesh.PairingService
-	logger   *slog.Logger
+	registry     *mesh.PeerRegistry
+	pairing      *mesh.PairingService
+	identitySync *mesh.IdentitySyncService
+	logger       *slog.Logger
 }
 
 // self serves GET /api/v1/mesh/self (unauthenticated) with the local node's identity and ML-DSA-87 fingerprint.
@@ -147,6 +148,25 @@ func (h *meshHandler) rpcPing(w http.ResponseWriter, r *http.Request) {
 		"caller": peer.NodeID,
 		"node":   h.registry.Self(),
 	})
+}
+
+// syncUsers serves POST /api/v1/mesh/sync/users authenticated via PeerAuthMiddleware.
+func (h *meshHandler) syncUsers(w http.ResponseWriter, r *http.Request) {
+	if h.identitySync == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh identity sync is not configured", "")
+		return
+	}
+	var payload mesh.UserSyncPayload
+	if err := decodeJSON(r, &payload, 4<<20); err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	localRecords, err := h.identitySync.HandleSyncUsers(r.Context(), payload.Users)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, mesh.UserSyncPayload{Users: localRecords})
 }
 
 // PeerAuthMiddleware verifies ML-DSA-87 signed node-to-node RPC headers and body integrity

@@ -45,12 +45,17 @@ type testEnv struct {
 	dropSvc    *service.DropService
 	meshReg    *mesh.PeerRegistry
 	meshPair   *mesh.PairingService
+	meshIDSync *mesh.IdentitySyncService
 	pqcSigner  crypto.Signer
 	now        time.Time
 	mu         sync.Mutex
 }
 
 func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
+	return newTestEnvWithJWTAlg(t, rps, burst, auth.AlgHS256)
+}
+
+func newTestEnvWithJWTAlg(t *testing.T, rps float64, burst int, jwtAlg string) *testEnv {
 	t.Helper()
 
 	storageDir := t.TempDir()
@@ -65,10 +70,21 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 	if err != nil {
 		t.Fatalf("NewEnvelopeCipher: %v", err)
 	}
-	jwtSecret := []byte("integration-test-jwt-secret-key-at-least-32-bytes")
-	tokens, err := auth.NewTokenManager(jwtSecret, "go-share-test", 15*time.Minute, 24*time.Hour)
+	pqcSigner, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
 	if err != nil {
-		t.Fatalf("NewTokenManager: %v", err)
+		t.Fatalf("GenerateMLDSASigner: %v", err)
+	}
+	jwtSecret := []byte("integration-test-jwt-secret-key-at-least-32-bytes")
+	tokens, err := auth.NewTokenManagerWithOptions(auth.TokenManagerOptions{
+		Algorithm:  jwtAlg,
+		Secret:     jwtSecret,
+		Signer:     pqcSigner,
+		Issuer:     "go-share-test",
+		AccessTTL:  15 * time.Minute,
+		RefreshTTL: 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewTokenManagerWithOptions: %v", err)
 	}
 
 	env := &testEnv{
@@ -104,11 +120,6 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 	dropSvc := service.NewDropService(fileSvc, 5<<20)
 	dropSvc.SetClock(clock)
 	env.dropSvc = dropSvc
-
-	pqcSigner, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
-	if err != nil {
-		t.Fatalf("GenerateMLDSASigner: %v", err)
-	}
 	env.pqcSigner = pqcSigner
 
 	localNode := mesh.BuildLocalNodeInfo(pqcSigner, "Test-Node", "goshare-test", []string{"http://127.0.0.1:8080"}, false)
@@ -124,6 +135,15 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 	env.meshPair = meshPair
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	meshIDSync := mesh.NewIdentitySyncService(t.Context(), meshPair, mem.Users(), mem.PQCKeys(), tokens, logger)
+	env.meshIDSync = meshIDSync
+	authSvc.SetOnUserRegistered(func(u domain.User) {
+		meshIDSync.BroadcastUser(t.Context(), u)
+	})
+	pqcSvc.SetOnKeyRegistered(func(k domain.UserPQCKey) {
+		meshIDSync.BroadcastPQCKey(t.Context(), k)
+	})
+
 	handler := httpapi.NewHandler(httpapi.Dependencies{
 		Logger:             logger,
 		Tokens:             tokens,
@@ -149,9 +169,11 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 		PQCSigner:          pqcSigner,
 		MeshRegistry:       meshReg,
 		MeshPairing:        meshPair,
+		MeshIdentitySync:   meshIDSync,
 	})
 
 	env.server = httptest.NewServer(handler)
+	meshReg.SetSelfURLs([]string{env.server.URL})
 	t.Cleanup(env.server.Close)
 	return env
 }
@@ -1555,5 +1577,109 @@ func TestMeshTwoNodePairingSignedRPCAndRevocation(t *testing.T) {
 	}
 	if !locked {
 		t.Fatal("expected 429 lockout after 5 wrong pairing attempts")
+	}
+}
+
+func TestMeshFederatedSingleAccountAndMLDSA87JWTs(t *testing.T) {
+	nodeA := newTestEnvWithJWTAlg(t, 0, 0, auth.AlgMLDSA87)
+	nodeB := newTestEnvWithJWTAlg(t, 0, 0, auth.AlgMLDSA87)
+
+	// 1. Register Alice on Node A and Bob on Node B independently
+	aliceID, aliceTokenA, _ := nodeA.registerUser(t, "alice-fed@lan.local", "Alice", "Password123!")
+	_, bobTokenB, _ := nodeB.registerUser(t, "bob-fed@lan.local", "Bob", "Password123!")
+
+	// Alice registers an ML-KEM-1024 recipient key on Node A
+	aliceKP, err := crypto.GenerateRecipientKeyPair(crypto.KEM_MLKEM1024)
+	if err != nil {
+		t.Fatalf("GenerateRecipientKeyPair: %v", err)
+	}
+	regKeyResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/auth/keys", aliceTokenA, service.RegisterPQCKeyInput{
+		Algorithm:           string(crypto.KEM_MLKEM1024),
+		PublicKey:           aliceKP.EncapsulationKey,
+		EncryptedPrivateKey: []byte("do-not-gossip-private-backup"),
+	}, nil)
+	_ = regKeyResp.Body.Close()
+	if regKeyResp.StatusCode != http.StatusCreated {
+		t.Fatalf("register Alice PQC key failed: status=%d", regKeyResp.StatusCode)
+	}
+
+	// Before pairing, Node A's ML-DSA-87 JWT MUST fail on Node B
+	beforeResp := nodeB.doJSON(t, http.MethodGet, "/api/v1/auth/me", aliceTokenA, nil, nil)
+	_ = beforeResp.Body.Close()
+	if beforeResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 before pairing, got %d", beforeResp.StatusCode)
+	}
+
+	// 2. Pair Node A and Node B (triggers automatic ML-DSA-87 JWT key registration + bidirectional user sync)
+	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nil)
+	var offer mesh.PairingOffer
+	_ = json.NewDecoder(startResp.Body).Decode(&offer)
+	_ = startResp.Body.Close()
+
+	accResp := nodeB.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/accept", bobTokenB, mesh.AcceptPairingInput{
+		PeerURL:             nodeA.server.URL,
+		Code:                offer.Code,
+		ExpectedFingerprint: offer.FingerprintSHA384,
+	}, nil)
+	_ = accResp.Body.Close()
+	if accResp.StatusCode != http.StatusCreated {
+		t.Fatalf("pair accept failed: status=%d", accResp.StatusCode)
+	}
+
+	// 3. Alice's Node A ML-DSA-87 access token works DIRECTLY against Node B /api/v1/auth/me!
+	meOnB := nodeB.doJSON(t, http.MethodGet, "/api/v1/auth/me", aliceTokenA, nil, nil)
+	var meResp struct {
+		User domain.User `json:"user"`
+	}
+	_ = json.NewDecoder(meOnB.Body).Decode(&meResp)
+	_ = meOnB.Body.Close()
+	if meOnB.StatusCode != http.StatusOK || meResp.User.ID != aliceID || meResp.User.Email != "alice-fed@lan.local" {
+		t.Fatalf("federated ML-DSA-87 JWT failed on Node B: status=%d user=%+v", meOnB.StatusCode, meResp.User)
+	}
+
+	// 4. Alice logs in on Node B using the EXACT SAME email & password -> same canonical ID!
+	loginB := nodeB.doJSON(t, http.MethodPost, "/api/v1/auth/login", "", service.LoginInput{
+		Email:    "alice-fed@lan.local",
+		Password: "Password123!",
+	}, nil)
+	var loginRes service.AuthResult
+	_ = json.NewDecoder(loginB.Body).Decode(&loginRes)
+	_ = loginB.Body.Close()
+	if loginB.StatusCode != http.StatusOK || loginRes.User.ID != aliceID {
+		t.Fatalf("federated login on Node B failed: status=%d res=%+v", loginB.StatusCode, loginRes)
+	}
+
+	// 5. Alice's public ML-KEM-1024 key was gossiped to Node B (with private backup strictly stripped!)
+	pubOnB := nodeB.doJSON(t, http.MethodGet, "/api/v1/users/"+aliceID+"/public-key", bobTokenB, nil, nil)
+	var gossipedKey domain.UserPQCKey
+	_ = json.NewDecoder(pubOnB.Body).Decode(&gossipedKey)
+	_ = pubOnB.Body.Close()
+	if pubOnB.StatusCode != http.StatusOK || !bytes.Equal(gossipedKey.PublicKey, aliceKP.EncapsulationKey) || len(gossipedKey.EncryptedPrivateKey) != 0 {
+		t.Fatalf("gossiped PQC key mismatch on Node B: status=%d key=%+v", pubOnB.StatusCode, gossipedKey)
+	}
+
+	// 6. Newly registered Carol on Node A automatically gossips to Node B
+	carolID, _, _ := nodeA.registerUser(t, "carol-fed@lan.local", "Carol", "Password123!")
+	carolLoginB := nodeB.doJSON(t, http.MethodPost, "/api/v1/auth/login", "", service.LoginInput{
+		Email:    "carol-fed@lan.local",
+		Password: "Password123!",
+	}, nil)
+	var carolRes service.AuthResult
+	_ = json.NewDecoder(carolLoginB.Body).Decode(&carolRes)
+	_ = carolLoginB.Body.Close()
+	if carolLoginB.StatusCode != http.StatusOK || carolRes.User.ID != carolID {
+		t.Fatalf("live gossiped Carol login on Node B failed: status=%d res=%+v", carolLoginB.StatusCode, carolRes)
+	}
+
+	// 7. Unpairing Node A on Node B immediately revokes Node A's ML-DSA-87 JWT trust!
+	unpairB := nodeB.doJSON(t, http.MethodDelete, "/api/v1/mesh/peers/"+offer.NodeID, bobTokenB, nil, nil)
+	_ = unpairB.Body.Close()
+	if unpairB.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 unpairing Node A on Node B, got %d", unpairB.StatusCode)
+	}
+	afterUnpair := nodeB.doJSON(t, http.MethodGet, "/api/v1/auth/me", aliceTokenA, nil, nil)
+	_ = afterUnpair.Body.Close()
+	if afterUnpair.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for Node A JWT after unpairing, got %d", afterUnpair.StatusCode)
 	}
 }

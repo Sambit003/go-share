@@ -25,6 +25,7 @@ import (
 	"go-share/internal/config"
 	"go-share/internal/crypto"
 	"go-share/internal/discovery/mdns"
+	"go-share/internal/domain"
 	"go-share/internal/httpapi"
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
@@ -517,6 +518,13 @@ func runServe(args []string, errOut io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("initialize mesh pairing service: %w", err)
 	}
+	meshIdentitySync := mesh.NewIdentitySyncService(ctx, meshPairing, userRepo, pqcKeyRepo, tokens, logger)
+	authSvc.SetOnUserRegistered(func(u domain.User) {
+		go meshIdentitySync.BroadcastUser(context.Background(), u)
+	})
+	pqcSvc.SetOnKeyRegistered(func(k domain.UserPQCKey) {
+		go meshIdentitySync.BroadcastPQCKey(context.Background(), k)
+	})
 	if cfg.MDNSEnabled {
 		meshRegistry.StartWatcher(ctx, mesh.DefaultBrowseInterval, mesh.DefaultBrowseTimeout, mesh.DefaultPeerTTL)
 	}
@@ -552,6 +560,7 @@ func runServe(args []string, errOut io.Writer) error {
 		PQCSigner:          pqcSigner,
 		MeshRegistry:       meshRegistry,
 		MeshPairing:        meshPairing,
+		MeshIdentitySync:   meshIdentitySync,
 	})
 
 	srv := &http.Server{
