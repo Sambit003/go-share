@@ -360,9 +360,17 @@ paths:
         - name: X-PQC-Decap-Key
           in: header
           schema: { type: string, description: Base64-encoded PQC private decapsulation key for encryption_mode=pqc files }
+        - name: Range
+          in: header
+          schema: { type: string, example: "bytes=0-65535", description: RFC 9110 byte range for O(1) seekable partial downloads }
+        - name: If-Range
+          in: header
+          schema: { type: string }
       responses:
-        "200": { description: Binary file stream }
+        "200": { description: Full binary file stream }
+        "206": { description: Partial Content (Content-Range and Accept-Ranges headers included) }
         "403": { description: Forbidden }
+        "416": { description: Range Not Satisfiable }
   /api/v1/files/{id}/envelope:
     get:
       summary: Fetch the caller's HPKE recipient key envelope for a PQC-encrypted file
@@ -414,6 +422,88 @@ paths:
         "200": { description: Signed FileManifest JSON }
         "403": { description: Forbidden }
         "404": { description: Not found }
+  /api/v1/uploads:
+    post:
+      summary: Create a resumable chunked upload session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [file_name, total_size]
+              properties:
+                file_name: { type: string }
+                content_type: { type: string }
+                description: { type: string }
+                total_size: { type: integer, format: int64 }
+                encryption_mode: { type: string, enum: [none, managed, passphrase, pqc] }
+      responses:
+        "201": { description: Upload session created (Location, Upload-Offset, Upload-Length headers) }
+        "413": { description: Declared total_size exceeds MAX_UPLOAD_BYTES }
+  /api/v1/uploads/{id}:
+    head:
+      summary: Query current staged offset and total length of a resumable upload session
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Upload-Offset and Upload-Length headers returned }
+        "404": { description: Session not found or expired }
+    get:
+      summary: Fetch JSON state for a resumable upload session
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: UploadSession JSON }
+    patch:
+      summary: Append the next contiguous byte chunk to a resumable upload session
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Upload-Offset
+          in: header
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/offset+octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "200": { description: Chunk appended (updated Upload-Offset header returned) }
+        "409": { description: Offset mismatch (server Upload-Offset returned in header) }
+        "413": { description: Chunk exceeds declared total_size }
+    delete:
+      summary: Abort a resumable upload session and remove its staging file
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204": { description: Upload session aborted }
+  /api/v1/uploads/{id}/complete:
+    post:
+      summary: Finalize encryption, hashing, and file registration for a completed upload session
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: X-File-Passphrase
+          in: header
+          schema: { type: string }
+      responses:
+        "201": { description: File finalized and stored }
+        "400": { description: Upload incomplete or validation error }
   /api/v1/files/{id}/links:
     post:
       summary: Create an expiring / download-capped / password-protected public share link

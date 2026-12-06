@@ -25,6 +25,7 @@ type Config struct {
 	LogFormat          string
 	CORSAllowedOrigins []string
 	MaxUploadBytes     int64
+	UploadSessionTTL   time.Duration
 	RateLimitRPS       float64
 	RateLimitBurst     int
 
@@ -139,6 +140,9 @@ func Load(envFiles ...string) (Config, error) {
 	}
 
 	if cfg.MaxUploadBytes, err = getEnvInt64("MAX_UPLOAD_BYTES", 100<<20); err != nil {
+		return Config{}, err
+	}
+	if cfg.UploadSessionTTL, err = getEnvDuration("UPLOAD_SESSION_TTL", 24*time.Hour); err != nil {
 		return Config{}, err
 	}
 	if cfg.RateLimitRPS, err = getEnvFloat64("RATE_LIMIT_RPS", 20); err != nil {

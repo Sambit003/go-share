@@ -36,9 +36,12 @@ type UpdateFileInput struct {
 }
 
 // DownloadResult pairs file metadata with a decrypted streaming reader.
+// When Reader also implements io.ReadSeeker and AllowRange is true, HTTP Range requests
+// (206 Partial Content / 416) are served in O(1) seek time.
 type DownloadResult struct {
-	File   domain.File
-	Reader io.ReadCloser
+	File       domain.File
+	Reader     io.ReadCloser
+	AllowRange bool
 }
 
 // FileService orchestrates file storage, streaming encryption, and authorization.
@@ -446,8 +449,22 @@ func (s *FileService) openFileStreamWithDEK(ctx context.Context, file *domain.Fi
 	if err != nil {
 		return nil, err
 	}
+	rawSeeker, seekable := rawStream.(io.ReadSeeker)
 	if len(dek) == 0 {
-		return &DownloadResult{File: *file, Reader: rawStream}, nil
+		return &DownloadResult{File: *file, Reader: rawStream, AllowRange: seekable}, nil
+	}
+
+	if seekable {
+		decSeeker, err := crypto.NewDecryptReadSeeker(rawSeeker, dek, file.Size)
+		if err != nil {
+			_ = rawStream.Close()
+			return nil, fmt.Errorf("initialize seekable decrypt reader: %w", err)
+		}
+		return &DownloadResult{
+			File:       *file,
+			Reader:     &readSeekCloserWrap{ReadSeeker: decSeeker, closer: rawStream},
+			AllowRange: true,
+		}, nil
 	}
 
 	decReader, err := crypto.NewDecryptReader(rawStream, dek)
@@ -456,8 +473,9 @@ func (s *FileService) openFileStreamWithDEK(ctx context.Context, file *domain.Fi
 		return nil, fmt.Errorf("initialize decrypt reader: %w", err)
 	}
 	return &DownloadResult{
-		File:   *file,
-		Reader: &readCloserWrap{Reader: decReader, closer: rawStream},
+		File:       *file,
+		Reader:     &readCloserWrap{Reader: decReader, closer: rawStream},
+		AllowRange: false,
 	}, nil
 }
 
@@ -478,6 +496,15 @@ type readCloserWrap struct {
 }
 
 func (w *readCloserWrap) Close() error {
+	return w.closer.Close()
+}
+
+type readSeekCloserWrap struct {
+	io.ReadSeeker
+	closer io.Closer
+}
+
+func (w *readSeekCloserWrap) Close() error {
 	return w.closer.Close()
 }
 

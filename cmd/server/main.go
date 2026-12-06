@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -350,6 +351,30 @@ func runServe(args []string, errOut io.Writer) error {
 	pqcSvc := service.NewPQCService(pqcKeyRepo, fileRepo, shareRepo)
 	shareSvc := service.NewShareService(fileRepo, userRepo, shareRepo, fileSvc, hasher)
 	shareSvc.SetPQCService(pqcSvc)
+
+	stagingDir := filepath.Join(cfg.StorageBasePath, ".staging")
+	if cfg.StorageDriver != "local" {
+		stagingDir = filepath.Join(os.TempDir(), "go-share-staging")
+	}
+	uploadMgr, err := service.NewUploadSessionManager(stagingDir, fileSvc, cfg.MaxUploadBytes, cfg.UploadSessionTTL)
+	if err != nil {
+		return fmt.Errorf("initialize resumable upload manager: %w", err)
+	}
+	go func() {
+		ticker := time.NewTicker(15 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if swept, sweepErr := uploadMgr.SweepExpired(ctx); sweepErr == nil && swept > 0 {
+					logger.Info("swept expired resumable upload sessions", "count", swept)
+				}
+			}
+		}
+	}()
+
 	posture := crypto.BuildPosture(cfg.PQCProfile, cfg.HashAlgorithm, envelope.HasMasterKey())
 
 	// Discover LAN interfaces and resolve bind address & reachable URLs
@@ -463,6 +488,7 @@ func runServe(args []string, errOut io.Writer) error {
 		FileService:        fileSvc,
 		ShareService:       shareSvc,
 		PQCService:         pqcSvc,
+		UploadService:      uploadMgr,
 		DBHealth:           dbHealth,
 		Storage:            store,
 		MaxUploadBytes:     cfg.MaxUploadBytes,

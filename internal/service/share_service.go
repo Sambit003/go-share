@@ -276,7 +276,15 @@ func (s *ShareService) DownloadPublicLink(ctx context.Context, rawToken, linkPas
 		return nil, err
 	}
 
-	return s.fileSvc.openFileStreamWithDEK(ctx, file, dek)
+	res, err := s.fileSvc.openFileStreamWithDEK(ctx, file, dek)
+	if err != nil {
+		return nil, err
+	}
+	if link.MaxDownloads != nil {
+		// Prevent browser Range probes from burning capped/burn-after-reading links.
+		res.AllowRange = false
+	}
+	return res, nil
 }
 
 // ShareWithUser shares an owned file with another registered user (or updates their role).

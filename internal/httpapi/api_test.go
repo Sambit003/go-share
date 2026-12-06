@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,8 +36,10 @@ import (
 type testEnv struct {
 	server     *httptest.Server
 	storageDir string
+	stagingDir string
 	memStore   *memory.Store
 	shareSvc   *service.ShareService
+	uploadMgr  *service.UploadSessionManager
 	now        time.Time
 	mu         sync.Mutex
 }
@@ -83,6 +86,15 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 	shareSvc.SetClock(clock)
 	env.shareSvc = shareSvc
 
+	stagingDir := filepath.Join(storageDir, ".staging")
+	uploadMgr, err := service.NewUploadSessionManager(stagingDir, fileSvc, 5<<20, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewUploadSessionManager: %v", err)
+	}
+	uploadMgr.SetClock(clock)
+	env.stagingDir = stagingDir
+	env.uploadMgr = uploadMgr
+
 	pqcSigner, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
 	if err != nil {
 		t.Fatalf("GenerateMLDSASigner: %v", err)
@@ -96,6 +108,7 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 		FileService:        fileSvc,
 		ShareService:       shareSvc,
 		PQCService:         pqcSvc,
+		UploadService:      uploadMgr,
 		DBHealth:           mem,
 		Storage:            localStore,
 		MaxUploadBytes:     5 << 20,
@@ -1004,5 +1017,197 @@ func TestMLDSA87PublicKeyDiscoveryAndSignedManifests(t *testing.T) {
 	_ = goneMan.Body.Close()
 	if goneMan.StatusCode != http.StatusGone {
 		t.Fatalf("expected 410 Gone for revoked public link manifest, got %d", goneMan.StatusCode)
+	}
+}
+
+func TestResumableChunkedUploadAndEncryptedRangeDownloads(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+	_, aliceToken, _ := env.registerUser(t, "alice-range@example.com", "Alice", "Password123!")
+
+	// 1. Generate 300 KiB random payload (spans 5 GSHR 64 KiB chunks)
+	const totalSize = 300 * 1024
+	payload := make([]byte, totalSize)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	wantSum256 := sha256.Sum256(payload)
+	wantHex256 := hex.EncodeToString(wantSum256[:])
+	wantSum384 := sha512.Sum384(payload)
+	wantHex384 := hex.EncodeToString(wantSum384[:])
+
+	// 2. Create resumable upload session (encryption_mode=passphrase)
+	createResp := env.doJSON(t, http.MethodPost, "/api/v1/uploads", aliceToken, service.CreateUploadRequest{
+		FileName:       "4k-sample.mkv",
+		ContentType:    "video/x-matroska",
+		Description:    "Resumable chunked test",
+		EncryptionMode: domain.EncryptionPassphrase,
+		TotalSize:      totalSize,
+	}, nil)
+	var sess service.UploadSession
+	if err := json.NewDecoder(createResp.Body).Decode(&sess); err != nil {
+		t.Fatalf("decode upload session: %v", err)
+	}
+	_ = createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated || sess.ID == "" || sess.TotalSize != totalSize {
+		t.Fatalf("create upload session failed: status=%d sess=%+v", createResp.StatusCode, sess)
+	}
+
+	patchChunk := func(offset int64, chunk []byte) *http.Response {
+		req, err := http.NewRequest(http.MethodPatch, env.server.URL+"/api/v1/uploads/"+sess.ID, bytes.NewReader(chunk))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+aliceToken)
+		req.Header.Set("Content-Type", "application/offset+octet-stream")
+		req.Header.Set("Upload-Offset", strconv.FormatInt(offset, 10))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("PATCH chunk: %v", err)
+		}
+		return resp
+	}
+
+	// Upload in 5 chunks of 60 KiB each, simulating disconnect + conflict + HEAD recovery after chunk 2
+	const chunkLen = 60 * 1024
+	for i := 0; i < 2; i++ {
+		off := int64(i * chunkLen)
+		r := patchChunk(off, payload[off:off+chunkLen])
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK || r.Header.Get("Upload-Offset") != strconv.FormatInt(off+chunkLen, 10) {
+			t.Fatalf("chunk %d failed: status=%d offset=%q", i, r.StatusCode, r.Header.Get("Upload-Offset"))
+		}
+	}
+
+	// Wrong Upload-Offset MUST return 409 Conflict with true Upload-Offset header
+	conflictResp := patchChunk(0, payload[:chunkLen])
+	_ = conflictResp.Body.Close()
+	if conflictResp.StatusCode != http.StatusConflict || conflictResp.Header.Get("Upload-Offset") != strconv.Itoa(2*chunkLen) {
+		t.Fatalf("expected 409 with Upload-Offset=%d, got status=%d offset=%q", 2*chunkLen, conflictResp.StatusCode, conflictResp.Header.Get("Upload-Offset"))
+	}
+
+	// Simulated disconnect -> recover exact offset via HEAD /api/v1/uploads/{id}
+	headResp := env.doJSON(t, http.MethodHead, "/api/v1/uploads/"+sess.ID, aliceToken, nil, nil)
+	_ = headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK || headResp.Header.Get("Upload-Offset") != strconv.Itoa(2*chunkLen) || headResp.Header.Get("Upload-Length") != strconv.Itoa(totalSize) {
+		t.Fatalf("HEAD recovery failed: status=%d offset=%q len=%q", headResp.StatusCode, headResp.Header.Get("Upload-Offset"), headResp.Header.Get("Upload-Length"))
+	}
+
+	// Resume remaining 3 chunks
+	for i := 2; i < 5; i++ {
+		off := int64(i * chunkLen)
+		r := patchChunk(off, payload[off:off+chunkLen])
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("resumed chunk %d failed: status=%d", i, r.StatusCode)
+		}
+	}
+
+	// Finalize upload with passphrase
+	compResp := env.doJSON(t, http.MethodPost, "/api/v1/uploads/"+sess.ID+"/complete", aliceToken, nil, map[string]string{
+		"X-File-Passphrase": "chunk-secret-pass",
+	})
+	var file domain.File
+	if err := json.NewDecoder(compResp.Body).Decode(&file); err != nil {
+		t.Fatalf("decode completed file: %v", err)
+	}
+	_ = compResp.Body.Close()
+	if compResp.StatusCode != http.StatusCreated || file.SHA256 != wantHex256 || file.SHA384 != wantHex384 {
+		t.Fatalf("complete failed: status=%d sha256=%s want=%s", compResp.StatusCode, file.SHA256, wantHex256)
+	}
+	if _, err := os.Stat(filepath.Join(env.stagingDir, sess.ID+".part")); !os.IsNotExist(err) {
+		t.Fatalf("expected staging file to be removed on complete, err=%v", err)
+	}
+
+	// 3. O(1) encrypted HTTP Range download (mid-file bytes=70000-140000 across multiple GCM chunks)
+	rangeResp := env.doJSON(t, http.MethodGet, "/api/v1/files/"+file.ID+"/download", aliceToken, nil, map[string]string{
+		"X-File-Passphrase": "chunk-secret-pass",
+		"Range":             "bytes=70000-140000",
+	})
+	rangeBody, _ := io.ReadAll(rangeResp.Body)
+	_ = rangeResp.Body.Close()
+	if rangeResp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("expected 206 Partial Content, got %d", rangeResp.StatusCode)
+	}
+	if gotCR := rangeResp.Header.Get("Content-Range"); gotCR != "bytes 70000-140000/307200" {
+		t.Fatalf("unexpected Content-Range: %q", gotCR)
+	}
+	if !bytes.Equal(rangeBody, payload[70000:140001]) {
+		t.Fatalf("encrypted Range slice mismatch: got %d bytes, want %d", len(rangeBody), 70001)
+	}
+
+	// Invalid out-of-bounds Range returns 416 Range Not Satisfiable
+	badRange := env.doJSON(t, http.MethodGet, "/api/v1/files/"+file.ID+"/download", aliceToken, nil, map[string]string{
+		"X-File-Passphrase": "chunk-secret-pass",
+		"Range":             "bytes=9999999-",
+	})
+	_ = badRange.Body.Close()
+	if badRange.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("expected 416 Range Not Satisfiable, got %d", badRange.StatusCode)
+	}
+
+	// 4. Managed-encrypted file Range download + unlimited public share link Range download
+	_, managedFile := env.uploadFile(t, aliceToken, "movie.mp4", payload, map[string]string{
+		"encryption_mode": "managed",
+	}, nil)
+	mRange := env.doJSON(t, http.MethodGet, "/api/v1/files/"+managedFile.ID+"/download", aliceToken, nil, map[string]string{
+		"Range": "bytes=150000-210000",
+	})
+	mBody, _ := io.ReadAll(mRange.Body)
+	_ = mRange.Body.Close()
+	if mRange.StatusCode != http.StatusPartialContent || !bytes.Equal(mBody, payload[150000:210001]) {
+		t.Fatalf("managed Range download failed: status=%d len=%d", mRange.StatusCode, len(mBody))
+	}
+
+	// Public share link (unlimited) supports 206 Range
+	linkResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+managedFile.ID+"/links", aliceToken, map[string]any{}, nil)
+	var createdLink struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(linkResp.Body).Decode(&createdLink)
+	_ = linkResp.Body.Close()
+
+	pubRange := env.doJSON(t, http.MethodGet, "/api/v1/s/"+createdLink.Token+"/download", "", nil, map[string]string{
+		"Range": "bytes=65530-65550",
+	})
+	pubBody, _ := io.ReadAll(pubRange.Body)
+	_ = pubRange.Body.Close()
+	if pubRange.StatusCode != http.StatusPartialContent || !bytes.Equal(pubBody, payload[65530:65551]) {
+		t.Fatalf("public link Range download failed: status=%d len=%d", pubRange.StatusCode, len(pubBody))
+	}
+
+	// 5. Abort & SweepExpired clean up staging files
+	abortCreate := env.doJSON(t, http.MethodPost, "/api/v1/uploads", aliceToken, service.CreateUploadRequest{
+		FileName:  "aborted.bin",
+		TotalSize: 1024,
+	}, nil)
+	var abortSess service.UploadSession
+	_ = json.NewDecoder(abortCreate.Body).Decode(&abortSess)
+	_ = abortCreate.Body.Close()
+
+	delResp := env.doJSON(t, http.MethodDelete, "/api/v1/uploads/"+abortSess.ID, aliceToken, nil, nil)
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 on abort, got %d", delResp.StatusCode)
+	}
+	if _, err := os.Stat(filepath.Join(env.stagingDir, abortSess.ID+".part")); !os.IsNotExist(err) {
+		t.Fatalf("expected aborted staging file to be deleted")
+	}
+
+	// Expired session swept by janitor
+	expCreate := env.doJSON(t, http.MethodPost, "/api/v1/uploads", aliceToken, service.CreateUploadRequest{
+		FileName:  "expired.bin",
+		TotalSize: 1024,
+	}, nil)
+	var expSess service.UploadSession
+	_ = json.NewDecoder(expCreate.Body).Decode(&expSess)
+	_ = expCreate.Body.Close()
+
+	env.advanceClock(25 * time.Hour)
+	swept, err := env.uploadMgr.SweepExpired(t.Context())
+	if err != nil || swept != 1 {
+		t.Fatalf("expected 1 swept expired session, got swept=%d err=%v", swept, err)
+	}
+	if _, err := os.Stat(filepath.Join(env.stagingDir, expSess.ID+".part")); !os.IsNotExist(err) {
+		t.Fatalf("expected expired staging file to be deleted")
 	}
 }

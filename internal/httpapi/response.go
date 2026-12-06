@@ -130,11 +130,21 @@ func streamDownload(w http.ResponseWriter, r *http.Request, logger *slog.Logger,
 	if res.File.SHA256 != "" {
 		w.Header().Set("ETag", `"`+res.File.SHA256+`"`)
 	}
+
+	if rs, ok := res.Reader.(io.ReadSeeker); ok && res.AllowRange && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		http.ServeContent(w, r, res.File.Name, res.File.UpdatedAt, rs)
+		return
+	}
+
+	w.Header().Set("Accept-Ranges", "none")
 	if res.File.Size >= 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(res.File.Size, 10))
 	}
 
 	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
 	if _, err := io.Copy(w, res.Reader); err != nil && logger != nil {
 		logger.Warn("stream download interrupted",
 			"request_id", RequestIDFromContext(r.Context()),
