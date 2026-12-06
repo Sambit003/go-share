@@ -335,6 +335,55 @@ paths:
           schema: { type: string, format: uuid }
       responses:
         "204": { description: Transfer job cancelled }
+  /api/v1/mesh/sync/clipboard:
+    post:
+      summary: Signed ML-DSA-87 peer RPC endpoint receiving RAM-only LAN clipboard gossip
+      security: []
+      responses:
+        "200": { description: Clipboard synced into volatile encrypted RAM }
+  /api/v1/events:
+    get:
+      summary: Real-time Server-Sent Events (SSE) stream for live file, Quick-Drop, mesh, and clipboard updates
+      responses:
+        "200": { description: text/event-stream real-time event feed }
+        "401": { description: Unauthorized }
+  /api/v1/clipboard:
+    post:
+      summary: Store an ephemeral text snippet (max 64 KiB) in AES-256-GCM encrypted RAM-only LAN clipboard
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string, maxLength: 65536 }
+                ttl_seconds: { type: integer, default: 300, maximum: 1800 }
+                gossip: { type: boolean, default: true }
+      responses:
+        "201": { description: Snippet encrypted in RAM }
+    get:
+      summary: Retrieve active RAM-only encrypted LAN clipboard snippet
+      responses:
+        "200": { description: Decrypted clipboard snippet }
+        "404": { description: Empty or expired }
+    delete:
+      summary: Immediately wipe active clipboard snippet from RAM
+      responses:
+        "204": { description: Wiped }
+  /manifest.webmanifest:
+    get:
+      summary: Air-gapped Progressive Web App (PWA) manifest
+      security: []
+      responses:
+        "200": { description: application/manifest+json }
+  /sw.js:
+    get:
+      summary: Air-gapped Progressive Web App Service Worker
+      security: []
+      responses:
+        "200": { description: application/javascript }
   /api/v1/auth/register:
     post:
       summary: Register a new user account

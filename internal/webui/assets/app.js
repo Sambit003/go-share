@@ -6,6 +6,7 @@ let activeUpload = null;
 let activeShareFileID = '';
 let selfNodeID = '';
 let knownPeers = [];
+let eventSource = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -38,10 +39,10 @@ async function apiFetch(path, opts = {}) {
 
 function setTab(name) {
   document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
-  ['files', 'nodes', 'drop', 'security'].forEach((t) => {
+  ['files', 'nodes', 'clipboard', 'drop', 'security'].forEach((t) => {
     const el = $('tab-' + t);
     if (!el) return;
-    if (t === name && (t !== 'files' || accessToken)) {
+    if (t === name && ((t !== 'files' && t !== 'clipboard') || accessToken)) {
       el.classList.remove('hidden');
     } else {
       el.classList.add('hidden');
@@ -51,17 +52,90 @@ function setTab(name) {
     loadMeshNodes();
     loadMeshTransfers();
   }
+  if (name === 'clipboard' && accessToken) loadClipboard();
   if (name === 'security' && accessToken) loadSystemInfo();
   if (name === 'drop' && accessToken) loadDropSessions();
 }
 
+function connectEvents() {
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+  if (!accessToken || typeof EventSource === 'undefined') return;
+  eventSource = new EventSource('/api/v1/events?access_token=' + encodeURIComponent(accessToken));
+  eventSource.addEventListener('file.created', () => loadFiles());
+  eventSource.addEventListener('file.deleted', () => loadFiles());
+  eventSource.addEventListener('drop.received', () => {
+    showFlash('New Quick-Drop file received!');
+    loadFiles();
+    loadDropSessions();
+  });
+  eventSource.addEventListener('mesh.peer_online', () => {
+    refreshPeerCache();
+    loadMeshNodes();
+  });
+  eventSource.addEventListener('clipboard.updated', () => loadClipboard());
+}
+
+async function loadClipboard() {
+  if (!accessToken) return;
+  const metaEl = $('clipboard-meta');
+  const txtEl = $('clipboard-text');
+  if (!metaEl || !txtEl) return;
+  const resp = await apiFetch('/api/v1/clipboard');
+  if (resp.status === 404) {
+    metaEl.textContent = 'Clipboard empty (RAM cleared or expired).';
+    return;
+  }
+  if (!resp.ok) return;
+  const snip = await resp.json();
+  txtEl.value = snip.text || '';
+  metaEl.textContent = `${fmtBytes(snip.size || 0)} · from ${peerDisplayName(snip.origin_node_id)} · expires ${snip.expires_at}`;
+}
+
+async function saveClipboard() {
+  const text = $('clipboard-text').value;
+  if (!text) {
+    showFlash('Enter text to send to LAN Clipboard', true);
+    return;
+  }
+  const ttl = parseInt($('clipboard-ttl').value, 10) || 300;
+  const resp = await apiFetch('/api/v1/clipboard', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, ttl_seconds: ttl, gossip: true }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    showFlash(data.error || 'Failed to update LAN clipboard', true);
+    return;
+  }
+  showFlash('Encrypted & synced to RAM-only LAN Clipboard');
+  await loadClipboard();
+}
+
+async function clearClipboard() {
+  const resp = await apiFetch('/api/v1/clipboard', { method: 'DELETE' });
+  if (resp.ok) {
+    $('clipboard-text').value = '';
+    $('clipboard-meta').textContent = 'Clipboard wiped from RAM.';
+    showFlash('LAN Clipboard wiped from RAM');
+  }
+}
+
 async function syncAuthState() {
   if (!accessToken) {
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
     $('auth-section').classList.remove('hidden');
     $('owner-drop-card').classList.add('hidden');
     $('logout-btn').classList.add('hidden');
     $('user-label').textContent = 'Not signed in';
     $('tab-files').classList.add('hidden');
+    if ($('tab-clipboard')) $('tab-clipboard').classList.add('hidden');
     return;
   }
   const resp = await apiFetch('/api/v1/auth/me');
@@ -78,6 +152,7 @@ async function syncAuthState() {
   $('logout-btn').classList.remove('hidden');
   $('user-label').textContent = profile.email || '';
   await refreshPeerCache();
+  connectEvents();
   setTab('files');
   await loadFiles();
 }
@@ -686,5 +761,18 @@ $('create-link-btn').addEventListener('click', createShareLink);
 $('close-share-btn').addEventListener('click', () => $('share-modal').classList.add('hidden'));
 $('create-drop-btn').addEventListener('click', createDropSession);
 $('guest-drop-btn').addEventListener('click', guestDropUpload);
+if ($('clipboard-save-btn')) $('clipboard-save-btn').addEventListener('click', saveClipboard);
+if ($('clipboard-clear-btn')) $('clipboard-clear-btn').addEventListener('click', clearClipboard);
+if ($('clipboard-copy-btn')) {
+  $('clipboard-copy-btn').addEventListener('click', async () => {
+    if (navigator.clipboard && $('clipboard-text').value) {
+      await navigator.clipboard.writeText($('clipboard-text').value).catch(() => {});
+      showFlash('Copied to local device clipboard');
+    }
+  });
+}
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
 
 syncAuthState();
