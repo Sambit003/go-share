@@ -81,11 +81,14 @@ jobs:
           )
 
       - name: Sign SHA384SUMS.txt with ML-DSA-87 (optional secret)
-        if: ${{ secrets.RELEASE_SIGNING_KEY_JSON != '' }}
         env:
           RELEASE_SIGNING_KEY_JSON: ${{ secrets.RELEASE_SIGNING_KEY_JSON }}
         run: |
           set -euo pipefail
+          if [ -z "${RELEASE_SIGNING_KEY_JSON:-}" ]; then
+            echo "RELEASE_SIGNING_KEY_JSON not configured; skipping ML-DSA-87 release manifest signing."
+            exit 0
+          fi
           go build -o /tmp/go-share-host ./cmd/server
           printf '%s' "${RELEASE_SIGNING_KEY_JSON}" > /tmp/release-mldsa87.key
           chmod 600 /tmp/release-mldsa87.key
