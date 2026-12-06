@@ -44,6 +44,8 @@ type testEnv struct {
 	uploadMgr  *service.UploadSessionManager
 	dropSvc    *service.DropService
 	meshReg    *mesh.PeerRegistry
+	meshPair   *mesh.PairingService
+	pqcSigner  crypto.Signer
 	now        time.Time
 	mu         sync.Mutex
 }
@@ -107,11 +109,19 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 	if err != nil {
 		t.Fatalf("GenerateMLDSASigner: %v", err)
 	}
+	env.pqcSigner = pqcSigner
 
 	localNode := mesh.BuildLocalNodeInfo(pqcSigner, "Test-Node", "goshare-test", []string{"http://127.0.0.1:8080"}, false)
 	meshReg := mesh.NewPeerRegistry(localNode, nil)
 	meshReg.SetClock(clock)
 	env.meshReg = meshReg
+
+	meshPair, err := mesh.NewPairingService(t.Context(), meshReg, mem.TrustedPeers(), pqcSigner, []byte("-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----\n"))
+	if err != nil {
+		t.Fatalf("NewPairingService: %v", err)
+	}
+	meshPair.SetClock(clock)
+	env.meshPair = meshPair
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	handler := httpapi.NewHandler(httpapi.Dependencies{
@@ -138,6 +148,7 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 		CACertPEM:          []byte("-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----\n"),
 		PQCSigner:          pqcSigner,
 		MeshRegistry:       meshReg,
+		MeshPairing:        meshPair,
 	})
 
 	env.server = httptest.NewServer(handler)
@@ -1432,5 +1443,117 @@ func TestMeshNodeIdentityAndPeerDiscoveryEndpoints(t *testing.T) {
 	_ = peersResp.Body.Close()
 	if peersResp.StatusCode != http.StatusOK || len(payload.Peers) != 1 || payload.Peers[0].NodeID != "linux-node-01" || !payload.Peers[0].Online {
 		t.Fatalf("unexpected /mesh/peers response: status=%d payload=%+v", peersResp.StatusCode, payload)
+	}
+}
+
+func TestMeshTwoNodePairingSignedRPCAndRevocation(t *testing.T) {
+	nodeA := newTestEnv(t, 0, 0)
+	nodeB := newTestEnv(t, 0, 0)
+	nodeC := newTestEnv(t, 0, 0) // Unpaired attacker / outsider node
+
+	_, tokenA, _ := nodeA.registerUser(t, "alice@lan.local", "Alice", "Password123!")
+	_, tokenB, _ := nodeB.registerUser(t, "alice@lan.local", "Alice", "Password123!")
+
+	// 1. Node A starts a 6-digit pairing window
+	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", tokenA, nil, nil)
+	var offer mesh.PairingOffer
+	if err := json.NewDecoder(startResp.Body).Decode(&offer); err != nil {
+		t.Fatalf("decode pairing offer: %v", err)
+	}
+	_ = startResp.Body.Close()
+	if startResp.StatusCode != http.StatusCreated || len(offer.Code) != 6 || offer.NodeID == "" {
+		t.Fatalf("unexpected pairing offer: status=%d offer=%+v", startResp.StatusCode, offer)
+	}
+
+	// 2. Node B accepts pairing with Node A's URL + 6-digit code + verified SHA-384 fingerprint
+	accResp := nodeB.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/accept", tokenB, mesh.AcceptPairingInput{
+		PeerURL:             nodeA.server.URL,
+		Code:                offer.Code,
+		ExpectedFingerprint: offer.FingerprintSHA384,
+	}, nil)
+	var pairedPeer domain.TrustedPeer
+	if err := json.NewDecoder(accResp.Body).Decode(&pairedPeer); err != nil {
+		t.Fatalf("decode accepted peer: %v", err)
+	}
+	_ = accResp.Body.Close()
+	if accResp.StatusCode != http.StatusCreated || pairedPeer.NodeID != offer.NodeID {
+		t.Fatalf("pair accept failed: status=%d peer=%+v", accResp.StatusCode, pairedPeer)
+	}
+
+	// 3. Node B sends a live ML-DSA-87 signed RPC ping to Node A -> succeeds!
+	pongNode, err := nodeB.meshPair.PingPeer(t.Context(), offer.NodeID)
+	if err != nil || pongNode.NodeID != offer.NodeID {
+		t.Fatalf("signed ML-DSA-87 peer ping failed: node=%+v err=%v", pongNode, err)
+	}
+
+	// 4. Tampered body & replayed timestamp MUST be rejected with 401
+	reqTamper, _ := http.NewRequest(http.MethodPost, nodeA.server.URL+"/api/v1/mesh/rpc/ping", bytes.NewReader([]byte(`{"ping":false}`)))
+	_ = mesh.SignPeerRequest(nodeB.pqcSigner, reqTamper, []byte(`{"ping":true}`), nodeB.now) // signed different body!
+	tamperResp, err := http.DefaultClient.Do(reqTamper)
+	if err != nil {
+		t.Fatalf("tampered RPC request error: %v", err)
+	}
+	_ = tamperResp.Body.Close()
+	if tamperResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for tampered ML-DSA-87 peer RPC body, got %d", tamperResp.StatusCode)
+	}
+
+	reqReplay, _ := http.NewRequest(http.MethodPost, nodeA.server.URL+"/api/v1/mesh/rpc/ping", bytes.NewReader([]byte(`{"ping":true}`)))
+	_ = mesh.SignPeerRequest(nodeB.pqcSigner, reqReplay, []byte(`{"ping":true}`), nodeB.now.Add(-5*time.Minute))
+	replayResp, err := http.DefaultClient.Do(reqReplay)
+	if err != nil {
+		t.Fatalf("replayed RPC request error: %v", err)
+	}
+	_ = replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for expired replay timestamp, got %d", replayResp.StatusCode)
+	}
+
+	// 5. Unpaired Node C sending a validly signed RPC to Node A MUST be rejected with 403
+	reqC, _ := http.NewRequest(http.MethodPost, nodeA.server.URL+"/api/v1/mesh/rpc/ping", bytes.NewReader([]byte(`{"ping":true}`)))
+	_ = mesh.SignPeerRequest(nodeC.pqcSigner, reqC, []byte(`{"ping":true}`), nodeC.now)
+	respC, err := http.DefaultClient.Do(reqC)
+	if err != nil {
+		t.Fatalf("unpaired RPC error: %v", err)
+	}
+	_ = respC.Body.Close()
+	if respC.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for unpaired Node C, got %d", respC.StatusCode)
+	}
+
+	// 6. Unpairing Node B on Node A immediately revokes Node B's RPC access
+	nodeBID := nodeB.meshReg.Self().NodeID
+	unpairResp := nodeA.doJSON(t, http.MethodDelete, "/api/v1/mesh/peers/"+nodeBID, tokenA, nil, nil)
+	_ = unpairResp.Body.Close()
+	if unpairResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 on unpair, got %d", unpairResp.StatusCode)
+	}
+	if _, err := nodeB.meshPair.PingPeer(t.Context(), offer.NodeID); err == nil {
+		t.Fatal("expected Node B ping to fail immediately after Node A unpaired it")
+	}
+
+	// 7. 5 consecutive wrong pairing codes trigger 429 lockout
+	start2 := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", tokenA, nil, nil)
+	var offer2 mesh.PairingOffer
+	_ = json.NewDecoder(start2.Body).Decode(&offer2)
+	_ = start2.Body.Close()
+
+	wrongCode := "000000"
+	if offer2.Code == wrongCode {
+		wrongCode = "999999"
+	}
+	locked := false
+	for i := 0; i < mesh.PairingFailedLimit; i++ {
+		r := nodeB.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/accept", tokenB, mesh.AcceptPairingInput{
+			PeerURL: nodeA.server.URL,
+			Code:    wrongCode,
+		}, nil)
+		_ = r.Body.Close()
+		if r.StatusCode == http.StatusTooManyRequests {
+			locked = true
+		}
+	}
+	if !locked {
+		t.Fatal("expected 429 lockout after 5 wrong pairing attempts")
 	}
 }

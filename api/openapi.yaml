@@ -202,6 +202,53 @@ paths:
       responses:
         "200": { description: Local node and list of LAN peer NodeInfo records }
         "401": { description: Unauthorized }
+  /api/v1/mesh/pair/start:
+    post:
+      summary: Open a time-boxed 6-digit pairing window on this node (locks out after 5 wrong guesses)
+      responses:
+        "201": { description: PairingOffer with 6-digit code, QR payload, and SHA-384 fingerprint }
+  /api/v1/mesh/pair/accept:
+    post:
+      summary: Pair this node with a remote LAN peer using its URL and 6-digit pairing code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [peer_url, code]
+              properties:
+                peer_url: { type: string }
+                code: { type: string }
+                expected_fingerprint: { type: string }
+      responses:
+        "201": { description: Mutual ML-DSA-87 pairing completed and persisted }
+        "401": { description: Invalid or expired pairing code }
+        "429": { description: Pairing code locked out }
+  /api/v1/mesh/pair/complete:
+    post:
+      summary: Peer-to-peer mutual pairing handshake endpoint (exchanges ML-DSA-87 public keys and optional Root CA)
+      security: []
+      responses:
+        "200": { description: Mutual pairing response with ML-DSA-87 public key }
+  /api/v1/mesh/peers/{nodeId}:
+    delete:
+      summary: Unpair and revoke local cryptographic trust for a peer node
+      parameters:
+        - name: nodeId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "204": { description: Peer unpaired }
+  /api/v1/mesh/rpc/ping:
+    post:
+      summary: Authenticated ML-DSA-87 signed peer-to-peer health probe
+      security: []
+      responses:
+        "200": { description: Verified peer pong }
+        "401": { description: Invalid ML-DSA-87 signature or expired timestamp }
+        "403": { description: Untrusted / unpaired peer }
   /api/v1/auth/register:
     post:
       summary: Register a new user account

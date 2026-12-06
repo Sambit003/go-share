@@ -418,9 +418,69 @@ async function loadMeshNodes() {
     tdFP.className = 'mono muted';
     tdFP.textContent = p.signing_key_fp ? p.signing_key_fp.slice(0, 16) + '...' : 'n/a';
 
-    tr.append(tdName, tdOS, tdURL, tdStatus, tdFP);
+    const tdAct = document.createElement('td');
+    if (p.paired) {
+      const unpairBtn = document.createElement('button');
+      unpairBtn.className = 'danger';
+      unpairBtn.textContent = 'Unpair';
+      unpairBtn.onclick = async () => {
+        const r = await apiFetch('/api/v1/mesh/peers/' + encodeURIComponent(p.node_id), { method: 'DELETE' });
+        if (r.ok) {
+          showFlash('Unpaired node ' + (p.name || p.node_id));
+          loadMeshNodes();
+        }
+      };
+      tdAct.append(unpairBtn);
+    } else if (primaryURL) {
+      const fillBtn = document.createElement('button');
+      fillBtn.className = 'secondary';
+      fillBtn.textContent = 'Pair';
+      fillBtn.onclick = () => {
+        $('pair-peer-url').value = primaryURL;
+        $('pair-peer-code').focus();
+      };
+      tdAct.append(fillBtn);
+    }
+
+    tr.append(tdName, tdOS, tdURL, tdStatus, tdFP, tdAct);
     tbody.append(tr);
   }
+}
+
+async function startNodePairing() {
+  clearFlash();
+  const resp = await apiFetch('/api/v1/mesh/pair/start', { method: 'POST' });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    showFlash(data.error || 'Failed to generate pairing code', true);
+    return;
+  }
+  $('pair-offer-code').textContent = data.code;
+  $('pair-offer-meta').textContent = `URL: ${data.url || window.location.origin} · Expires: ${data.expires_at}`;
+  $('pair-offer-box').classList.remove('hidden');
+}
+
+async function acceptNodePairing() {
+  clearFlash();
+  const peerURL = $('pair-peer-url').value.trim();
+  const code = $('pair-peer-code').value.trim();
+  if (!peerURL || code.length !== 6) {
+    showFlash('Enter a valid peer URL and 6-digit pairing code', true);
+    return;
+  }
+  const resp = await apiFetch('/api/v1/mesh/pair/accept', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ peer_url: peerURL, code }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    showFlash(data.error || 'Pairing failed', true);
+    return;
+  }
+  $('pair-peer-code').value = '';
+  showFlash('Paired with ' + (data.name || data.node_id) + ' (ML-DSA-87 verified)');
+  await loadMeshNodes();
 }
 
 async function loadSystemInfo() {
@@ -487,6 +547,8 @@ $('upload-cancel-btn').addEventListener('click', async () => {
 });
 $('refresh-files-btn').addEventListener('click', loadFiles);
 $('refresh-nodes-btn').addEventListener('click', loadMeshNodes);
+$('pair-start-btn').addEventListener('click', startNodePairing);
+$('pair-accept-btn').addEventListener('click', acceptNodePairing);
 $('search-input').addEventListener('input', loadFiles);
 $('create-link-btn').addEventListener('click', createShareLink);
 $('close-share-btn').addEventListener('click', () => $('share-modal').classList.add('hidden'));

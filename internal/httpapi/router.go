@@ -49,6 +49,7 @@ type Dependencies struct {
 	TLSCertInfo        *tlsutil.CertInfo
 	PQCSigner          crypto.Signer
 	MeshRegistry       *mesh.PeerRegistry
+	MeshPairing        *mesh.PairingService
 }
 
 type route struct {
@@ -189,6 +190,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	}
 	meshH := &meshHandler{
 		registry: deps.MeshRegistry,
+		pairing:  deps.MeshPairing,
 		logger:   deps.Logger,
 	}
 
@@ -216,9 +218,14 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/system/network", limitMW(requireAuth(http.HandlerFunc(healthH.networkInfo))))
 	rt.handle(http.MethodGet, "/api/v1/system/crypto", limitMW(requireAuth(http.HandlerFunc(healthH.cryptoInfo))))
 
-	// Multi-node LAN mesh discovery & identity
+	// Multi-node LAN mesh discovery, pairing & ML-DSA-87 signed peer RPC
 	rt.handle(http.MethodGet, "/api/v1/mesh/self", limitMW(http.HandlerFunc(meshH.self)))
 	rt.handle(http.MethodGet, "/api/v1/mesh/peers", limitMW(requireAuth(http.HandlerFunc(meshH.peers))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/pair/start", limitMW(requireAuth(http.HandlerFunc(meshH.startPairing))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/pair/accept", limitMW(requireAuth(http.HandlerFunc(meshH.acceptPairing))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/pair/complete", limitMW(http.HandlerFunc(meshH.completePairing)))
+	rt.handle(http.MethodDelete, "/api/v1/mesh/peers/{nodeId}", limitMW(requireAuth(http.HandlerFunc(meshH.unpairPeer))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/rpc/ping", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.rpcPing))))
 
 	// Auth endpoints
 	rt.handle(http.MethodPost, "/api/v1/auth/register", limitMW(http.HandlerFunc(authH.register)))

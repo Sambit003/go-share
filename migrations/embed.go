@@ -17,7 +17,12 @@ var SHA384DigestUp string
 //go:embed 003_pqc_keys.up.sql
 var PQCKeysUp string
 
+// MeshPeersUp adds trusted paired LAN mesh peer storage.
+//
+//go:embed 004_mesh_peers.up.sql
+var MeshPeersUp string
+
 // AllUp returns the ordered, idempotent SQL migration statements.
 func AllUp() []string {
-	return []string{InitialSchemaUp, SHA384DigestUp, PQCKeysUp}
+	return []string{InitialSchemaUp, SHA384DigestUp, PQCKeysUp, MeshPeersUp}
 }

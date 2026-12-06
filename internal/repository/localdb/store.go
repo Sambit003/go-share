@@ -47,6 +47,7 @@ type Store struct {
 	shares       map[string]domain.FileShare
 	pqcKeys      map[string]domain.UserPQCKey
 	envelopes    map[string]domain.FileKeyEnvelope
+	trustedPeers map[string]domain.TrustedPeer
 }
 
 // Open replays the latest snapshot + WAL, verifies record checksums, acquires an
@@ -97,6 +98,7 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		shares:          make(map[string]domain.FileShare),
 		pqcKeys:         make(map[string]domain.UserPQCKey),
 		envelopes:       make(map[string]domain.FileKeyEnvelope),
+		trustedPeers:    make(map[string]domain.TrustedPeer),
 	}
 
 	snap, err := readSnapshot(absDir)
@@ -152,6 +154,9 @@ func (s *Store) loadSnapshot(snap *snapshotPayload) {
 	}
 	for id, env := range snap.Envelopes {
 		s.envelopes[id] = cloneEnvelope(env)
+	}
+	for id, p := range snap.TrustedPeers {
+		s.trustedPeers[id] = p.Clone()
 	}
 }
 
@@ -221,6 +226,13 @@ func (s *Store) applyRecordLocked(rec walRecord) error {
 		if rec.EnvelopePair != nil {
 			delete(s.envelopes, rec.EnvelopePair.FileID+"|"+rec.EnvelopePair.RecipientID)
 		}
+	case opPeerUpsert:
+		if rec.TrustedPeer == nil {
+			return errors.New("missing trusted_peer in wal record")
+		}
+		s.trustedPeers[rec.TrustedPeer.NodeID] = rec.TrustedPeer.Clone()
+	case opPeerDelete:
+		delete(s.trustedPeers, rec.ID)
 	default:
 		return fmt.Errorf("unknown wal op %q", rec.Op)
 	}
@@ -298,8 +310,9 @@ func (s *Store) compactLocked() error {
 		Files:     make(map[string]storedFile, len(s.files)),
 		Links:     make(map[string]storedLink, len(s.links)),
 		Shares:    make(map[string]domain.FileShare, len(s.shares)),
-		PQCKeys:   make(map[string]domain.UserPQCKey, len(s.pqcKeys)),
-		Envelopes: make(map[string]domain.FileKeyEnvelope, len(s.envelopes)),
+		PQCKeys:      make(map[string]domain.UserPQCKey, len(s.pqcKeys)),
+		Envelopes:    make(map[string]domain.FileKeyEnvelope, len(s.envelopes)),
+		TrustedPeers: make(map[string]domain.TrustedPeer, len(s.trustedPeers)),
 	}
 	for k, v := range s.users {
 		snap.Users[k] = toStoredUser(v)
@@ -318,6 +331,9 @@ func (s *Store) compactLocked() error {
 	}
 	for k, v := range s.envelopes {
 		snap.Envelopes[k] = cloneEnvelope(v)
+	}
+	for k, v := range s.trustedPeers {
+		snap.TrustedPeers[k] = v.Clone()
 	}
 
 	if err := writeSnapshotAtomic(s.dir, snap); err != nil {
@@ -372,10 +388,11 @@ func (s *Store) Close() error {
 	return firstErr
 }
 
-func (s *Store) Users() repository.UserRepository     { return &userRepo{s: s} }
-func (s *Store) Files() repository.FileRepository     { return &fileRepo{s: s} }
-func (s *Store) Shares() repository.ShareRepository   { return &shareRepo{s: s} }
-func (s *Store) PQCKeys() repository.PQCKeyRepository { return &pqcKeyRepo{s: s} }
+func (s *Store) Users() repository.UserRepository               { return &userRepo{s: s} }
+func (s *Store) Files() repository.FileRepository               { return &fileRepo{s: s} }
+func (s *Store) Shares() repository.ShareRepository             { return &shareRepo{s: s} }
+func (s *Store) PQCKeys() repository.PQCKeyRepository           { return &pqcKeyRepo{s: s} }
+func (s *Store) TrustedPeers() repository.TrustedPeerRepository { return &trustedPeerRepo{s: s} }
 
 // --- UserRepository ---
 
@@ -1005,10 +1022,77 @@ func cloneEnvelope(e domain.FileKeyEnvelope) domain.FileKeyEnvelope {
 	return e
 }
 
+// --- TrustedPeerRepository ---
+
+type trustedPeerRepo struct{ s *Store }
+
+func (r *trustedPeerRepo) Upsert(ctx context.Context, peer *domain.TrustedPeer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	cp := peer.Clone()
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opPeerUpsert, TrustedPeer: &cp}); err != nil {
+		return err
+	}
+	r.s.trustedPeers[cp.NodeID] = cp
+	return r.s.maybeCompactLocked()
+}
+
+func (r *trustedPeerRepo) GetByNodeID(ctx context.Context, nodeID string) (*domain.TrustedPeer, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	p, ok := r.s.trustedPeers[nodeID]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	cp := p.Clone()
+	return &cp, nil
+}
+
+func (r *trustedPeerRepo) List(ctx context.Context) ([]domain.TrustedPeer, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+
+	out := make([]domain.TrustedPeer, 0, len(r.s.trustedPeers))
+	for _, p := range r.s.trustedPeers {
+		out = append(out, p.Clone())
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PairedAt.Before(out[j].PairedAt) })
+	return out, nil
+}
+
+func (r *trustedPeerRepo) Delete(ctx context.Context, nodeID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	if _, ok := r.s.trustedPeers[nodeID]; !ok {
+		return domain.ErrNotFound
+	}
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opPeerDelete, ID: nodeID}); err != nil {
+		return err
+	}
+	delete(r.s.trustedPeers, nodeID)
+	return r.s.maybeCompactLocked()
+}
+
 var (
-	_ repository.UserRepository   = (*userRepo)(nil)
-	_ repository.FileRepository   = (*fileRepo)(nil)
-	_ repository.ShareRepository  = (*shareRepo)(nil)
-	_ repository.PQCKeyRepository = (*pqcKeyRepo)(nil)
-	_ repository.HealthChecker    = (*Store)(nil)
+	_ repository.UserRepository        = (*userRepo)(nil)
+	_ repository.FileRepository        = (*fileRepo)(nil)
+	_ repository.ShareRepository       = (*shareRepo)(nil)
+	_ repository.PQCKeyRepository      = (*pqcKeyRepo)(nil)
+	_ repository.TrustedPeerRepository = (*trustedPeerRepo)(nil)
+	_ repository.HealthChecker         = (*Store)(nil)
 )

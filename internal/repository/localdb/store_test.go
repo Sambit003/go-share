@@ -412,3 +412,51 @@ func TestLocalDBPQCKeysAndEnvelopesDurabilityAndCascade(t *testing.T) {
 		t.Fatalf("expected cascade delete of alice envelope, got %v", err)
 	}
 }
+
+func TestLocalDBTrustedPeersDurability(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 6, 19, 0, 0, 0, time.UTC)
+
+	s, err := localdb.Open(ctx, localdb.Options{Dir: dir, SyncMode: "full", CompactAfterOps: 2})
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+	peer := &domain.TrustedPeer{
+		NodeID:            "peer-linux-01",
+		Name:              "Linux-Desktop",
+		Hostname:          "goshare-linux.local",
+		OS:                "linux",
+		Arch:              "amd64",
+		BaseURLs:          []string{"https://192.168.0.105:8443"},
+		SigningAlgorithm:  "ML-DSA-87",
+		SigningPublicKey:  []byte("fake-mldsa87-pk-bytes"),
+		FingerprintSHA384: "deadbeef",
+		CACertPEM:         []byte("-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n"),
+		PairedAt:          now,
+	}
+	if err := s.TrustedPeers().Upsert(ctx, peer); err != nil {
+		t.Fatalf("Upsert trusted peer: %v", err)
+	}
+	if err := s.Compact(ctx); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	_ = s.Close()
+
+	s2, err := localdb.Open(ctx, localdb.Options{Dir: dir, SyncMode: "full"})
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	defer s2.Close()
+
+	got, err := s2.TrustedPeers().GetByNodeID(ctx, "peer-linux-01")
+	if err != nil || got.Name != "Linux-Desktop" || !bytes.Equal(got.SigningPublicKey, peer.SigningPublicKey) || !bytes.Equal(got.CACertPEM, peer.CACertPEM) {
+		t.Fatalf("trusted peer corrupted across reopen: got=%+v err=%v", got, err)
+	}
+	if err := s2.TrustedPeers().Delete(ctx, "peer-linux-01"); err != nil {
+		t.Fatalf("Delete trusted peer: %v", err)
+	}
+	if _, err := s2.TrustedPeers().GetByNodeID(ctx, "peer-linux-01"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
+}

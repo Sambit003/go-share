@@ -248,6 +248,7 @@ func runServe(args []string, errOut io.Writer) error {
 		fileRepo   repository.FileRepository
 		shareRepo  repository.ShareRepository
 		pqcKeyRepo repository.PQCKeyRepository
+		peerRepo   repository.TrustedPeerRepository
 		dbHealth   repository.HealthChecker
 	)
 
@@ -265,6 +266,7 @@ func runServe(args []string, errOut io.Writer) error {
 		fileRepo = ldb.Files()
 		shareRepo = ldb.Shares()
 		pqcKeyRepo = ldb.PQCKeys()
+		peerRepo = ldb.TrustedPeers()
 		dbHealth = ldb
 		logger.Info("opened durable embedded local database", "dir", cfg.DBLocalDir, "sync", cfg.DBLocalSync)
 	case "memory":
@@ -273,6 +275,7 @@ func runServe(args []string, errOut io.Writer) error {
 		fileRepo = mem.Files()
 		shareRepo = mem.Shares()
 		pqcKeyRepo = mem.PQCKeys()
+		peerRepo = mem.TrustedPeers()
 		dbHealth = mem
 		logger.Warn("running with in-memory database (data is ephemeral); set DB_DRIVER=postgres for persistence")
 	case "postgres":
@@ -290,6 +293,7 @@ func runServe(args []string, errOut io.Writer) error {
 		fileRepo = pg.Files()
 		shareRepo = pg.Shares()
 		pqcKeyRepo = pg.PQCKeys()
+		peerRepo = pg.TrustedPeers()
 		dbHealth = pg
 		logger.Info("connected to PostgreSQL database")
 	default:
@@ -509,6 +513,10 @@ func runServe(args []string, errOut io.Writer) error {
 	}
 
 	meshRegistry := mesh.NewPeerRegistry(localNode, logger)
+	meshPairing, err := mesh.NewPairingService(ctx, meshRegistry, peerRepo, pqcSigner, caCertPEM)
+	if err != nil {
+		return fmt.Errorf("initialize mesh pairing service: %w", err)
+	}
 	if cfg.MDNSEnabled {
 		meshRegistry.StartWatcher(ctx, mesh.DefaultBrowseInterval, mesh.DefaultBrowseTimeout, mesh.DefaultPeerTTL)
 	}
@@ -543,6 +551,7 @@ func runServe(args []string, errOut io.Writer) error {
 		TLSCertInfo:        tlsCertInfo,
 		PQCSigner:          pqcSigner,
 		MeshRegistry:       meshRegistry,
+		MeshPairing:        meshPairing,
 	})
 
 	srv := &http.Server{

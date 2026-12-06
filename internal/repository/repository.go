@@ -50,6 +50,14 @@ type PQCKeyRepository interface {
 	ListFileEnvelopes(ctx context.Context, fileID string) ([]domain.FileKeyEnvelope, error)
 }
 
+// TrustedPeerRepository persists cryptographically paired Go-Share LAN mesh nodes.
+type TrustedPeerRepository interface {
+	Upsert(ctx context.Context, peer *domain.TrustedPeer) error
+	GetByNodeID(ctx context.Context, nodeID string) (*domain.TrustedPeer, error)
+	List(ctx context.Context) ([]domain.TrustedPeer, error)
+	Delete(ctx context.Context, nodeID string) error
+}
+
 // HealthChecker checks backing store readiness.
 type HealthChecker interface {
 	Ping(ctx context.Context) error

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"go-share/internal/discovery/mdns"
+	"go-share/internal/domain"
 )
 
 const (
@@ -167,6 +168,73 @@ func (r *PeerRegistry) MarkStaleOffline(ttl time.Duration) int {
 		}
 	}
 	return changed
+}
+
+// SetPaired updates the paired status of a peer in the registry.
+func (r *PeerRegistry) SetPaired(nodeID string, paired bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := "id:" + strings.ToLower(nodeID)
+	if p, ok := r.peers[key]; ok {
+		p.Paired = paired
+	}
+}
+
+// MarkTrustedPeer inserts or updates a cryptographically paired peer in the registry.
+func (r *PeerRegistry) MarkTrustedPeer(tp domain.TrustedPeer) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := "id:" + strings.ToLower(tp.NodeID)
+	if existing, ok := r.peers[key]; ok {
+		existing.Paired = true
+		if tp.Name != "" {
+			existing.Name = tp.Name
+		}
+		if len(tp.BaseURLs) > 0 {
+			existing.URLs = append([]string(nil), tp.BaseURLs...)
+		}
+		existing.SigningKeyFP = tp.FingerprintSHA384
+		existing.Online = true
+		existing.LastSeenAt = r.now().UTC()
+		return
+	}
+	r.peers[key] = &NodeInfo{
+		NodeID:       tp.NodeID,
+		Name:         tp.Name,
+		Hostname:     tp.Hostname,
+		OS:           tp.OS,
+		Arch:         tp.Arch,
+		URLs:         append([]string(nil), tp.BaseURLs...),
+		SigningKeyFP: tp.FingerprintSHA384,
+		Paired:       true,
+		Online:       true,
+		LastSeenAt:   r.now().UTC(),
+	}
+}
+
+// LoadTrustedPeers hydrates the registry on startup with previously paired peers.
+func (r *PeerRegistry) LoadTrustedPeers(peers []domain.TrustedPeer) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, tp := range peers {
+		key := "id:" + strings.ToLower(tp.NodeID)
+		if existing, ok := r.peers[key]; ok {
+			existing.Paired = true
+			continue
+		}
+		r.peers[key] = &NodeInfo{
+			NodeID:       tp.NodeID,
+			Name:         tp.Name,
+			Hostname:     tp.Hostname,
+			OS:           tp.OS,
+			Arch:         tp.Arch,
+			URLs:         append([]string(nil), tp.BaseURLs...),
+			SigningKeyFP: tp.FingerprintSHA384,
+			Paired:       true,
+			Online:       false,
+			LastSeenAt:   tp.PairedAt,
+		}
+	}
 }
 
 // ListPeers returns all known LAN peers sorted with paired & online peers first.
