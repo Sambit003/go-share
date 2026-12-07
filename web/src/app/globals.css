@@ -5,25 +5,30 @@
 @layer base {
   :root {
     --background: 0 0% 100%;
-    --foreground: 240 10% 3.9%;
+    --foreground: 224 20% 8%;
     --card: 0 0% 100%;
-    --card-foreground: 240 10% 3.9%;
+    --card-foreground: 224 20% 8%;
     --popover: 0 0% 100%;
-    --popover-foreground: 240 10% 3.9%;
+    --popover-foreground: 224 20% 8%;
     --primary: 199 89% 42%;
-    --primary-foreground: 0 0% 98%;
-    --secondary: 240 4.8% 95.9%;
-    --secondary-foreground: 240 5.9% 10%;
-    --muted: 240 4.8% 95.9%;
-    --muted-foreground: 240 3.8% 46.1%;
-    --accent: 240 4.8% 95.9%;
-    --accent-foreground: 240 5.9% 10%;
+    --primary-foreground: 0 0% 99%;
+    --secondary: 220 14% 96%;
+    --secondary-foreground: 224 20% 12%;
+    --muted: 220 14% 96%;
+    --muted-foreground: 220 9% 44%;
+    --accent: 220 14% 95%;
+    --accent-foreground: 224 20% 12%;
     --destructive: 0 72% 51%;
-    --destructive-foreground: 0 0% 98%;
-    --border: 240 5.9% 90%;
-    --input: 240 5.9% 90%;
+    --destructive-foreground: 0 0% 99%;
+    --border: 220 13% 90%;
+    --input: 220 13% 88%;
     --ring: 199 89% 48%;
     --radius: 0.65rem;
+
+    /* Emil Kowalski design-engineering motion tokens */
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+    --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   }
 
   .dark {
@@ -31,19 +36,19 @@
     --foreground: 210 40% 98%;
     --card: 224 32% 8%;
     --card-foreground: 210 40% 98%;
-    --popover: 224 32% 8%;
+    --popover: 224 32% 8.5%;
     --popover-foreground: 210 40% 98%;
     --primary: 199 89% 48%;
     --primary-foreground: 222.2 47.4% 6%;
-    --secondary: 217 28% 14%;
+    --secondary: 217 28% 13.5%;
     --secondary-foreground: 210 40% 98%;
-    --muted: 217 28% 14%;
-    --muted-foreground: 215 20% 65%;
-    --accent: 217 28% 16%;
+    --muted: 217 28% 13.5%;
+    --muted-foreground: 215 18% 64%;
+    --accent: 217 26% 16%;
     --accent-foreground: 210 40% 98%;
-    --destructive: 0 62.8% 45%;
+    --destructive: 0 64% 48%;
     --destructive-foreground: 210 40% 98%;
-    --border: 217 24% 18%;
+    --border: 217 24% 17%;
     --input: 217 24% 18%;
     --ring: 199 89% 48%;
   }
@@ -53,7 +58,260 @@
   * {
     @apply border-border;
   }
+
+  html {
+    color-scheme: light dark;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+    overscroll-behavior: none;
+    font-optical-sizing: auto;
+  }
+
   body {
     @apply bg-background text-foreground antialiased selection:bg-sky-500/30;
+    overscroll-behavior: none;
+  }
+
+  h1,
+  h2,
+  h3 {
+    letter-spacing: -0.02em;
+  }
+
+  button,
+  a,
+  [role="button"],
+  [role="tab"] {
+    touch-action: manipulation;
+  }
+
+  button,
+  [role="button"],
+  [role="tab"] {
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  /* Prevent iOS Safari auto-zoom on focus for touch devices without disabling pinch-zoom */
+  @media (pointer: coarse) {
+    input,
+    textarea,
+    select {
+      font-size: 16px;
+    }
+  }
+}
+
+/* Translucent floating chrome with Apple-style vibrancy and reduced-transparency fallback */
+.glass-chrome {
+  background-color: hsl(var(--background) / 0.78);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .glass-chrome {
+    background-color: hsl(var(--background));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+/* Compositor-only overlay, modal, origin-aware popover, tooltip, and drawer animations */
+@keyframes gs-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes gs-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes gs-modal-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+@keyframes gs-modal-out {
+  from {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.96);
+  }
+}
+
+@keyframes gs-popover-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes gs-popover-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+@keyframes gs-tooltip-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes gs-tooltip-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+
+@keyframes gs-sheet-left-in {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes gs-sheet-left-out {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-100%);
+  }
+}
+
+@keyframes gs-sheet-right-in {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes gs-sheet-right-out {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+.gs-overlay[data-state="open"] {
+  animation: gs-fade-in 180ms var(--ease-out) forwards;
+}
+
+.gs-overlay[data-state="closed"] {
+  animation: gs-fade-out 140ms var(--ease-out) forwards;
+}
+
+.gs-modal[data-state="open"] {
+  animation: gs-modal-in 200ms var(--ease-out) forwards;
+}
+
+.gs-modal[data-state="closed"] {
+  animation: gs-modal-out 150ms var(--ease-out) forwards;
+}
+
+.gs-popover[data-state="open"] {
+  animation: gs-popover-in 150ms var(--ease-out) forwards;
+}
+
+.gs-popover[data-state="closed"] {
+  animation: gs-popover-out 110ms var(--ease-out) forwards;
+}
+
+.gs-tooltip[data-state="delayed-open"] {
+  animation: gs-tooltip-in 125ms var(--ease-out) forwards;
+}
+
+.gs-tooltip[data-state="instant-open"] {
+  animation: none;
+}
+
+.gs-tooltip[data-state="closed"] {
+  animation: gs-tooltip-out 90ms var(--ease-out) forwards;
+}
+
+.gs-sheet-left[data-state="open"] {
+  animation: gs-sheet-left-in 280ms var(--ease-drawer) forwards;
+}
+
+.gs-sheet-left[data-state="closed"] {
+  animation: gs-sheet-left-out 210ms var(--ease-drawer) forwards;
+}
+
+.gs-sheet-right[data-state="open"] {
+  animation: gs-sheet-right-in 280ms var(--ease-drawer) forwards;
+}
+
+.gs-sheet-right[data-state="closed"] {
+  animation: gs-sheet-right-out 210ms var(--ease-drawer) forwards;
+}
+
+/* Reduced motion: keep gentle opacity cues, eliminate vestibular transform movement */
+@media (prefers-reduced-motion: reduce) {
+  .gs-modal[data-state="open"],
+  .gs-popover[data-state="open"],
+  .gs-tooltip[data-state="delayed-open"],
+  .gs-sheet-left[data-state="open"],
+  .gs-sheet-right[data-state="open"] {
+    animation: gs-fade-in 150ms ease forwards;
+  }
+
+  .gs-modal[data-state="closed"],
+  .gs-popover[data-state="closed"],
+  .gs-tooltip[data-state="closed"],
+  .gs-sheet-left[data-state="closed"],
+  .gs-sheet-right[data-state="closed"] {
+    animation: gs-fade-out 120ms ease forwards;
+  }
+
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
   }
 }
