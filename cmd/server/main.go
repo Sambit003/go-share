@@ -66,6 +66,10 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runStatus(args[1:], out, errOut)
 	case "open":
 		return runOpen(args[1:], out, errOut)
+	case "trust-ca":
+		return runTrustCA(args[1:], out, errOut)
+	case "tls":
+		return runTLS(args[1:], out, errOut)
 	case "discover":
 		return runDiscover(args[1:], out, errOut)
 	case "send":
@@ -103,10 +107,12 @@ func printUsage(w io.Writer) {
 
 Usage:
   go-share [serve] [--config PATH] [--auto-init]
-  go-share init     [--config PATH] [--data-dir PATH] [--http-addr ADDR] [--non-interactive] [--force]
+  go-share init     [--config PATH] [--data-dir PATH] [--http-addr ADDR] [--insecure-http] [--non-interactive] [--force]
   go-share doctor   [--config PATH]
   go-share status   [--url URL] [--config PATH]
   go-share open     [--url URL] [--config PATH]
+  go-share tls      enable [--config PATH] [--https-addr :8443] [--redirect-addr :8080]
+  go-share trust-ca [--config PATH] [--ca PATH] [--url URL] [--print-only]
   go-share discover  [--timeout 2s] [--service _goshare._tcp]
   go-share send      <file-or-dir> --to <node-name-or-url> [--token JWT | --email E --password P]
   go-share watch     <dir> --to <node-name-or-url> [--interval 2s] [--once]
@@ -124,6 +130,8 @@ Commands:
   doctor    Validate configuration, file permissions, key strength, and storage writability
   status    Check whether a local go-share server is running and print node/mesh info
   open      Open the running go-share web portal in your default browser
+  tls       Upgrade an existing go-share.env config to enforced HTTPS-first LAN TLS
+  trust-ca  Install this node's (or a peer's) local Root CA into your OS trust store
   discover  Browse the local network for active go-share nodes via mDNS/DNS-SD
   send      Upload a file or directory to a LAN node via verified resumable chunks
   watch     Watch a local directory and automatically upload new/modified files to a LAN node
@@ -143,7 +151,8 @@ func runInit(args []string, in io.Reader, out, errOut io.Writer) error {
 	var opts bootstrap.InitOptions
 	fs.StringVar(&opts.ConfigPath, "config", "", "Path to configuration file (default: OS user config directory)")
 	fs.StringVar(&opts.DataDir, "data-dir", "", "Path to data directory for uploads and certs")
-	fs.StringVar(&opts.HTTPAddr, "http-addr", ":8080", "HTTP listen address")
+	fs.StringVar(&opts.HTTPAddr, "http-addr", "", "Listen address (default :8443 for HTTPS, or :8080 with --insecure-http)")
+	fs.BoolVar(&opts.InsecureHTTP, "insecure-http", false, "Initialize with plain HTTP (TLS_MODE=off) instead of enforced HTTPS")
 	fs.StringVar(&opts.DBDriver, "db-driver", "local", "Database driver (local, memory, or postgres)")
 	fs.StringVar(&opts.StorageDriver, "storage-driver", "local", "Storage driver (local or s3)")
 	fs.BoolVar(&opts.NonInteractive, "non-interactive", false, "Skip interactive prompts and apply defaults/flags")
@@ -479,6 +488,31 @@ func runServe(args []string, errOut io.Writer) error {
 			"preferred_groups", info.PreferredGroups,
 			"ca_download_path", "/ca.crt",
 		)
+		// Periodically refresh LAN IP SANs so DHCP changes or Wi-Fi switches hot-reload seamlessly.
+		go func(m *tlsutil.Manager, hosts []string) {
+			ticker := time.NewTicker(60 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					eps, dErr := lan.DiscoverEndpoints()
+					if dErr != nil {
+						continue
+					}
+					var ips []netip.Addr
+					for _, ep := range eps {
+						if ep.Class == lan.ClassLAN || ep.Class == lan.ClassVPN || ep.Class == lan.ClassLoopback {
+							ips = append(ips, ep.Addr)
+						}
+					}
+					if rotated, rErr := m.RefreshSANs(hosts, ips); rErr == nil && rotated {
+						logger.Info("hot-reloaded LAN TLS leaf certificate after IP/SAN change", "san_ips", m.Info().SANIPs)
+					}
+				}
+			}
+		}(mgr, append([]string(nil), hostnames...))
 	case tlsutil.ModeCustom:
 		var err error
 		tlsConfig, err = tlsutil.NewCustomTLSConfig(cfg.TLSCertFile, cfg.TLSKeyFile, cfg.PQCProfile)
@@ -669,20 +703,14 @@ func runServe(args []string, errOut io.Writer) error {
 		redirectSrv = &http.Server{
 			Addr:              cfg.HTTPRedirectAddr,
 			ReadHeaderTimeout: 5 * time.Second,
-			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				host := r.Host
-				if h, _, err := net.SplitHostPort(host); err == nil {
-					host = h
-				}
-				targetHost := host
-				if httpsPort != "" && httpsPort != "443" {
-					targetHost = net.JoinHostPort(host, httpsPort)
-				}
-				http.Redirect(w, r, "https://"+targetHost+r.URL.RequestURI(), http.StatusPermanentRedirect)
-			}),
+			Handler:           newHTTPRedirectHandler(httpsPort, localNode.Name, caCertPEM, tlsCertInfo),
 		}
 		go func() {
-			logger.Info("starting HTTP->HTTPS redirect listener", "addr", cfg.HTTPRedirectAddr)
+			logger.Info("starting HTTP->HTTPS redirect & /trust CA onboarding listener",
+				"addr", cfg.HTTPRedirectAddr,
+				"trust_path", "/trust",
+				"ca_path", "/ca.crt",
+			)
 			if err := redirectSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				logger.Warn("HTTP redirect listener stopped", "error", err)
 			}
