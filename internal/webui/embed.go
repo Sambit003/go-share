@@ -58,7 +58,7 @@ func buildCSPHeader() string {
 	if len(sorted) > 0 {
 		scriptSrc += " " + strings.Join(sorted, " ")
 	}
-	return "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src " + scriptSrc + "; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'"
+	return "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src " + scriptSrc + "; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'"
 }
 
 func setSecurityHeaders(w http.ResponseWriter) {

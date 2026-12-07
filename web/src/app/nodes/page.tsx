@@ -20,10 +20,17 @@ import { useApp } from "@/components/providers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { HoldButton } from "@/components/ui/hold-button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api, MeshTransferJob, PairingOffer } from "@/lib/api";
 import { cn, formatDateTime, truncateHash } from "@/lib/utils";
+
+function directLANURL(urls?: string[]): string {
+  if (!urls || urls.length === 0) return "";
+  const direct = urls.find((u) => !u.includes(".local") && !u.includes("127.0.0.1") && !u.includes("localhost"));
+  return direct || urls[0];
+}
 
 function MeshNodesWorkspace() {
   const { selfNode, peers, refreshPeers, peerDisplayName, eventTick } = useApp();
@@ -32,7 +39,7 @@ function MeshNodesWorkspace() {
   const [pairCode, setPairCode] = React.useState("");
   const [transfers, setTransfers] = React.useState<MeshTransferJob[]>([]);
   const [busy, setBusy] = React.useState(false);
-  const [copiedFP, setCopiedFP] = React.useState(false);
+  const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
 
   const loadTransfers = React.useCallback(async () => {
     try {
@@ -47,6 +54,14 @@ function MeshNodesWorkspace() {
     refreshPeers();
     loadTransfers();
   }, [refreshPeers, loadTransfers, eventTick["mesh.peer_online"], eventTick["mesh.transfer_progress"]]);
+
+  const copyValue = (key: string, val: string, label: string) => {
+    if (!val) return;
+    navigator.clipboard.writeText(val).catch(() => {});
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
+    toast.success(`${label} copied`);
+  };
 
   const handleStartPairing = async () => {
     setBusy(true);
@@ -101,6 +116,8 @@ function MeshNodesWorkspace() {
     }
   };
 
+  const selfLANURL = directLANURL(selfNode?.urls) || (typeof window !== "undefined" ? window.location.origin : "");
+
   return (
     <div className="space-y-6">
       {/* Local Node Identity */}
@@ -113,7 +130,7 @@ function MeshNodesWorkspace() {
                 {selfNode?.name || "This Node"}
               </CardTitle>
               <CardDescription>
-                Persistent ML-DSA-87 node identity advertised automatically over LAN mDNS/DNS-SD
+                Persistent ML-DSA-87 node identity advertised over LAN mDNS/DNS-SD + direct HTTP probes
               </CardDescription>
             </div>
             <Button
@@ -130,19 +147,29 @@ function MeshNodesWorkspace() {
         </CardHeader>
         <CardContent className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <div className="rounded-lg border bg-muted/25 p-3">
-            <p className="text-xs text-muted-foreground">mDNS Hostname</p>
-            <p className="mt-1 truncate font-mono text-sm font-medium">{selfNode?.hostname || "—"}</p>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              {selfNode?.os}/{selfNode?.arch} · {selfNode?.version || "v0.2.0"}
-            </p>
+            <div className="flex items-center justify-between">
+              <p className="text-xs text-muted-foreground">Direct LAN Address</p>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-6 w-6"
+                onClick={() => copyValue("self-url", selfLANURL, "Direct LAN URL")}
+              >
+                {copiedKey === "self-url" ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+              </Button>
+            </div>
+            <p className="mt-1 truncate font-mono text-sm font-medium">{selfLANURL || "—"}</p>
+            <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">{selfNode?.hostname || "—"}</p>
           </div>
+
           <div className="rounded-lg border bg-muted/25 p-3">
-            <p className="text-xs text-muted-foreground">Node ID</p>
+            <p className="text-xs text-muted-foreground">Node ID &amp; Runtime</p>
             <p className="mt-1 truncate font-mono text-sm font-medium">{selfNode?.node_id || "—"}</p>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              {selfNode?.urls?.[0] || (typeof window !== "undefined" ? window.location.origin : "")}
+            <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
+              {selfNode?.os}/{selfNode?.arch} · {selfNode?.version || "dev"}
             </p>
           </div>
+
           <div className="rounded-lg border bg-muted/25 p-3">
             <div className="flex items-center justify-between">
               <p className="text-xs text-muted-foreground">ML-DSA-87 Fingerprint</p>
@@ -150,15 +177,9 @@ function MeshNodesWorkspace() {
                 variant="ghost"
                 size="icon"
                 className="h-6 w-6"
-                onClick={() => {
-                  if (selfNode?.signing_key_fp) {
-                    navigator.clipboard.writeText(selfNode.signing_key_fp).catch(() => {});
-                    setCopiedFP(true);
-                    setTimeout(() => setCopiedFP(false), 1500);
-                  }
-                }}
+                onClick={() => copyValue("self-fp", selfNode?.signing_key_fp || "", "Fingerprint")}
               >
-                {copiedFP ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedKey === "self-fp" ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
               </Button>
             </div>
             <p className="mt-1 truncate font-mono text-xs">{truncateHash(selfNode?.signing_key_fp, 14, 10)}</p>
@@ -184,13 +205,15 @@ function MeshNodesWorkspace() {
             </Button>
             {offer && (
               <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-4 text-center">
-                <p className="font-mono text-3xl font-bold tracking-[0.35em] text-sky-500">
+                <p className="font-mono text-3xl font-bold tracking-[0.35em] text-sky-500 tabular-nums">
                   {offer.code.slice(0, 3)} {offer.code.slice(3)}
                 </p>
                 <p className="mt-2 font-mono text-xs text-muted-foreground">
-                  {offer.url || (typeof window !== "undefined" ? window.location.origin : "")}
+                  {offer.url || selfLANURL}
                 </p>
-                <p className="mt-1 text-xs text-muted-foreground">Expires {formatDateTime(offer.expires_at)}</p>
+                <p className="mt-1 text-xs text-muted-foreground tabular-nums">
+                  Expires {formatDateTime(offer.expires_at)}
+                </p>
               </div>
             )}
           </CardContent>
@@ -202,12 +225,15 @@ function MeshNodesWorkspace() {
               <ShieldCheck className="h-4 w-4 text-emerald-500" /> Pair With Another Node
             </CardTitle>
             <CardDescription>
-              Click <strong>Pair</strong> on any discovered LAN peer below, or enter its URL &amp; 6-digit code.
+              Click <strong>Pair</strong> on any discovered LAN peer below, or enter its direct LAN URL &amp; 6-digit code.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
             <Input
               type="url"
+              autoCapitalize="none"
+              autoCorrect="off"
+              enterKeyHint="next"
               placeholder="http://192.168.0.129:8080 or https://goshare-linux.local:8443"
               value={peerURL}
               onChange={(e) => setPeerURL(e.target.value)}
@@ -215,8 +241,11 @@ function MeshNodesWorkspace() {
             <div className="flex gap-2">
               <Input
                 maxLength={6}
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                enterKeyHint="go"
                 placeholder="6-digit code"
-                className="font-mono tracking-widest"
+                className="font-mono tracking-widest tabular-nums"
                 value={pairCode}
                 onChange={(e) => setPairCode(e.target.value.replace(/\D/g, ""))}
                 onKeyDown={(e) => e.key === "Enter" && handleAcceptPairing()}
@@ -247,54 +276,62 @@ function MeshNodesWorkspace() {
           ) : (
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
               {peers.map((p) => {
-                const primaryURL = p.urls?.[0] || "";
+                const lanURL = directLANURL(p.urls);
+                const mdnsURL = p.urls?.find((u) => u.includes(".local"));
                 return (
                   <div key={p.node_id} className="flex flex-col justify-between gap-3 rounded-xl border bg-muted/20 p-4">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <p className="truncate font-semibold">{p.name || p.hostname || p.node_id}</p>
                         <p className="truncate font-mono text-xs text-muted-foreground">
-                          {p.os}/{p.arch} · {p.hostname || p.node_id}
+                          {p.os}/{p.arch} · {p.version || "peer"} · {p.hostname || p.node_id}
                         </p>
                       </div>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex shrink-0 items-center gap-1.5">
                         <Badge variant={p.online ? "success" : "secondary"}>{p.online ? "Online" : "Offline"}</Badge>
                         {p.paired && <Badge variant="default">Paired</Badge>}
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      {primaryURL ? (
-                        <a
-                          href={primaryURL}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 truncate font-mono text-sky-500 hover:underline"
-                        >
-                          {primaryURL} <ExternalLink className="h-3 w-3 shrink-0" />
-                        </a>
-                      ) : (
-                        <span className="text-muted-foreground">No reachable URL</span>
-                      )}
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="min-w-0 space-y-0.5">
+                        {lanURL ? (
+                          <a
+                            href={lanURL}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex max-w-full items-center gap-1 truncate font-mono text-sky-500 hover:underline"
+                          >
+                            {lanURL} <ExternalLink className="h-3 w-3 shrink-0" />
+                          </a>
+                        ) : (
+                          <span className="text-muted-foreground">No reachable URL</span>
+                        )}
+                        {mdnsURL && mdnsURL !== lanURL && (
+                          <p className="truncate font-mono text-[11px] text-muted-foreground">{mdnsURL}</p>
+                        )}
+                      </div>
 
                       {p.paired ? (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="h-7 text-destructive hover:text-destructive"
-                          onClick={() => handleUnpair(p.node_id, p.name || p.node_id)}
+                        <HoldButton
+                          onConfirm={() => handleUnpair(p.node_id, p.name || p.node_id)}
+                          holdingLabel={
+                            <>
+                              <Link2Off className="h-3.5 w-3.5" /> Unpairing...
+                            </>
+                          }
                         >
-                          <Link2Off className="h-3.5 w-3.5" /> Unpair
-                        </Button>
+                          <Link2Off className="h-3.5 w-3.5" /> Hold to Unpair
+                        </HoldButton>
                       ) : (
-                        primaryURL && (
+                        lanURL && (
                           <Button
                             variant="secondary"
                             size="sm"
-                            className="h-7"
+                            className="h-8"
                             onClick={() => {
-                              setPeerURL(primaryURL);
-                              toast.info(`Filled ${primaryURL} — enter its 6-digit pairing code above`);
+                              setPeerURL(lanURL);
+                              toast.info(`Filled ${lanURL} — enter its 6-digit pairing code above`);
                             }}
                           >
                             Pair
@@ -317,7 +354,7 @@ function MeshNodesWorkspace() {
             <Send className="h-4 w-4 text-emerald-500" /> Peer Transfer Queue ({transfers.length})
           </CardTitle>
           <CardDescription>
-            Durable encrypted pushes automatically resume and deliver the moment sleeping LAN peers reconnect via mDNS.
+            Durable encrypted pushes automatically resume and deliver the moment sleeping LAN peers reconnect.
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -359,7 +396,7 @@ function MeshNodesWorkspace() {
                         </p>
                       )}
                     </TableCell>
-                    <TableCell className="font-mono text-xs">{j.attempts}</TableCell>
+                    <TableCell className="font-mono text-xs tabular-nums">{j.attempts}</TableCell>
                     <TableCell className="text-right">
                       {(j.status === "pending" || j.status === "failed") && (
                         <Button
