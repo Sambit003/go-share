@@ -42,13 +42,26 @@ type meshHandler struct {
 	logger         *slog.Logger
 }
 
+// selfWithAttestation returns the local node snapshot plus an ML-DSA-87 signed Root CA attestation when TLS CA is active.
+func (h *meshHandler) selfWithAttestation() mesh.NodeInfo {
+	info := h.registry.Self()
+	if h.pairing != nil && h.pairing.Signer() != nil {
+		if caPEM := h.pairing.CACertPEM(); len(caPEM) > 0 {
+			if att, err := mesh.SignCAAttestation(h.pairing.Signer(), info.NodeID, caPEM, h.pairing.Now()); err == nil {
+				info.CAAttestation = att
+			}
+		}
+	}
+	return info
+}
+
 // self serves GET /api/v1/mesh/self (unauthenticated) with the local node's identity and ML-DSA-87 fingerprint.
 func (h *meshHandler) self(w http.ResponseWriter, r *http.Request) {
 	if h.registry == nil {
 		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh peer registry is not configured", "")
 		return
 	}
-	writeJSON(w, http.StatusOK, h.registry.Self())
+	writeJSON(w, http.StatusOK, h.selfWithAttestation())
 }
 
 // peers serves GET /api/v1/mesh/peers (authenticated) with the local node and all discovered/paired LAN peers.
@@ -177,7 +190,7 @@ func (h *meshHandler) rpcPing(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "ok",
 		"caller": peer.NodeID,
-		"node":   h.registry.Self(),
+		"node":   h.selfWithAttestation(),
 	})
 }
 
