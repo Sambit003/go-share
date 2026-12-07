@@ -183,8 +183,20 @@ func runClipboardBridge(
 ) error {
 	var (
 		mu       sync.Mutex
+		outMu    sync.Mutex
 		lastHash string
 	)
+	logOut := func(format string, args ...any) {
+		outMu.Lock()
+		fmt.Fprintf(out, format, args...)
+		outMu.Unlock()
+	}
+	logErr := func(format string, args ...any) {
+		outMu.Lock()
+		fmt.Fprintf(errOut, format, args...)
+		outMu.Unlock()
+	}
+
 	if initial, err := adapter.read(ctx); err == nil && initial != "" {
 		lastHash = sha256Hex(initial)
 	}
@@ -203,15 +215,17 @@ func runClipboardBridge(
 		lastHash = h
 		mu.Unlock()
 		if err := adapter.write(ctx, text); err != nil {
-			fmt.Fprintf(errOut, "clip sync write warning: %v\n", err)
+			logErr("clip sync write warning: %v\n", err)
 			return
 		}
-		fmt.Fprintf(out, "  [<-] Pulled %d bytes from LAN clipboard\n", len(text))
+		logOut("  [<-] Pulled %d bytes from LAN clipboard\n", len(text))
 	}
 
 	// Background SSE listener for instant remote clipboard updates from paired peers.
 	sseClient := newLANHTTPClient(0) // No overall timeout on long-lived SSE stream.
+	sseDone := make(chan struct{})
 	go func() {
+		defer close(sseDone)
 		for {
 			if ctx.Err() != nil {
 				return
@@ -225,14 +239,15 @@ func runClipboardBridge(
 		}
 	}()
 
-	fmt.Fprintf(out, "Live OS clipboard bridge active (%s, interval=%s). Press Ctrl+C to stop.\n", baseURL, interval)
+	logOut("Live OS clipboard bridge active (%s, interval=%s). Press Ctrl+C to stop.\n", baseURL, interval)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
-			fmt.Fprintln(out, "Clipboard bridge stopped.")
+			<-sseDone
+			logOut("Clipboard bridge stopped.\n")
 			return nil
 		case <-ticker.C:
 			text, err := adapter.read(ctx)
@@ -250,10 +265,10 @@ func runClipboardBridge(
 				continue
 			}
 			if err := pushRemoteClipboard(ctx, client, baseURL, token, text, ttlSeconds, true); err != nil {
-				fmt.Fprintf(errOut, "clip sync push warning: %v\n", err)
+				logErr("clip sync push warning: %v\n", err)
 				continue
 			}
-			fmt.Fprintf(out, "  [->] Broadcasted %d bytes to LAN clipboard\n", len(text))
+			logOut("  [->] Broadcasted %d bytes to LAN clipboard\n", len(text))
 		}
 	}
 }
