@@ -70,6 +70,14 @@ func setSecurityHeaders(w http.ResponseWriter) {
 
 // ServeIndex serves the embedded Next.js root portal (GET / and GET /app).
 func ServeIndex(w http.ResponseWriter, r *http.Request) {
+	if _, err := fs.Stat(distFS, "dist/index.html"); err != nil {
+		setSecurityHeaders(w)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Go-Share</title></head><body><h1>Go-Share API Running</h1><p>Embedded web UI assets were not built into this binary. Run <code>make build</code> (or <code>cd web &amp;&amp; npm run build:embed</code>) before <code>go build</code>.</p></body></html>"))
+		return
+	}
 	serveEmbeddedFile(w, "dist/index.html", "text/html; charset=utf-8", "no-cache")
 }
 

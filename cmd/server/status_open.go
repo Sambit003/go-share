@@ -1,0 +1,146 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os/exec"
+	"runtime"
+	"strings"
+	"time"
+
+	"go-share/internal/config"
+	"go-share/internal/mesh"
+)
+
+func runStatus(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+
+	var (
+		baseURL    string
+		configPath string
+		timeout    time.Duration
+	)
+	fs.StringVar(&baseURL, "url", "", "Target server base URL (auto-detected from config if omitted)")
+	fs.StringVar(&configPath, "config", "", "Path to configuration file")
+	fs.DurationVar(&timeout, "timeout", 3*time.Second, "HTTP probe timeout")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	targetURL, cfgUsed := resolveLocalServerURL(baseURL, configPath)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	info, err := fetchNodeSelf(ctx, targetURL, timeout)
+	if err != nil {
+		fmt.Fprintf(out, "Go-Share Status: OFFLINE (%s)\n", targetURL)
+		if cfgUsed != "" {
+			fmt.Fprintf(out, "Config:          %s\n", cfgUsed)
+		}
+		return fmt.Errorf("server unreachable at %s: %w", targetURL, err)
+	}
+
+	fmt.Fprintf(out, "Go-Share Status: RUNNING\n")
+	fmt.Fprintf(out, "Node:            %s (%s/%s)\n", info.Name, info.OS, info.Arch)
+	fmt.Fprintf(out, "Version:         %s\n", info.Version)
+	fmt.Fprintf(out, "Node ID:         %s\n", info.NodeID)
+	if info.Hostname != "" {
+		fmt.Fprintf(out, "mDNS Hostname:   %s\n", info.Hostname)
+	}
+	if len(info.URLs) > 0 {
+		fmt.Fprintf(out, "Reachable URLs:  %s\n", strings.Join(info.URLs, ", "))
+	} else {
+		fmt.Fprintf(out, "Endpoint:        %s\n", targetURL)
+	}
+	if cfgUsed != "" {
+		fmt.Fprintf(out, "Config:          %s\n", cfgUsed)
+	}
+	return nil
+}
+
+func runOpen(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("open", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+
+	var (
+		baseURL    string
+		configPath string
+	)
+	fs.StringVar(&baseURL, "url", "", "Target server base URL (auto-detected from config if omitted)")
+	fs.StringVar(&configPath, "config", "", "Path to configuration file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	targetURL, _ := resolveLocalServerURL(baseURL, configPath)
+	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
+		return errors.New("url must start with http:// or https://")
+	}
+	fmt.Fprintf(out, "Opening %s ...\n", targetURL)
+	return openBrowser(targetURL)
+}
+
+func resolveLocalServerURL(explicitURL, configPath string) (string, string) {
+	if u := strings.TrimRight(strings.TrimSpace(explicitURL), "/"); u != "" {
+		return u, ""
+	}
+	resolvedCfg := resolveExistingConfigPath(configPath)
+	scheme := "http"
+	port := "8080"
+	if resolvedCfg != "" {
+		if cfg, err := config.Load(resolvedCfg); err == nil {
+			if cfg.TLSMode == "auto" || cfg.TLSMode == "custom" {
+				scheme = "https"
+			}
+			if p, ok := parsePortUint16(cfg.HTTPAddr); ok {
+				port = fmt.Sprintf("%d", p)
+			}
+		}
+	}
+	return fmt.Sprintf("%s://127.0.0.1:%s", scheme, port), resolvedCfg
+}
+
+func fetchNodeSelf(ctx context.Context, baseURL string, timeout time.Duration) (*mesh.NodeInfo, error) {
+	client := &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy: nil, // Bypass system HTTP proxies for direct localhost/LAN probe.
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/v1/mesh/self", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected HTTP %d", resp.StatusCode)
+	}
+	var info mesh.NodeInfo
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&info); err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
+func openBrowser(targetURL string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL)
+	case "darwin":
+		cmd = exec.Command("open", targetURL)
+	default:
+		cmd = exec.Command("xdg-open", targetURL)
+	}
+	return cmd.Start()
+}

@@ -1,4 +1,4 @@
-.PHONY: web-install web-build build test vet dev-web dev-api
+.PHONY: web-install web-build build test vet dev dev-web dev-api
 
 web-install:
 	cd web && npm ci
@@ -15,6 +15,9 @@ vet:
 test: web-build
 	go vet ./...
 	go test -race -count=1 ./...
+
+dev:
+	./scripts/dev.sh
 
 dev-web:
 	cd web && npm run dev

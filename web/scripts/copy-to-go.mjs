@@ -14,6 +14,6 @@ if (!fs.existsSync(outDir)) {
 fs.rmSync(destDir, { recursive: true, force: true });
 fs.mkdirSync(destDir, { recursive: true });
 fs.cpSync(outDir, destDir, { recursive: true });
+fs.writeFileSync(path.join(destDir, ".gitkeep"), "");
 
-// Remove Next.js internal build-manifest text clutter not needed at runtime if any
 console.log(`Embedded Next.js static export -> ${destDir}`);

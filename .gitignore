@@ -22,11 +22,13 @@ uploads/
 data/
 tmp/
 
-# Next.js frontend build & dependencies (embedded into internal/webui/dist during build)
+# Next.js frontend build & dependencies (built into internal/webui/dist during make/CI/Docker builds)
 web/node_modules/
 web/.next/
 web/out/
 web/next-env.d.ts
+internal/webui/dist/*
+!internal/webui/dist/.gitkeep
 *.tsbuildinfo
 
 # IDE & OS files
