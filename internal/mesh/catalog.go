@@ -260,7 +260,7 @@ func (s *CatalogService) PushFileToPeer(ctx context.Context, ownerID, fileID, ta
 	// 3. Stream raw ciphertext blob to peer over ML-DSA-87 signed RPC
 	client := NewPeerHTTPClient(peer.CACertPEM, 5*time.Minute)
 	var lastErr error
-	for _, base := range peer.BaseURLs {
+	for _, base := range orderedDialURLs(peer.BaseURLs) {
 		blobStream, err := s.fileSvc.Storage().Get(ctx, file.StorageKey)
 		if err != nil {
 			return nil, err
@@ -444,7 +444,7 @@ func (s *CatalogService) ProxyDownload(ctx context.Context, w http.ResponseWrite
 			continue
 		}
 		client := NewPeerHTTPClient(peer.CACertPEM, 5*time.Minute)
-		for _, base := range peer.BaseURLs {
+		for _, base := range orderedDialURLs(peer.BaseURLs) {
 			target := strings.TrimRight(base, "/") + "/api/v1/mesh/rpc/files/" + file.ID + "/download"
 			method := r.Method
 			if method != http.MethodHead {

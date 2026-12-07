@@ -107,6 +107,7 @@ func NewPairingService(
 		now:       time.Now,
 	}
 	if peers != nil && registry != nil {
+		registry.SetTrustedPeerLister(peers.List)
 		if existing, err := peers.List(ctx); err == nil {
 			registry.LoadTrustedPeers(existing)
 		}
@@ -465,7 +466,7 @@ func validateAndBuildTrustedPeer(
 		Hostname:          node.Hostname,
 		OS:                node.OS,
 		Arch:              node.Arch,
-		BaseURLs:          append([]string(nil), node.URLs...),
+		BaseURLs:          filterRemotePeerURLs(node.URLs),
 		SigningAlgorithm:  string(alg),
 		SigningPublicKey:  append([]byte(nil), pubKey...),
 		FingerprintSHA384: fp,

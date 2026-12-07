@@ -2,13 +2,18 @@ package mesh
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"go-share/internal/crypto"
 	"go-share/internal/discovery/mdns"
+	"go-share/internal/domain"
 )
 
 func TestMDNSHostnameSanitization(t *testing.T) {
@@ -125,5 +130,154 @@ func TestPeerRegistryDiscoverySelfFilterAndTTL(t *testing.T) {
 	_ = reg.ScanOnce(context.Background(), time.Second, 30*time.Second)
 	if got := reg.ListPeers(); len(got) != 0 {
 		t.Fatalf("expected unpaired stale peer to be evicted after 3*TTL, got %+v", got)
+	}
+}
+
+func TestFilterRemotePeerURLsAndDialOrder(t *testing.T) {
+	in := []string{
+		"http://goshare-win.local:8080/",
+		"http://192.168.0.129:8080",
+		"http://127.0.0.1:8080",
+		"http://localhost:8080",
+		"http://[::1]:8080",
+		"http://192.168.0.129:8080/",
+		"http://nas.home.arpa:8080",
+	}
+
+	gotFiltered := filterRemotePeerURLs(in)
+	wantFiltered := []string{
+		"http://goshare-win.local:8080",
+		"http://192.168.0.129:8080",
+		"http://nas.home.arpa:8080",
+	}
+	if !reflect.DeepEqual(gotFiltered, wantFiltered) {
+		t.Fatalf("filterRemotePeerURLs = %v, want %v", gotFiltered, wantFiltered)
+	}
+
+	gotDial := orderedDialURLs(in)
+	wantDial := []string{
+		"http://192.168.0.129:8080",
+		"http://nas.home.arpa:8080",
+		"http://goshare-win.local:8080",
+	}
+	if !reflect.DeepEqual(gotDial, wantDial) {
+		t.Fatalf("orderedDialURLs = %v, want %v", gotDial, wantDial)
+	}
+
+	// Loopback-only URLs (e.g. local tests) must be preserved.
+	loopOnly := []string{"http://127.0.0.1:45678"}
+	if got := filterRemotePeerURLs(loopOnly); !reflect.DeepEqual(got, loopOnly) {
+		t.Fatalf("loopback-only URLs should be preserved, got %v", got)
+	}
+}
+
+func TestPeerRegistryHTTPProbeMarksPairedPeerOnlineWhenMDNSBlocked(t *testing.T) {
+	signer, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner: %v", err)
+	}
+	self := BuildLocalNodeInfo(signer, "Linux-Desktop", "goshare-linux", []string{"http://192.168.0.105:8080"}, false)
+
+	remoteNodeID := "1122334455667788"
+	serveNodeID := remoteNodeID
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/mesh/self" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(NodeInfo{
+			NodeID:   serveNodeID,
+			Name:     "SAMBIT_AVB_S14O",
+			Hostname: "goshare-sambit-avb-s14o.local",
+			OS:       "windows",
+			Arch:     "amd64",
+			Version:  "v0.2.2",
+			URLs:     []string{"http://goshare-sambit-avb-s14o.local:8080", "http://127.0.0.1:8080"},
+			Online:   true,
+		})
+	}))
+	defer remoteSrv.Close()
+
+	reg := NewPeerRegistry(self, nil)
+	now := time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC)
+	reg.SetClock(func() time.Time { return now })
+	reg.SetProbeTimeout(time.Second)
+
+	// Simulate Wi-Fi multicast isolation: mDNS returns zero peers.
+	reg.SetBrowseFunc(func(ctx context.Context, serviceType string, timeout time.Duration) ([]mdns.DiscoveredPeer, error) {
+		return nil, nil
+	})
+
+	trustedPeer := domain.TrustedPeer{
+		NodeID:   remoteNodeID,
+		Name:     "SAMBIT_AVB_S14O",
+		Hostname: "goshare-sambit-avb-s14o.local",
+		OS:       "windows",
+		Arch:     "amd64",
+		BaseURLs: []string{remoteSrv.URL},
+		PairedAt: now.Add(-time.Hour),
+	}
+	reg.LoadTrustedPeers([]domain.TrustedPeer{trustedPeer})
+	reg.SetTrustedPeerLister(func(ctx context.Context) ([]domain.TrustedPeer, error) {
+		return []domain.TrustedPeer{trustedPeer}, nil
+	})
+
+	onlineEvents := 0
+	reg.SetOnPeerOnline(func(n NodeInfo) {
+		if n.NodeID == remoteNodeID {
+			onlineEvents++
+		}
+	})
+
+	// Starts offline right after LoadTrustedPeers.
+	initial := reg.ListPeers()
+	if len(initial) != 1 || initial[0].Online || !initial[0].Paired {
+		t.Fatalf("expected 1 paired offline peer initially, got %+v", initial)
+	}
+
+	// ScanOnce with mismatched node_id must NOT mark peer online.
+	serveNodeID = "ffffffffffffffff"
+	if err := reg.ScanOnce(context.Background(), 100*time.Millisecond, 30*time.Second); err != nil {
+		t.Fatalf("ScanOnce mismatch: %v", err)
+	}
+	if got := reg.ListPeers(); len(got) != 1 || got[0].Online {
+		t.Fatalf("expected peer to stay offline on node_id mismatch, got %+v", got)
+	}
+
+	// ScanOnce with matching node_id marks peer online and fires onPeerOnline once.
+	serveNodeID = remoteNodeID
+	if err := reg.ScanOnce(context.Background(), 100*time.Millisecond, 30*time.Second); err != nil {
+		t.Fatalf("ScanOnce probe: %v", err)
+	}
+	peers := reg.ListPeers()
+	if len(peers) != 1 || !peers[0].Online || peers[0].Version != "v0.2.2" {
+		t.Fatalf("expected peer online via HTTP probe with v0.2.2, got %+v", peers)
+	}
+	if onlineEvents != 1 {
+		t.Fatalf("expected 1 onPeerOnline event, got %d", onlineEvents)
+	}
+
+	// Second scan 20s later keeps peer online without duplicate online event.
+	now = now.Add(20 * time.Second)
+	if err := reg.ScanOnce(context.Background(), 100*time.Millisecond, 30*time.Second); err != nil {
+		t.Fatalf("ScanOnce heartbeat: %v", err)
+	}
+	if peers := reg.ListPeers(); len(peers) != 1 || !peers[0].Online {
+		t.Fatalf("expected peer to remain online, got %+v", peers)
+	}
+	if onlineEvents != 1 {
+		t.Fatalf("expected still 1 onPeerOnline event, got %d", onlineEvents)
+	}
+
+	// Peer stops responding -> after TTL, marked offline but retained because Paired=true.
+	remoteSrv.Close()
+	now = now.Add(35 * time.Second)
+	if err := reg.ScanOnce(context.Background(), 100*time.Millisecond, 30*time.Second); err != nil {
+		t.Fatalf("ScanOnce offline: %v", err)
+	}
+	peers = reg.ListPeers()
+	if len(peers) != 1 || peers[0].Online || !peers[0].Paired {
+		t.Fatalf("expected paired peer to transition to offline (retained), got %+v", peers)
 	}
 }

@@ -196,13 +196,14 @@ func DoSignedPeerJSON(
 	body []byte,
 	now time.Time,
 ) (*http.Response, error) {
-	if len(peer.BaseURLs) == 0 {
+	dialURLs := orderedDialURLs(peer.BaseURLs)
+	if len(dialURLs) == 0 {
 		return nil, fmt.Errorf("peer %s has no reachable URLs", peer.NodeID)
 	}
 	client := NewPeerHTTPClient(peer.CACertPEM, 15*time.Second)
 
 	var lastErr error
-	for _, base := range peer.BaseURLs {
+	for _, base := range dialURLs {
 		target := strings.TrimRight(base, "/") + endpointPath
 		req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(body))
 		if err != nil {

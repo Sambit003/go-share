@@ -603,9 +603,8 @@ func runServe(args []string, errOut io.Writer) error {
 			go meshCatalog.BroadcastDelete(context.Background(), fileID)
 		},
 	)
-	if cfg.MDNSEnabled {
-		meshRegistry.StartWatcher(ctx, mesh.DefaultBrowseInterval, mesh.DefaultBrowseTimeout, mesh.DefaultPeerTTL)
-	}
+	meshRegistry.SetMDNSEnabled(cfg.MDNSEnabled)
+	meshRegistry.StartWatcher(ctx, mesh.DefaultBrowseInterval, mesh.DefaultBrowseTimeout, mesh.DefaultPeerTTL)
 
 	// Wire HTTP API
 	handler := httpapi.NewHandler(httpapi.Dependencies{
