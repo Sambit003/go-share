@@ -1325,7 +1325,7 @@ func TestEmbeddedWebUIShareQRAndPINQuickDrop(t *testing.T) {
 	_, aliceToken, _ := env.registerUser(t, "alice-ui@example.com", "Alice", "Password123!")
 
 	// 1. Embedded Next.js + shadcn/ui Web UI & strict SHA-256 CSP headers (zero external CDNs)
-	for _, path := range []string{"/", "/app", "/nodes", "/clipboard", "/drop", "/security", "/logo.svg", "/icon.svg", "/s/dummy-token"} {
+	for _, path := range []string{"/", "/app", "/nodes", "/clipboard", "/drop", "/security", "/index.txt", "/nodes.txt", "/logo.svg", "/icon.svg", "/s/dummy-token"} {
 		resp := env.doJSON(t, http.MethodGet, path, "", nil, nil)
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
