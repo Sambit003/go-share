@@ -727,6 +727,8 @@ func runServe(args []string, errOut io.Writer) error {
 		return err
 	case <-ctx.Done():
 		logger.Info("shutdown signal received, draining connections")
+		// Close active SSE streams first so srv.Shutdown drains immediately instead of timing out.
+		eventBroker.Close()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if redirectSrv != nil {
