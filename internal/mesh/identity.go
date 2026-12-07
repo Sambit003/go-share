@@ -22,10 +22,11 @@ type NodeInfo struct {
 	Version      string    `json:"version"`
 	URLs         []string  `json:"urls"`
 	TLS          bool      `json:"tls"`
-	SigningKeyFP string    `json:"signing_key_fp"`
-	Paired       bool      `json:"paired"`
-	Online       bool      `json:"online"`
-	LastSeenAt   time.Time `json:"last_seen_at"`
+	SigningKeyFP  string         `json:"signing_key_fp"`
+	Paired        bool           `json:"paired"`
+	Online        bool           `json:"online"`
+	LastSeenAt    time.Time      `json:"last_seen_at"`
+	CAAttestation *CAAttestation `json:"ca_attestation,omitempty"`
 }
 
 // SanitizeDNSLabel converts an arbitrary host string into a valid RFC 1035/6762 DNS label

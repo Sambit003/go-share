@@ -80,15 +80,16 @@ type activePairingOffer struct {
 
 // PairingService orchestrates zero-cloud mutual ML-DSA-87 node pairing and trusted peer management.
 type PairingService struct {
-	mu             sync.Mutex
-	registry       *PeerRegistry
-	peers          repository.TrustedPeerRepository
-	signer         crypto.Signer
-	caCertPEM      []byte
-	now            func() time.Time
-	offer            *activePairingOffer
-	onPairedHooks    []func(domain.TrustedPeer)
-	onUnpairedHooks  []func(nodeID string)
+	mu              sync.Mutex
+	registry        *PeerRegistry
+	peers           repository.TrustedPeerRepository
+	signer          crypto.Signer
+	caCertPEM       []byte
+	caBootstrapPort string
+	now             func() time.Time
+	offer           *activePairingOffer
+	onPairedHooks   []func(domain.TrustedPeer)
+	onUnpairedHooks []func(nodeID string)
 }
 
 // NewPairingService constructs a PairingService and hydrates the PeerRegistry with existing paired peers.
@@ -108,11 +109,27 @@ func NewPairingService(
 	}
 	if peers != nil && registry != nil {
 		registry.SetTrustedPeerLister(peers.List)
+		registry.SetTrustedPeerUpserter(peers.Upsert)
 		if existing, err := peers.List(ctx); err == nil {
 			registry.LoadTrustedPeers(existing)
 		}
 	}
 	return ps, nil
+}
+
+// CACertPEM returns a copy of this node's local HTTPS Root CA certificate PEM (if enabled).
+func (s *PairingService) CACertPEM() []byte {
+	if len(s.caCertPEM) == 0 {
+		return nil
+	}
+	return append([]byte(nil), s.caCertPEM...)
+}
+
+// SetCABootstrapPort overrides the plain-HTTP /ca.crt bootstrap port used during HTTPS peer pairing (intended for tests).
+func (s *PairingService) SetCABootstrapPort(port string) {
+	s.mu.Lock()
+	s.caBootstrapPort = strings.TrimSpace(port)
+	s.mu.Unlock()
 }
 
 // SetClock overrides the time source (intended for deterministic tests).
@@ -307,14 +324,27 @@ func (s *PairingService) AcceptPairing(ctx context.Context, in AcceptPairingInpu
 		return nil, err
 	}
 
-	client := NewPeerHTTPClient(in.PeerCACertPEM, 15*time.Second)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, peerURL+"/api/v1/mesh/pair/complete", bytes.NewReader(reqBody))
-	if err != nil {
-		return nil, err
+	doPairRequest := func(caPEM []byte) (*http.Response, error) {
+		client := NewPeerHTTPClient(caPEM, 15*time.Second)
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, peerURL+"/api/v1/mesh/pair/complete", bytes.NewReader(reqBody))
+		if err != nil {
+			return nil, err
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		return client.Do(httpReq)
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := client.Do(httpReq)
+	var bootstrappedCA []byte
+	resp, err := doPairRequest(in.PeerCACertPEM)
+	if err != nil && len(in.PeerCACertPEM) == 0 && isUnknownAuthorityError(err) {
+		s.mu.Lock()
+		bootstrapPort := s.caBootstrapPort
+		s.mu.Unlock()
+		if caPEM, caErr := fetchBootstrapCA(ctx, peerURL, bootstrapPort, 5*time.Second); caErr == nil {
+			bootstrappedCA = caPEM
+			resp, err = doPairRequest(bootstrappedCA)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("contact peer %s: %w", peerURL, err)
 	}
@@ -336,15 +366,27 @@ func (s *PairingService) AcceptPairing(ctx context.Context, in AcceptPairingInpu
 		return nil, fmt.Errorf("decode peer pairing response: %w", err)
 	}
 
-	// Ensure the peer URL we just reached is included first in BaseURLs.
-	pairResp.Node.URLs = prependUniqueURL(peerURL, pairResp.Node.URLs)
+	// Capture final reachable origin (e.g. if http://:8080 308-redirected to https://:8443).
+	effectiveURL := peerURL
+	if resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.Host != "" {
+		effectiveURL = resp.Request.URL.Scheme + "://" + resp.Request.URL.Host
+	}
+	pairResp.Node.URLs = prependUniqueURL(effectiveURL, pairResp.Node.URLs)
+
+	pinnedCA := pairResp.CACertPEM
+	if len(pinnedCA) == 0 && len(bootstrappedCA) > 0 {
+		pinnedCA = bootstrappedCA
+	}
+	if len(bootstrappedCA) > 0 && len(pinnedCA) > 0 && !bytes.Equal(bytes.TrimSpace(pinnedCA), bytes.TrimSpace(bootstrappedCA)) {
+		return nil, errors.New("peer pairing Root CA mismatch between bootstrap and handshake response")
+	}
 
 	now := s.Now()
 	peer, err := validateAndBuildTrustedPeer(
 		pairResp.Node,
 		pairResp.SigningAlgorithm,
 		pairResp.SigningPublicKey,
-		pairResp.CACertPEM,
+		pinnedCA,
 		strings.TrimSpace(in.ExpectedFingerprint),
 		now,
 	)

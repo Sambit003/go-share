@@ -36,18 +36,23 @@ type BrowseFunc func(ctx context.Context, serviceType string, timeout time.Durat
 // TrustedPeerLister returns persisted paired peers (including pinned Root CA PEMs) for direct HTTP liveness probing.
 type TrustedPeerLister func(ctx context.Context) ([]domain.TrustedPeer, error)
 
+// TrustedPeerUpserter persists updates to a paired peer record (e.g., an ML-DSA-87 verified Root CA upgrade).
+type TrustedPeerUpserter func(ctx context.Context, peer *domain.TrustedPeer) error
+
 // PeerRegistry maintains a live, thread-safe view of discovered and paired Go-Share LAN nodes.
 type PeerRegistry struct {
-	mu                sync.RWMutex
-	self              NodeInfo
-	peers             map[string]*NodeInfo // keyed by NodeID (or fallback URL/instance key for legacy v0.1.0 peers)
-	now               func() time.Time
-	browseFn          BrowseFunc
-	mdnsEnabled       bool
-	trustedPeerLister TrustedPeerLister
-	probeTimeout      time.Duration
-	logger            *slog.Logger
-	onPeerOnlineHooks []func(NodeInfo)
+	mu                  sync.RWMutex
+	self                NodeInfo
+	peers               map[string]*NodeInfo // keyed by NodeID (or fallback URL/instance key for legacy v0.1.0 peers)
+	now                 func() time.Time
+	browseFn            BrowseFunc
+	mdnsEnabled         bool
+	trustedPeerLister   TrustedPeerLister
+	trustedPeerUpserter TrustedPeerUpserter
+	caBootstrapPort     string
+	probeTimeout        time.Duration
+	logger              *slog.Logger
+	onPeerOnlineHooks   []func(NodeInfo)
 }
 
 // NewPeerRegistry creates a PeerRegistry initialized with the local node's identity.
@@ -93,6 +98,21 @@ func (r *PeerRegistry) SetMDNSEnabled(enabled bool) {
 func (r *PeerRegistry) SetTrustedPeerLister(fn TrustedPeerLister) {
 	r.mu.Lock()
 	r.trustedPeerLister = fn
+	r.mu.Unlock()
+}
+
+// SetTrustedPeerUpserter registers a persistence callback so ProbePairedPeers can store an ML-DSA-87
+// verified Root CA upgrade when an already-paired peer enables HTTPS-first TLS.
+func (r *PeerRegistry) SetTrustedPeerUpserter(fn TrustedPeerUpserter) {
+	r.mu.Lock()
+	r.trustedPeerUpserter = fn
+	r.mu.Unlock()
+}
+
+// SetCABootstrapPort overrides the plain-HTTP /ca.crt bootstrap port used for verified CA upgrades (intended for tests).
+func (r *PeerRegistry) SetCABootstrapPort(port string) {
+	r.mu.Lock()
+	r.caBootstrapPort = strings.TrimSpace(port)
 	r.mu.Unlock()
 }
 
@@ -359,9 +379,10 @@ func (r *PeerRegistry) ScanOnce(ctx context.Context, browseTimeout, peerTTL time
 }
 
 type probeCandidate struct {
-	nodeID    string
-	urls      []string
-	caCertPEM []byte
+	nodeID      string
+	urls        []string
+	caCertPEM   []byte
+	trustedPeer *domain.TrustedPeer
 }
 
 // ProbePairedPeers directly probes paired peers via GET /api/v1/mesh/self when they were not
@@ -409,10 +430,12 @@ func (r *PeerRegistry) ProbePairedPeers(ctx context.Context) {
 				if len(urls) == 0 {
 					continue
 				}
+				tpCopy := tp.Clone()
 				candidates = append(candidates, probeCandidate{
-					nodeID:    tp.NodeID,
-					urls:      urls,
-					caCertPEM: append([]byte(nil), tp.CACertPEM...),
+					nodeID:      tp.NodeID,
+					urls:        urls,
+					caCertPEM:   append([]byte(nil), tp.CACertPEM...),
+					trustedPeer: &tpCopy,
 				})
 			}
 		}
@@ -461,6 +484,12 @@ func (r *PeerRegistry) ProbePairedPeers(ctx context.Context) {
 }
 
 func (r *PeerRegistry) probeSinglePeer(ctx context.Context, cand probeCandidate, timeout time.Duration) {
+	r.mu.RLock()
+	upserter := r.trustedPeerUpserter
+	bootstrapPort := r.caBootstrapPort
+	nowFn := r.now
+	r.mu.RUnlock()
+
 	client := NewPeerHTTPClient(cand.caCertPEM, timeout)
 	for _, base := range cand.urls {
 		if ctx.Err() != nil {
@@ -474,11 +503,20 @@ func (r *PeerRegistry) probeSinglePeer(ctx context.Context, cand probeCandidate,
 		}
 		resp, err := client.Do(req)
 		if err != nil {
+			if isUnknownAuthorityError(err) && cand.trustedPeer != nil && len(cand.trustedPeer.SigningPublicKey) > 0 {
+				upgraded := r.tryVerifiedCAUpgrade(ctx, cand, base, bootstrapPort, timeout, nowFn, upserter)
+				cancel()
+				if upgraded {
+					return
+				}
+				continue
+			}
 			cancel()
 			continue
 		}
 		var info NodeInfo
 		decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&info)
+		finalBase := effectiveOrigin(resp, base)
 		_ = resp.Body.Close()
 		cancel()
 
@@ -491,10 +529,88 @@ func (r *PeerRegistry) probeSinglePeer(ctx context.Context, cand probeCandidate,
 
 		// Preserve the peer's advertised URLs (filtered of remote loopback) and ensure the
 		// URL that just answered stays present.
-		info.URLs = filterRemotePeerURLs(append(info.URLs, base))
+		info.CAAttestation = nil
+		info.URLs = filterRemotePeerURLs(append(info.URLs, finalBase))
 		r.UpsertDiscovered(info)
 		return
 	}
+}
+
+// tryVerifiedCAUpgrade fetches a peer's candidate Root CA from its plain-HTTP /ca.crt endpoint,
+// probes GET /api/v1/mesh/self over strict TLS pinned to that CA, and ONLY persists the CA if the
+// peer's ML-DSA-87 CAAttestation verifies against the already-paired SigningPublicKey.
+func (r *PeerRegistry) tryVerifiedCAUpgrade(
+	ctx context.Context,
+	cand probeCandidate,
+	baseURL string,
+	bootstrapPort string,
+	timeout time.Duration,
+	nowFn func() time.Time,
+	upserter TrustedPeerUpserter,
+) bool {
+	caPEM, err := fetchBootstrapCA(ctx, baseURL, bootstrapPort, timeout)
+	if err != nil {
+		return false
+	}
+
+	pctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	candClient := NewPeerHTTPClient(caPEM, timeout)
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/v1/mesh/self", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := candClient.Do(req)
+	if err != nil {
+		return false
+	}
+	var info NodeInfo
+	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&info)
+	finalBase := effectiveOrigin(resp, baseURL)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || decodeErr != nil {
+		return false
+	}
+	if info.NodeID == "" || !strings.EqualFold(info.NodeID, cand.nodeID) {
+		return false
+	}
+
+	if err := VerifyCAAttestation(cand.trustedPeer, info.CAAttestation, caPEM, nowFn()); err != nil {
+		if r.logger != nil {
+			r.logger.Warn("rejected unverified peer Root CA upgrade", "node_id", cand.nodeID, "url", baseURL, "error", err)
+		}
+		return false
+	}
+
+	mergedURLs := filterRemotePeerURLs(append(info.URLs, finalBase))
+	if upserter != nil {
+		updated := cand.trustedPeer.Clone()
+		updated.CACertPEM = append([]byte(nil), caPEM...)
+		updated.BaseURLs = prependUniqueURL(finalBase, filterRemotePeerURLs(append(mergedURLs, updated.BaseURLs...)))
+		if err := upserter(ctx, &updated); err != nil && r.logger != nil {
+			r.logger.Warn("failed to persist verified peer Root CA upgrade", "node_id", cand.nodeID, "error", err)
+		}
+	}
+	if r.logger != nil {
+		r.logger.Info("verified ML-DSA-87 CA attestation and pinned upgraded TLS Root CA for paired peer",
+			"node_id", cand.nodeID,
+			"name", cand.trustedPeer.Name,
+			"url", finalBase,
+		)
+	}
+
+	info.CAAttestation = nil
+	info.URLs = mergedURLs
+	r.UpsertDiscovered(info)
+	return true
+}
+
+func effectiveOrigin(resp *http.Response, fallbackBase string) string {
+	if resp != nil && resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.Host != "" {
+		return resp.Request.URL.Scheme + "://" + resp.Request.URL.Host
+	}
+	return fallbackBase
 }
 
 // StartWatcher launches a background goroutine that periodically scans the LAN via mDNS
