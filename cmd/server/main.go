@@ -62,6 +62,10 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runInit(args[1:], in, out, errOut)
 	case "doctor":
 		return runDoctor(args[1:], out, errOut)
+	case "status":
+		return runStatus(args[1:], out, errOut)
+	case "open":
+		return runOpen(args[1:], out, errOut)
 	case "discover":
 		return runDiscover(args[1:], out, errOut)
 	case "send":
@@ -101,6 +105,8 @@ Usage:
   go-share [serve] [--config PATH] [--auto-init]
   go-share init     [--config PATH] [--data-dir PATH] [--http-addr ADDR] [--non-interactive] [--force]
   go-share doctor   [--config PATH]
+  go-share status   [--url URL] [--config PATH]
+  go-share open     [--url URL] [--config PATH]
   go-share discover  [--timeout 2s] [--service _goshare._tcp]
   go-share send      <file-or-dir> --to <node-name-or-url> [--token JWT | --email E --password P]
   go-share watch     <dir> --to <node-name-or-url> [--interval 2s] [--once]
@@ -116,6 +122,8 @@ Commands:
   serve     Start the HTTP API server (default command)
   init      Generate a secure first-run configuration file with random 256-bit secrets
   doctor    Validate configuration, file permissions, key strength, and storage writability
+  status    Check whether a local go-share server is running and print node/mesh info
+  open      Open the running go-share web portal in your default browser
   discover  Browse the local network for active go-share nodes via mDNS/DNS-SD
   send      Upload a file or directory to a LAN node via verified resumable chunks
   watch     Watch a local directory and automatically upload new/modified files to a LAN node
@@ -742,6 +750,14 @@ func resolveExistingConfigPath(explicit string) string {
 	if paths, err := bootstrap.ResolvePaths("", ""); err == nil {
 		if _, err := os.Stat(paths.ConfigFile); err == nil {
 			return paths.ConfigFile
+		}
+	}
+	// Cross-platform fallback: also check ~/.config/go-share/go-share.env (helps Windows users
+	// who initialized under ~/.config instead of %APPDATA%).
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		xdgFallback := filepath.Join(home, ".config", "go-share", "go-share.env")
+		if _, err := os.Stat(xdgFallback); err == nil {
+			return xdgFallback
 		}
 	}
 	return ""
