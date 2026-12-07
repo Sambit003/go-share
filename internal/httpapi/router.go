@@ -16,6 +16,7 @@ import (
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/repository"
+	"go-share/internal/rooms"
 	"go-share/internal/service"
 	"go-share/internal/storage"
 	"go-share/internal/tlsutil"
@@ -58,6 +59,7 @@ type Dependencies struct {
 	MeshTransfers      *mesh.TransferQueue
 	EventBroker        *events.Broker
 	Clipboard          *clipboard.Store
+	Rooms              *rooms.Manager
 	AuditLog           *audit.Logger
 }
 
@@ -236,6 +238,14 @@ func NewHandler(deps Dependencies) http.Handler {
 		trustedProxies: deps.TrustedProxies,
 		logger:         deps.Logger,
 	}
+	roomH := &roomHandler{
+		manager:        deps.Rooms,
+		tokens:         deps.Tokens,
+		reachableURLs:  deps.ReachableURLs,
+		auditLog:       deps.AuditLog,
+		trustedProxies: deps.TrustedProxies,
+		logger:         deps.Logger,
+	}
 
 	requireAuth := AuthMiddleware(deps.Tokens)
 	limiter := NewRateLimiter(deps.RateLimitRPS, deps.RateLimitBurst)
@@ -267,6 +277,8 @@ func NewHandler(deps Dependencies) http.Handler {
 	}))
 	rt.handle(http.MethodGet, "/s", http.HandlerFunc(webui.ServeSharePage))
 	rt.handle(http.MethodGet, "/s/{token}", http.HandlerFunc(webui.ServeSharePage))
+	rt.handle(http.MethodGet, "/room", http.HandlerFunc(webui.ServeRoomPage))
+	rt.handle(http.MethodGet, "/room/{code}", http.HandlerFunc(webui.ServeRoomPage))
 	rt.handle(http.MethodGet, "/manifest.webmanifest", http.HandlerFunc(webui.ServeManifest))
 	rt.handle(http.MethodGet, "/sw.js", http.HandlerFunc(webui.ServeServiceWorker))
 
@@ -307,6 +319,17 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodPost, "/api/v1/clipboard", limitMW(requireAuth(http.HandlerFunc(clipH.set))))
 	rt.handle(http.MethodGet, "/api/v1/clipboard", limitMW(requireAuth(http.HandlerFunc(clipH.get))))
 	rt.handle(http.MethodDelete, "/api/v1/clipboard", limitMW(requireAuth(http.HandlerFunc(clipH.delete))))
+
+	// Ephemeral Live LAN Broadcast Rooms (/room/<code>)
+	rt.handle(http.MethodPost, "/api/v1/rooms", limitMW(requireAuth(http.HandlerFunc(roomH.createRoom))))
+	rt.handle(http.MethodGet, "/api/v1/rooms", limitMW(requireAuth(http.HandlerFunc(roomH.listRooms))))
+	rt.handle(http.MethodDelete, "/api/v1/rooms/{code}", limitMW(requireAuth(http.HandlerFunc(roomH.closeRoom))))
+	rt.handle(http.MethodGet, "/api/v1/rooms/{code}", limitMW(http.HandlerFunc(roomH.getRoom)))
+	rt.handle(http.MethodGet, "/api/v1/rooms/{code}/qr", limitMW(http.HandlerFunc(roomH.roomQR)))
+	rt.handle(http.MethodGet, "/api/v1/rooms/{code}/events", http.HandlerFunc(roomH.streamRoom))
+	rt.handle(http.MethodPost, "/api/v1/rooms/{code}/messages", limitMW(http.HandlerFunc(roomH.postMessage)))
+	rt.handle(http.MethodPost, "/api/v1/rooms/{code}/files", dropLimitMW(http.HandlerFunc(roomH.postFile)))
+	rt.handle(http.MethodGet, "/api/v1/rooms/{code}/items/{itemId}/download", limitMW(http.HandlerFunc(roomH.downloadItem)))
 
 	// Auth endpoints
 	rt.handle(http.MethodPost, "/api/v1/auth/register", limitMW(http.HandlerFunc(authH.register)))
