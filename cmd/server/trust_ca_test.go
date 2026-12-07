@@ -1,0 +1,104 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"go-share/internal/bootstrap"
+	"go-share/internal/config"
+	"go-share/internal/tlsutil"
+)
+
+func TestHTTPRedirectHandlerServesTrustAndCACertWithoutRedirect(t *testing.T) {
+	fakeCA := []byte("-----BEGIN CERTIFICATE-----\nFAKECA\n-----END CERTIFICATE-----\n")
+	info := &tlsutil.CertInfo{
+		CAFingerprintSHA256: "abcdef0123456789",
+		CAFingerprintSHA384: "0123456789abcdef0123456789abcdef",
+	}
+	h := newHTTPRedirectHandler("8443", "TEST-NODE", fakeCA, info)
+
+	// 1. /ca.crt serves PEM directly over HTTP
+	recCA := httptest.NewRecorder()
+	reqCA := httptest.NewRequest(http.MethodGet, "http://192.168.0.129:8080/ca.crt", nil)
+	h.ServeHTTP(recCA, reqCA)
+	if recCA.Code != http.StatusOK || !strings.Contains(recCA.Body.String(), "FAKECA") {
+		t.Fatalf("expected 200 CA PEM on /ca.crt, got status=%d body=%q", recCA.Code, recCA.Body.String())
+	}
+
+	// 2. /trust serves HTML onboarding page with fingerprint and HTTPS portal link
+	recTrust := httptest.NewRecorder()
+	reqTrust := httptest.NewRequest(http.MethodGet, "http://192.168.0.129:8080/trust", nil)
+	h.ServeHTTP(recTrust, reqTrust)
+	if recTrust.Code != http.StatusOK ||
+		!strings.Contains(recTrust.Body.String(), "https://192.168.0.129:8443/") ||
+		!strings.Contains(recTrust.Body.String(), "abcdef0123456789") {
+		t.Fatalf("unexpected /trust response: status=%d", recTrust.Code)
+	}
+
+	// 3. All other paths permanently redirect to HTTPS preserving path & query
+	recRoot := httptest.NewRecorder()
+	reqRoot := httptest.NewRequest(http.MethodGet, "http://192.168.0.129:8080/nodes?tab=peers", nil)
+	h.ServeHTTP(recRoot, reqRoot)
+	if recRoot.Code != http.StatusPermanentRedirect {
+		t.Fatalf("expected 308 redirect, got %d", recRoot.Code)
+	}
+	if loc := recRoot.Header().Get("Location"); loc != "https://192.168.0.129:8443/nodes?tab=peers" {
+		t.Fatalf("unexpected redirect Location: %q", loc)
+	}
+}
+
+func clearTLSTestEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"TLS_MODE", "TLS_CERTS_DIR", "HTTP_ADDR", "HTTP_REDIRECT_ADDR",
+		"JWT_SECRET", "JWT_ALG", "STORAGE_MASTER_KEY", "DB_DRIVER",
+		"DB_LOCAL_DIR", "STORAGE_DRIVER", "STORAGE_BASE_PATH", "PQC_PROFILE",
+		"SIGNING_KEY_PATH",
+	} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+}
+
+func TestUpgradeConfigToHTTPSPreservesSecrets(t *testing.T) {
+	clearTLSTestEnv(t)
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "go-share.env")
+	dataDir := filepath.Join(tmp, "data")
+
+	// Start with an insecure HTTP config
+	if _, err := bootstrap.InitConfig(bootstrap.InitOptions{
+		ConfigPath:   cfgPath,
+		DataDir:      dataDir,
+		HTTPAddr:     ":8080",
+		InsecureHTTP: true,
+	}); err != nil {
+		t.Fatalf("InitConfig: %v", err)
+	}
+	before, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load before: %v", err)
+	}
+	if before.TLSMode != tlsutil.ModeOff {
+		t.Fatalf("expected ModeOff before upgrade, got %q", before.TLSMode)
+	}
+
+	if _, err := bootstrap.UpgradeConfigToHTTPS(cfgPath, ":8443", ":8080"); err != nil {
+		t.Fatalf("UpgradeConfigToHTTPS: %v", err)
+	}
+	clearTLSTestEnv(t)
+	after, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load after: %v", err)
+	}
+	if after.TLSMode != tlsutil.ModeAuto || after.HTTPAddr != ":8443" || after.HTTPRedirectAddr != ":8080" {
+		t.Fatalf("unexpected upgraded TLS config: mode=%q addr=%q redirect=%q", after.TLSMode, after.HTTPAddr, after.HTTPRedirectAddr)
+	}
+	if string(after.JWTSecret) != string(before.JWTSecret) || string(after.StorageMasterKey) != string(before.StorageMasterKey) {
+		t.Fatal("UpgradeConfigToHTTPS must preserve existing secrets")
+	}
+}

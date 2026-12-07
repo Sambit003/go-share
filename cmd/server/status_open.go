@@ -2,13 +2,17 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -37,7 +41,14 @@ func runStatus(args []string, out, errOut io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	info, err := fetchNodeSelf(ctx, targetURL, timeout)
+	var caPEM []byte
+	if cfgUsed != "" {
+		if cfg, err := config.Load(cfgUsed); err == nil && cfg.TLSCertsDir != "" {
+			caPEM, _ = os.ReadFile(filepath.Join(cfg.TLSCertsDir, "ca.crt"))
+		}
+	}
+
+	info, err := fetchNodeSelf(ctx, targetURL, caPEM, timeout)
 	if err != nil {
 		fmt.Fprintf(out, "Go-Share Status: OFFLINE (%s)\n", targetURL)
 		if cfgUsed != "" {
@@ -106,12 +117,22 @@ func resolveLocalServerURL(explicitURL, configPath string) (string, string) {
 	return fmt.Sprintf("%s://127.0.0.1:%s", scheme, port), resolvedCfg
 }
 
-func fetchNodeSelf(ctx context.Context, baseURL string, timeout time.Duration) (*mesh.NodeInfo, error) {
+func fetchNodeSelf(ctx context.Context, baseURL string, caPEM []byte, timeout time.Duration) (*mesh.NodeInfo, error) {
+	tr := &http.Transport{
+		Proxy: nil, // Bypass system HTTP proxies for direct localhost/LAN probe.
+	}
+	if len(caPEM) > 0 {
+		pool := x509.NewCertPool()
+		if pool.AppendCertsFromPEM(caPEM) {
+			tr.TLSClientConfig = &tls.Config{
+				MinVersion: tls.VersionTLS13,
+				RootCAs:    pool,
+			}
+		}
+	}
 	client := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Proxy: nil, // Bypass system HTTP proxies for direct localhost/LAN probe.
-		},
+		Timeout:   timeout,
+		Transport: tr,
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/v1/mesh/self", nil)
 	if err != nil {

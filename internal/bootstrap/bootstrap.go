@@ -41,6 +41,7 @@ type InitOptions struct {
 	HTTPAddr       string
 	DBDriver       string
 	StorageDriver  string
+	InsecureHTTP   bool
 	Force          bool
 	NonInteractive bool
 }
@@ -405,7 +406,11 @@ func probeWritableDir(dir string) error {
 
 func applyDefaults(opts InitOptions) InitOptions {
 	if strings.TrimSpace(opts.HTTPAddr) == "" {
-		opts.HTTPAddr = ":8080"
+		if opts.InsecureHTTP {
+			opts.HTTPAddr = ":8080"
+		} else {
+			opts.HTTPAddr = ":8443"
+		}
 	}
 	if strings.TrimSpace(opts.DBDriver) == "" {
 		opts.DBDriver = "local"
@@ -518,6 +523,16 @@ func renderEnvFile(opts InitOptions, paths Paths, jwtSecret, masterKeyHex string
 	fmt.Fprintf(&b, "# Keep this file private (chmod 600). Rotating STORAGE_MASTER_KEY makes existing managed-encrypted files unreadable.\n\n")
 	fmt.Fprintf(&b, "APP_ENV=production\n")
 	fmt.Fprintf(&b, "HTTP_ADDR=%s\n", opts.HTTPAddr)
+	if opts.InsecureHTTP {
+		fmt.Fprintf(&b, "TLS_MODE=off\n")
+	} else {
+		fmt.Fprintf(&b, "TLS_MODE=auto\n")
+		fmt.Fprintf(&b, "TLS_CERTS_DIR=%s\n", filepath.ToSlash(paths.CertsDir))
+		if opts.HTTPAddr != ":8080" {
+			fmt.Fprintf(&b, "HTTP_REDIRECT_ADDR=:8080\n")
+		}
+	}
+	fmt.Fprintf(&b, "PQC_PROFILE=hybrid\n")
 	fmt.Fprintf(&b, "LOG_LEVEL=info\n")
 	fmt.Fprintf(&b, "LOG_FORMAT=text\n")
 	fmt.Fprintf(&b, "CORS_ALLOWED_ORIGINS=*\n")
@@ -525,11 +540,13 @@ func renderEnvFile(opts InitOptions, paths Paths, jwtSecret, masterKeyHex string
 	fmt.Fprintf(&b, "RATE_LIMIT_RPS=20\n")
 	fmt.Fprintf(&b, "RATE_LIMIT_BURST=40\n\n")
 
-	fmt.Fprintf(&b, "# Cryptographically random 256-bit secrets\n")
+	fmt.Fprintf(&b, "# Cryptographically random 256-bit secrets & PQC signing key\n")
+	fmt.Fprintf(&b, "JWT_ALG=MLDSA87\n")
 	fmt.Fprintf(&b, "JWT_SECRET=%s\n", jwtSecret)
 	fmt.Fprintf(&b, "JWT_ISSUER=go-share\n")
 	fmt.Fprintf(&b, "JWT_ACCESS_TTL=15m\n")
 	fmt.Fprintf(&b, "JWT_REFRESH_TTL=168h\n")
+	fmt.Fprintf(&b, "SIGNING_KEY_PATH=%s\n", filepath.ToSlash(filepath.Join(paths.CertsDir, "signing-mldsa87.key")))
 	fmt.Fprintf(&b, "STORAGE_MASTER_KEY=%s\n\n", masterKeyHex)
 
 	fmt.Fprintf(&b, "# Database\n")
@@ -558,4 +575,83 @@ func renderEnvFile(opts InitOptions, paths Paths, jwtSecret, masterKeyHex string
 		fmt.Fprintf(&b, "S3_USE_PATH_STYLE=true\n")
 	}
 	return b.String()
+}
+
+// UpgradeConfigToHTTPS atomically updates an existing go-share.env file to enforce
+// TLS_MODE=auto on httpsAddr with an HTTP->HTTPS redirect + /trust bootstrap listener
+// on redirectAddr, preserving all existing secrets and data directories.
+func UpgradeConfigToHTTPS(configPath, httpsAddr, redirectAddr string) (certsDir string, err error) {
+	if strings.TrimSpace(configPath) == "" {
+		return "", errors.New("config path is required")
+	}
+	if strings.TrimSpace(httpsAddr) == "" {
+		httpsAddr = ":8443"
+	}
+	if strings.TrimSpace(redirectAddr) == "" {
+		redirectAddr = ":8080"
+	}
+
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return "", fmt.Errorf("read config %s: %w", configPath, err)
+	}
+	paths, err := ResolvePaths(configPath, "")
+	if err != nil {
+		return "", err
+	}
+	certsDir = filepath.ToSlash(paths.CertsDir)
+
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	updates := map[string]string{
+		"TLS_MODE":           "auto",
+		"HTTP_ADDR":          httpsAddr,
+		"HTTP_REDIRECT_ADDR": redirectAddr,
+	}
+	seen := make(map[string]bool)
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		eq := strings.IndexByte(trimmed, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(trimmed[:eq])
+		val := strings.TrimSpace(trimmed[eq+1:])
+		if key == "TLS_CERTS_DIR" && val != "" {
+			certsDir = val
+			seen["TLS_CERTS_DIR"] = true
+			continue
+		}
+		if nextVal, ok := updates[key]; ok {
+			lines[i] = key + "=" + nextVal
+			seen[key] = true
+		}
+	}
+
+	var additions []string
+	for _, key := range []string{"TLS_MODE", "TLS_CERTS_DIR", "HTTP_ADDR", "HTTP_REDIRECT_ADDR"} {
+		if seen[key] {
+			continue
+		}
+		val := updates[key]
+		if key == "TLS_CERTS_DIR" {
+			val = certsDir
+		}
+		additions = append(additions, key+"="+val)
+	}
+	if len(additions) > 0 {
+		if len(lines) > 0 && lines[len(lines)-1] != "" {
+			lines = append(lines, "")
+		}
+		lines = append(lines, "# Enforced HTTPS-First LAN TLS (added by go-share tls enable)")
+		lines = append(lines, additions...)
+		lines = append(lines, "")
+	}
+
+	if err := writeFileAtomic0600(configPath, []byte(strings.Join(lines, "\n")), true); err != nil {
+		return "", err
+	}
+	return certsDir, nil
 }

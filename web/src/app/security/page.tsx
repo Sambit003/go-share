@@ -36,10 +36,32 @@ function SecurityAuditWorkspace() {
     loadAll();
   }, [loadAll]);
 
+  const tlsMode = String(cryptoInfo?.tls_mode || "off");
+  const isTLSAuto = tlsMode === "auto";
+  const tlsCurve = cryptoInfo?.connection_tls_curve ? String(cryptoInfo.connection_tls_curve) : "";
+  const reachableURLs = Array.isArray(netInfo?.reachable_urls)
+    ? (netInfo.reachable_urls as string[])
+    : [];
+  const trustURL = React.useMemo(() => {
+    const candidate = reachableURLs.find((u) => !u.includes("localhost") && !u.includes("127.0.0.1")) || reachableURLs[0];
+    if (!candidate) {
+      if (typeof window !== "undefined") {
+        return `http://${window.location.hostname}:8080/trust`;
+      }
+      return "http://localhost:8080/trust";
+    }
+    try {
+      const parsed = new URL(candidate);
+      return `http://${parsed.hostname}:8080/trust`;
+    } catch {
+      return "http://localhost:8080/trust";
+    }
+  }, [reachableURLs]);
+
   const verifyCmd =
     typeof window !== "undefined"
       ? `go-share audit-verify --log ./data/audit/audit.jsonl --pubkey ${window.location.origin}/.well-known/pqc-keys.json`
-      : "go-share audit-verify --log ./data/audit/audit.jsonl --pubkey http://localhost:8080/.well-known/pqc-keys.json";
+      : "go-share audit-verify --log ./data/audit/audit.jsonl --pubkey https://localhost:8443/.well-known/pqc-keys.json";
 
   return (
     <div className="space-y-10">
@@ -60,19 +82,30 @@ function SecurityAuditWorkspace() {
       <dl className="grid grid-cols-2 gap-6 border-b border-border/60 pb-8 lg:grid-cols-4">
         <div className="space-y-1">
           <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">PQC Profile</dt>
-          <dd className="font-mono text-sm font-medium text-foreground">{String(cryptoInfo?.pqc_profile || "hybrid")}</dd>
+          <dd className="font-mono text-sm font-medium text-foreground">
+            {String(cryptoInfo?.profile || cryptoInfo?.pqc_profile || "hybrid")}
+          </dd>
         </div>
         <div className="space-y-1">
           <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Stream Cipher</dt>
-          <dd className="font-mono text-sm font-medium text-foreground">{String(cryptoInfo?.stream_cipher || "AES-256-GCM")}</dd>
+          <dd className="font-mono text-sm font-medium text-foreground">
+            {String(cryptoInfo?.symmetric_cipher || cryptoInfo?.stream_cipher || "AES-256-GCM")}
+          </dd>
         </div>
         <div className="space-y-1">
           <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">JWT Signature</dt>
-          <dd className="font-mono text-sm font-medium text-foreground">{String(cryptoInfo?.jwt_alg || "ML-DSA-87")}</dd>
+          <dd className="font-mono text-sm font-medium text-foreground">
+            {String(cryptoInfo?.jwt_algorithm || cryptoInfo?.jwt_alg || "ML-DSA-87")}
+          </dd>
         </div>
         <div className="space-y-1">
-          <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">TLS Mode</dt>
-          <dd className="font-mono text-sm font-medium text-foreground">{String(cryptoInfo?.tls_mode || "off")}</dd>
+          <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">TLS Transport</dt>
+          <dd className="font-mono text-sm font-medium text-foreground">
+            {tlsMode}
+            {tlsCurve ? (
+              <span className="ml-1.5 text-xs font-normal text-muted-foreground">({tlsCurve})</span>
+            ) : null}
+          </dd>
         </div>
       </dl>
 
@@ -82,10 +115,24 @@ function SecurityAuditWorkspace() {
           <div>
             <h2 className="text-sm font-semibold tracking-tight">Local HTTPS Root CA &amp; Verification Keys</h2>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              Install <code>/ca.crt</code> once when using <code>TLS_MODE=auto</code> for padlock-trusted LAN HTTPS.
+              {isTLSAuto
+                ? "Install the local Root CA once on each device for padlock-trusted Hybrid PQC TLS 1.3 across your LAN."
+                : "Upgrade to enforced HTTPS-first LAN TLS anytime with `go-share tls enable && go-share trust-ca`."}
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            {isTLSAuto && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  navigator.clipboard.writeText(trustURL).catch(() => {});
+                  toast.success("Copied phone HTTPS onboarding URL (/trust)");
+                }}
+              >
+                <Copy className="h-3.5 w-3.5" /> Copy /trust URL
+              </Button>
+            )}
             <a href="/ca.crt">
               <Button size="sm">
                 <Download className="h-3.5 w-3.5" /> Download Root CA
@@ -104,13 +151,20 @@ function SecurityAuditWorkspace() {
           </div>
         </div>
 
-        <Tabs defaultValue="windows">
+        <Tabs defaultValue="cli">
           <TabsList>
+            <TabsTrigger value="cli">1-Command CLI</TabsTrigger>
+            <TabsTrigger value="mobile">iOS / Android</TabsTrigger>
             <TabsTrigger value="windows">Windows</TabsTrigger>
             <TabsTrigger value="linux">Linux</TabsTrigger>
             <TabsTrigger value="macos">macOS</TabsTrigger>
-            <TabsTrigger value="mobile">iOS / Android</TabsTrigger>
           </TabsList>
+          <TabsContent value="cli" className="rounded-lg border border-border/80 bg-card p-3.5 font-mono text-xs text-foreground">
+            {isTLSAuto ? "go-share trust-ca" : "go-share tls enable && go-share trust-ca"}
+          </TabsContent>
+          <TabsContent value="mobile" className="rounded-lg border border-border/80 bg-card p-3.5 text-xs text-muted-foreground">
+            Open <code className="font-mono text-foreground">{trustURL}</code> on your phone (plain HTTP, zero cert warning) to download <code>go-share-ca.crt</code>. iOS: Settings → Profile Downloaded → Install → About → Certificate Trust Settings. Android: Settings → Security → Encryption &amp; credentials → Install CA certificate.
+          </TabsContent>
           <TabsContent value="windows" className="rounded-lg border border-border/80 bg-card p-3.5 font-mono text-xs text-foreground">
             certutil -addstore -user Root ca.crt
           </TabsContent>
@@ -119,9 +173,6 @@ function SecurityAuditWorkspace() {
           </TabsContent>
           <TabsContent value="macos" className="rounded-lg border border-border/80 bg-card p-3.5 font-mono text-xs text-foreground">
             sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.crt
-          </TabsContent>
-          <TabsContent value="mobile" className="rounded-lg border border-border/80 bg-card p-3.5 text-xs text-muted-foreground">
-            Download <code>/ca.crt</code> above. iOS: Settings → General → VPN &amp; Device Management → Install Profile → Certificate Trust Settings. Android: Settings → Security → Encryption &amp; credentials → Install a certificate → CA certificate.
           </TabsContent>
         </Tabs>
       </section>
