@@ -2454,3 +2454,69 @@ func TestMeshBroadcastToAllPairedNodes(t *testing.T) {
 		t.Fatalf("unexpected second broadcast summary: %+v", res2)
 	}
 }
+
+func TestMeshBeamURLAndNoteDelivery(t *testing.T) {
+	nodeA := newTestEnvWithJWTAlg(t, 0, 0, auth.AlgMLDSA87)
+	nodeB := newTestEnvWithJWTAlg(t, 0, 0, auth.AlgMLDSA87)
+
+	aliceA, aliceTokenA, _ := nodeA.registerUser(t, "alice-beam@lan.local", "Alice", "Password123!")
+	_, bobTokenB, _ := nodeB.registerUser(t, "bob-beam@lan.local", "Bob", "Password123!")
+
+	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nil)
+	var offer mesh.PairingOffer
+	_ = json.NewDecoder(startResp.Body).Decode(&offer)
+	_ = startResp.Body.Close()
+
+	accResp := nodeB.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/accept", bobTokenB, mesh.AcceptPairingInput{
+		PeerURL:             nodeA.server.URL,
+		Code:                offer.Code,
+		ExpectedFingerprint: offer.FingerprintSHA384,
+	}, nil)
+	_ = accResp.Body.Close()
+	if accResp.StatusCode != http.StatusCreated {
+		t.Fatalf("pair accept failed: %d", accResp.StatusCode)
+	}
+
+	// Reject dangerous javascript: URLs
+	badResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/beam", aliceTokenA, map[string]any{
+		"url": "javascript:alert(1)",
+		"all": true,
+	}, nil)
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for javascript: URL, got %d", badResp.StatusCode)
+	}
+
+	// Subscribe on Node B for Alice's SSE stream and beam a valid HTTPS URL from Node A
+	subCh, cancel := nodeB.eventBroker.Subscribe(aliceA)
+	defer cancel()
+
+	beamResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/beam", aliceTokenA, map[string]any{
+		"url":   "https://example.com/docs/v2",
+		"title": "Design Spec",
+		"note":  "Check section 3",
+		"all":   true,
+	}, nil)
+	var res struct {
+		Delivered []string `json:"delivered"`
+		Failed    []any    `json:"failed"`
+	}
+	_ = json.NewDecoder(beamResp.Body).Decode(&res)
+	_ = beamResp.Body.Close()
+	if beamResp.StatusCode != http.StatusOK || len(res.Delivered) != 1 || len(res.Failed) != 0 {
+		t.Fatalf("expected successful beam delivery to 1 peer, got status=%d res=%+v", beamResp.StatusCode, res)
+	}
+
+	select {
+	case ev := <-subCh:
+		if ev.Type != events.TypeMeshBeam {
+			t.Fatalf("expected %s event, got %s", events.TypeMeshBeam, ev.Type)
+		}
+		data, _ := ev.Data.(map[string]any)
+		if data["url"] != "https://example.com/docs/v2" || data["title"] != "Design Spec" {
+			t.Fatalf("unexpected beam event payload: %+v", data)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for mesh.beam SSE event on Node B")
+	}
+}

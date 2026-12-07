@@ -76,6 +76,10 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runSend(args[1:], out, errOut)
 	case "watch":
 		return runWatch(args[1:], out, errOut)
+	case "clip":
+		return runClip(args[1:], in, out, errOut)
+	case "beam":
+		return runBeam(args[1:], out, errOut)
 	case "verify":
 		return runVerify(args[1:], out, errOut)
 	case "audit-verify":
@@ -114,8 +118,10 @@ Usage:
   go-share tls      enable [--config PATH] [--https-addr :8443] [--redirect-addr :8080]
   go-share trust-ca [--config PATH] [--ca PATH] [--url URL] [--print-only]
   go-share discover  [--timeout 2s] [--service _goshare._tcp]
-  go-share send      <file-or-dir> --to <node-name-or-url> [--token JWT | --email E --password P]
-  go-share watch     <dir> --to <node-name-or-url> [--interval 2s] [--once]
+  go-share send      <file-or-dir> (--to <node-name-or-url> | --all) [--token JWT | --email E --password P]
+  go-share watch     <dir> (--to <node-name-or-url> | --all) [--interval 2s] [--once]
+  go-share clip      <sync|get|set> [--interval 1s] [--url URL] [--token JWT | --email E --password P]
+  go-share beam      <https://url-or-note> [--to NODE_ID | --all] [--title TITLE]
   go-share verify       --file PATH --manifest PATH --pubkey PATH_OR_URL
   go-share audit-verify --log PATH --pubkey PATH_OR_URL
   go-share sign-file    --file PATH [--key PATH] [--out PATH]
@@ -133,8 +139,10 @@ Commands:
   tls       Upgrade an existing go-share.env config to enforced HTTPS-first LAN TLS
   trust-ca  Install this node's (or a peer's) local Root CA into your OS trust store
   discover  Browse the local network for active go-share nodes via mDNS/DNS-SD
-  send      Upload a file or directory to a LAN node via verified resumable chunks
+  send      Upload a file or directory to a LAN node via verified resumable chunks (or --all paired nodes)
   watch     Watch a local directory and automatically upload new/modified files to a LAN node
+  clip      Get, set, or live-sync your real OS clipboard across paired LAN devices
+  beam      Beam a URL or note to a paired device (pops a 1-click Open/Copy toast)
   verify       Verify a local file against its ML-DSA-87 signed provenance manifest offline
   audit-verify Verify a hash-chained, ML-DSA-87 signed audit log for tampering offline
   sign-file    Sign a local file or release checksum list with ML-DSA-87 (FIPS 204)

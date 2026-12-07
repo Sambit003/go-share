@@ -128,6 +128,37 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         refreshPeers();
       } else if (msg.type === "clipboard.updated") {
         toast.info("LAN Clipboard updated");
+      } else if (msg.type === "mesh.beam") {
+        const rawURL = typeof msg.data?.url === "string" ? msg.data.url : "";
+        const safeURL = /^https?:\/\//i.test(rawURL) ? rawURL : "";
+        const title = typeof msg.data?.title === "string" && msg.data.title ? msg.data.title : "";
+        const note = typeof msg.data?.note === "string" ? msg.data.note : "";
+        const from = typeof msg.data?.from_node_name === "string" && msg.data.from_node_name ? msg.data.from_node_name : "Paired node";
+
+        if (safeURL) {
+          toast(`Beamed from ${from}`, {
+            description: title ? `${title} — ${safeURL}` : safeURL,
+            duration: 15000,
+            action: {
+              label: "Open",
+              onClick: () => {
+                window.open(safeURL, "_blank", "noopener,noreferrer");
+              },
+            },
+          });
+        } else if (note) {
+          toast(`Note from ${from}`, {
+            description: note.length > 140 ? `${note.slice(0, 140)}…` : note,
+            duration: 12000,
+            action: {
+              label: "Copy",
+              onClick: () => {
+                navigator.clipboard.writeText(note).catch(() => {});
+                toast.success("Copied beamed note");
+              },
+            },
+          });
+        }
       }
     },
     [bumpEvent, refreshPeers]

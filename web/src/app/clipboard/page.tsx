@@ -161,6 +161,22 @@ function ClipboardWorkspace() {
           </div>
         </div>
       </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-4 text-xs text-muted-foreground">
+        <span>
+          Sync your real OS clipboard (<kbd className="rounded border border-border px-1 font-mono text-[10px]">Ctrl+C</kbd> → <kbd className="rounded border border-border px-1 font-mono text-[10px]">Ctrl+V</kbd>) in the background:
+        </span>
+        <button
+          type="button"
+          onClick={() => {
+            navigator.clipboard.writeText("go-share clip sync").catch(() => {});
+            toast.success("Copied `go-share clip sync`");
+          }}
+          className="inline-flex items-center gap-1.5 rounded-md border border-border/80 bg-card px-2.5 py-1 font-mono text-[11px] text-foreground transition-colors duration-150 hover:bg-secondary/60"
+        >
+          go-share clip sync <Copy className="h-3 w-3 text-muted-foreground" />
+        </button>
+      </div>
     </div>
   );
 }

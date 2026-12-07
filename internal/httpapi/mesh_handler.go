@@ -11,12 +11,15 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"go-share/internal/audit"
 	"go-share/internal/domain"
+	"go-share/internal/events"
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/service"
@@ -37,6 +40,7 @@ type meshHandler struct {
 	catalog        *mesh.CatalogService
 	queue          *mesh.TransferQueue
 	fileSvc        *service.FileService
+	broker         *events.Broker
 	auditLog       *audit.Logger
 	trustedProxies []netip.Prefix
 	logger         *slog.Logger
@@ -525,6 +529,213 @@ func (h *meshHandler) executeBroadcast(w http.ResponseWriter, r *http.Request, f
 		"jobs":        jobs,
 		"file":        file,
 	})
+}
+
+type meshBeamPayload struct {
+	ID           string    `json:"id"`
+	OwnerID      string    `json:"owner_id"`
+	URL          string    `json:"url,omitempty"`
+	Title        string    `json:"title,omitempty"`
+	Note         string    `json:"note,omitempty"`
+	FromNodeID   string    `json:"from_node_id"`
+	FromNodeName string    `json:"from_node_name"`
+	SentAt       time.Time `json:"sent_at"`
+}
+
+func validateBeamURL(raw string) (string, error) {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return "", nil
+	}
+	if len(u) > 2048 {
+		return "", domain.NewValidationError("url", "must be at most 2048 characters")
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return "", domain.NewValidationError("url", "must be a valid http:// or https:// URL")
+	}
+	return u, nil
+}
+
+// beam serves POST /api/v1/mesh/beam (Bearer), beaming a URL or short note to one or all paired nodes
+// over ML-DSA-87 signed RPC so the receiving device pops a real-time interactive Open/Copy notification.
+func (h *meshHandler) beam(w http.ResponseWriter, r *http.Request) {
+	if h.pairing == nil || h.pairing.Peers() == nil || h.pairing.Signer() == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh pairing is not configured", "")
+		return
+	}
+	var in struct {
+		URL          string `json:"url,omitempty"`
+		Title        string `json:"title,omitempty"`
+		Note         string `json:"note,omitempty"`
+		TargetNodeID string `json:"target_node_id,omitempty"`
+		All          bool   `json:"all,omitempty"`
+	}
+	if err := decodeJSON(r, &in, 32<<10); err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+
+	cleanURL, err := validateBeamURL(in.URL)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	cleanTitle := strings.TrimSpace(in.Title)
+	if len(cleanTitle) > 160 {
+		cleanTitle = cleanTitle[:160]
+	}
+	cleanNote := strings.TrimSpace(in.Note)
+	if len(cleanNote) > 4096 {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "note must be at most 4096 characters", "note")
+		return
+	}
+	if cleanURL == "" && cleanNote == "" {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "url or note is required", "url")
+		return
+	}
+
+	ctx := r.Context()
+	ownerID := UserIDFromContext(ctx)
+	targetID := strings.TrimSpace(in.TargetNodeID)
+
+	var targets []domain.TrustedPeer
+	if in.All || targetID == "*" || targetID == "" {
+		peers, err := h.pairing.Peers().List(ctx)
+		if err != nil {
+			writeDomainError(w, r, h.logger, err)
+			return
+		}
+		targets = peers
+	} else {
+		peer, err := h.pairing.Peers().GetByNodeID(ctx, targetID)
+		if err != nil {
+			writeDomainError(w, r, h.logger, err)
+			return
+		}
+		targets = []domain.TrustedPeer{*peer}
+	}
+
+	var selfInfo mesh.NodeInfo
+	if h.registry != nil {
+		selfInfo = h.registry.Self()
+	}
+	beamID, err := domain.NewUUID()
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	payload := meshBeamPayload{
+		ID:           beamID,
+		OwnerID:      ownerID,
+		URL:          cleanURL,
+		Title:        cleanTitle,
+		Note:         cleanNote,
+		FromNodeID:   selfInfo.NodeID,
+		FromNodeName: selfInfo.Name,
+		SentAt:       h.pairing.Now().UTC(),
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+
+	delivered := make([]string, 0, len(targets))
+	failed := make([]broadcastFailure, 0)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+
+	for _, peer := range targets {
+		wg.Add(1)
+		go func(p domain.TrustedPeer) {
+			defer wg.Done()
+			resp, err := mesh.DoSignedPeerJSON(ctx, h.pairing.Signer(), p, http.MethodPost, "/api/v1/mesh/rpc/beam", body, h.pairing.Now())
+			if err != nil {
+				mu.Lock()
+				failed = append(failed, broadcastFailure{NodeID: p.NodeID, Name: p.Name, Error: err.Error()})
+				mu.Unlock()
+				return
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+				mu.Lock()
+				failed = append(failed, broadcastFailure{NodeID: p.NodeID, Name: p.Name, Error: fmt.Sprintf("HTTP %d", resp.StatusCode)})
+				mu.Unlock()
+				return
+			}
+			mu.Lock()
+			delivered = append(delivered, p.NodeID)
+			mu.Unlock()
+		}(peer)
+	}
+	wg.Wait()
+
+	if h.auditLog != nil {
+		detail := cleanURL
+		if detail == "" {
+			detail = "note"
+		}
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  ownerID,
+			Action:   "mesh.beam",
+			TargetID: beamID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			Detail:   fmt.Sprintf("delivered=%d failed=%d target=%s", len(delivered), len(failed), detail),
+		})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":          beamID,
+		"total_peers": len(targets),
+		"delivered":   delivered,
+		"failed":      failed,
+	})
+}
+
+// rpcBeam serves POST /api/v1/mesh/rpc/beam authenticated via PeerAuthMiddleware,
+// pushing a real-time mesh.beam SSE event to connected browser clients on the receiving device.
+func (h *meshHandler) rpcBeam(w http.ResponseWriter, r *http.Request) {
+	peer := MeshPeerFromContext(r.Context())
+	if peer == nil {
+		writeError(w, r, http.StatusUnauthorized, "unauthorized", "authenticated mesh peer required", "")
+		return
+	}
+	var payload meshBeamPayload
+	if err := decodeJSON(r, &payload, 32<<10); err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	cleanURL, err := validateBeamURL(payload.URL)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if cleanURL == "" && strings.TrimSpace(payload.Note) == "" {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "url or note is required", "url")
+		return
+	}
+	fromName := strings.TrimSpace(payload.FromNodeName)
+	if fromName == "" {
+		fromName = peer.Name
+	}
+	if h.broker != nil {
+		h.broker.Publish(events.Event{
+			Type:   events.TypeMeshBeam,
+			UserID: payload.OwnerID,
+			Data: map[string]any{
+				"id":             payload.ID,
+				"url":            cleanURL,
+				"title":          strings.TrimSpace(payload.Title),
+				"note":           strings.TrimSpace(payload.Note),
+				"from_node_id":   peer.NodeID,
+				"from_node_name": fromName,
+				"sent_at":        payload.SentAt,
+			},
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "delivered"})
 }
 
 // listTransfers serves GET /api/v1/mesh/transfers (Bearer).

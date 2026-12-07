@@ -8,6 +8,7 @@ import {
   KeyRound,
   Link2Off,
   RefreshCw,
+  Send,
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -15,6 +16,7 @@ import { AppShell } from "@/components/app-shell";
 import { useApp } from "@/components/providers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { HoldButton } from "@/components/ui/hold-button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -35,6 +37,11 @@ function MeshNodesWorkspace() {
   const [transfers, setTransfers] = React.useState<MeshTransferJob[]>([]);
   const [busy, setBusy] = React.useState(false);
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
+  const [beamOpen, setBeamOpen] = React.useState(false);
+  const [beamTargetId, setBeamTargetId] = React.useState<string>("*");
+  const [beamURL, setBeamURL] = React.useState("");
+  const [beamNote, setBeamNote] = React.useState("");
+  const [beamBusy, setBeamBusy] = React.useState(false);
 
   const loadTransfers = React.useCallback(async () => {
     try {
@@ -111,6 +118,45 @@ function MeshNodesWorkspace() {
     }
   };
 
+  const openBeamModal = (targetId: string) => {
+    setBeamTargetId(targetId);
+    setBeamOpen(true);
+  };
+
+  const handleBeamSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = beamURL.trim();
+    const note = beamNote.trim();
+    if (!raw && !note) {
+      toast.error("Enter a URL (https://...) or note to beam");
+      return;
+    }
+    setBeamBusy(true);
+    try {
+      const res = await api.beamToNodes({
+        url: raw || undefined,
+        note: note || undefined,
+        target_node_id: beamTargetId === "*" ? undefined : beamTargetId,
+        all: beamTargetId === "*",
+      });
+      if (res.delivered.length > 0) {
+        toast.success(
+          `Beamed to ${res.delivered.length} paired node${res.delivered.length === 1 ? "" : "s"}`
+        );
+        setBeamURL("");
+        setBeamNote("");
+        setBeamOpen(false);
+      } else {
+        toast.error(res.failed[0]?.error || "No paired nodes reachable to receive beam");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Beam failed");
+    } finally {
+      setBeamBusy(false);
+    }
+  };
+
+  const pairedPeers = React.useMemo(() => peers.filter((p) => p.paired), [peers]);
   const selfLANURL = directLANURL(selfNode?.urls) || (typeof window !== "undefined" ? window.location.origin : "");
 
   return (
@@ -123,16 +169,23 @@ function MeshNodesWorkspace() {
             {selfNode?.name || "This Node"} · {selfNode?.os}/{selfNode?.arch} · {selfNode?.version || "dev"}
           </p>
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => {
-            refreshPeers();
-            loadTransfers();
-          }}
-        >
-          <RefreshCw className="h-3.5 w-3.5" /> Refresh
-        </Button>
+        <div className="flex items-center gap-2">
+          {pairedPeers.length > 0 && (
+            <Button size="sm" onClick={() => openBeamModal("*")}>
+              <Send className="h-3.5 w-3.5" /> Beam URL
+            </Button>
+          )}
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              refreshPeers();
+              loadTransfers();
+            }}
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Refresh
+          </Button>
+        </div>
       </div>
 
       {/* Borderless Hairline Identity Strip (zero nested cards) */}
@@ -242,16 +295,26 @@ function MeshNodesWorkspace() {
 
                     <div className="flex shrink-0 items-center gap-2">
                       {p.paired ? (
-                        <HoldButton
-                          onConfirm={() => handleUnpair(p.node_id, p.name || p.node_id)}
-                          holdingLabel={
-                            <>
-                              <Link2Off className="h-3.5 w-3.5" /> Unpairing...
-                            </>
-                          }
-                        >
-                          <Link2Off className="h-3.5 w-3.5" /> Hold to Unpair
-                        </HoldButton>
+                        <>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => openBeamModal(p.node_id)}
+                            title={`Beam a URL or note to ${p.name || p.node_id}`}
+                          >
+                            <Send className="h-3.5 w-3.5" /> Beam
+                          </Button>
+                          <HoldButton
+                            onConfirm={() => handleUnpair(p.node_id, p.name || p.node_id)}
+                            holdingLabel={
+                              <>
+                                <Link2Off className="h-3.5 w-3.5" /> Unpairing...
+                              </>
+                            }
+                          >
+                            <Link2Off className="h-3.5 w-3.5" /> Hold to Unpair
+                          </HoldButton>
+                        </>
                       ) : (
                         lanURL && (
                           <Button
@@ -408,6 +471,40 @@ function MeshNodesWorkspace() {
           )}
         </div>
       </section>
+      <Dialog open={beamOpen} onOpenChange={setBeamOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              Beam to {beamTargetId === "*" ? `All Paired Nodes (${pairedPeers.length})` : peerDisplayName(beamTargetId)}
+            </DialogTitle>
+            <DialogDescription>
+              Sends an ML-DSA-87 signed link or note that pops a 1-click Open notification on the receiving device.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleBeamSubmit} className="space-y-3">
+            <Input
+              type="url"
+              placeholder="https://example.com/article"
+              value={beamURL}
+              onChange={(e) => setBeamURL(e.target.value)}
+              autoFocus
+            />
+            <Input
+              placeholder="Optional note or label"
+              value={beamNote}
+              onChange={(e) => setBeamNote(e.target.value)}
+            />
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setBeamOpen(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={beamBusy || (!beamURL.trim() && !beamNote.trim())}>
+                <Send className="h-3.5 w-3.5" /> {beamBusy ? "Beaming..." : "Beam Now"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
