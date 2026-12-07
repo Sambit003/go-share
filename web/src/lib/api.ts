@@ -106,7 +106,9 @@ export interface PublicLinkPreview {
   sha256: string;
   sha384?: string;
   encryption_mode: EncryptionMode;
-  has_password: boolean;
+  has_password?: boolean;
+  requires_link_password?: boolean;
+  requires_file_passphrase?: boolean;
   expires_at?: string;
   remaining_downloads?: number;
 }
@@ -305,7 +307,7 @@ export const api = {
     fileId: string,
     body: { expires_in_seconds?: number; max_downloads?: number; password?: string }
   ) =>
-    apiJSON<{ link: ShareLink; token: string }>(`/api/v1/files/${encodeURIComponent(fileId)}/links`, {
+    apiJSON<{ link: ShareLink; token: string; share_url?: string }>(`/api/v1/files/${encodeURIComponent(fileId)}/links`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),

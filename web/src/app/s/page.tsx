@@ -25,7 +25,8 @@ export default function PublicSharePage() {
   React.useEffect(() => {
     if (typeof window === "undefined") return;
     const parts = window.location.pathname.split("/").filter(Boolean);
-    const tok = parts[0] === "s" && parts[1] ? decodeURIComponent(parts[1]) : "";
+    const queryTok = new URLSearchParams(window.location.search).get("t") || "";
+    const tok = parts[0] === "s" && parts[1] ? decodeURIComponent(parts[1]) : queryTok.trim();
     if (!tok) {
       setError("Missing share token in URL.");
       return;
@@ -124,7 +125,7 @@ export default function PublicSharePage() {
                   )}
                 </div>
 
-                {preview.has_password && (
+                {(preview.requires_link_password || preview.has_password) && (
                   <Input
                     type="password"
                     placeholder="Enter share link password"
@@ -132,7 +133,7 @@ export default function PublicSharePage() {
                     onChange={(e) => setLinkPassword(e.target.value)}
                   />
                 )}
-                {preview.encryption_mode === "passphrase" && (
+                {(preview.requires_file_passphrase || preview.encryption_mode === "passphrase") && (
                   <Input
                     type="password"
                     placeholder="Enter zero-knowledge decryption passphrase"

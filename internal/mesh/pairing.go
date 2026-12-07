@@ -190,7 +190,9 @@ func (s *PairingService) StartPairing(ctx context.Context, ttlSeconds int64) (*P
 
 	self := s.registry.Self()
 	primaryURL := ""
-	if len(self.URLs) > 0 {
+	if dial := orderedDialURLs(self.URLs); len(dial) > 0 {
+		primaryURL = dial[0]
+	} else if len(self.URLs) > 0 {
 		primaryURL = self.URLs[0]
 	}
 	qrBytes, _ := json.Marshal(map[string]string{

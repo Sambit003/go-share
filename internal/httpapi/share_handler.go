@@ -11,8 +11,9 @@ import (
 )
 
 type shareHandler struct {
-	svc    *service.ShareService
-	logger *slog.Logger
+	svc           *service.ShareService
+	logger        *slog.Logger
+	reachableURLs []string
 }
 
 func (h *shareHandler) createLink(w http.ResponseWriter, r *http.Request) {
@@ -36,9 +37,10 @@ func (h *shareHandler) createLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"link":  created.Link,
-		"token": created.Token,
-		"url":   "/api/v1/s/" + created.Token,
+		"link":      created.Link,
+		"token":     created.Token,
+		"url":       "/api/v1/s/" + created.Token,
+		"share_url": preferredShareBaseURL(r, h.reachableURLs) + "/s/" + created.Token,
 	})
 }
 

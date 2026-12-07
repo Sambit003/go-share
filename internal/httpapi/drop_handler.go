@@ -3,11 +3,14 @@ package httpapi
 import (
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
+	"strings"
 
-	"go-share/internal/domain"
 	"go-share/internal/audit"
+	"go-share/internal/domain"
 	"go-share/internal/events"
 	"go-share/internal/lan"
 	"go-share/internal/qr"
@@ -22,6 +25,7 @@ type dropHandler struct {
 	logger         *slog.Logger
 	maxUploadBytes int64
 	trustedProxies []netip.Prefix
+	reachableURLs  []string
 }
 
 func (h *dropHandler) createSession(w http.ResponseWriter, r *http.Request) {
@@ -142,22 +146,65 @@ func (h *dropHandler) shareLinkQR(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	host := r.Host
-	if host == "" {
-		host = "localhost"
-	}
-	shareURL := scheme + "://" + host + "/s/" + token
+	shareURL := preferredShareBaseURL(r, h.reachableURLs) + "/s/" + token
 	sym, err := qr.Encode(shareURL, qr.Medium)
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "qr_error", "failed to generate QR code", "")
 		return
 	}
 	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=300")
+	w.Header().Set("Cache-Control", "private, max-age=60")
+	w.Header().Set("Vary", "Host")
+	w.Header().Set("X-Share-URL", shareURL)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(sym.RenderSVG(8, 4)))
+}
+
+// preferredShareBaseURL resolves the best mobile-reachable base URL (e.g. http://192.168.0.129:8080)
+// for public share links and QR codes. When the browser accessed Go-Share via localhost, 127.0.0.1,
+// ::1, or an mDNS .local hostname (which phones on isolated Wi-Fi networks often cannot resolve),
+// it falls back to the first non-loopback, non-.local entry in reachableURLs.
+func preferredShareBaseURL(r *http.Request, reachableURLs []string) string {
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	reqHost := strings.TrimSpace(r.Host)
+	if reqHost != "" && !isMobileUnresolvableHost(reqHost) {
+		return scheme + "://" + reqHost
+	}
+	for _, raw := range reachableURLs {
+		u := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u == "" {
+			continue
+		}
+		parsed, err := url.Parse(u)
+		if err != nil || parsed.Host == "" {
+			continue
+		}
+		if !isMobileUnresolvableHost(parsed.Host) {
+			return u
+		}
+	}
+	if reqHost != "" {
+		return scheme + "://" + reqHost
+	}
+	return scheme + "://localhost"
+}
+
+func isMobileUnresolvableHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	} else {
+		host = strings.Trim(hostport, "[]")
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.IsLoopback() || addr.IsUnspecified()
+	}
+	return false
 }
