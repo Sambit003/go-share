@@ -1,13 +1,11 @@
 "use client";
 
 import * as React from "react";
-import { Check, Clipboard, Copy, Flame, Lock, Send } from "lucide-react";
+import { Check, Copy, Flame, Lock, Send } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { useApp } from "@/components/providers";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
@@ -30,9 +28,7 @@ function ClipboardWorkspace() {
     try {
       const snip = await api.getClipboard();
       setMeta(snip);
-      if (snip) {
-        setText(snip.text);
-      }
+      if (snip) setText(snip.text);
     } catch {
       // ignore
     }
@@ -58,7 +54,7 @@ function ClipboardWorkspace() {
     try {
       const saved = await api.setClipboard(text, parseInt(ttl, 10) || 300, gossip);
       setMeta(saved);
-      toast.success(gossip ? "Encrypted in RAM & gossiped to paired LAN nodes" : "Encrypted in local RAM");
+      toast.success(gossip ? "Encrypted in RAM & synced to paired nodes" : "Encrypted in local RAM");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to update clipboard");
     } finally {
@@ -71,7 +67,7 @@ function ClipboardWorkspace() {
     await navigator.clipboard.writeText(text).catch(() => {});
     setCopied(true);
     setTimeout(() => setCopied(false), 1600);
-    toast.success("Copied to local device clipboard");
+    toast.success("Copied to local clipboard");
   };
 
   const handleWipe = async () => {
@@ -80,7 +76,7 @@ function ClipboardWorkspace() {
       await api.deleteClipboard();
       setText("");
       setMeta(null);
-      toast.success("Clipboard zeroed and wiped from volatile RAM");
+      toast.success("Clipboard wiped from RAM");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Wipe failed");
     } finally {
@@ -90,79 +86,81 @@ function ClipboardWorkspace() {
 
   return (
     <div className="mx-auto max-w-3xl space-y-6">
-      <Card>
-        <CardHeader>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <CardTitle className="flex items-center gap-2">
-                <Clipboard className="h-5 w-5 text-sky-500" /> RAM-Only Encrypted LAN Clipboard
-              </CardTitle>
-              <CardDescription>
-                Share URLs, shell commands, or tokens across Windows ↔ Linux ↔ Phone. Encrypted with a per-boot AES-256-GCM key and never written to disk or WAL.
-              </CardDescription>
-            </div>
-            <Badge variant="success">
-              <Lock className="h-3 w-3" /> Volatile RAM Only
-            </Badge>
-          </div>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <Textarea
-            rows={9}
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            placeholder="Paste a URL, SSH command, or snippet to sync across your paired LAN devices..."
-            className="font-mono text-sm"
-          />
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-5">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-[-0.03em]">Clipboard</h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            AES-256-GCM volatile RAM buffer · never touches disk · auto-zeroed on expiry
+          </p>
+        </div>
+        <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+          <Lock className="h-3.5 w-3.5" /> Zero-Disk RAM
+        </span>
+      </div>
 
+      {/* Single Clean Surface: Editor + Integrated Control Footer */}
+      <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
+        <Textarea
+          rows={11}
+          placeholder="Paste code, tokens, links, or notes to sync across your paired LAN devices..."
+          className="resize-none rounded-none border-0 bg-transparent p-5 font-mono text-sm leading-relaxed shadow-none focus-visible:ring-0"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+        />
+
+        <div className="space-y-4 border-t border-border/60 bg-background/40 p-4">
           <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-xs text-muted-foreground">
+            <div className="flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
               <span>
-                {formatBytes(byteLen)} / {formatBytes(MAX_BYTES)}
+                {formatBytes(byteLen)} / 64 KiB
+                {meta && (
+                  <span className="ml-2">
+                    · Expires {formatDateTime(meta.expires_at)}
+                    {meta.origin_node_id ? ` · From ${peerDisplayName(meta.origin_node_id)}` : ""}
+                  </span>
+                )}
               </span>
-              {meta ? (
-                <span>
-                  Synced from <strong>{peerDisplayName(meta.origin_node_id)}</strong> · Expires {formatDateTime(meta.expires_at)}
-                </span>
-              ) : (
-                <span>Empty or expired</span>
-              )}
+              <span>{pct}%</span>
             </div>
-            <Progress value={pct} className="h-1.5" />
+            <Progress value={pct} />
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Select value={ttl} onValueChange={setTtl}>
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="300">Auto-wipe in 5 minutes</SelectItem>
-                <SelectItem value="900">Auto-wipe in 15 minutes</SelectItem>
-                <SelectItem value="1800">Auto-wipe in 30 minutes</SelectItem>
-              </SelectContent>
-            </Select>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="w-36">
+                <Select value={ttl} onValueChange={setTtl}>
+                  <SelectTrigger className="h-8 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="60">Auto-wipe 1m</SelectItem>
+                    <SelectItem value="300">Auto-wipe 5m</SelectItem>
+                    <SelectItem value="900">Auto-wipe 15m</SelectItem>
+                    <SelectItem value="3600">Auto-wipe 1h</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                <Switch checked={gossip} onCheckedChange={setGossip} />
+                <span>Sync to LAN</span>
+              </label>
+            </div>
 
-            <div className="flex items-center justify-between rounded-md border px-3 py-2 text-xs">
-              <span className="font-medium">Gossip to paired LAN nodes</span>
-              <Switch checked={gossip} onCheckedChange={setGossip} />
+            <div className="flex items-center gap-2">
+              <Button variant="ghost" size="sm" onClick={handleWipe} disabled={busy || (!text && !meta)} className="text-muted-foreground hover:text-destructive">
+                <Flame className="h-3.5 w-3.5" /> Wipe
+              </Button>
+              <Button variant="outline" size="sm" onClick={handleCopy} disabled={!text}>
+                {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                Copy
+              </Button>
+              <Button size="sm" onClick={handleSave} disabled={busy || !text || byteLen > MAX_BYTES}>
+                <Send className="h-3.5 w-3.5" /> {gossip ? "Encrypt & Sync" : "Save"}
+              </Button>
             </div>
           </div>
-
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-            <Button onClick={handleSave} disabled={busy || !text || byteLen > MAX_BYTES}>
-              <Send className="h-4 w-4" /> Send to LAN Clipboard
-            </Button>
-            <Button variant="secondary" onClick={handleCopy} disabled={!text}>
-              {copied ? <Check className="h-4 w-4 text-emerald-500" /> : <Copy className="h-4 w-4" />}
-              Copy Local
-            </Button>
-            <Button variant="destructive" onClick={handleWipe} disabled={busy} className="ml-auto">
-              <Flame className="h-4 w-4" /> Wipe RAM
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
+        </div>
+      </div>
     </div>
   );
 }

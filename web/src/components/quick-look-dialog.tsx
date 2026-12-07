@@ -172,7 +172,7 @@ export function QuickLookDialog({
         <div className="flex min-h-[260px] max-h-[60dvh] items-center justify-center overflow-auto overscroll-contain rounded-xl border bg-muted/25 p-3">
           {needsPassphrase && !blobURL && textContent === null ? (
             <div className="w-full max-w-sm space-y-3 py-6 text-center">
-              <Lock className="mx-auto h-7 w-7 text-sky-500" />
+              <Lock className="mx-auto h-6 w-6 text-muted-foreground" />
               <p className="text-sm font-medium">Zero-Knowledge Passphrase Required</p>
               <div className="flex gap-2">
                 <Input
