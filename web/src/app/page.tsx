@@ -52,7 +52,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { HoldButton } from "@/components/ui/hold-button";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -346,6 +346,10 @@ function FilesWorkspace() {
   const allSelected = files.length > 0 && selectedIds.size === files.length;
   const totalBytes = React.useMemo(() => files.reduce((acc, f) => acc + f.size, 0), [files]);
 
+  const encLabel = encMode === "managed" ? "Managed" : encMode === "passphrase" ? "Passphrase" : "Unencrypted";
+  const optsSummary = autoReplicate ? `${encLabel} · Sync` : encLabel;
+  const hasCustomOpts = encMode !== "managed" || autoReplicate || uploadDesc.trim().length > 0;
+
   return (
     <div className="space-y-6">
       {/* Hidden File & Folder Inputs */}
@@ -404,11 +408,94 @@ function FilesWorkspace() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="ghost" size="sm" onClick={() => setShowUploadOpts((v) => !v)} className="text-muted-foreground hover:text-foreground">
-            <Settings2 className="h-4 w-4" />
-            <span className="hidden sm:inline">Upload options</span>
-            {(encMode !== "managed" || autoReplicate) && <span className="h-1.5 w-1.5 rounded-full bg-foreground" />}
-          </Button>
+          <Popover open={showUploadOpts} onOpenChange={setShowUploadOpts}>
+            <PopoverTrigger asChild>
+              <Button
+                variant="ghost"
+                size="sm"
+                className={cn(
+                  "h-8 gap-1.5 text-xs",
+                  hasCustomOpts ? "bg-secondary/70 text-foreground" : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                <Settings2 className="h-3.5 w-3.5" />
+                <span>{optsSummary}</span>
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-80 space-y-4">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                    Encryption
+                  </label>
+                  <span className="text-[11px] text-muted-foreground">
+                    {encMode === "managed" && "AES-256-GCM"}
+                    {encMode === "passphrase" && "Zero-Knowledge"}
+                    {encMode === "none" && "Plaintext"}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 rounded-lg border border-border/80 bg-secondary/40 p-0.5 text-xs">
+                  {(
+                    [
+                      { value: "managed", label: "Managed" },
+                      { value: "passphrase", label: "Passphrase" },
+                      { value: "none", label: "None" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setEncMode(opt.value)}
+                      className={cn(
+                        "rounded-md py-1.5 text-center font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.97]",
+                        encMode === opt.value
+                          ? "bg-background text-foreground shadow-sm"
+                          : "text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {encMode === "passphrase" ? (
+                <div className="space-y-1.5">
+                  <label className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                    Passphrase
+                  </label>
+                  <Input
+                    type="password"
+                    placeholder="Minimum 8 characters"
+                    value={passphrase}
+                    onChange={(e) => setPassphrase(e.target.value)}
+                    className="h-8 text-xs"
+                  />
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <label className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                    Note <span className="font-normal normal-case">(optional)</span>
+                  </label>
+                  <Input
+                    placeholder="Add context for this upload..."
+                    value={uploadDesc}
+                    onChange={(e) => setUploadDesc(e.target.value)}
+                    className="h-8 text-xs"
+                  />
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-4 border-t border-border/60 pt-3.5">
+                <div className="space-y-0.5">
+                  <p className="text-xs font-medium text-foreground">Auto-replicate to LAN</p>
+                  <p className="text-[11px] text-muted-foreground">ML-KEM-1024 HPKE with offline queue</p>
+                </div>
+                <Switch checked={autoReplicate} onCheckedChange={setAutoReplicate} />
+              </div>
+            </PopoverContent>
+          </Popover>
+
           <Button variant="outline" size="sm" onClick={() => folderInputRef.current?.click()}>
             <FolderUp className="h-4 w-4" /> Folder
           </Button>
@@ -417,45 +504,6 @@ function FilesWorkspace() {
           </Button>
         </div>
       </div>
-
-      {/* Collapsible Upload Settings Strip */}
-      {showUploadOpts && (
-        <div className="grid grid-cols-1 gap-3 rounded-xl border border-border/80 bg-card p-4 md:grid-cols-4">
-          <Select value={encMode} onValueChange={(v) => setEncMode(v as EncryptionMode)}>
-            <SelectTrigger>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="managed">Managed (AES-256-GCM)</SelectItem>
-              <SelectItem value="passphrase">Passphrase (Zero-Knowledge)</SelectItem>
-              <SelectItem value="none">Unencrypted</SelectItem>
-            </SelectContent>
-          </Select>
-
-          {encMode === "passphrase" ? (
-            <Input
-              type="password"
-              placeholder="Passphrase (min 8 chars)"
-              value={passphrase}
-              onChange={(e) => setPassphrase(e.target.value)}
-            />
-          ) : (
-            <Input
-              placeholder="Optional description"
-              value={uploadDesc}
-              onChange={(e) => setUploadDesc(e.target.value)}
-            />
-          )}
-
-          <div className="flex items-center justify-between gap-3 rounded-md border border-border/70 px-3 py-2 md:col-span-2">
-            <div className="text-xs">
-              <p className="font-medium text-foreground">Auto-replicate to paired nodes</p>
-              <p className="text-muted-foreground">ML-KEM-1024 HPKE with offline queue</p>
-            </div>
-            <Switch checked={autoReplicate} onCheckedChange={setAutoReplicate} />
-          </div>
-        </div>
-      )}
 
       {/* Level 2: Borderless Filter & Breadcrumb Control Strip */}
       <div className="flex flex-wrap items-center justify-between gap-3">
