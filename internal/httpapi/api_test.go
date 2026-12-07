@@ -2347,3 +2347,110 @@ func TestAuditLogChainAPIAndStorageQuotas(t *testing.T) {
 		t.Fatalf("expected 201 for Bob within node-wide quota, got %d", bobFits.StatusCode)
 	}
 }
+
+func TestMeshBroadcastToAllPairedNodes(t *testing.T) {
+	nodeA := newTestEnvWithJWTAlg(t, 0, 0, auth.AlgMLDSA87)
+	nodeB := newTestEnvWithJWTAlg(t, 0, 0, auth.AlgMLDSA87)
+	nodeC := newTestEnvWithJWTAlg(t, 0, 0, auth.AlgMLDSA87)
+
+	_, aliceTokenA, _ := nodeA.registerUser(t, "alice-bcast@lan.local", "Alice", "Password123!")
+	_, bobTokenB, _ := nodeB.registerUser(t, "bob-bcast@lan.local", "Bob", "Password123!")
+	_, carolTokenC, _ := nodeC.registerUser(t, "carol-bcast@lan.local", "Carol", "Password123!")
+
+	pairWithA := func(peer *testEnv, peerToken string) {
+		startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nil)
+		var offer mesh.PairingOffer
+		_ = json.NewDecoder(startResp.Body).Decode(&offer)
+		_ = startResp.Body.Close()
+		accResp := peer.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/accept", peerToken, mesh.AcceptPairingInput{
+			PeerURL:             nodeA.server.URL,
+			Code:                offer.Code,
+			ExpectedFingerprint: offer.FingerprintSHA384,
+		}, nil)
+		_ = accResp.Body.Close()
+		if accResp.StatusCode != http.StatusCreated {
+			t.Fatalf("pair accept failed: status=%d", accResp.StatusCode)
+		}
+	}
+
+	pairWithA(nodeB, bobTokenB)
+	pairWithA(nodeC, carolTokenC)
+
+	nodeBID := nodeB.meshReg.Self().NodeID
+	nodeCID := nodeC.meshReg.Self().NodeID
+
+	// Make Node C unreachable so broadcast pushes immediately to Node B and queues for Node C.
+	peerC, err := nodeA.memStore.TrustedPeers().GetByNodeID(t.Context(), nodeCID)
+	if err != nil {
+		t.Fatalf("GetByNodeID nodeC: %v", err)
+	}
+	peerC.BaseURLs = []string{"http://127.0.0.1:1"}
+	if err := nodeA.memStore.TrustedPeers().Upsert(t.Context(), peerC); err != nil {
+		t.Fatalf("Upsert offline nodeC: %v", err)
+	}
+
+	payload := []byte("broadcast-to-all-paired-nodes-pqc-payload")
+	upResp, uploaded := nodeA.uploadFile(t, aliceTokenA, "team-brief.pdf", payload, map[string]string{
+		"encryption_mode": "managed",
+	}, nil)
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload failed: %d", upResp.StatusCode)
+	}
+
+	// 1. Broadcast via POST /api/v1/mesh/push with all=true
+	bcastResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/push", aliceTokenA, map[string]any{
+		"file_id": uploaded.ID,
+		"all":     true,
+	}, nil)
+	var res struct {
+		Broadcast  bool                     `json:"broadcast"`
+		TotalPeers int                      `json:"total_peers"`
+		Pushed     []string                 `json:"pushed"`
+		Queued     []string                 `json:"queued"`
+		Skipped    []string                 `json:"skipped"`
+		Failed     []map[string]any         `json:"failed"`
+		Jobs       []domain.MeshTransferJob `json:"jobs"`
+	}
+	_ = json.NewDecoder(bcastResp.Body).Decode(&res)
+	_ = bcastResp.Body.Close()
+	if bcastResp.StatusCode != http.StatusAccepted || !res.Broadcast || res.TotalPeers != 2 {
+		t.Fatalf("expected 202 broadcast over 2 peers, got status=%d res=%+v", bcastResp.StatusCode, res)
+	}
+	if len(res.Pushed) != 1 || res.Pushed[0] != nodeBID {
+		t.Fatalf("expected Node B pushed immediately, got pushed=%v", res.Pushed)
+	}
+	if len(res.Queued) != 1 || res.Queued[0] != nodeCID || len(res.Jobs) != 1 {
+		t.Fatalf("expected Node C queued, got queued=%v jobs=%d", res.Queued, len(res.Jobs))
+	}
+	if len(res.Failed) != 0 {
+		t.Fatalf("expected zero failures, got %+v", res.Failed)
+	}
+
+	// Verify Node B immediately serves the local replica!
+	localB := nodeB.doJSON(t, http.MethodGet, "/api/v1/files?scope=local", aliceTokenA, nil, nil)
+	var pageB domain.Page[domain.File]
+	_ = json.NewDecoder(localB.Body).Decode(&pageB)
+	_ = localB.Body.Close()
+	if len(pageB.Items) != 1 || pageB.Items[0].ID != uploaded.ID {
+		t.Fatalf("expected Node B to hold local replica after broadcast, got %+v", pageB.Items)
+	}
+
+	// 2. Re-broadcast via POST /api/v1/mesh/broadcast -> skips Node B (already has replica) and keeps Node C queued
+	bcast2Resp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/broadcast", aliceTokenA, map[string]any{
+		"file_id": uploaded.ID,
+	}, nil)
+	var res2 struct {
+		Pushed  []string `json:"pushed"`
+		Queued  []string `json:"queued"`
+		Skipped []string `json:"skipped"`
+	}
+	_ = json.NewDecoder(bcast2Resp.Body).Decode(&res2)
+	_ = bcast2Resp.Body.Close()
+	if bcast2Resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 on second broadcast, got %d", bcast2Resp.StatusCode)
+	}
+	if len(res2.Pushed) != 0 || len(res2.Skipped) != 1 || res2.Skipped[0] != nodeBID || len(res2.Queued) != 1 || res2.Queued[0] != nodeCID {
+		t.Fatalf("unexpected second broadcast summary: %+v", res2)
+	}
+}

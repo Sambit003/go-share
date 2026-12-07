@@ -16,6 +16,7 @@ import {
   Lock,
   MoreHorizontal,
   Pencil,
+  Radio,
   RefreshCw,
   Search,
   Send,
@@ -267,6 +268,36 @@ function FilesWorkspace() {
     }
   };
 
+  const handleBroadcast = async (f: FileRecord) => {
+    try {
+      const res = await api.broadcastFile(f.id);
+      const pushedN = res.pushed?.length || 0;
+      const queuedN = res.queued?.length || 0;
+      const skippedN = res.skipped?.length || 0;
+      const failedN = res.failed?.length || 0;
+      if (res.total_peers === 0) {
+        toast.info("No paired nodes available to broadcast to");
+        return;
+      }
+      if (pushedN === 0 && queuedN === 0 && failedN === 0 && skippedN > 0) {
+        toast.info(`"${f.name}" is already replicated on all ${skippedN} paired node${skippedN === 1 ? "" : "s"}`);
+        return;
+      }
+      const parts: string[] = [];
+      if (pushedN > 0) parts.push(`sent to ${pushedN}`);
+      if (queuedN > 0) parts.push(`queued for ${queuedN} offline`);
+      if (failedN > 0) parts.push(`${failedN} failed`);
+      if (failedN > 0 && pushedN === 0 && queuedN === 0) {
+        toast.error(`Broadcast failed for "${f.name}" (${res.failed[0]?.error || "peer error"})`);
+      } else {
+        toast.success(`Broadcast "${f.name}" — ${parts.join(" · ")}`);
+      }
+      loadFiles();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Broadcast failed");
+    }
+  };
+
   const handleBatchPush = async (targetNodeId: string) => {
     const picked = files.filter((f) => selectedIds.has(f.id));
     if (picked.length === 0) return;
@@ -280,6 +311,34 @@ function FilesWorkspace() {
       }
     }
     toast.success(`Pushed ${sent} of ${picked.length} file(s) to ${peerDisplayName(targetNodeId)}`);
+    setSelectedIds(new Set());
+    loadFiles();
+  };
+
+  const handleBatchBroadcast = async () => {
+    const picked = files.filter((f) => selectedIds.has(f.id));
+    if (picked.length === 0) return;
+    let totalPushed = 0;
+    let totalQueued = 0;
+    let okFiles = 0;
+    for (const f of picked) {
+      try {
+        const res = await api.broadcastFile(f.id);
+        totalPushed += res.pushed?.length || 0;
+        totalQueued += res.queued?.length || 0;
+        okFiles++;
+      } catch {
+        // continue
+      }
+    }
+    const parts: string[] = [];
+    if (totalPushed > 0) parts.push(`${totalPushed} replica${totalPushed === 1 ? "" : "s"} sent`);
+    if (totalQueued > 0) parts.push(`${totalQueued} queued offline`);
+    toast.success(
+      parts.length > 0
+        ? `Broadcast ${okFiles} file${okFiles === 1 ? "" : "s"} — ${parts.join(" · ")}`
+        : `All ${okFiles} file${okFiles === 1 ? "" : "s"} already synced across paired nodes`
+    );
     setSelectedIds(new Set());
     loadFiles();
   };
@@ -600,6 +659,11 @@ function FilesWorkspace() {
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
                   <DropdownMenuLabel>Send Encrypted Replicas</DropdownMenuLabel>
+                  <DropdownMenuItem onClick={handleBatchBroadcast}>
+                    <Radio className="h-3.5 w-3.5 text-foreground" />
+                    <span className="font-medium">Broadcast to All Nodes ({pairedPeers.length})</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
                   {pairedPeers.map((p) => (
                     <DropdownMenuItem key={p.node_id} onClick={() => handleBatchPush(p.node_id)}>
                       <Send className="h-3.5 w-3.5 text-muted-foreground" />
@@ -793,6 +857,12 @@ function FilesWorkspace() {
                               <>
                                 <DropdownMenuSeparator />
                                 <DropdownMenuLabel>Push to Peer</DropdownMenuLabel>
+                                <DropdownMenuItem onClick={() => handleBroadcast(f)}>
+                                  <Radio className="h-3.5 w-3.5 text-foreground" />
+                                  <span className="font-medium">
+                                    Broadcast to All{pushTargets.length > 1 ? ` (${pushTargets.length})` : ""}
+                                  </span>
+                                </DropdownMenuItem>
                                 {pushTargets.map((p) => (
                                   <DropdownMenuItem key={p.node_id} onClick={() => handlePush(f, p.node_id)}>
                                     <Send className="h-3.5 w-3.5 text-muted-foreground" />

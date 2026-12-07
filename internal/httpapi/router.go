@@ -294,6 +294,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/mesh/rpc/files/{id}/download", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.rpcDownloadFile))))
 	rt.handle(http.MethodHead, "/api/v1/mesh/rpc/files/{id}/download", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.rpcDownloadFile))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/push", limitMW(requireAuth(http.HandlerFunc(meshH.pushFile))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/broadcast", limitMW(requireAuth(http.HandlerFunc(meshH.broadcastFile))))
 	rt.handle(http.MethodGet, "/api/v1/mesh/transfers", limitMW(requireAuth(http.HandlerFunc(meshH.listTransfers))))
 	rt.handle(http.MethodDelete, "/api/v1/mesh/transfers/{id}", limitMW(requireAuth(http.HandlerFunc(meshH.cancelTransfer))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/sync/clipboard", limitMW(meshH.requireSignedPeer(http.HandlerFunc(clipH.syncFromPeer))))
