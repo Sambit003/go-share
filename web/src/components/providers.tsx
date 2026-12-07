@@ -135,6 +135,22 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   const sseStatus = useEventStream(user ? token : "", handleSSE);
 
+  // Refresh LAN peer status immediately when returning to the tab or waking from sleep.
+  React.useEffect(() => {
+    if (!user || typeof window === "undefined") return;
+    const onWake = () => {
+      if (!document.hidden) {
+        void refreshPeers();
+      }
+    };
+    window.addEventListener("online", onWake);
+    document.addEventListener("visibilitychange", onWake);
+    return () => {
+      window.removeEventListener("online", onWake);
+      document.removeEventListener("visibilitychange", onWake);
+    };
+  }, [user, refreshPeers]);
+
   const loginWithTokens = React.useCallback(
     (u: User, tokens: TokenPair) => {
       saveTokens(tokens);
