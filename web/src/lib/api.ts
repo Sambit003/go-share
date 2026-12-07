@@ -410,6 +410,23 @@ export const api = {
     if (!resp.ok) throw new APIError(resp.status, data.code || "broadcast_error", data.error || `HTTP ${resp.status}`);
     return data;
   },
+  beamToNodes: (payload: {
+    url?: string;
+    title?: string;
+    note?: string;
+    target_node_id?: string;
+    all?: boolean;
+  }) =>
+    apiJSON<{
+      id: string;
+      total_peers: number;
+      delivered: string[];
+      failed: Array<{ node_id: string; name?: string; error: string }>;
+    }>("/api/v1/mesh/beam", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
   listTransfers: () => apiJSON<{ items: MeshTransferJob[] }>("/api/v1/mesh/transfers"),
   cancelTransfer: (id: string) =>
     apiJSON<void>(`/api/v1/mesh/transfers/${encodeURIComponent(id)}`, { method: "DELETE" }),

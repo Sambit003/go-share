@@ -14,6 +14,7 @@ const (
 	TypeDropReceived         = "drop.received"
 	TypeMeshPeerOnline       = "mesh.peer_online"
 	TypeMeshTransferProgress = "mesh.transfer_progress"
+	TypeMeshBeam             = "mesh.beam"
 	TypeClipboardUpdated     = "clipboard.updated"
 )
 
