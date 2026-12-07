@@ -51,3 +51,32 @@ func TestBrokerPublishSubscribeFilteringAndCleanup(t *testing.T) {
 		t.Fatalf("expected 0 subscribers after cancel, got %d", b.SubscriberCount())
 	}
 }
+
+func TestBrokerCloseDrainsSubscribersSafely(t *testing.T) {
+	b := NewBroker()
+	ch1, cancel1 := b.Subscribe("alice")
+	ch2, cancel2 := b.Subscribe("bob")
+
+	b.Close()
+	b.Close() // idempotent
+
+	if b.SubscriberCount() != 0 {
+		t.Fatalf("expected 0 subscribers after Close, got %d", b.SubscriberCount())
+	}
+	if _, open := <-ch1; open {
+		t.Fatal("expected ch1 to be closed after Broker.Close")
+	}
+	if _, open := <-ch2; open {
+		t.Fatal("expected ch2 to be closed after Broker.Close")
+	}
+
+	// Deferred cancels and post-close publish/subscribe must never panic.
+	cancel1()
+	cancel2()
+	b.Publish(Event{Type: TypeFileCreated})
+	ch3, cancel3 := b.Subscribe("charlie")
+	if _, open := <-ch3; open {
+		t.Fatal("expected post-close Subscribe channel to be closed immediately")
+	}
+	cancel3()
+}

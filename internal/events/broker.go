@@ -33,10 +33,11 @@ type subscriber struct {
 
 // Broker is a concurrency-safe in-memory pub/sub hub for Server-Sent Events (SSE).
 type Broker struct {
-	mu   sync.RWMutex
-	subs map[uint64]*subscriber
-	seq  uint64
-	now  func() time.Time
+	mu     sync.RWMutex
+	subs   map[uint64]*subscriber
+	seq    uint64
+	closed bool
+	now    func() time.Time
 }
 
 // NewBroker constructs an empty SSE Broker.
@@ -51,6 +52,12 @@ func NewBroker() *Broker {
 // Calling the returned unsubscribe function removes the listener and closes its channel.
 func (b *Broker) Subscribe(userID string) (<-chan Event, func()) {
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		ch := make(chan Event)
+		close(ch)
+		return ch, func() {}
+	}
 	b.seq++
 	id := b.seq
 	sub := &subscriber{
@@ -81,6 +88,24 @@ func (b *Broker) SubscriberCount() int {
 	return len(b.subs)
 }
 
+// Close terminates all active SSE subscriptions so long-lived HTTP event streams drain
+// immediately during graceful server shutdown. Safe to call multiple times.
+func (b *Broker) Close() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	b.closed = true
+	for id, sub := range b.subs {
+		delete(b.subs, id)
+		close(sub.ch)
+	}
+}
+
 // Publish delivers an event to all matching subscribers without ever blocking slow consumers.
 func (b *Broker) Publish(ev Event) {
 	if b == nil {
@@ -97,6 +122,9 @@ func (b *Broker) Publish(ev Event) {
 
 	b.mu.RLock()
 	defer b.mu.RUnlock()
+	if b.closed {
+		return
+	}
 	for _, sub := range b.subs {
 		if ev.UserID != "" && sub.userID != "" && ev.UserID != sub.userID {
 			continue
