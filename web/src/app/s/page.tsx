@@ -4,11 +4,8 @@ import * as React from "react";
 import { AlertCircle, Download, Eye, Lock, QrCode, Share2, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { BrandWordmark } from "@/components/brand-logo";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { Separator } from "@/components/ui/separator";
 import { api, FileManifest, PublicLinkPreview } from "@/lib/api";
 import { formatBytes, formatDateTime, truncateHash } from "@/lib/utils";
 
@@ -17,7 +14,7 @@ function previewMediaType(preview: PublicLinkPreview): "image" | "video" | "audi
   const ext = (preview.file_name.split(".").pop() || "").toLowerCase();
   if (ct.startsWith("image/") || ["png", "jpg", "jpeg", "gif", "webp", "avif"].includes(ext)) return "image";
   if (ct.startsWith("video/") || ["mp4", "webm", "mov", "m4v"].includes(ext)) return "video";
-  if (ct.startsWith("audio/") || ["mp3", "wav", "ogg", "m4a"].includes(ext)) return "audio";
+  if (ct.startsWith("audio/") || ["mp3", "wav", "ogg", "m4a", "flac"].includes(ext)) return "audio";
   return null;
 }
 
@@ -118,149 +115,150 @@ export default function PublicSharePage() {
         await navigator.share({ title: preview?.file_name || "Go-Share File", url: shareURL });
         return;
       } catch {
-        // user cancelled native sheet
+        // user cancelled
       }
     }
     await navigator.clipboard.writeText(shareURL).catch(() => {});
-    toast.success("Link copied to clipboard");
+    toast.success("Link copied");
   };
 
   const mediaType = preview ? previewMediaType(preview) : null;
 
   return (
-    <div className="flex min-h-[100svh] flex-col items-center justify-center bg-gradient-to-b from-background via-background to-sky-950/15 px-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] pt-[calc(1.25rem+env(safe-area-inset-top,0px))]">
-      <div className="w-full max-w-lg space-y-6">
+    <div className="flex min-h-[100svh] flex-col items-center justify-center bg-background px-4 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] pt-[calc(1.5rem+env(safe-area-inset-top,0px))]">
+      <div className="w-full max-w-md space-y-6">
         <div className="flex justify-center">
-          <BrandWordmark size={42} live />
+          <BrandWordmark size={26} />
         </div>
 
-        <Card className="shadow-xl">
+        <div className="overflow-hidden rounded-2xl border border-border/80 bg-card shadow-sm">
           {error ? (
-            <CardContent className="flex flex-col items-center py-10 text-center">
-              <AlertCircle className="h-10 w-10 text-destructive" />
-              <p className="mt-3 text-base font-semibold">Share Link Unavailable</p>
+            <div className="flex flex-col items-center px-6 py-12 text-center">
+              <AlertCircle className="h-8 w-8 text-destructive" />
+              <p className="mt-3 text-base font-semibold">Link Unavailable</p>
               <p className="mt-1 text-sm text-muted-foreground">{error}</p>
-            </CardContent>
+            </div>
           ) : !preview ? (
-            <CardContent className="py-10 text-center text-sm text-muted-foreground">
-              Loading encrypted share link metadata...
-            </CardContent>
+            <div className="px-6 py-12 text-center text-sm text-muted-foreground">
+              Loading share link...
+            </div>
           ) : (
-            <>
-              <CardHeader>
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <CardTitle className="truncate">{preview.file_name}</CardTitle>
-                    <CardDescription className="mt-1 tabular-nums">
-                      {formatBytes(preview.size)} · {preview.content_type}
-                    </CardDescription>
-                  </div>
-                  <Badge variant={preview.encryption_mode === "none" ? "secondary" : "success"} className="shrink-0">
-                    <Lock className="h-3 w-3" /> {preview.encryption_mode}
-                  </Badge>
-                </div>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                {mediaURL && mediaType && (
-                  <div className="flex items-center justify-center overflow-hidden rounded-xl border bg-muted/25 p-2">
-                    {mediaType === "image" && (
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img src={mediaURL} alt={preview.file_name} className="max-h-72 rounded-lg object-contain" />
-                    )}
-                    {mediaType === "video" && (
-                      <video src={mediaURL} controls playsInline className="max-h-72 w-full rounded-lg" />
-                    )}
-                    {mediaType === "audio" && <audio src={mediaURL} controls className="w-full" />}
-                  </div>
-                )}
-
-                <div className="space-y-1.5 rounded-lg border bg-muted/25 p-3 font-mono text-xs tabular-nums">
-                  <div className="flex justify-between gap-2">
-                    <span className="text-muted-foreground">SHA-384</span>
-                    <span>{truncateHash(preview.sha384 || preview.sha256, 14, 10)}</span>
-                  </div>
-                  {preview.expires_at && (
-                    <div className="flex justify-between gap-2">
-                      <span className="text-muted-foreground">Expires</span>
-                      <span>{formatDateTime(preview.expires_at)}</span>
-                    </div>
-                  )}
-                  {typeof preview.remaining_downloads === "number" && (
-                    <div className="flex justify-between gap-2">
-                      <span className="text-muted-foreground">Downloads Left</span>
-                      <span>{preview.remaining_downloads}</span>
-                    </div>
-                  )}
-                </div>
-
-                {(preview.requires_link_password || preview.has_password) && (
-                  <Input
-                    type="password"
-                    placeholder="Enter share link password"
-                    enterKeyHint="go"
-                    value={linkPassword}
-                    onChange={(e) => setLinkPassword(e.target.value)}
-                  />
-                )}
-                {(preview.requires_file_passphrase || preview.encryption_mode === "passphrase") && (
-                  <Input
-                    type="password"
-                    placeholder="Enter zero-knowledge decryption passphrase"
-                    enterKeyHint="go"
-                    value={passphrase}
-                    onChange={(e) => setPassphrase(e.target.value)}
-                  />
-                )}
-
-                <div className="flex gap-2">
-                  <Button className="flex-1" disabled={busy} onClick={handleDownload}>
-                    <Download className="h-4 w-4" /> {busy ? "Decrypting..." : "Download File"}
-                  </Button>
-                  {mediaType && !mediaURL && (
-                    <Button
-                      variant="outline"
-                      size="icon"
-                      disabled={previewBusy}
-                      onClick={handleInlinePreview}
-                      title="Preview media inline"
-                      aria-label="Preview media inline"
-                    >
-                      <Eye className="h-4 w-4" />
-                    </Button>
-                  )}
-                  <Button variant="outline" size="icon" onClick={handleNativeShare} title="Share link" aria-label="Share link">
-                    <Share2 className="h-4 w-4" />
-                  </Button>
-                  <Button variant="outline" size="icon" onClick={() => setShowQR((v) => !v)} title="Show QR" aria-label="Show QR">
-                    <QrCode className="h-4 w-4" />
-                  </Button>
-                </div>
-
-                {showQR && token && (
-                  <div className="flex flex-col items-center gap-2 rounded-xl border bg-muted/20 p-4">
-                    <div className="rounded-lg bg-white p-2.5 shadow-sm">
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src={`/api/v1/s/${encodeURIComponent(token)}/qr`} alt="Share QR" className="h-40 w-40" />
-                    </div>
-                    <p className="text-[11px] text-muted-foreground">Scan from any phone on the same Wi-Fi</p>
-                  </div>
-                )}
-
-                {manifest && (
-                  <>
-                    <Separator />
-                    <div className="flex items-center justify-between text-xs text-muted-foreground">
-                      <span className="inline-flex items-center gap-1.5 text-emerald-500">
-                        <ShieldCheck className="h-4 w-4" /> Signed with {manifest.algorithm}
+            <div className="space-y-5 p-6">
+              <div>
+                <h1 className="truncate text-lg font-semibold tracking-[-0.02em] text-foreground">
+                  {preview.file_name}
+                </h1>
+                <p className="mt-1 flex items-center gap-2 text-xs text-muted-foreground tabular-nums">
+                  <span>{formatBytes(preview.size)}</span>
+                  <span>·</span>
+                  <span className="truncate">{preview.content_type}</span>
+                  {preview.encryption_mode !== "none" && (
+                    <>
+                      <span>·</span>
+                      <span className="inline-flex items-center gap-1 capitalize">
+                        <Lock className="h-3 w-3" /> {preview.encryption_mode}
                       </span>
-                      <span className="font-mono">kid={manifest.key_id.slice(0, 12)}</span>
-                    </div>
-                  </>
+                    </>
+                  )}
+                </p>
+              </div>
+
+              {mediaURL && mediaType && (
+                <div className="flex items-center justify-center overflow-hidden rounded-xl border border-border/60 bg-background p-2">
+                  {mediaType === "image" && (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={mediaURL} alt={preview.file_name} className="max-h-72 rounded-lg object-contain" />
+                  )}
+                  {mediaType === "video" && (
+                    <video src={mediaURL} controls playsInline className="max-h-72 w-full rounded-lg" />
+                  )}
+                  {mediaType === "audio" && <audio src={mediaURL} controls className="w-full" />}
+                </div>
+              )}
+
+              <dl className="divide-y divide-border/60 border-y border-border/60 text-xs tabular-nums">
+                <div className="flex items-center justify-between py-2.5">
+                  <dt className="text-muted-foreground">SHA-384</dt>
+                  <dd className="font-mono text-foreground">{truncateHash(preview.sha384 || preview.sha256, 12, 8)}</dd>
+                </div>
+                {preview.expires_at && (
+                  <div className="flex items-center justify-between py-2.5">
+                    <dt className="text-muted-foreground">Expires</dt>
+                    <dd className="text-foreground">{formatDateTime(preview.expires_at)}</dd>
+                  </div>
                 )}
-              </CardContent>
-            </>
+                {typeof preview.remaining_downloads === "number" && (
+                  <div className="flex items-center justify-between py-2.5">
+                    <dt className="text-muted-foreground">Downloads remaining</dt>
+                    <dd className="font-mono text-foreground">{preview.remaining_downloads}</dd>
+                  </div>
+                )}
+              </dl>
+
+              {(preview.requires_link_password || preview.has_password) && (
+                <Input
+                  type="password"
+                  placeholder="Share link password"
+                  enterKeyHint="go"
+                  value={linkPassword}
+                  onChange={(e) => setLinkPassword(e.target.value)}
+                />
+              )}
+              {(preview.requires_file_passphrase || preview.encryption_mode === "passphrase") && (
+                <Input
+                  type="password"
+                  placeholder="Zero-knowledge decryption passphrase"
+                  enterKeyHint="go"
+                  value={passphrase}
+                  onChange={(e) => setPassphrase(e.target.value)}
+                />
+              )}
+
+              <div className="flex gap-2">
+                <Button className="flex-1" disabled={busy} onClick={handleDownload}>
+                  <Download className="h-4 w-4" /> {busy ? "Decrypting..." : "Download"}
+                </Button>
+                {mediaType && !mediaURL && (
+                  <Button
+                    variant="outline"
+                    size="icon"
+                    disabled={previewBusy}
+                    onClick={handleInlinePreview}
+                    title="Preview media"
+                    aria-label="Preview media"
+                  >
+                    <Eye className="h-4 w-4" />
+                  </Button>
+                )}
+                <Button variant="outline" size="icon" onClick={handleNativeShare} title="Share link" aria-label="Share link">
+                  <Share2 className="h-4 w-4" />
+                </Button>
+                <Button variant="outline" size="icon" onClick={() => setShowQR((v) => !v)} title="Show QR" aria-label="Show QR">
+                  <QrCode className="h-4 w-4" />
+                </Button>
+              </div>
+
+              {showQR && token && (
+                <div className="flex flex-col items-center gap-2 pt-1">
+                  <div className="rounded-xl bg-white p-3">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={`/api/v1/s/${encodeURIComponent(token)}/qr`} alt="Share QR" className="h-40 w-40" />
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">Scan from any device on the same Wi-Fi</p>
+                </div>
+              )}
+
+              {manifest && (
+                <div className="flex items-center justify-between pt-1 text-[11px] text-muted-foreground">
+                  <span className="inline-flex items-center gap-1.5">
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" /> {manifest.algorithm} signed
+                  </span>
+                  <span className="font-mono">{manifest.key_id.slice(0, 12)}</span>
+                </div>
+              )}
+            </div>
           )}
-        </Card>
+        </div>
       </div>
     </div>
   );

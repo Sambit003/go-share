@@ -12,7 +12,6 @@ import {
   LogOut,
   Moon,
   Network,
-  Radio,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -22,22 +21,19 @@ import { toast } from "sonner";
 import { BrandLogo, BrandWordmark } from "@/components/brand-logo";
 import { useApp } from "@/components/providers";
 import { UploadDock } from "@/components/upload-dock";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, FileRecord } from "@/lib/api";
 import { cn, formatBytes } from "@/lib/utils";
 
 const NAV_ITEMS = [
-  { href: "/", label: "Files & Folders", shortLabel: "Files", icon: FolderOpen },
+  { href: "/", label: "Files", shortLabel: "Files", icon: FolderOpen },
   { href: "/nodes", label: "LAN Mesh", shortLabel: "Mesh", icon: Network },
-  { href: "/clipboard", label: "RAM Clipboard", shortLabel: "Clip", icon: Clipboard },
-  { href: "/drop", label: "Quick-Drop PIN", shortLabel: "Drop", icon: Inbox },
-  { href: "/security", label: "Security & Audit", shortLabel: "Security", icon: ShieldCheck },
+  { href: "/clipboard", label: "Clipboard", shortLabel: "Clip", icon: Clipboard },
+  { href: "/drop", label: "Quick-Drop", shortLabel: "Drop", icon: Inbox },
+  { href: "/security", label: "Security", shortLabel: "Security", icon: ShieldCheck },
 ] as const;
 
 function preferredNodeURL(urls?: string[]): string {
@@ -74,104 +70,87 @@ function AuthGate() {
   };
 
   return (
-    <div className="flex min-h-[100svh] flex-col items-center justify-center bg-gradient-to-b from-background via-background to-sky-950/15 px-4 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] pt-[calc(1rem+env(safe-area-inset-top,0px))]">
-      <div className="w-full max-w-md space-y-6">
+    <div className="flex min-h-[100svh] flex-col items-center justify-center bg-background px-4 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] pt-[calc(1.5rem+env(safe-area-inset-top,0px))]">
+      <div className="w-full max-w-[360px] space-y-7">
         <div className="flex flex-col items-center text-center">
-          <BrandLogo size={64} live />
-          <h1 className="mt-4 text-2xl font-bold tracking-tight">Go-Share</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Zero-cloud, Post-Quantum CNSA 2.0 encrypted LAN file mesh
+          <BrandLogo size={40} />
+          <h1 className="mt-5 text-2xl font-semibold tracking-[-0.03em]">Sign in to Go-Share</h1>
+          <p className="mt-1.5 text-sm text-muted-foreground">
+            {selfNode ? `${selfNode.name} · ${selfNode.hostname}` : "Zero-cloud encrypted LAN file mesh"}
           </p>
-          {selfNode && (
-            <Badge variant="outline" className="mt-3 font-mono text-xs">
-              <Radio className="h-3 w-3 text-emerald-500" />
-              {selfNode.name} · {selfNode.hostname}
-            </Badge>
-          )}
         </div>
 
-        <Card className="border-border/70 shadow-xl">
-          <CardHeader className="pb-3">
-            <CardTitle className="text-lg">Welcome back</CardTitle>
-            <CardDescription>
-              Sign in with your LAN account—paired nodes automatically synchronize your identity.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <Tabs defaultValue="login">
-              <TabsList className="grid w-full grid-cols-2">
-                <TabsTrigger value="login">Sign In</TabsTrigger>
-                <TabsTrigger value="register">Create Account</TabsTrigger>
-              </TabsList>
+        <Tabs defaultValue="login" className="w-full">
+          <TabsList className="grid w-full grid-cols-2">
+            <TabsTrigger value="login">Sign In</TabsTrigger>
+            <TabsTrigger value="register">Create Account</TabsTrigger>
+          </TabsList>
 
-              <TabsContent value="login" className="space-y-3 pt-2">
-                <Input
-                  type="email"
-                  placeholder="you@lan.local"
-                  autoComplete="username"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  enterKeyHint="next"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                />
-                <Input
-                  type="password"
-                  placeholder="Password"
-                  autoComplete="current-password"
-                  enterKeyHint="go"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && handleSubmit("login")}
-                />
-                <Button className="w-full" disabled={busy} onClick={() => handleSubmit("login")}>
-                  {busy ? "Signing in..." : "Sign In"}
-                </Button>
-              </TabsContent>
+          <TabsContent value="login" className="mt-4 space-y-3">
+            <Input
+              type="email"
+              placeholder="you@lan.local"
+              autoComplete="username"
+              autoCapitalize="none"
+              autoCorrect="off"
+              enterKeyHint="next"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+            />
+            <Input
+              type="password"
+              placeholder="Password"
+              autoComplete="current-password"
+              enterKeyHint="go"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && handleSubmit("login")}
+            />
+            <Button className="w-full" disabled={busy} onClick={() => handleSubmit("login")}>
+              {busy ? "Signing in..." : "Continue"}
+            </Button>
+          </TabsContent>
 
-              <TabsContent value="register" className="space-y-3 pt-2">
-                <Input
-                  type="email"
-                  placeholder="you@lan.local"
-                  autoComplete="email"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  enterKeyHint="next"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                />
-                <Input
-                  type="text"
-                  placeholder="Display name"
-                  autoComplete="name"
-                  enterKeyHint="next"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                />
-                <Input
-                  type="password"
-                  placeholder="Password (min 8 characters)"
-                  autoComplete="new-password"
-                  enterKeyHint="go"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && handleSubmit("register")}
-                />
-                <Button className="w-full" disabled={busy} onClick={() => handleSubmit("register")}>
-                  {busy ? "Creating account..." : "Create LAN Account"}
-                </Button>
-              </TabsContent>
-            </Tabs>
+          <TabsContent value="register" className="mt-4 space-y-3">
+            <Input
+              type="email"
+              placeholder="you@lan.local"
+              autoComplete="email"
+              autoCapitalize="none"
+              autoCorrect="off"
+              enterKeyHint="next"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+            />
+            <Input
+              type="text"
+              placeholder="Display name"
+              autoComplete="name"
+              enterKeyHint="next"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+            <Input
+              type="password"
+              placeholder="Password (min 8 characters)"
+              autoComplete="new-password"
+              enterKeyHint="go"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && handleSubmit("register")}
+            />
+            <Button className="w-full" disabled={busy} onClick={() => handleSubmit("register")}>
+              {busy ? "Creating account..." : "Create Account"}
+            </Button>
+          </TabsContent>
+        </Tabs>
 
-            <Separator className="my-4" />
-            <div className="flex items-center justify-between text-xs text-muted-foreground">
-              <span>Sending to someone&apos;s PIN inbox?</span>
-              <Link href="/drop" className="font-medium text-sky-500 hover:underline">
-                Guest Quick-Drop →
-              </Link>
-            </div>
-          </CardContent>
-        </Card>
+        <div className="border-t border-border/60 pt-5 text-center text-xs text-muted-foreground">
+          Have a 6-digit drop PIN?{" "}
+          <Link href="/drop" className="font-medium text-foreground underline underline-offset-4">
+            Open Guest Quick-Drop
+          </Link>
+        </div>
       </div>
     </div>
   );
@@ -182,7 +161,7 @@ interface PaletteEntry {
   group: "Navigate" | "Files" | "LAN Nodes" | "Actions";
   label: string;
   meta?: string;
-  badge?: { text: string; variant: "success" | "secondary" | "outline" };
+  online?: boolean;
   icon: React.ReactNode;
   run: () => void;
 }
@@ -203,10 +182,10 @@ export function AppShell({
   const [cmdIndex, setCmdIndex] = React.useState(0);
   const [recentFiles, setRecentFiles] = React.useState<FileRecord[]>([]);
 
-  // Keep mobile status bar theme-color synced when user manually toggles light/dark mode.
+  // Keep mobile status bar theme-color synced when user toggles theme manually
   React.useEffect(() => {
     if (typeof document === "undefined" || !resolvedTheme) return;
-    const color = resolvedTheme === "dark" ? "#080c14" : "#ffffff";
+    const color = resolvedTheme === "dark" ? "#09090b" : "#fcfcfc";
     let tag = document.querySelector('meta[name="theme-color"]:not([media])');
     if (!tag) {
       tag = document.createElement("meta");
@@ -216,7 +195,7 @@ export function AppShell({
     tag.setAttribute("content", color);
   }, [resolvedTheme]);
 
-  // Global Cmd/Ctrl+K command palette shortcut (0ms open/close — keyboard action)
+  // Global Cmd/Ctrl+K command palette shortcut (0ms open/close)
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -228,7 +207,6 @@ export function AppShell({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // Load recent vault files lazily whenever Command Palette opens
   React.useEffect(() => {
     if (!cmdOpen) {
       setCmdQuery("");
@@ -257,7 +235,7 @@ export function AppShell({
           id: `nav:${nav.href}`,
           group: "Navigate",
           label: nav.label,
-          icon: <Icon className="h-4 w-4 text-sky-500" />,
+          icon: <Icon className="h-4 w-4 text-muted-foreground" />,
           run: () => router.push(nav.href),
         });
       }
@@ -286,8 +264,8 @@ export function AppShell({
           group: "LAN Nodes",
           label: display,
           meta: target || p.hostname,
-          badge: { text: p.online ? "Online" : "Offline", variant: p.online ? "success" : "secondary" },
-          icon: <Network className="h-4 w-4 text-emerald-500" />,
+          online: p.online,
+          icon: <Network className="h-4 w-4 text-muted-foreground" />,
           run: () => {
             if (target) window.open(target, "_blank", "noopener");
           },
@@ -300,14 +278,14 @@ export function AppShell({
         id: "act:theme",
         group: "Actions",
         label: resolvedTheme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode",
-        icon: resolvedTheme === "dark" ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4 text-sky-500" />,
+        icon: resolvedTheme === "dark" ? <Sun className="h-4 w-4 text-muted-foreground" /> : <Moon className="h-4 w-4 text-muted-foreground" />,
         run: toggleTheme,
       },
       {
         id: "act:refresh-mesh",
         group: "Actions",
         label: "Refresh LAN Mesh Peers",
-        icon: <RefreshCw className="h-4 w-4 text-sky-500" />,
+        icon: <RefreshCw className="h-4 w-4 text-muted-foreground" />,
         run: () => {
           void refreshPeers();
           toast.success("Refreshed LAN mesh peers");
@@ -345,10 +323,10 @@ export function AppShell({
 
   if (authLoading) {
     return (
-      <div className="flex min-h-[100dvh] items-center justify-center">
+      <div className="flex min-h-[100dvh] items-center justify-center bg-background">
         <div className="flex flex-col items-center gap-3">
-          <BrandLogo size={48} live />
-          <p className="text-sm text-muted-foreground">Loading Go-Share...</p>
+          <BrandLogo size={36} />
+          <p className="text-xs text-muted-foreground">Loading Go-Share...</p>
         </div>
       </div>
     );
@@ -363,12 +341,13 @@ export function AppShell({
 
   return (
     <div className="flex min-h-[100dvh] bg-background">
-      {/* Desktop Sidebar */}
-      <aside className="sticky top-0 hidden h-[100dvh] w-64 shrink-0 flex-col border-r bg-card/50 p-4 lg:flex">
-        <Link href="/" className="mb-6 px-1">
-          <BrandWordmark size={34} live={sseStatus === "connected"} />
+      {/* Desktop Minimal Monochrome Sidebar */}
+      <aside className="sticky top-0 hidden h-[100dvh] w-56 shrink-0 flex-col border-r border-border/60 bg-background px-3 py-4 lg:flex">
+        <Link href="/" className="mb-6 px-2">
+          <BrandWordmark size={24} />
         </Link>
-        <nav className="flex-1 space-y-1">
+
+        <nav className="flex-1 space-y-0.5">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = pathname === item.href || (item.href === "/" && pathname === "/app");
@@ -377,56 +356,56 @@ export function AppShell({
                 key={item.href}
                 href={item.href}
                 className={cn(
-                  "flex items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
+                  "flex items-center justify-between rounded-md px-2.5 py-2 text-[13px] font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
                   active
-                    ? "bg-primary/15 text-primary"
-                    : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+                    ? "bg-secondary text-foreground"
+                    : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground"
                 )}
               >
                 <span className="flex items-center gap-2.5">
-                  <Icon className="h-4 w-4" />
+                  <Icon className={cn("h-4 w-4", active ? "text-foreground" : "text-muted-foreground")} />
                   {item.label}
                 </span>
                 {item.href === "/nodes" && onlinePeers > 0 && (
-                  <Badge variant="success" className="h-5 px-1.5 font-mono text-[10px] tabular-nums">
+                  <span className="inline-flex items-center gap-1 font-mono text-[11px] text-muted-foreground tabular-nums">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
                     {onlinePeers}
-                  </Badge>
+                  </span>
                 )}
               </Link>
             );
           })}
         </nav>
 
-        <Separator className="my-4" />
-        <div className="space-y-2.5 px-1 text-xs">
+        {/* Quiet Borderless Footer (no nested card box) */}
+        <div className="mt-4 space-y-3 border-t border-border/60 px-2 pt-4 text-xs">
           {selfNode && (
-            <div className="rounded-lg border bg-muted/30 p-2.5">
-              <div className="flex items-center justify-between">
-                <span className="truncate font-semibold text-foreground">{selfNode.name}</span>
+            <div className="space-y-0.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate font-medium text-foreground">{selfNode.name}</span>
                 <span
                   className={cn(
-                    "h-2 w-2 shrink-0 rounded-full",
+                    "h-1.5 w-1.5 shrink-0 rounded-full",
                     sseStatus === "connected" ? "bg-emerald-500" : "bg-amber-500"
                   )}
-                  title={`SSE stream: ${sseStatus}`}
+                  title={sseStatus === "connected" ? "Live mesh connected" : "Reconnecting..."}
                 />
               </div>
-              <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
-                {selfNode.hostname}
-              </p>
-              <p className="mt-0.5 text-[10px] text-muted-foreground">
-                {selfNode.os}/{selfNode.arch} · {selfNode.version || "FIPS 203/204"}
-              </p>
+              <p className="truncate font-mono text-[11px] text-muted-foreground">{selfNode.hostname}</p>
             </div>
           )}
+
           {user && (
-            <div className="flex items-center justify-between pt-1">
-              <div className="min-w-0">
-                <p className="truncate font-medium text-foreground">{user.name || user.email}</p>
-                <p className="truncate text-[11px] text-muted-foreground">{user.email}</p>
-              </div>
-              <Button variant="ghost" size="icon" className="h-8 w-8 shrink-0" onClick={logout} title="Sign Out">
-                <LogOut className="h-4 w-4" />
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <span className="truncate text-[11px] text-muted-foreground">{user.email}</span>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
+                onClick={logout}
+                title="Sign Out"
+              >
+                <LogOut className="h-3.5 w-3.5" />
               </Button>
             </div>
           )}
@@ -435,30 +414,31 @@ export function AppShell({
 
       {/* Main Content Column */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="glass-chrome sticky top-0 z-30 flex min-h-14 items-center justify-between gap-3 border-b border-border/70 px-4 pt-[env(safe-area-inset-top,0px)] lg:px-6">
-          <div className="flex items-center gap-2.5">
+        <header className="glass-chrome sticky top-0 z-30 flex min-h-13 items-center justify-between gap-3 border-b border-border/60 px-4 pt-[env(safe-area-inset-top,0px)] lg:px-8">
+          <div className="flex items-center gap-3">
             <Link href="/" className="lg:hidden">
-              <BrandWordmark size={28} live={sseStatus === "connected"} />
+              <BrandWordmark size={22} />
             </Link>
 
-            <Button
-              variant="outline"
-              size="sm"
-              className="hidden h-8 w-64 justify-between text-xs text-muted-foreground sm:flex"
+            <button
+              type="button"
               onClick={() => setCmdOpen(true)}
+              className="hidden h-8 w-64 items-center justify-between rounded-md border border-border/80 bg-secondary/40 px-2.5 text-xs text-muted-foreground transition-[background-color,border-color,transform] duration-150 ease-out-quint hover:bg-secondary/80 active:scale-[0.98] sm:flex"
             >
               <span className="flex items-center gap-2">
-                <Search className="h-3.5 w-3.5" /> Quick jump...
+                <Search className="h-3.5 w-3.5" /> Search files, nodes, actions...
               </span>
-              <kbd className="rounded border bg-muted px-1.5 py-0.5 font-mono text-[10px]">⌘K</kbd>
-            </Button>
+              <kbd className="rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                ⌘K
+              </kbd>
+            </button>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2">
+          <div className="flex items-center gap-2">
             <Button
               variant="ghost"
               size="icon"
-              className="sm:hidden"
+              className="h-8 w-8 sm:hidden"
               onClick={() => setCmdOpen(true)}
               aria-label="Quick search"
             >
@@ -466,16 +446,15 @@ export function AppShell({
             </Button>
 
             {user ? (
-              <Badge variant={sseStatus === "connected" ? "success" : "warning"} className="inline-flex">
+              <span className="inline-flex items-center gap-1.5 px-2 text-xs text-muted-foreground">
                 <span
                   className={cn(
                     "h-1.5 w-1.5 rounded-full",
-                    sseStatus === "connected" ? "bg-emerald-500 animate-pulse" : "bg-amber-500"
+                    sseStatus === "connected" ? "bg-emerald-500" : "bg-amber-500 animate-pulse"
                   )}
                 />
-                <span className="hidden sm:inline">{sseStatus === "connected" ? "Live Mesh" : "Connecting"}</span>
-                <span className="sm:hidden">{sseStatus === "connected" ? "Live" : "Sync"}</span>
-              </Badge>
+                <span className="hidden sm:inline">{sseStatus === "connected" ? "Live" : "Connecting"}</span>
+              </span>
             ) : (
               <Link href="/">
                 <Button size="sm" variant="outline">
@@ -487,10 +466,10 @@ export function AppShell({
             <Button
               variant="ghost"
               size="icon"
+              className="relative h-8 w-8 text-muted-foreground hover:text-foreground"
               onClick={toggleTheme}
               title="Toggle theme"
               aria-label="Toggle theme"
-              className="relative"
             >
               <Sun
                 className={cn(
@@ -510,7 +489,7 @@ export function AppShell({
               <Button
                 variant="ghost"
                 size="icon"
-                className="lg:hidden"
+                className="h-8 w-8 text-muted-foreground hover:text-foreground lg:hidden"
                 onClick={logout}
                 title="Sign Out"
                 aria-label="Sign Out"
@@ -521,7 +500,7 @@ export function AppShell({
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-6xl flex-1 p-4 pb-[calc(5.25rem+env(safe-area-inset-bottom,0px))] lg:p-6 lg:pb-6">
+        <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6 pb-[calc(5.5rem+env(safe-area-inset-bottom,0px))] lg:px-8 lg:py-8">
           {children}
         </main>
       </div>
@@ -529,7 +508,7 @@ export function AppShell({
       {/* Mobile Native-Style Frosted Bottom Tab Bar */}
       <nav
         aria-label="Primary navigation"
-        className="glass-chrome fixed inset-x-0 bottom-0 z-30 border-t border-border/70 px-2 pb-[env(safe-area-inset-bottom,0px)] pt-1 lg:hidden"
+        className="glass-chrome fixed inset-x-0 bottom-0 z-30 border-t border-border/60 px-2 pb-[env(safe-area-inset-bottom,0px)] pt-1 lg:hidden"
       >
         <div className="mx-auto grid max-w-md grid-cols-5 gap-1">
           {NAV_ITEMS.map((item) => {
@@ -540,16 +519,14 @@ export function AppShell({
                 key={item.href}
                 href={item.href}
                 className={cn(
-                  "relative flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-lg px-1 py-1.5 text-[11px] font-medium transition-[transform,color,background-color] duration-150 ease-out-quint active:scale-[0.94]",
-                  active ? "text-primary" : "text-muted-foreground"
+                  "relative flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-lg px-1 py-1.5 text-[11px] font-medium transition-[transform,color] duration-150 ease-out-quint active:scale-[0.94]",
+                  active ? "text-foreground" : "text-muted-foreground"
                 )}
               >
                 <span className="relative">
                   <Icon className={cn("h-5 w-5", active && "stroke-[2.25]")} />
                   {item.href === "/nodes" && onlinePeers > 0 && (
-                    <span className="absolute -right-2 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-emerald-500 px-1 font-mono text-[9px] font-bold text-white tabular-nums">
-                      {onlinePeers}
-                    </span>
+                    <span className="absolute -right-1.5 -top-0.5 h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-background" />
                   )}
                 </span>
                 <span className="truncate">{item.shortLabel}</span>
@@ -561,13 +538,13 @@ export function AppShell({
 
       <UploadDock />
 
-      {/* Instant 0ms Command Palette (keyboard-initiated action — zero open/close animation) */}
+      {/* Instant 0ms Command Palette */}
       <Dialog open={cmdOpen} onOpenChange={setCmdOpen}>
         <DialogContent instant className="max-w-lg gap-3 p-3.5">
           <DialogHeader className="sr-only">
             <DialogTitle>Quick Navigation &amp; Command Palette</DialogTitle>
           </DialogHeader>
-          <div className="flex items-center gap-2 border-b pb-2.5 pr-6">
+          <div className="flex items-center gap-2 border-b border-border/60 pb-2.5 pr-6">
             <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
             <input
               autoFocus
@@ -594,7 +571,7 @@ export function AppShell({
             />
           </div>
 
-          <div className="max-h-72 space-y-1 overflow-y-auto overscroll-contain">
+          <div className="max-h-72 space-y-0.5 overflow-y-auto overscroll-contain">
             {paletteEntries.length === 0 ? (
               <p className="py-8 text-center text-xs text-muted-foreground">No matching workspaces, files, or nodes.</p>
             ) : (
@@ -604,7 +581,7 @@ export function AppShell({
                 return (
                   <React.Fragment key={entry.id}>
                     {entry.group !== prevGroup && (
-                      <p className="px-2.5 pb-0.5 pt-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground first:pt-0">
+                      <p className="px-2.5 pb-1 pt-2.5 text-[10px] font-medium uppercase tracking-wider text-muted-foreground first:pt-0">
                         {entry.group}
                       </p>
                     )}
@@ -614,7 +591,7 @@ export function AppShell({
                       onClick={() => executeEntry(entry)}
                       className={cn(
                         "flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-sm transition-colors duration-75",
-                        selected ? "bg-accent text-accent-foreground" : "text-foreground"
+                        selected ? "bg-secondary text-foreground" : "text-foreground/85"
                       )}
                     >
                       <span className="flex min-w-0 items-center gap-2.5">
@@ -627,7 +604,14 @@ export function AppShell({
                             {entry.meta}
                           </span>
                         )}
-                        {entry.badge && <Badge variant={entry.badge.variant}>{entry.badge.text}</Badge>}
+                        {typeof entry.online === "boolean" && (
+                          <span
+                            className={cn(
+                              "h-1.5 w-1.5 rounded-full",
+                              entry.online ? "bg-emerald-500" : "bg-muted-foreground/40"
+                            )}
+                          />
+                        )}
                       </span>
                     </button>
                   </React.Fragment>
@@ -636,9 +620,9 @@ export function AppShell({
             )}
           </div>
 
-          <div className="hidden items-center justify-between border-t pt-2 text-[11px] text-muted-foreground sm:flex">
-            <span>↑↓ Navigate · ↵ Select · Esc Close</span>
-            <span className="font-mono">{paletteEntries.length} results</span>
+          <div className="hidden items-center justify-between border-t border-border/60 pt-2 text-[11px] text-muted-foreground sm:flex">
+            <span>↑↓ Navigate · ↵ Open · Esc Close</span>
+            <span className="font-mono tabular-nums">{paletteEntries.length}</span>
           </div>
         </DialogContent>
       </Dialog>

@@ -40,9 +40,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   DropdownMenu,
@@ -64,11 +62,12 @@ import { cn, formatBytes, formatDateTime } from "@/lib/utils";
 
 function FileTypeIcon({ file }: { file: FileRecord }) {
   const kind = detectPreviewKind(file);
-  if (kind === "image") return <FileImage className="h-4 w-4 shrink-0 text-sky-500" />;
-  if (kind === "video") return <FileVideo className="h-4 w-4 shrink-0 text-violet-500" />;
-  if (kind === "audio") return <FileAudio className="h-4 w-4 shrink-0 text-emerald-500" />;
-  if (kind === "text") return <FileCode className="h-4 w-4 shrink-0 text-amber-500" />;
-  return <FileIcon className="h-4 w-4 shrink-0 text-sky-500" />;
+  const cls = "h-4 w-4 shrink-0 text-muted-foreground";
+  if (kind === "image") return <FileImage className={cls} />;
+  if (kind === "video") return <FileVideo className={cls} />;
+  if (kind === "audio") return <FileAudio className={cls} />;
+  if (kind === "text") return <FileCode className={cls} />;
+  return <FileIcon className={cls} />;
 }
 
 function FilesWorkspace() {
@@ -79,7 +78,6 @@ function FilesWorkspace() {
   const [folder, setFolder] = React.useState("");
   const [scope, setScope] = React.useState<"mesh" | "local">("mesh");
 
-  // Upload controls (compact by default; expandable options panel)
   const [encMode, setEncMode] = React.useState<EncryptionMode>("managed");
   const [passphrase, setPassphrase] = React.useState("");
   const [uploadDesc, setUploadDesc] = React.useState("");
@@ -87,11 +85,9 @@ function FilesWorkspace() {
   const [showUploadOpts, setShowUploadOpts] = React.useState(false);
   const [windowDragOver, setWindowDragOver] = React.useState(false);
 
-  // Selection & Quick Look
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(new Set());
   const [quickLookIndex, setQuickLookIndex] = React.useState(-1);
 
-  // Modals
   const [shareFile, setShareFile] = React.useState<FileRecord | null>(null);
   const [renameFile, setRenameFile] = React.useState<FileRecord | null>(null);
   const [renameVal, setRenameVal] = React.useState("");
@@ -101,7 +97,6 @@ function FilesWorkspace() {
   const folderInputRef = React.useRef<HTMLInputElement>(null);
   const dragDepthRef = React.useRef(0);
 
-  // Hydrate folder from ?folder= query parameter (e.g. from Cmd+K jump)
   React.useEffect(() => {
     if (typeof window === "undefined") return;
     const f = new URLSearchParams(window.location.search).get("folder");
@@ -148,7 +143,7 @@ function FilesWorkspace() {
     [encMode, passphrase, autoReplicate, folder, uploadDesc, enqueueUploads]
   );
 
-  // Window-wide drag-and-drop so users can drop files/folders anywhere on the viewport
+  // Window-wide drag-and-drop
   React.useEffect(() => {
     const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types || []).includes("Files");
 
@@ -165,9 +160,7 @@ function FilesWorkspace() {
     const onDragLeave = (e: DragEvent) => {
       if (!hasFiles(e)) return;
       dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-      if (dragDepthRef.current === 0) {
-        setWindowDragOver(false);
-      }
+      if (dragDepthRef.current === 0) setWindowDragOver(false);
     };
     const onDrop = async (e: DragEvent) => {
       if (!hasFiles(e)) return;
@@ -192,7 +185,7 @@ function FilesWorkspace() {
     };
   }, [startUploadEntries]);
 
-  // Spacebar Finder-style Quick Look for the first selected file
+  // Spacebar Finder-style Quick Look
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.code !== "Space" || quickLookIndex >= 0 || shareFile || renameFile || deleteTarget) return;
@@ -233,7 +226,7 @@ function FilesWorkspace() {
       a.click();
       URL.revokeObjectURL(url);
       if (servedBy) {
-        toast.success(`Downloaded "${f.name}" via peer ${peerDisplayName(servedBy)}`);
+        toast.success(`Downloaded "${f.name}" via ${peerDisplayName(servedBy)}`);
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Download failed");
@@ -264,9 +257,9 @@ function FilesWorkspace() {
     try {
       const res = await api.pushFile(f.id, targetNodeId);
       if (res.queued) {
-        toast.info(`Peer offline — queued "${f.name}" for automatic delivery to ${peerDisplayName(targetNodeId)}`);
+        toast.info(`Peer offline — queued "${f.name}" for ${peerDisplayName(targetNodeId)}`);
       } else {
-        toast.success(`Sent "${f.name}" to ${peerDisplayName(targetNodeId)} (ML-KEM-1024 verified)`);
+        toast.success(`Sent "${f.name}" to ${peerDisplayName(targetNodeId)}`);
         loadFiles();
       }
     } catch (err) {
@@ -283,10 +276,10 @@ function FilesWorkspace() {
         await api.pushFile(f.id, targetNodeId);
         sent++;
       } catch {
-        // continue remaining files
+        // continue
       }
     }
-    toast.success(`Pushed/queued ${sent} of ${picked.length} file(s) to ${peerDisplayName(targetNodeId)}`);
+    toast.success(`Pushed ${sent} of ${picked.length} file(s) to ${peerDisplayName(targetNodeId)}`);
     setSelectedIds(new Set());
     loadFiles();
   };
@@ -300,7 +293,7 @@ function FilesWorkspace() {
         await api.deleteFile(id);
         deleted++;
       } catch {
-        // continue remaining
+        // continue
       }
     }
     toast.success(`Deleted ${deleted} file${deleted === 1 ? "" : "s"}`);
@@ -351,9 +344,10 @@ function FilesWorkspace() {
 
   const folderSegments = folder ? folder.split("/") : [];
   const allSelected = files.length > 0 && selectedIds.size === files.length;
+  const totalBytes = React.useMemo(() => files.reduce((acc, f) => acc + f.size, 0), [files]);
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-6">
       {/* Hidden File & Folder Inputs */}
       <input
         ref={fileInputRef}
@@ -385,100 +379,166 @@ function FilesWorkspace() {
         }}
       />
 
-      {/* Full-Viewport Translucent Drop Overlay */}
+      {/* Full-Viewport Monochrome Drop Overlay */}
       {windowDragOver && (
         <div className="glass-chrome fixed inset-0 z-50 flex items-center justify-center p-6">
-          <div className="flex w-full max-w-md flex-col items-center rounded-2xl border-2 border-dashed border-sky-500 bg-sky-500/10 p-10 text-center shadow-2xl">
-            <UploadCloud className="h-12 w-12 text-sky-500" />
-            <p className="mt-3 text-lg font-semibold tracking-tight">
-              Drop files or folders to encrypt &amp; upload
-            </p>
+          <div className="flex w-full max-w-md flex-col items-center rounded-2xl border border-dashed border-foreground/35 bg-card/90 p-10 text-center shadow-2xl">
+            <UploadCloud className="h-10 w-10 text-foreground" />
+            <p className="mt-4 text-base font-semibold tracking-tight">Drop to upload into /{folder || "root"}</p>
             <p className="mt-1 text-xs text-muted-foreground">
-              Destination: /{folder || "root"} · {encMode} encryption{autoReplicate ? " · auto-replicate" : ""}
+              {encMode} encryption{autoReplicate ? " · auto-replicate enabled" : ""}
             </p>
           </div>
         </div>
       )}
 
-      {/* Compact Top Action Bar (files stay front-and-center above the fold) */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {/* Level 1: Canvas Page Header */}
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-5">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">Encrypted Vault</h1>
-          <p className="text-xs text-muted-foreground">
-            Drop files anywhere to upload · Click any file to Quick Look · AES-256-GCM + ML-DSA-87
+          <h1 className="text-2xl font-semibold tracking-[-0.03em]">Files</h1>
+          <p className="mt-1 text-sm text-muted-foreground tabular-nums">
+            {loading
+              ? "Loading encrypted vault..."
+              : `${files.length} ${files.length === 1 ? "item" : "items"} · ${formatBytes(totalBytes)} · drop anywhere to upload`}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" onClick={() => fileInputRef.current?.click()}>
-            <UploadCloud className="h-4 w-4" /> Upload Files
+          <Button variant="ghost" size="sm" onClick={() => setShowUploadOpts((v) => !v)} className="text-muted-foreground hover:text-foreground">
+            <Settings2 className="h-4 w-4" />
+            <span className="hidden sm:inline">Upload options</span>
+            {(encMode !== "managed" || autoReplicate) && <span className="h-1.5 w-1.5 rounded-full bg-foreground" />}
           </Button>
           <Button variant="outline" size="sm" onClick={() => folderInputRef.current?.click()}>
             <FolderUp className="h-4 w-4" /> Folder
           </Button>
-          <Button
-            variant={showUploadOpts ? "secondary" : "outline"}
-            size="sm"
-            onClick={() => setShowUploadOpts((v) => !v)}
-          >
-            <Settings2 className="h-4 w-4" />
-            <span className="hidden sm:inline">Options</span>
-            {(encMode !== "managed" || autoReplicate) && (
-              <span className="h-1.5 w-1.5 rounded-full bg-sky-500" />
-            )}
+          <Button size="sm" onClick={() => fileInputRef.current?.click()}>
+            <UploadCloud className="h-4 w-4" /> Upload
           </Button>
         </div>
       </div>
 
-      {/* Collapsible Upload Encryption & Replication Settings */}
+      {/* Collapsible Upload Settings Strip */}
       {showUploadOpts && (
-        <Card className="border-border/80 bg-muted/20">
-          <CardContent className="grid grid-cols-1 gap-3 p-4 md:grid-cols-4">
-            <Select value={encMode} onValueChange={(v) => setEncMode(v as EncryptionMode)}>
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="managed">Managed (AES-256-GCM)</SelectItem>
-                <SelectItem value="passphrase">Passphrase (Zero-Knowledge)</SelectItem>
-                <SelectItem value="none">Unencrypted</SelectItem>
-              </SelectContent>
-            </Select>
+        <div className="grid grid-cols-1 gap-3 rounded-xl border border-border/80 bg-card p-4 md:grid-cols-4">
+          <Select value={encMode} onValueChange={(v) => setEncMode(v as EncryptionMode)}>
+            <SelectTrigger>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="managed">Managed (AES-256-GCM)</SelectItem>
+              <SelectItem value="passphrase">Passphrase (Zero-Knowledge)</SelectItem>
+              <SelectItem value="none">Unencrypted</SelectItem>
+            </SelectContent>
+          </Select>
 
-            {encMode === "passphrase" ? (
-              <Input
-                type="password"
-                placeholder="Passphrase (min 8 chars)"
-                value={passphrase}
-                onChange={(e) => setPassphrase(e.target.value)}
-              />
-            ) : (
-              <Input
-                placeholder="Optional upload description"
-                value={uploadDesc}
-                onChange={(e) => setUploadDesc(e.target.value)}
-              />
-            )}
+          {encMode === "passphrase" ? (
+            <Input
+              type="password"
+              placeholder="Passphrase (min 8 chars)"
+              value={passphrase}
+              onChange={(e) => setPassphrase(e.target.value)}
+            />
+          ) : (
+            <Input
+              placeholder="Optional description"
+              value={uploadDesc}
+              onChange={(e) => setUploadDesc(e.target.value)}
+            />
+          )}
 
-            <div className="flex items-center justify-between rounded-md border bg-background px-3 py-2 md:col-span-2">
-              <div className="text-xs">
-                <p className="font-medium">Auto-replicate to paired LAN nodes</p>
-                <p className="text-muted-foreground">Uses ML-KEM-1024 HPKE &amp; offline queue</p>
-              </div>
-              <Switch checked={autoReplicate} onCheckedChange={setAutoReplicate} />
+          <div className="flex items-center justify-between gap-3 rounded-md border border-border/70 px-3 py-2 md:col-span-2">
+            <div className="text-xs">
+              <p className="font-medium text-foreground">Auto-replicate to paired nodes</p>
+              <p className="text-muted-foreground">ML-KEM-1024 HPKE with offline queue</p>
             </div>
-          </CardContent>
-        </Card>
+            <Switch checked={autoReplicate} onCheckedChange={setAutoReplicate} />
+          </div>
+        </div>
       )}
 
-      {/* Multi-Select Floating Batch Bar */}
+      {/* Level 2: Borderless Filter & Breadcrumb Control Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-border/80 bg-secondary/40 p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setScope("mesh")}
+              className={cn(
+                "rounded-md px-2.5 py-1 font-medium transition-[background-color,color] duration-150 ease-out-quint",
+                scope === "mesh" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              All Mesh
+            </button>
+            <button
+              type="button"
+              onClick={() => setScope("local")}
+              className={cn(
+                "rounded-md px-2.5 py-1 font-medium transition-[background-color,color] duration-150 ease-out-quint",
+                scope === "local" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              This Node
+            </button>
+          </div>
+
+          {folderSegments.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
+              <button type="button" onClick={() => setFolder("")} className="inline-flex items-center gap-1 rounded px-1.5 py-1 hover:bg-secondary hover:text-foreground">
+                <Folder className="h-3.5 w-3.5" /> Root
+              </button>
+              {folderSegments.map((seg, idx) => {
+                const target = folderSegments.slice(0, idx + 1).join("/");
+                const last = idx === folderSegments.length - 1;
+                return (
+                  <React.Fragment key={target}>
+                    <ChevronRight className="h-3 w-3 opacity-50" />
+                    <button
+                      type="button"
+                      onClick={() => setFolder(target)}
+                      className={cn(
+                        "rounded px-1.5 py-1 hover:bg-secondary",
+                        last ? "font-medium text-foreground" : "hover:text-foreground"
+                      )}
+                    >
+                      {seg}
+                    </button>
+                  </React.Fragment>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+          <div className="relative flex-1 sm:w-56 sm:flex-none">
+            <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
+            <Input
+              placeholder="Filter files..."
+              enterKeyHint="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              className="h-8 pl-8 text-xs"
+            />
+          </div>
+          <Button variant="outline" size="sm" className="h-8 text-xs" onClick={handleDownloadZip} disabled={files.length === 0}>
+            <Archive className="h-3.5 w-3.5" /> ZIP
+          </Button>
+          <Button variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-foreground" onClick={loadFiles} title="Refresh">
+            <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
+          </Button>
+        </div>
+      </div>
+
+      {/* Multi-Select Action Bar */}
       {selectedIds.size > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2">
-          <span className="text-xs font-semibold text-foreground tabular-nums">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-secondary/70 px-3.5 py-2">
+          <span className="text-xs font-medium text-foreground tabular-nums">
             {selectedIds.size} selected
             {selectedIds.size === 1 && (
               <span className="ml-2 hidden font-normal text-muted-foreground sm:inline">
-                Press <kbd className="rounded border bg-background px-1 font-mono text-[10px]">Space</kbd> to Quick Look
+                Press <kbd className="rounded border border-border bg-background px-1 font-mono text-[10px]">Space</kbd> to preview
               </span>
             )}
           </span>
@@ -487,14 +547,14 @@ function FilesWorkspace() {
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button variant="outline" size="sm" className="h-8 text-xs">
-                    <Send className="h-3.5 w-3.5 text-sky-500" /> Push to Node
+                    <Send className="h-3.5 w-3.5" /> Push to Node
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
                   <DropdownMenuLabel>Send Encrypted Replicas</DropdownMenuLabel>
                   {pairedPeers.map((p) => (
                     <DropdownMenuItem key={p.node_id} onClick={() => handleBatchPush(p.node_id)}>
-                      <Send className="h-4 w-4 text-sky-500" />
+                      <Send className="h-3.5 w-3.5 text-muted-foreground" />
                       {p.name || p.hostname}
                     </DropdownMenuItem>
                   ))}
@@ -514,264 +574,211 @@ function FilesWorkspace() {
             </HoldButton>
 
             <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => setSelectedIds(new Set())} title="Clear selection">
-              <X className="h-4 w-4" />
+              <X className="h-3.5 w-3.5" />
             </Button>
           </div>
         </div>
       )}
 
-      {/* Unified Files & Folders Table */}
-      <Card>
-        <CardHeader className="pb-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-1 text-sm">
-              <Button variant={folder === "" ? "secondary" : "ghost"} size="sm" onClick={() => setFolder("")}>
-                <Folder className="h-3.5 w-3.5 text-sky-500" /> Root
-              </Button>
-              {folderSegments.map((seg, idx) => {
-                const target = folderSegments.slice(0, idx + 1).join("/");
-                return (
-                  <React.Fragment key={target}>
-                    <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
-                    <Button
-                      variant={idx === folderSegments.length - 1 ? "secondary" : "ghost"}
-                      size="sm"
-                      onClick={() => setFolder(target)}
-                    >
-                      {seg}
-                    </Button>
-                  </React.Fragment>
-                );
-              })}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative w-full sm:w-52">
-                <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
-                <Input
-                  placeholder="Search files..."
-                  enterKeyHint="search"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  className="pl-8"
-                />
-              </div>
-
-              <div className="inline-flex rounded-lg border bg-muted/40 p-0.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setScope("mesh")}
-                  className={cn(
-                    "rounded-md px-2.5 py-1 font-medium transition-[background-color,color] duration-150 ease-out-quint",
-                    scope === "mesh" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground"
-                  )}
-                >
-                  All Mesh
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setScope("local")}
-                  className={cn(
-                    "rounded-md px-2.5 py-1 font-medium transition-[background-color,color] duration-150 ease-out-quint",
-                    scope === "local" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground"
-                  )}
-                >
-                  This Node
-                </button>
-              </div>
-
-              <Button variant="outline" size="sm" onClick={handleDownloadZip} disabled={files.length === 0}>
-                <Archive className="h-4 w-4" /> ZIP
-              </Button>
-              <Button variant="ghost" size="icon" onClick={loadFiles} title="Refresh">
-                <RefreshCw className={cn("h-4 w-4", loading && "animate-spin")} />
-              </Button>
-            </div>
+      {/* Level 3: Primary File Surface (single clean surface — zero nested cards) */}
+      <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
+        {loading ? (
+          <div className="space-y-3 p-5">
+            <Skeleton className="h-9 w-full" />
+            <Skeleton className="h-9 w-full" />
+            <Skeleton className="h-9 w-full" />
           </div>
-        </CardHeader>
+        ) : files.length === 0 ? (
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="flex w-full flex-col items-center justify-center px-6 py-16 text-center transition-colors duration-150 hover:bg-secondary/30"
+          >
+            <UploadCloud className="h-8 w-8 text-muted-foreground" />
+            <p className="mt-3 text-sm font-medium text-foreground">No files yet</p>
+            <p className="mt-1 max-w-xs text-xs text-muted-foreground">
+              Drop files or folders anywhere on this page, or click here to upload.
+            </p>
+          </button>
+        ) : (
+          <Table>
+            <TableHeader>
+              <TableRow className="border-border/60 hover:bg-transparent">
+                <TableHead className="w-10 pr-0">
+                  <input
+                    type="checkbox"
+                    aria-label="Select all files"
+                    checked={allSelected}
+                    onChange={toggleSelectAll}
+                    className="h-3.5 w-3.5 rounded border-input accent-foreground"
+                  />
+                </TableHead>
+                <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Name</TableHead>
+                <TableHead className="hidden text-[11px] font-medium uppercase tracking-wider text-muted-foreground sm:table-cell">Size</TableHead>
+                <TableHead className="hidden text-[11px] font-medium uppercase tracking-wider text-muted-foreground md:table-cell">Security</TableHead>
+                <TableHead className="hidden text-[11px] font-medium uppercase tracking-wider text-muted-foreground sm:table-cell">Location</TableHead>
+                <TableHead className="hidden text-[11px] font-medium uppercase tracking-wider text-muted-foreground lg:table-cell">Modified</TableHead>
+                <TableHead className="text-right text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {files.map((f, idx) => {
+                const selfId = selfNode?.node_id || "";
+                const reps = f.replicas && f.replicas.length > 0 ? f.replicas : f.origin_node_id ? [f.origin_node_id] : [];
+                const isLocal = !selfId || reps.includes(selfId);
+                const pushTargets = isLocal ? pairedPeers.filter((p) => !reps.includes(p.node_id)) : [];
+                const isSelected = selectedIds.has(f.id);
 
-        <CardContent>
-          {loading ? (
-            <div className="space-y-2.5">
-              <Skeleton className="h-11 w-full" />
-              <Skeleton className="h-11 w-full" />
-              <Skeleton className="h-11 w-full" />
-            </div>
-          ) : files.length === 0 ? (
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="flex w-full flex-col items-center justify-center rounded-xl border-2 border-dashed border-border/70 bg-muted/15 py-14 text-center transition-[border-color,background-color] duration-150 ease-out-quint hover:border-sky-500/50 hover:bg-muted/30"
-            >
-              <UploadCloud className="h-10 w-10 text-sky-500/80" />
-              <p className="mt-3 text-sm font-semibold">No files here yet</p>
-              <p className="mt-1 max-w-sm text-xs text-muted-foreground">
-                Drop files or folders anywhere on this window, or click here to upload into /{folder || "root"}.
-              </p>
-            </button>
-          ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead className="w-9 pr-0">
-                    <input
-                      type="checkbox"
-                      aria-label="Select all files"
-                      checked={allSelected}
-                      onChange={toggleSelectAll}
-                      className="h-4 w-4 rounded border-input accent-sky-500"
-                    />
-                  </TableHead>
-                  <TableHead>Name</TableHead>
-                  <TableHead className="hidden sm:table-cell">Size</TableHead>
-                  <TableHead className="hidden md:table-cell">Encryption</TableHead>
-                  <TableHead className="hidden sm:table-cell">Location</TableHead>
-                  <TableHead className="hidden lg:table-cell">Modified</TableHead>
-                  <TableHead className="text-right">Actions</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {files.map((f, idx) => {
-                  const selfId = selfNode?.node_id || "";
-                  const reps = f.replicas && f.replicas.length > 0 ? f.replicas : f.origin_node_id ? [f.origin_node_id] : [];
-                  const isLocal = !selfId || reps.includes(selfId);
-                  const pushTargets = isLocal ? pairedPeers.filter((p) => !reps.includes(p.node_id)) : [];
-                  const isSelected = selectedIds.has(f.id);
-
-                  return (
-                    <TableRow key={f.id} data-state={isSelected ? "selected" : undefined}>
-                      <TableCell className="w-9 pr-0">
-                        <input
-                          type="checkbox"
-                          aria-label={`Select ${f.name}`}
-                          checked={isSelected}
-                          onChange={() => toggleSelect(f.id)}
-                          className="h-4 w-4 rounded border-input accent-sky-500"
-                        />
-                      </TableCell>
-                      <TableCell className="max-w-[200px] font-medium sm:max-w-xs">
-                        <div className="flex items-center gap-2.5">
-                          <FileTypeIcon file={f} />
-                          <div className="min-w-0">
-                            <button
-                              type="button"
-                              onClick={() => setQuickLookIndex(idx)}
-                              className="block max-w-full truncate text-left hover:text-sky-500 hover:underline"
-                              title="Quick Look preview"
-                            >
-                              {f.name}
-                            </button>
-                            <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-                              {f.folder_path && (
-                                <button
-                                  type="button"
-                                  onClick={() => setFolder(f.folder_path || "")}
-                                  className="truncate hover:text-sky-500 hover:underline"
-                                >
-                                  /{f.folder_path}
-                                </button>
-                              )}
-                              <span className="font-mono tabular-nums sm:hidden">{formatBytes(f.size)}</span>
-                              <span className="sm:hidden">
-                                {isLocal ? "This Node" : peerDisplayName(reps[0] || f.origin_node_id)}
-                              </span>
-                            </div>
+                return (
+                  <TableRow
+                    key={f.id}
+                    data-state={isSelected ? "selected" : undefined}
+                    className="group border-border/50"
+                  >
+                    <TableCell className="w-10 pr-0">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${f.name}`}
+                        checked={isSelected}
+                        onChange={() => toggleSelect(f.id)}
+                        className="h-3.5 w-3.5 rounded border-input accent-foreground"
+                      />
+                    </TableCell>
+                    <TableCell className="max-w-[200px] py-3 sm:max-w-xs">
+                      <div className="flex items-center gap-3">
+                        <FileTypeIcon file={f} />
+                        <div className="min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => setQuickLookIndex(idx)}
+                            className="block max-w-full truncate text-left text-sm font-medium text-foreground hover:underline underline-offset-4"
+                            title="Quick Look preview"
+                          >
+                            {f.name}
+                          </button>
+                          <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted-foreground">
+                            {f.folder_path && (
+                              <button
+                                type="button"
+                                onClick={() => setFolder(f.folder_path || "")}
+                                className="truncate hover:text-foreground hover:underline"
+                              >
+                                /{f.folder_path}
+                              </button>
+                            )}
+                            <span className="font-mono tabular-nums sm:hidden">{formatBytes(f.size)}</span>
+                            <span className="sm:hidden">
+                              {isLocal ? "This Node" : peerDisplayName(reps[0] || f.origin_node_id)}
+                            </span>
                           </div>
                         </div>
-                      </TableCell>
-                      <TableCell className="hidden whitespace-nowrap font-mono text-xs tabular-nums sm:table-cell">
-                        {formatBytes(f.size)}
-                      </TableCell>
-                      <TableCell className="hidden md:table-cell">
-                        <Badge variant={f.encryption_mode === "none" ? "secondary" : "default"}>
-                          {f.encryption_mode !== "none" && <Lock className="h-3 w-3" />}
-                          {f.encryption_mode}
-                        </Badge>
-                      </TableCell>
-                      <TableCell className="hidden sm:table-cell">
-                        <Badge variant={isLocal ? "success" : "outline"}>
-                          {isLocal && reps.length > 1
-                            ? `This Node +${reps.length - 1}`
-                            : isLocal
-                            ? "This Node"
-                            : peerDisplayName(reps[0] || f.origin_node_id)}
-                        </Badge>
-                      </TableCell>
-                      <TableCell className="hidden whitespace-nowrap text-xs text-muted-foreground tabular-nums lg:table-cell">
-                        {formatDateTime(f.updated_at)}
-                      </TableCell>
-                      <TableCell className="text-right">
-                        <div className="inline-flex items-center justify-end gap-0.5 sm:gap-1">
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="hidden h-8 w-8 sm:inline-flex"
-                            onClick={() => setQuickLookIndex(idx)}
-                            title="Quick Look"
-                          >
-                            <Eye className="h-4 w-4" />
-                          </Button>
-                          <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => handleDownload(f)} title="Download">
-                            <Download className="h-4 w-4" />
-                          </Button>
-                          <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => setShareFile(f)} title="Share & QR">
-                            <Share2 className="h-4 w-4" />
-                          </Button>
-                          <DropdownMenu>
-                            <DropdownMenuTrigger asChild>
-                              <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="More actions">
-                                <MoreHorizontal className="h-4 w-4" />
-                              </Button>
-                            </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end">
-                              <DropdownMenuItem onClick={() => setQuickLookIndex(idx)}>
-                                <Eye className="h-4 w-4" /> Quick Look
-                              </DropdownMenuItem>
-                              <DropdownMenuItem onClick={() => handleDownload(f)}>
-                                <Download className="h-4 w-4" /> Download
-                              </DropdownMenuItem>
-                              <DropdownMenuItem onClick={() => setShareFile(f)}>
-                                <Share2 className="h-4 w-4" /> Share &amp; ML-DSA-87 Manifest
-                              </DropdownMenuItem>
-                              {pushTargets.length > 0 && (
-                                <>
-                                  <DropdownMenuSeparator />
-                                  <DropdownMenuLabel>Push Encrypted Replica</DropdownMenuLabel>
-                                  {pushTargets.map((p) => (
-                                    <DropdownMenuItem key={p.node_id} onClick={() => handlePush(f, p.node_id)}>
-                                      <Send className="h-4 w-4 text-sky-500" />
-                                      Send → {p.name || p.hostname}
-                                    </DropdownMenuItem>
-                                  ))}
-                                </>
-                              )}
-                              <DropdownMenuSeparator />
-                              <DropdownMenuItem
-                                onClick={() => {
-                                  setRenameFile(f);
-                                  setRenameVal(f.name);
-                                }}
-                              >
-                                <Pencil className="h-4 w-4" /> Rename
-                              </DropdownMenuItem>
-                              <DropdownMenuItem
-                                className="text-destructive focus:text-destructive"
-                                onClick={() => setDeleteTarget(f)}
-                              >
-                                <Trash2 className="h-4 w-4" /> Delete
-                              </DropdownMenuItem>
-                            </DropdownMenuContent>
-                          </DropdownMenu>
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          )}
-        </CardContent>
-      </Card>
+                      </div>
+                    </TableCell>
+                    <TableCell className="hidden whitespace-nowrap font-mono text-xs text-muted-foreground tabular-nums sm:table-cell">
+                      {formatBytes(f.size)}
+                    </TableCell>
+                    <TableCell className="hidden md:table-cell">
+                      <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                        {f.encryption_mode !== "none" && <Lock className="h-3 w-3" />}
+                        <span className="capitalize">{f.encryption_mode}</span>
+                      </span>
+                    </TableCell>
+                    <TableCell className="hidden sm:table-cell">
+                      <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                        <span className={cn("h-1.5 w-1.5 rounded-full", isLocal ? "bg-emerald-500" : "bg-muted-foreground/50")} />
+                        {isLocal && reps.length > 1
+                          ? `This Node +${reps.length - 1}`
+                          : isLocal
+                          ? "This Node"
+                          : peerDisplayName(reps[0] || f.origin_node_id)}
+                      </span>
+                    </TableCell>
+                    <TableCell className="hidden whitespace-nowrap text-xs text-muted-foreground tabular-nums lg:table-cell">
+                      {formatDateTime(f.updated_at)}
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <div className="inline-flex items-center justify-end gap-0.5 opacity-80 transition-opacity duration-150 group-hover:opacity-100">
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="hidden h-8 w-8 text-muted-foreground hover:text-foreground sm:inline-flex"
+                          onClick={() => setQuickLookIndex(idx)}
+                          title="Quick Look"
+                        >
+                          <Eye className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                          onClick={() => handleDownload(f)}
+                          title="Download"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                          onClick={() => setShareFile(f)}
+                          title="Share & QR"
+                        >
+                          <Share2 className="h-3.5 w-3.5" />
+                        </Button>
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <Button variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-foreground" aria-label="More actions">
+                              <MoreHorizontal className="h-3.5 w-3.5" />
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end">
+                            <DropdownMenuItem onClick={() => setQuickLookIndex(idx)}>
+                              <Eye className="h-4 w-4 text-muted-foreground" /> Quick Look
+                            </DropdownMenuItem>
+                            <DropdownMenuItem onClick={() => handleDownload(f)}>
+                              <Download className="h-4 w-4 text-muted-foreground" /> Download
+                            </DropdownMenuItem>
+                            <DropdownMenuItem onClick={() => setShareFile(f)}>
+                              <Share2 className="h-4 w-4 text-muted-foreground" /> Share &amp; QR
+                            </DropdownMenuItem>
+                            {pushTargets.length > 0 && (
+                              <>
+                                <DropdownMenuSeparator />
+                                <DropdownMenuLabel>Push to Peer</DropdownMenuLabel>
+                                {pushTargets.map((p) => (
+                                  <DropdownMenuItem key={p.node_id} onClick={() => handlePush(f, p.node_id)}>
+                                    <Send className="h-3.5 w-3.5 text-muted-foreground" />
+                                    {p.name || p.hostname}
+                                  </DropdownMenuItem>
+                                ))}
+                              </>
+                            )}
+                            <DropdownMenuSeparator />
+                            <DropdownMenuItem
+                              onClick={() => {
+                                setRenameFile(f);
+                                setRenameVal(f.name);
+                              }}
+                            >
+                              <Pencil className="h-3.5 w-3.5 text-muted-foreground" /> Rename
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              className="text-destructive focus:text-destructive"
+                              onClick={() => setDeleteTarget(f)}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" /> Delete
+                            </DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        )}
+      </div>
 
       <QuickLookDialog
         files={files}
@@ -787,7 +794,6 @@ function FilesWorkspace() {
 
       <ShareDialog file={shareFile} onClose={() => setShareFile(null)} />
 
-      {/* Rename Dialog */}
       <Dialog open={!!renameFile} onOpenChange={(o) => !o && setRenameFile(null)}>
         <DialogContent className="max-w-sm">
           <DialogHeader>
@@ -803,7 +809,6 @@ function FilesWorkspace() {
         </DialogContent>
       </Dialog>
 
-      {/* Delete Confirmation */}
       <AlertDialog open={!!deleteTarget} onOpenChange={(o) => !o && setDeleteTarget(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>

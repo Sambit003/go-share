@@ -6,12 +6,8 @@ import {
   Copy,
   ExternalLink,
   KeyRound,
-  Laptop,
   Link2Off,
-  Network,
   RefreshCw,
-  Send,
-  ShieldCheck,
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -19,7 +15,6 @@ import { AppShell } from "@/components/app-shell";
 import { useApp } from "@/components/providers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { HoldButton } from "@/components/ui/hold-button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -68,7 +63,7 @@ function MeshNodesWorkspace() {
     try {
       const res = await api.startPairing(300);
       setOffer(res);
-      toast.success("6-digit mutual ML-DSA-87 pairing window opened (5 min)");
+      toast.success("6-digit mutual ML-DSA-87 pairing window opened");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to start pairing");
     } finally {
@@ -86,7 +81,7 @@ function MeshNodesWorkspace() {
       const paired = await api.acceptPairing(peerURL.trim(), pairCode.trim());
       setPairCode("");
       setPeerURL("");
-      toast.success(`Mutually paired with ${paired.name || paired.node_id} (ML-DSA-87 verified)`);
+      toast.success(`Paired with ${paired.name || paired.node_id}`);
       await refreshPeers();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Pairing failed");
@@ -109,7 +104,7 @@ function MeshNodesWorkspace() {
   const handleCancelTransfer = async (id: string) => {
     try {
       await api.cancelTransfer(id);
-      toast.success("Queued transfer cancelled");
+      toast.success("Transfer cancelled");
       await loadTransfers();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Cancel failed");
@@ -119,122 +114,206 @@ function MeshNodesWorkspace() {
   const selfLANURL = directLANURL(selfNode?.urls) || (typeof window !== "undefined" ? window.location.origin : "");
 
   return (
-    <div className="space-y-6">
-      {/* Local Node Identity */}
-      <Card>
-        <CardHeader className="pb-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <CardTitle className="flex items-center gap-2">
-                <Laptop className="h-5 w-5 text-sky-500" />
-                {selfNode?.name || "This Node"}
-              </CardTitle>
-              <CardDescription>
-                Persistent ML-DSA-87 node identity advertised over LAN mDNS/DNS-SD + direct HTTP probes
-              </CardDescription>
-            </div>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                refreshPeers();
-                loadTransfers();
-              }}
-            >
-              <RefreshCw className="h-4 w-4" /> Refresh Mesh
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <div className="rounded-lg border bg-muted/25 p-3">
-            <div className="flex items-center justify-between">
-              <p className="text-xs text-muted-foreground">Direct LAN Address</p>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-6 w-6"
-                onClick={() => copyValue("self-url", selfLANURL, "Direct LAN URL")}
-              >
-                {copiedKey === "self-url" ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-              </Button>
-            </div>
-            <p className="mt-1 truncate font-mono text-sm font-medium">{selfLANURL || "—"}</p>
-            <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">{selfNode?.hostname || "—"}</p>
-          </div>
+    <div className="space-y-10">
+      {/* Canvas Page Header */}
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-5">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-[-0.03em]">LAN Mesh</h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {selfNode?.name || "This Node"} · {selfNode?.os}/{selfNode?.arch} · {selfNode?.version || "dev"}
+          </p>
+        </div>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            refreshPeers();
+            loadTransfers();
+          }}
+        >
+          <RefreshCw className="h-3.5 w-3.5" /> Refresh
+        </Button>
+      </div>
 
-          <div className="rounded-lg border bg-muted/25 p-3">
-            <p className="text-xs text-muted-foreground">Node ID &amp; Runtime</p>
-            <p className="mt-1 truncate font-mono text-sm font-medium">{selfNode?.node_id || "—"}</p>
-            <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
-              {selfNode?.os}/{selfNode?.arch} · {selfNode?.version || "dev"}
+      {/* Borderless Hairline Identity Strip (zero nested cards) */}
+      <dl className="grid grid-cols-1 gap-6 border-b border-border/60 pb-8 sm:grid-cols-3">
+        <div className="space-y-1">
+          <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Direct LAN</dt>
+          <dd className="flex items-center gap-1.5">
+            <span className="truncate font-mono text-sm font-medium text-foreground">{selfLANURL || "—"}</span>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-6 w-6 shrink-0 text-muted-foreground hover:text-foreground"
+              onClick={() => copyValue("self-url", selfLANURL, "Direct LAN URL")}
+            >
+              {copiedKey === "self-url" ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+            </Button>
+          </dd>
+          <p className="truncate font-mono text-xs text-muted-foreground">{selfNode?.hostname || "—"}</p>
+        </div>
+
+        <div className="space-y-1">
+          <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Node ID</dt>
+          <dd className="truncate font-mono text-sm font-medium text-foreground">{selfNode?.node_id || "—"}</dd>
+          <p className="text-xs text-muted-foreground">mDNS + direct HTTP liveness</p>
+        </div>
+
+        <div className="space-y-1">
+          <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">ML-DSA-87 Key</dt>
+          <dd className="flex items-center gap-1.5">
+            <span className="truncate font-mono text-sm font-medium text-foreground">
+              {truncateHash(selfNode?.signing_key_fp, 12, 8)}
+            </span>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-6 w-6 shrink-0 text-muted-foreground hover:text-foreground"
+              onClick={() => copyValue("self-fp", selfNode?.signing_key_fp || "", "Fingerprint")}
+            >
+              {copiedKey === "self-fp" ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+            </Button>
+          </dd>
+          <p className="text-xs text-muted-foreground">FIPS 204 verified identity</p>
+        </div>
+      </dl>
+
+      {/* Peers Section — single clean bordered list */}
+      <section className="space-y-3">
+        <div className="flex items-baseline justify-between">
+          <h2 className="text-sm font-semibold tracking-tight text-foreground">
+            Peers <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">{peers.length}</span>
+          </h2>
+          <p className="text-xs text-muted-foreground">Shared accounts, catalogs &amp; encrypted pushes</p>
+        </div>
+
+        <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
+          {peers.length === 0 ? (
+            <p className="px-6 py-12 text-center text-sm text-muted-foreground">
+              No other Go-Share nodes discovered on this LAN yet.
+            </p>
+          ) : (
+            <div className="divide-y divide-border/60">
+              {peers.map((p) => {
+                const lanURL = directLANURL(p.urls);
+                const mdnsURL = p.urls?.find((u) => u.includes(".local"));
+                return (
+                  <div
+                    key={p.node_id}
+                    className="flex flex-col justify-between gap-3 px-5 py-4 sm:flex-row sm:items-center"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-2.5">
+                        <span
+                          className={cn(
+                            "h-2 w-2 shrink-0 rounded-full",
+                            p.online ? "bg-emerald-500" : "bg-muted-foreground/35"
+                          )}
+                        />
+                        <span className="truncate text-sm font-medium text-foreground">
+                          {p.name || p.hostname || p.node_id}
+                        </span>
+                        {p.paired && <Badge variant="default">Paired</Badge>}
+                        <span className="text-xs text-muted-foreground">
+                          {p.online ? "Online" : "Offline"}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 pl-4.5 font-mono text-xs text-muted-foreground">
+                        {lanURL ? (
+                          <a
+                            href={lanURL}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-foreground/80 hover:text-foreground hover:underline underline-offset-4"
+                          >
+                            {lanURL} <ExternalLink className="h-3 w-3 shrink-0 opacity-60" />
+                          </a>
+                        ) : (
+                          <span>No reachable URL</span>
+                        )}
+                        {mdnsURL && mdnsURL !== lanURL && <span className="truncate">{mdnsURL}</span>}
+                        <span>
+                          {p.os}/{p.arch}
+                          {p.version ? ` · ${p.version}` : ""}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-2">
+                      {p.paired ? (
+                        <HoldButton
+                          onConfirm={() => handleUnpair(p.node_id, p.name || p.node_id)}
+                          holdingLabel={
+                            <>
+                              <Link2Off className="h-3.5 w-3.5" /> Unpairing...
+                            </>
+                          }
+                        >
+                          <Link2Off className="h-3.5 w-3.5" /> Hold to Unpair
+                        </HoldButton>
+                      ) : (
+                        lanURL && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => {
+                              setPeerURL(lanURL);
+                              toast.info(`Filled ${lanURL} — enter its 6-digit code below`);
+                            }}
+                          >
+                            Pair
+                          </Button>
+                        )
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Pairing Workspace — clean 2-column hairline layout directly on canvas */}
+      <section className="grid grid-cols-1 gap-8 border-t border-border/60 pt-8 lg:grid-cols-2 lg:gap-12">
+        <div className="space-y-4">
+          <div>
+            <h2 className="text-sm font-semibold tracking-tight">Host a Pairing Code</h2>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Open a 5-minute one-time pairing window on this machine.
             </p>
           </div>
-
-          <div className="rounded-lg border bg-muted/25 p-3">
-            <div className="flex items-center justify-between">
-              <p className="text-xs text-muted-foreground">ML-DSA-87 Fingerprint</p>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-6 w-6"
-                onClick={() => copyValue("self-fp", selfNode?.signing_key_fp || "", "Fingerprint")}
-              >
-                {copiedKey === "self-fp" ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-              </Button>
+          <Button variant="outline" size="sm" onClick={handleStartPairing} disabled={busy}>
+            <KeyRound className="h-3.5 w-3.5" /> Generate 6-Digit Code
+          </Button>
+          {offer && (
+            <div className="rounded-xl border border-border bg-card p-5 text-center">
+              <p className="font-mono text-3xl font-semibold tracking-[0.3em] text-foreground tabular-nums">
+                {offer.code.slice(0, 3)} {offer.code.slice(3)}
+              </p>
+              <p className="mt-2 font-mono text-xs text-muted-foreground">{offer.url || selfLANURL}</p>
+              <p className="mt-1 text-[11px] text-muted-foreground tabular-nums">
+                Expires {formatDateTime(offer.expires_at)}
+              </p>
             </div>
-            <p className="mt-1 truncate font-mono text-xs">{truncateHash(selfNode?.signing_key_fp, 14, 10)}</p>
-            <p className="mt-0.5 text-xs text-emerald-500">FIPS 204 Verified</p>
+          )}
+        </div>
+
+        <div className="space-y-4">
+          <div>
+            <h2 className="text-sm font-semibold tracking-tight">Pair With Another Node</h2>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Enter the other machine&apos;s LAN URL and 6-digit code to exchange ML-DSA-87 trust.
+            </p>
           </div>
-        </CardContent>
-      </Card>
-
-      {/* Mutual Pairing Card */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <KeyRound className="h-4 w-4 text-sky-500" /> Host a Pairing Code
-            </CardTitle>
-            <CardDescription>
-              Generate a one-time 6-digit code on this machine (locks out after 5 wrong guesses).
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <Button onClick={handleStartPairing} disabled={busy}>
-              Generate 6-Digit Pairing Code
-            </Button>
-            {offer && (
-              <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-4 text-center">
-                <p className="font-mono text-3xl font-bold tracking-[0.35em] text-sky-500 tabular-nums">
-                  {offer.code.slice(0, 3)} {offer.code.slice(3)}
-                </p>
-                <p className="mt-2 font-mono text-xs text-muted-foreground">
-                  {offer.url || selfLANURL}
-                </p>
-                <p className="mt-1 text-xs text-muted-foreground tabular-nums">
-                  Expires {formatDateTime(offer.expires_at)}
-                </p>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <ShieldCheck className="h-4 w-4 text-emerald-500" /> Pair With Another Node
-            </CardTitle>
-            <CardDescription>
-              Click <strong>Pair</strong> on any discovered LAN peer below, or enter its direct LAN URL &amp; 6-digit code.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-3">
+          <div className="space-y-2.5">
             <Input
               type="url"
               autoCapitalize="none"
               autoCorrect="off"
               enterKeyHint="next"
-              placeholder="http://192.168.0.129:8080 or https://goshare-linux.local:8443"
+              placeholder="http://192.168.0.129:8080"
               value={peerURL}
               onChange={(e) => setPeerURL(e.target.value)}
             />
@@ -254,128 +333,41 @@ function MeshNodesWorkspace() {
                 Pair Node
               </Button>
             </div>
-          </CardContent>
-        </Card>
-      </div>
+          </div>
+        </div>
+      </section>
 
-      {/* Discovered & Paired LAN Peers */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-base">
-            <Network className="h-4 w-4 text-sky-500" /> Discovered &amp; Paired LAN Peers ({peers.length})
-          </CardTitle>
-          <CardDescription>
-            Paired nodes automatically share account logins, ML-DSA-87 JWT trust, unified catalogs, and encrypted transfers.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          {peers.length === 0 ? (
-            <p className="py-8 text-center text-sm text-muted-foreground">
-              No other Go-Share nodes discovered on this LAN yet. Start Go-Share on another Windows/Linux device on the same Wi-Fi!
-            </p>
-          ) : (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              {peers.map((p) => {
-                const lanURL = directLANURL(p.urls);
-                const mdnsURL = p.urls?.find((u) => u.includes(".local"));
-                return (
-                  <div key={p.node_id} className="flex flex-col justify-between gap-3 rounded-xl border bg-muted/20 p-4">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="truncate font-semibold">{p.name || p.hostname || p.node_id}</p>
-                        <p className="truncate font-mono text-xs text-muted-foreground">
-                          {p.os}/{p.arch} · {p.version || "peer"} · {p.hostname || p.node_id}
-                        </p>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <Badge variant={p.online ? "success" : "secondary"}>{p.online ? "Online" : "Offline"}</Badge>
-                        {p.paired && <Badge variant="default">Paired</Badge>}
-                      </div>
-                    </div>
+      {/* Transfer Queue */}
+      <section className="space-y-3 border-t border-border/60 pt-8">
+        <div className="flex items-baseline justify-between">
+          <h2 className="text-sm font-semibold tracking-tight">
+            Transfer Queue{" "}
+            <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">
+              {transfers.length}
+            </span>
+          </h2>
+          <p className="text-xs text-muted-foreground">Resumes automatically when offline peers return</p>
+        </div>
 
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div className="min-w-0 space-y-0.5">
-                        {lanURL ? (
-                          <a
-                            href={lanURL}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex max-w-full items-center gap-1 truncate font-mono text-sky-500 hover:underline"
-                          >
-                            {lanURL} <ExternalLink className="h-3 w-3 shrink-0" />
-                          </a>
-                        ) : (
-                          <span className="text-muted-foreground">No reachable URL</span>
-                        )}
-                        {mdnsURL && mdnsURL !== lanURL && (
-                          <p className="truncate font-mono text-[11px] text-muted-foreground">{mdnsURL}</p>
-                        )}
-                      </div>
-
-                      {p.paired ? (
-                        <HoldButton
-                          onConfirm={() => handleUnpair(p.node_id, p.name || p.node_id)}
-                          holdingLabel={
-                            <>
-                              <Link2Off className="h-3.5 w-3.5" /> Unpairing...
-                            </>
-                          }
-                        >
-                          <Link2Off className="h-3.5 w-3.5" /> Hold to Unpair
-                        </HoldButton>
-                      ) : (
-                        lanURL && (
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            className="h-8"
-                            onClick={() => {
-                              setPeerURL(lanURL);
-                              toast.info(`Filled ${lanURL} — enter its 6-digit pairing code above`);
-                            }}
-                          >
-                            Pair
-                          </Button>
-                        )
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      {/* Offline-Resilient Peer Transfer Queue */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-base">
-            <Send className="h-4 w-4 text-emerald-500" /> Peer Transfer Queue ({transfers.length})
-          </CardTitle>
-          <CardDescription>
-            Durable encrypted pushes automatically resume and deliver the moment sleeping LAN peers reconnect.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
+        <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
           {transfers.length === 0 ? (
-            <p className="py-6 text-center text-sm text-muted-foreground">No pending or recent peer transfers.</p>
+            <p className="px-6 py-8 text-center text-xs text-muted-foreground">No pending or recent peer transfers.</p>
           ) : (
             <Table>
               <TableHeader>
-                <TableRow>
-                  <TableHead>File</TableHead>
-                  <TableHead>Target Node</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead>Attempts</TableHead>
-                  <TableHead className="text-right">Action</TableHead>
+                <TableRow className="border-border/60 hover:bg-transparent">
+                  <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">File</TableHead>
+                  <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Target</TableHead>
+                  <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Status</TableHead>
+                  <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Attempts</TableHead>
+                  <TableHead className="text-right text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Action</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {transfers.map((j) => (
-                  <TableRow key={j.id}>
-                    <TableCell className="font-medium">{j.file_name || j.file_id.slice(0, 8)}</TableCell>
-                    <TableCell>{peerDisplayName(j.target_node_id)}</TableCell>
+                  <TableRow key={j.id} className="border-border/50">
+                    <TableCell className="text-sm font-medium">{j.file_name || j.file_id.slice(0, 8)}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">{peerDisplayName(j.target_node_id)}</TableCell>
                     <TableCell>
                       <Badge
                         variant={
@@ -391,18 +383,18 @@ function MeshNodesWorkspace() {
                         {j.status}
                       </Badge>
                       {j.last_error && (
-                        <p className={cn("mt-1 max-w-xs truncate text-[11px] text-muted-foreground")} title={j.last_error}>
+                        <p className="mt-1 max-w-xs truncate text-[11px] text-muted-foreground" title={j.last_error}>
                           {j.last_error}
                         </p>
                       )}
                     </TableCell>
-                    <TableCell className="font-mono text-xs tabular-nums">{j.attempts}</TableCell>
+                    <TableCell className="font-mono text-xs text-muted-foreground tabular-nums">{j.attempts}</TableCell>
                     <TableCell className="text-right">
                       {(j.status === "pending" || j.status === "failed") && (
                         <Button
                           variant="ghost"
                           size="sm"
-                          className="h-7 text-destructive"
+                          className="h-7 text-xs text-destructive hover:text-destructive"
                           onClick={() => handleCancelTransfer(j.id)}
                         >
                           <XCircle className="h-3.5 w-3.5" /> Cancel
@@ -414,8 +406,8 @@ function MeshNodesWorkspace() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
-      </Card>
+        </div>
+      </section>
     </div>
   );
 }

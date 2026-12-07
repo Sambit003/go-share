@@ -1,13 +1,11 @@
 "use client";
 
 import * as React from "react";
-import { CheckCircle2, Inbox, KeyRound, Send, Trash2, UploadCloud } from "lucide-react";
+import { CheckCircle2, KeyRound, Trash2, UploadCloud } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { useApp } from "@/components/providers";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { api, DropSession } from "@/lib/api";
 import { formatBytes, formatDateTime } from "@/lib/utils";
@@ -15,13 +13,11 @@ import { formatBytes, formatDateTime } from "@/lib/utils";
 function QuickDropWorkspace() {
   const { user, eventTick } = useApp();
 
-  // Guest Drop
   const [guestPin, setGuestPin] = React.useState("");
   const [guestFile, setGuestFile] = React.useState<File | null>(null);
   const [guestResult, setGuestResult] = React.useState("");
   const [guestBusy, setGuestBusy] = React.useState(false);
 
-  // Host Drop Session
   const [ttl, setTtl] = React.useState("600");
   const [maxFiles, setMaxFiles] = React.useState("10");
   const [createdSession, setCreatedSession] = React.useState<DropSession | null>(null);
@@ -51,7 +47,7 @@ function QuickDropWorkspace() {
     setGuestResult("");
     try {
       const file = await api.guestDropUpload(guestPin.trim(), guestFile);
-      const msg = `Delivered "${file.name}" (${formatBytes(file.size)}) into recipient's encrypted vault.`;
+      const msg = `Delivered "${file.name}" (${formatBytes(file.size)})`;
       setGuestResult(msg);
       setGuestFile(null);
       toast.success(msg);
@@ -87,32 +83,39 @@ function QuickDropWorkspace() {
   };
 
   return (
-    <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-      {/* Guest Drop Card (works unauthenticated!) */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2">
-            <Send className="h-5 w-5 text-sky-500" /> Guest Quick-Drop (No Account Needed)
-          </CardTitle>
-          <CardDescription>
-            Have a 6-digit PIN from another laptop or phone on this Wi-Fi? Drop a file straight into their encrypted vault.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
+    <div className="space-y-8">
+      <div className="border-b border-border/60 pb-5">
+        <h1 className="text-2xl font-semibold tracking-[-0.03em]">Quick-Drop</h1>
+        <p className="mt-1 text-sm text-muted-foreground">
+          Send or receive files over LAN with a temporary 6-digit PIN — no account required for guests
+        </p>
+      </div>
+
+      <div className="grid grid-cols-1 gap-10 lg:grid-cols-2 lg:divide-x lg:divide-border/60">
+        {/* Send With PIN */}
+        <section className="space-y-5">
+          <div>
+            <h2 className="text-sm font-semibold tracking-tight">Send to a PIN Inbox</h2>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Enter the recipient&apos;s 6-digit PIN to drop a file directly into their encrypted vault.
+            </p>
+          </div>
+
           <Input
             maxLength={6}
             inputMode="numeric"
             autoComplete="one-time-code"
             enterKeyHint="done"
-            placeholder="6-digit PIN (e.g. 482910)"
-            className="h-12 text-center font-mono text-2xl tracking-[0.35em] tabular-nums"
+            placeholder="000000"
+            className="h-14 text-center font-mono text-2xl tracking-[0.4em] tabular-nums"
             value={guestPin}
             onChange={(e) => setGuestPin(e.target.value.replace(/\D/g, ""))}
           />
-          <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-border/80 bg-muted/20 p-6 text-center hover:border-sky-500/60">
-            <UploadCloud className="h-7 w-7 text-sky-500" />
-            <span className="mt-2 text-sm font-medium">
-              {guestFile ? `${guestFile.name} (${formatBytes(guestFile.size)})` : "Click to choose a file to send"}
+
+          <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-border bg-card px-6 py-8 text-center transition-colors hover:border-foreground/40">
+            <UploadCloud className="h-6 w-6 text-muted-foreground" />
+            <span className="mt-2.5 text-sm font-medium text-foreground">
+              {guestFile ? `${guestFile.name} (${formatBytes(guestFile.size)})` : "Choose a file to send"}
             </span>
             <input
               type="file"
@@ -120,98 +123,95 @@ function QuickDropWorkspace() {
               onChange={(e) => setGuestFile(e.target.files?.[0] || null)}
             />
           </label>
+
           <Button className="w-full" disabled={guestBusy || guestPin.length !== 6 || !guestFile} onClick={handleGuestUpload}>
-            {guestBusy ? "Encrypting & Sending..." : "Send File via PIN"}
+            {guestBusy ? "Encrypting & Sending..." : "Send File"}
           </Button>
+
           {guestResult && (
-            <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-600 dark:text-emerald-400">
+            <div className="flex items-center gap-2 text-xs text-emerald-600 dark:text-emerald-400">
               <CheckCircle2 className="h-4 w-4 shrink-0" />
               <span>{guestResult}</span>
             </div>
           )}
-        </CardContent>
-      </Card>
+        </section>
 
-      {/* Host Inbox Card */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2">
-            <Inbox className="h-5 w-5 text-emerald-500" /> Receive Files via 6-Digit PIN
-          </CardTitle>
-          <CardDescription>
-            Open a time-boxed drop inbox so guests on your LAN can send files without signing in.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          {!user ? (
-            <p className="rounded-lg border bg-muted/30 p-4 text-sm text-muted-foreground">
-              Sign in to open a Quick-Drop receiving PIN inbox on this node.
+        {/* Receive With PIN */}
+        <section className="space-y-5 lg:pl-10">
+          <div>
+            <h2 className="text-sm font-semibold tracking-tight">Open a Receiving PIN</h2>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Generate a time-boxed PIN so guests on this Wi-Fi can send you files without logging in.
             </p>
+          </div>
+
+          {!user ? (
+            <p className="text-sm text-muted-foreground">Sign in to open a Quick-Drop receiving PIN on this node.</p>
           ) : (
             <>
-              <div className="grid grid-cols-2 gap-2">
-                <Input
-                  type="number"
-                  min={60}
-                  max={3600}
-                  value={ttl}
-                  onChange={(e) => setTtl(e.target.value)}
-                  placeholder="TTL seconds"
-                />
-                <Input
-                  type="number"
-                  min={1}
-                  max={100}
-                  value={maxFiles}
-                  onChange={(e) => setMaxFiles(e.target.value)}
-                  placeholder="Max files"
-                />
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">TTL (sec)</label>
+                  <Input type="number" min={60} max={3600} value={ttl} onChange={(e) => setTtl(e.target.value)} />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Max files</label>
+                  <Input type="number" min={1} max={100} value={maxFiles} onChange={(e) => setMaxFiles(e.target.value)} />
+                </div>
               </div>
-              <Button className="w-full" disabled={hostBusy} onClick={handleCreateSession}>
-                <KeyRound className="h-4 w-4" /> Generate 6-Digit Drop PIN
+
+              <Button variant="outline" className="w-full" disabled={hostBusy} onClick={handleCreateSession}>
+                <KeyRound className="h-4 w-4" /> Generate 6-Digit PIN
               </Button>
 
               {createdSession?.pin && (
-                <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-center">
-                  <p className="font-mono text-3xl font-bold tracking-[0.35em] text-emerald-500">
+                <div className="rounded-xl border border-border bg-card p-5 text-center">
+                  <p className="font-mono text-3xl font-semibold tracking-[0.3em] text-foreground tabular-nums">
                     {createdSession.pin.slice(0, 3)} {createdSession.pin.slice(3)}
                   </p>
-                  <p className="mt-2 text-xs text-muted-foreground">
-                    Max {createdSession.max_files} files · Expires {formatDateTime(createdSession.expires_at)}
+                  <p className="mt-2 text-xs text-muted-foreground tabular-nums">
+                    Up to {createdSession.max_files} files · Expires {formatDateTime(createdSession.expires_at)}
                   </p>
                 </div>
               )}
 
               {sessions.length > 0 && (
-                <div className="space-y-2 pt-2">
-                  <p className="text-xs font-medium text-muted-foreground">Active Drop Sessions ({sessions.length})</p>
-                  {sessions.map((s) => (
-                    <div key={s.id} className="flex items-center justify-between rounded-lg border px-3 py-2 text-xs">
-                      <div className="space-y-0.5">
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono">{s.id.slice(0, 8)}</span>
-                          <Badge variant="outline">
-                            {s.uploaded} / {s.max_files} files
-                          </Badge>
+                <div className="space-y-2 border-t border-border/60 pt-4">
+                  <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                    Active Inboxes ({sessions.length})
+                  </p>
+                  <div className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border/80 bg-card">
+                    {sessions.map((s) => (
+                      <div key={s.id} className="flex items-center justify-between px-3.5 py-2.5 text-xs">
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2 font-mono tabular-nums">
+                            <span className="font-medium text-foreground">{s.id.slice(0, 8)}</span>
+                            <span className="text-muted-foreground">
+                              {s.uploaded}/{s.max_files} files
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-muted-foreground tabular-nums">
+                            Expires {formatDateTime(s.expires_at)}
+                          </p>
                         </div>
-                        <p className="text-muted-foreground">Expires {formatDateTime(s.expires_at)}</p>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                          onClick={() => handleCloseSession(s.id)}
+                          title="Close inbox"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
                       </div>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-7 w-7 text-destructive"
-                        onClick={() => handleCloseSession(s.id)}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
-                    </div>
-                  ))}
+                    ))}
+                  </div>
                 </div>
               )}
             </>
           )}
-        </CardContent>
-      </Card>
+        </section>
+      </div>
     </div>
   );
 }
