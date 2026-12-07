@@ -3,6 +3,9 @@ import animate from "tailwindcss-animate";
 
 const config: Config = {
   darkMode: ["class"],
+  future: {
+    hoverOnlyWhenSupported: true,
+  },
   content: [
     "./src/pages/**/*.{ts,tsx}",
     "./src/components/**/*.{ts,tsx}",
@@ -56,6 +59,11 @@ const config: Config = {
         lg: "var(--radius)",
         md: "calc(var(--radius) - 2px)",
         sm: "calc(var(--radius) - 4px)",
+      },
+      transitionTimingFunction: {
+        "out-quint": "var(--ease-out)",
+        "in-out-quart": "var(--ease-in-out)",
+        drawer: "var(--ease-drawer)",
       },
       fontFamily: {
         sans: [

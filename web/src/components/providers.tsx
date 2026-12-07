@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { ThemeProvider } from "next-themes";
+import { ThemeProvider, useTheme } from "next-themes";
 import { Toaster, toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
@@ -305,13 +305,30 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
 }
 
+function ThemedToaster() {
+  const { resolvedTheme } = useTheme();
+  const theme = resolvedTheme === "light" ? "light" : resolvedTheme === "dark" ? "dark" : "system";
+  return (
+    <Toaster
+      theme={theme}
+      richColors
+      position="bottom-left"
+      mobileOffset={{
+        bottom: "calc(4.75rem + env(safe-area-inset-bottom, 0px))",
+        left: 16,
+        right: 16,
+      }}
+    />
+  );
+}
+
 export function Providers({ children }: { children: React.ReactNode }) {
   return (
     <ThemeProvider attribute="class" defaultTheme="dark" enableSystem>
-      <TooltipProvider delayDuration={250}>
+      <TooltipProvider delayDuration={250} skipDelayDuration={300}>
         <AppStateProvider>
           {children}
-          <Toaster richColors position="bottom-left" />
+          <ThemedToaster />
         </AppStateProvider>
       </TooltipProvider>
     </ThemeProvider>
