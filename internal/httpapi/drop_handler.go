@@ -45,7 +45,23 @@ func (h *dropHandler) createSession(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, sess)
+	dropURL := preferredShareBaseURL(r, h.reachableURLs) + "/drop?pin=" + sess.PIN
+	qrSVG := ""
+	if sym, qErr := qr.Encode(dropURL, qr.Medium); qErr == nil {
+		qrSVG = sym.RenderSVG(6, 3)
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id":          sess.ID,
+		"owner_id":    sess.OwnerID,
+		"pin":         sess.PIN,
+		"description": sess.Description,
+		"max_files":   sess.MaxFiles,
+		"uploaded":    sess.Uploaded,
+		"expires_at":  sess.ExpiresAt,
+		"created_at":  sess.CreatedAt,
+		"drop_url":    dropURL,
+		"qr_svg":      qrSVG,
+	})
 }
 
 func (h *dropHandler) listSessions(w http.ResponseWriter, r *http.Request) {

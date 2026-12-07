@@ -22,6 +22,7 @@ import (
 
 	"go-share/internal/crypto"
 	"go-share/internal/domain"
+	"go-share/internal/qr"
 	"go-share/internal/repository"
 )
 
@@ -43,6 +44,7 @@ type PairingOffer struct {
 	FingerprintSHA384 string    `json:"fingerprint_sha384"`
 	ExpiresAt         time.Time `json:"expires_at"`
 	QRPayload         string    `json:"qr_payload"`
+	QRSVG             string    `json:"qr_svg,omitempty"`
 }
 
 // AcceptPairingInput is sent by an authenticated user on Node B to pair with Node A.
@@ -219,6 +221,12 @@ func (s *PairingService) StartPairing(ctx context.Context, ttlSeconds int64) (*P
 		"pqc_fp":  self.SigningKeyFP,
 	})
 
+	qrPayload := string(qrBytes)
+	qrSVG := ""
+	if sym, err := qr.Encode(qrPayload, qr.Medium); err == nil {
+		qrSVG = sym.RenderSVG(6, 3)
+	}
+
 	return &PairingOffer{
 		Code:              code,
 		NodeID:            self.NodeID,
@@ -226,7 +234,8 @@ func (s *PairingService) StartPairing(ctx context.Context, ttlSeconds int64) (*P
 		URL:               primaryURL,
 		FingerprintSHA384: self.SigningKeyFP,
 		ExpiresAt:         exp,
-		QRPayload:         string(qrBytes),
+		QRPayload:         qrPayload,
+		QRSVG:             qrSVG,
 	}, nil
 }
 
