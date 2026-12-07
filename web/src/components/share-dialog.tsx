@@ -24,6 +24,7 @@ export function ShareDialog({
   const [maxDl, setMaxDl] = React.useState("");
   const [password, setPassword] = React.useState("");
   const [createdToken, setCreatedToken] = React.useState("");
+  const [createdShareURL, setCreatedShareURL] = React.useState("");
   const [links, setLinks] = React.useState<ShareLink[]>([]);
   const [manifest, setManifest] = React.useState<FileManifest | null>(null);
   const [shareEmail, setShareEmail] = React.useState("");
@@ -34,6 +35,7 @@ export function ShareDialog({
   React.useEffect(() => {
     if (!file) return;
     setCreatedToken("");
+    setCreatedShareURL("");
     setPassword("");
     setManifest(null);
     api.listShareLinks(file.id).then((res) => setLinks(res.items || [])).catch(() => setLinks([]));
@@ -42,7 +44,9 @@ export function ShareDialog({
 
   if (!file) return null;
 
-  const shareURL = createdToken && typeof window !== "undefined" ? `${window.location.origin}/s/${createdToken}` : "";
+  const shareURL =
+    createdShareURL ||
+    (createdToken && typeof window !== "undefined" ? `${window.location.origin}/s/${createdToken}` : "");
 
   const handleCreateLink = async () => {
     setBusy(true);
@@ -55,6 +59,7 @@ export function ShareDialog({
       if (password) body.password = password;
       const res = await api.createShareLink(file.id, body);
       setCreatedToken(res.token);
+      setCreatedShareURL(res.share_url || "");
       toast.success("Public share link & QR created");
       const updated = await api.listShareLinks(file.id);
       setLinks(updated.items || []);
@@ -159,6 +164,9 @@ export function ShareDialog({
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img src={`/api/v1/s/${createdToken}/qr`} alt="Share QR code" className="h-40 w-40" />
                 </div>
+                <p className="text-center text-[11px] text-muted-foreground">
+                  Scan from any phone on the same Wi-Fi network (uses direct LAN IP).
+                </p>
               </div>
             )}
 

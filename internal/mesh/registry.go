@@ -2,9 +2,14 @@ package mesh
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,18 +24,28 @@ const (
 	DefaultBrowseInterval = 15 * time.Second
 	DefaultBrowseTimeout  = 2 * time.Second
 	DefaultPeerTTL        = 45 * time.Second
+	DefaultProbeTimeout   = 2 * time.Second
+
+	probeFreshnessWindow = 5 * time.Second
+	maxConcurrentProbes  = 8
 )
 
 // BrowseFunc queries the local network for active Go-Share mDNS peers.
 type BrowseFunc func(ctx context.Context, serviceType string, timeout time.Duration) ([]mdns.DiscoveredPeer, error)
 
+// TrustedPeerLister returns persisted paired peers (including pinned Root CA PEMs) for direct HTTP liveness probing.
+type TrustedPeerLister func(ctx context.Context) ([]domain.TrustedPeer, error)
+
 // PeerRegistry maintains a live, thread-safe view of discovered and paired Go-Share LAN nodes.
 type PeerRegistry struct {
-	mu           sync.RWMutex
-	self         NodeInfo
-	peers        map[string]*NodeInfo // keyed by NodeID (or fallback URL/instance key for legacy v0.1.0 peers)
+	mu                sync.RWMutex
+	self              NodeInfo
+	peers             map[string]*NodeInfo // keyed by NodeID (or fallback URL/instance key for legacy v0.1.0 peers)
 	now               func() time.Time
 	browseFn          BrowseFunc
+	mdnsEnabled       bool
+	trustedPeerLister TrustedPeerLister
+	probeTimeout      time.Duration
 	logger            *slog.Logger
 	onPeerOnlineHooks []func(NodeInfo)
 }
@@ -38,11 +53,13 @@ type PeerRegistry struct {
 // NewPeerRegistry creates a PeerRegistry initialized with the local node's identity.
 func NewPeerRegistry(self NodeInfo, logger *slog.Logger) *PeerRegistry {
 	return &PeerRegistry{
-		self:     self,
-		peers:    make(map[string]*NodeInfo),
-		now:      time.Now,
-		browseFn: mdns.Browse,
-		logger:   logger,
+		self:         self,
+		peers:        make(map[string]*NodeInfo),
+		now:          time.Now,
+		browseFn:     mdns.Browse,
+		mdnsEnabled:  true,
+		probeTimeout: DefaultProbeTimeout,
+		logger:       logger,
 	}
 }
 
@@ -60,6 +77,30 @@ func (r *PeerRegistry) SetBrowseFunc(fn BrowseFunc) {
 	if fn != nil {
 		r.mu.Lock()
 		r.browseFn = fn
+		r.mu.Unlock()
+	}
+}
+
+// SetMDNSEnabled toggles whether ScanOnce runs mDNS multicast browsing in addition to paired-peer HTTP probing.
+func (r *PeerRegistry) SetMDNSEnabled(enabled bool) {
+	r.mu.Lock()
+	r.mdnsEnabled = enabled
+	r.mu.Unlock()
+}
+
+// SetTrustedPeerLister registers a lookup function so ScanOnce can directly probe paired peers over HTTP/HTTPS
+// when mDNS multicast packets are dropped by Wi-Fi routers or firewalls.
+func (r *PeerRegistry) SetTrustedPeerLister(fn TrustedPeerLister) {
+	r.mu.Lock()
+	r.trustedPeerLister = fn
+	r.mu.Unlock()
+}
+
+// SetProbeTimeout overrides the per-URL HTTP timeout used when probing paired peers.
+func (r *PeerRegistry) SetProbeTimeout(d time.Duration) {
+	if d > 0 {
+		r.mu.Lock()
+		r.probeTimeout = d
 		r.mu.Unlock()
 	}
 }
@@ -110,9 +151,11 @@ func (r *PeerRegistry) UpsertDiscovered(info NodeInfo) {
 	}
 
 	now := r.now().UTC()
+	sanitizedURLs := filterRemotePeerURLs(info.URLs)
 	existing, ok := r.peers[key]
 	if !ok {
 		cp := cloneNodeInfo(info)
+		cp.URLs = sanitizedURLs
 		cp.Online = true
 		cp.LastSeenAt = now
 		r.peers[key] = &cp
@@ -135,8 +178,8 @@ func (r *PeerRegistry) UpsertDiscovered(info NodeInfo) {
 		if info.Version != "" {
 			existing.Version = info.Version
 		}
-		if len(info.URLs) > 0 {
-			existing.URLs = append([]string(nil), info.URLs...)
+		if len(sanitizedURLs) > 0 {
+			existing.URLs = sanitizedURLs
 		}
 		existing.TLS = info.TLS
 		if info.SigningKeyFP != "" {
@@ -199,13 +242,14 @@ func (r *PeerRegistry) MarkTrustedPeer(tp domain.TrustedPeer) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	key := "id:" + strings.ToLower(tp.NodeID)
+	sanitizedURLs := filterRemotePeerURLs(tp.BaseURLs)
 	if existing, ok := r.peers[key]; ok {
 		existing.Paired = true
 		if tp.Name != "" {
 			existing.Name = tp.Name
 		}
-		if len(tp.BaseURLs) > 0 {
-			existing.URLs = append([]string(nil), tp.BaseURLs...)
+		if len(sanitizedURLs) > 0 {
+			existing.URLs = sanitizedURLs
 		}
 		existing.SigningKeyFP = tp.FingerprintSHA384
 		existing.Online = true
@@ -218,7 +262,7 @@ func (r *PeerRegistry) MarkTrustedPeer(tp domain.TrustedPeer) {
 		Hostname:     tp.Hostname,
 		OS:           tp.OS,
 		Arch:         tp.Arch,
-		URLs:         append([]string(nil), tp.BaseURLs...),
+		URLs:         sanitizedURLs,
 		SigningKeyFP: tp.FingerprintSHA384,
 		Paired:       true,
 		Online:       true,
@@ -232,8 +276,12 @@ func (r *PeerRegistry) LoadTrustedPeers(peers []domain.TrustedPeer) {
 	defer r.mu.Unlock()
 	for _, tp := range peers {
 		key := "id:" + strings.ToLower(tp.NodeID)
+		sanitizedURLs := filterRemotePeerURLs(tp.BaseURLs)
 		if existing, ok := r.peers[key]; ok {
 			existing.Paired = true
+			if len(existing.URLs) == 0 && len(sanitizedURLs) > 0 {
+				existing.URLs = sanitizedURLs
+			}
 			continue
 		}
 		r.peers[key] = &NodeInfo{
@@ -242,7 +290,7 @@ func (r *PeerRegistry) LoadTrustedPeers(peers []domain.TrustedPeer) {
 			Hostname:     tp.Hostname,
 			OS:           tp.OS,
 			Arch:         tp.Arch,
-			URLs:         append([]string(nil), tp.BaseURLs...),
+			URLs:         sanitizedURLs,
 			SigningKeyFP: tp.FingerprintSHA384,
 			Paired:       true,
 			Online:       false,
@@ -275,7 +323,8 @@ func (r *PeerRegistry) ListPeers() []NodeInfo {
 	return out
 }
 
-// ScanOnce runs a single mDNS discovery pass and updates peer online/offline state.
+// ScanOnce runs a single mDNS discovery pass plus direct HTTP/HTTPS liveness probes for
+// paired peers, then updates peer online/offline state.
 func (r *PeerRegistry) ScanOnce(ctx context.Context, browseTimeout, peerTTL time.Duration) error {
 	if browseTimeout <= 0 {
 		browseTimeout = DefaultBrowseTimeout
@@ -286,22 +335,170 @@ func (r *PeerRegistry) ScanOnce(ctx context.Context, browseTimeout, peerTTL time
 
 	r.mu.RLock()
 	browse := r.browseFn
+	mdnsEnabled := r.mdnsEnabled
 	r.mu.RUnlock()
 
-	discovered, err := browse(ctx, mdns.DefaultServiceType, browseTimeout)
-	if err != nil {
-		r.MarkStaleOffline(peerTTL)
-		return err
+	var browseErr error
+	if mdnsEnabled && browse != nil {
+		discovered, err := browse(ctx, mdns.DefaultServiceType, browseTimeout)
+		if err != nil {
+			browseErr = err
+		} else {
+			for _, p := range discovered {
+				r.UpsertDiscovered(nodeInfoFromMDNSPeer(p))
+			}
+		}
 	}
-	for _, p := range discovered {
-		r.UpsertDiscovered(nodeInfoFromMDNSPeer(p))
-	}
+
+	// Always fall back to direct HTTP/HTTPS probing for paired peers so nodes stay online
+	// even on Wi-Fi routers or firewalls that drop UDP 5353 mDNS multicast packets.
+	r.ProbePairedPeers(ctx)
+
 	r.MarkStaleOffline(peerTTL)
-	return nil
+	return browseErr
+}
+
+type probeCandidate struct {
+	nodeID    string
+	urls      []string
+	caCertPEM []byte
+}
+
+// ProbePairedPeers directly probes paired peers via GET /api/v1/mesh/self when they were not
+// just refreshed by mDNS, marking reachable peers online and firing onPeerOnline hooks.
+func (r *PeerRegistry) ProbePairedPeers(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+
+	r.mu.RLock()
+	lister := r.trustedPeerLister
+	now := r.now().UTC()
+	selfID := r.self.NodeID
+	probeTimeout := r.probeTimeout
+	if probeTimeout <= 0 {
+		probeTimeout = DefaultProbeTimeout
+	}
+	registryPeers := make(map[string]NodeInfo, len(r.peers))
+	for k, p := range r.peers {
+		registryPeers[k] = cloneNodeInfo(*p)
+	}
+	r.mu.RUnlock()
+
+	var candidates []probeCandidate
+	seenKeys := make(map[string]struct{})
+
+	if lister != nil {
+		if trusted, err := lister(ctx); err == nil {
+			for _, tp := range trusted {
+				if tp.NodeID == "" || strings.EqualFold(tp.NodeID, selfID) {
+					continue
+				}
+				key := "id:" + strings.ToLower(tp.NodeID)
+				seenKeys[key] = struct{}{}
+
+				var mergedURLs []string
+				if regPeer, ok := registryPeers[key]; ok {
+					if regPeer.Online && now.Sub(regPeer.LastSeenAt) < probeFreshnessWindow {
+						continue
+					}
+					mergedURLs = append(mergedURLs, regPeer.URLs...)
+				}
+				mergedURLs = append(mergedURLs, tp.BaseURLs...)
+				urls := orderedDialURLs(mergedURLs)
+				if len(urls) == 0 {
+					continue
+				}
+				candidates = append(candidates, probeCandidate{
+					nodeID:    tp.NodeID,
+					urls:      urls,
+					caCertPEM: append([]byte(nil), tp.CACertPEM...),
+				})
+			}
+		}
+	}
+
+	// Also probe any paired peer present in memory if no TrustedPeerLister was wired (or as fallback).
+	for key, p := range registryPeers {
+		if !p.Paired || p.NodeID == "" || strings.EqualFold(p.NodeID, selfID) {
+			continue
+		}
+		if _, already := seenKeys[key]; already {
+			continue
+		}
+		if p.Online && now.Sub(p.LastSeenAt) < probeFreshnessWindow {
+			continue
+		}
+		urls := orderedDialURLs(p.URLs)
+		if len(urls) == 0 {
+			continue
+		}
+		candidates = append(candidates, probeCandidate{
+			nodeID: p.NodeID,
+			urls:   urls,
+		})
+	}
+
+	if len(candidates) == 0 {
+		return
+	}
+
+	sem := make(chan struct{}, maxConcurrentProbes)
+	var wg sync.WaitGroup
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(c probeCandidate) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			r.probeSinglePeer(ctx, c, probeTimeout)
+		}(cand)
+	}
+	wg.Wait()
+}
+
+func (r *PeerRegistry) probeSinglePeer(ctx context.Context, cand probeCandidate, timeout time.Duration) {
+	client := NewPeerHTTPClient(cand.caCertPEM, timeout)
+	for _, base := range cand.urls {
+		if ctx.Err() != nil {
+			return
+		}
+		pctx, cancel := context.WithTimeout(ctx, timeout)
+		req, err := http.NewRequestWithContext(pctx, http.MethodGet, strings.TrimRight(base, "/")+"/api/v1/mesh/self", nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			continue
+		}
+		var info NodeInfo
+		decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&info)
+		_ = resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode != http.StatusOK || decodeErr != nil {
+			continue
+		}
+		if info.NodeID == "" || !strings.EqualFold(info.NodeID, cand.nodeID) {
+			continue
+		}
+
+		// Preserve the peer's advertised URLs (filtered of remote loopback) and ensure the
+		// URL that just answered stays present.
+		info.URLs = filterRemotePeerURLs(append(info.URLs, base))
+		r.UpsertDiscovered(info)
+		return
+	}
 }
 
 // StartWatcher launches a background goroutine that periodically scans the LAN via mDNS
-// until ctx is cancelled.
+// and probes paired peers over HTTP/HTTPS until ctx is cancelled.
 func (r *PeerRegistry) StartWatcher(ctx context.Context, interval, browseTimeout, peerTTL time.Duration) {
 	if interval <= 0 {
 		interval = DefaultBrowseInterval
@@ -313,9 +510,11 @@ func (r *PeerRegistry) StartWatcher(ctx context.Context, interval, browseTimeout
 		peerTTL = DefaultPeerTTL
 	}
 
+	scanBudget := browseTimeout + 5*time.Second
+
 	go func() {
-		// Initial immediate discovery pass.
-		scanCtx, cancel := context.WithTimeout(ctx, browseTimeout+time.Second)
+		// Initial immediate discovery + paired-peer HTTP liveness pass.
+		scanCtx, cancel := context.WithTimeout(ctx, scanBudget)
 		if err := r.ScanOnce(scanCtx, browseTimeout, peerTTL); err != nil && r.logger != nil {
 			r.logger.Debug("initial LAN peer scan unavailable", "error", err)
 		}
@@ -328,7 +527,7 @@ func (r *PeerRegistry) StartWatcher(ctx context.Context, interval, browseTimeout
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				sctx, scancel := context.WithTimeout(ctx, browseTimeout+time.Second)
+				sctx, scancel := context.WithTimeout(ctx, scanBudget)
 				if err := r.ScanOnce(sctx, browseTimeout, peerTTL); err != nil && r.logger != nil {
 					r.logger.Debug("periodic LAN peer scan error", "error", err)
 				}
@@ -412,4 +611,93 @@ func cloneNodeInfo(n NodeInfo) NodeInfo {
 		cp.URLs = []string{}
 	}
 	return cp
+}
+
+// filterRemotePeerURLs trims, deduplicates, and drops loopback addresses (127.0.0.1, ::1, localhost)
+// whenever at least one non-loopback LAN URL is present. Preserves original relative order.
+func filterRemotePeerURLs(urls []string) []string {
+	if len(urls) == 0 {
+		return nil
+	}
+	deduped := make([]string, 0, len(urls))
+	seen := make(map[string]struct{}, len(urls))
+	hasNonLoopback := false
+
+	for _, raw := range urls {
+		u := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u == "" {
+			continue
+		}
+		key := strings.ToLower(u)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		deduped = append(deduped, u)
+		if !isLoopbackURL(u) {
+			hasNonLoopback = true
+		}
+	}
+	if !hasNonLoopback {
+		return deduped
+	}
+	out := make([]string, 0, len(deduped))
+	for _, u := range deduped {
+		if !isLoopbackURL(u) {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// orderedDialURLs returns remote peer URLs ordered for fast, reliable direct dialing:
+//  1. Direct non-loopback IP literals (e.g. http://192.168.0.129:8080)
+//  2. Other non-.local hostnames (or loopback URLs in local tests)
+//  3. .local mDNS hostnames (fallback when a peer's DHCP IP changes)
+func orderedDialURLs(urls []string) []string {
+	filtered := filterRemotePeerURLs(urls)
+	if len(filtered) <= 1 {
+		return filtered
+	}
+	out := append([]string(nil), filtered...)
+	sort.SliceStable(out, func(i, j int) bool {
+		return dialURLPriority(out[i]) < dialURLPriority(out[j])
+	})
+	return out
+}
+
+func dialURLPriority(raw string) int {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return 3
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if host == "" {
+		return 3
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.IsLoopback() {
+			return 1
+		}
+		return 0
+	}
+	if strings.HasSuffix(host, ".local") {
+		return 2
+	}
+	return 1
+}
+
+func isLoopbackURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if host == "localhost" {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.IsLoopback()
+	}
+	return false
 }

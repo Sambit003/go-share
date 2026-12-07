@@ -107,6 +107,7 @@ func NewPairingService(
 		now:       time.Now,
 	}
 	if peers != nil && registry != nil {
+		registry.SetTrustedPeerLister(peers.List)
 		if existing, err := peers.List(ctx); err == nil {
 			registry.LoadTrustedPeers(existing)
 		}
@@ -189,7 +190,9 @@ func (s *PairingService) StartPairing(ctx context.Context, ttlSeconds int64) (*P
 
 	self := s.registry.Self()
 	primaryURL := ""
-	if len(self.URLs) > 0 {
+	if dial := orderedDialURLs(self.URLs); len(dial) > 0 {
+		primaryURL = dial[0]
+	} else if len(self.URLs) > 0 {
 		primaryURL = self.URLs[0]
 	}
 	qrBytes, _ := json.Marshal(map[string]string{
@@ -465,7 +468,7 @@ func validateAndBuildTrustedPeer(
 		Hostname:          node.Hostname,
 		OS:                node.OS,
 		Arch:              node.Arch,
-		BaseURLs:          append([]string(nil), node.URLs...),
+		BaseURLs:          filterRemotePeerURLs(node.URLs),
 		SigningAlgorithm:  string(alg),
 		SigningPublicKey:  append([]byte(nil), pubKey...),
 		FingerprintSHA384: fp,

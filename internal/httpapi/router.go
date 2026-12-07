@@ -184,8 +184,9 @@ func NewHandler(deps Dependencies) http.Handler {
 		maxUploadBytes: deps.MaxUploadBytes,
 	}
 	shareH := &shareHandler{
-		svc:    deps.ShareService,
-		logger: deps.Logger,
+		svc:           deps.ShareService,
+		logger:        deps.Logger,
+		reachableURLs: deps.ReachableURLs,
 	}
 	pqcH := &pqcHandler{
 		svc:    deps.PQCService,
@@ -209,6 +210,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		logger:         deps.Logger,
 		maxUploadBytes: deps.MaxUploadBytes,
 		trustedProxies: deps.TrustedProxies,
+		reachableURLs:  deps.ReachableURLs,
 	}
 	eventsH := &eventsHandler{
 		broker: deps.EventBroker,
