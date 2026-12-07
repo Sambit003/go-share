@@ -182,6 +182,22 @@ export function saveTokens(tokens: TokenPair): void {
   if (tokens.refresh_token) {
     localStorage.setItem(REFRESH_TOKEN_KEY, tokens.refresh_token);
   }
+  window.dispatchEvent(new CustomEvent("goshare:tokens-updated", { detail: tokens.access_token }));
+}
+
+export function isAccessTokenExpiringSoon(token: string, leewaySeconds = 30): boolean {
+  if (!token) return true;
+  try {
+    const parts = token.split(".");
+    if (parts.length < 2) return false;
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+    const payload = JSON.parse(atob(padded)) as { exp?: number };
+    if (typeof payload.exp !== "number") return false;
+    return Date.now() >= (payload.exp - leewaySeconds) * 1000;
+  } catch {
+    return false;
+  }
 }
 
 export function clearTokens(): void {
@@ -230,6 +246,11 @@ async function tryRefreshTokens(): Promise<boolean> {
     }
   })();
   return refreshPromise;
+}
+
+export async function refreshAccessToken(): Promise<string> {
+  const ok = await tryRefreshTokens();
+  return ok ? getAccessToken() : "";
 }
 
 export async function apiFetch(path: string, init: RequestInit = {}, retryAuth = true): Promise<Response> {

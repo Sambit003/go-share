@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { getAccessToken, isAccessTokenExpiringSoon, refreshAccessToken } from "@/lib/api";
 
 export type SSEStatus = "disconnected" | "connecting" | "connected";
 
@@ -38,52 +39,162 @@ export function useEventStream(
     let es: EventSource | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let closed = false;
-    let backoffMs = 1500;
+    let connecting = false;
+    let isConnected = false;
+    let backoffMs = 1000;
+    let activeToken = getAccessToken() || token;
 
-    const connect = () => {
-      if (closed) return;
-      setStatus("connecting");
-      es = new EventSource(`/api/v1/events?access_token=${encodeURIComponent(token)}`);
-
-      es.addEventListener("connected", () => {
-        backoffMs = 1500;
-        setStatus("connected");
-      });
-
-      for (const evType of KNOWN_EVENTS) {
-        es.addEventListener(evType, (e) => {
-          try {
-            const parsed = JSON.parse((e as MessageEvent).data || "{}");
-            cbRef.current({
-              id: parsed.id,
-              type: evType,
-              timestamp: parsed.timestamp,
-              data: parsed.data,
-            });
-          } catch {
-            cbRef.current({ type: evType });
-          }
-        });
+    const clearRetry = () => {
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
       }
-
-      es.onerror = () => {
-        if (closed) return;
-        setStatus("connecting");
-        es?.close();
-        es = null;
-        retryTimer = setTimeout(() => {
-          backoffMs = Math.min(backoffMs * 2, 15000);
-          connect();
-        }, backoffMs);
-      };
     };
 
-    connect();
+    const scheduleReconnect = (delayMs: number) => {
+      if (closed) return;
+      clearRetry();
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        void connect(false);
+      }, delayMs);
+    };
+
+    const connect = async (forceRefresh: boolean) => {
+      if (closed || connecting) return;
+      connecting = true;
+      isConnected = false;
+      clearRetry();
+      if (es) {
+        es.close();
+        es = null;
+      }
+      setStatus("connecting");
+
+      try {
+        // Always prefer the freshest access token in storage, and proactively refresh before
+        // dialing when the JWT expired during laptop sleep (avoids 401 reconnect loops).
+        let current = getAccessToken() || activeToken;
+        if (forceRefresh || isAccessTokenExpiringSoon(current, 30)) {
+          const refreshed = await refreshAccessToken();
+          if (closed) return;
+          if (refreshed) {
+            current = refreshed;
+          }
+        }
+        activeToken = current;
+        if (!activeToken) {
+          setStatus("disconnected");
+          return;
+        }
+
+        const source = new EventSource(`/api/v1/events?access_token=${encodeURIComponent(activeToken)}`);
+        es = source;
+
+        source.addEventListener("connected", () => {
+          if (closed || es !== source) return;
+          backoffMs = 1000;
+          isConnected = true;
+          setStatus("connected");
+        });
+
+        for (const evType of KNOWN_EVENTS) {
+          source.addEventListener(evType, (e) => {
+            if (closed || es !== source) return;
+            try {
+              const parsed = JSON.parse((e as MessageEvent).data || "{}");
+              cbRef.current({
+                id: parsed.id,
+                type: evType,
+                timestamp: parsed.timestamp,
+                data: parsed.data,
+              });
+            } catch {
+              cbRef.current({ type: evType });
+            }
+          });
+        }
+
+        source.onerror = () => {
+          if (closed || es !== source) return;
+          isConnected = false;
+          setStatus("connecting");
+          source.close();
+          es = null;
+
+          // If the token may have expired (e.g. after sleep -> 401), refresh immediately and
+          // reconnect right away instead of sitting on a long exponential backoff.
+          void (async () => {
+            const latestStored = getAccessToken();
+            if (latestStored && latestStored !== activeToken && !isAccessTokenExpiringSoon(latestStored, 15)) {
+              activeToken = latestStored;
+              backoffMs = 1000;
+              scheduleReconnect(250);
+              return;
+            }
+            const refreshed = await refreshAccessToken();
+            if (closed) return;
+            if (refreshed && refreshed !== activeToken) {
+              activeToken = refreshed;
+              backoffMs = 1000;
+              scheduleReconnect(250);
+              return;
+            }
+            const wait = backoffMs;
+            backoffMs = Math.min(backoffMs * 2, 8000);
+            scheduleReconnect(wait);
+          })();
+        };
+      } finally {
+        connecting = false;
+      }
+    };
+
+    const reconnectOnWake = () => {
+      if (closed) return;
+      const latest = getAccessToken() || activeToken;
+      const tokenExpired = isAccessTokenExpiringSoon(latest, 30);
+      if (!isConnected || !es || es.readyState !== EventSource.OPEN || tokenExpired) {
+        backoffMs = 1000;
+        void connect(tokenExpired);
+      }
+    };
+
+    const handleVisibility = () => {
+      if (!document.hidden) {
+        reconnectOnWake();
+      }
+    };
+
+    const handleTokensUpdated = () => {
+      const latest = getAccessToken();
+      if (latest && latest !== activeToken) {
+        activeToken = latest;
+        if (!isConnected) {
+          backoffMs = 1000;
+          void connect(false);
+        }
+      }
+    };
+
+    window.addEventListener("online", reconnectOnWake);
+    window.addEventListener("focus", reconnectOnWake);
+    document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("goshare:tokens-updated", handleTokensUpdated);
+
+    void connect(false);
 
     return () => {
       closed = true;
-      if (retryTimer) clearTimeout(retryTimer);
-      es?.close();
+      clearRetry();
+      window.removeEventListener("online", reconnectOnWake);
+      window.removeEventListener("focus", reconnectOnWake);
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("goshare:tokens-updated", handleTokensUpdated);
+      if (es) {
+        es.close();
+        es = null;
+      }
       setStatus("disconnected");
     };
   }, [token]);
