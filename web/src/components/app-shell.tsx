@@ -6,13 +6,14 @@ import { usePathname, useRouter } from "next/navigation";
 import { useTheme } from "next-themes";
 import {
   Clipboard,
+  FileText,
   FolderOpen,
   Inbox,
   LogOut,
-  Menu,
   Moon,
   Network,
   Radio,
+  RefreshCw,
   Search,
   ShieldCheck,
   Sun,
@@ -27,18 +28,23 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
-import { Sheet, SheetContent, SheetTrigger } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api } from "@/lib/api";
-import { cn } from "@/lib/utils";
+import { api, FileRecord } from "@/lib/api";
+import { cn, formatBytes } from "@/lib/utils";
 
 const NAV_ITEMS = [
-  { href: "/", label: "Files & Folders", icon: FolderOpen },
-  { href: "/nodes", label: "LAN Mesh", icon: Network },
-  { href: "/clipboard", label: "RAM Clipboard", icon: Clipboard },
-  { href: "/drop", label: "Quick-Drop PIN", icon: Inbox },
-  { href: "/security", label: "Security & Audit", icon: ShieldCheck },
+  { href: "/", label: "Files & Folders", shortLabel: "Files", icon: FolderOpen },
+  { href: "/nodes", label: "LAN Mesh", shortLabel: "Mesh", icon: Network },
+  { href: "/clipboard", label: "RAM Clipboard", shortLabel: "Clip", icon: Clipboard },
+  { href: "/drop", label: "Quick-Drop PIN", shortLabel: "Drop", icon: Inbox },
+  { href: "/security", label: "Security & Audit", shortLabel: "Security", icon: ShieldCheck },
 ] as const;
+
+function preferredNodeURL(urls?: string[]): string {
+  if (!urls || urls.length === 0) return "";
+  const direct = urls.find((u) => !u.includes(".local") && !u.includes("127.0.0.1") && !u.includes("localhost"));
+  return direct || urls[0];
+}
 
 function AuthGate() {
   const { selfNode, loginWithTokens } = useApp();
@@ -68,7 +74,7 @@ function AuthGate() {
   };
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-gradient-to-b from-background via-background to-sky-950/15 p-4">
+    <div className="flex min-h-[100svh] flex-col items-center justify-center bg-gradient-to-b from-background via-background to-sky-950/15 px-4 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] pt-[calc(1rem+env(safe-area-inset-top,0px))]">
       <div className="w-full max-w-md space-y-6">
         <div className="flex flex-col items-center text-center">
           <BrandLogo size={64} live />
@@ -103,6 +109,9 @@ function AuthGate() {
                   type="email"
                   placeholder="you@lan.local"
                   autoComplete="username"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  enterKeyHint="next"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                 />
@@ -110,6 +119,7 @@ function AuthGate() {
                   type="password"
                   placeholder="Password"
                   autoComplete="current-password"
+                  enterKeyHint="go"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && handleSubmit("login")}
@@ -123,18 +133,26 @@ function AuthGate() {
                 <Input
                   type="email"
                   placeholder="you@lan.local"
+                  autoComplete="email"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  enterKeyHint="next"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                 />
                 <Input
                   type="text"
                   placeholder="Display name"
+                  autoComplete="name"
+                  enterKeyHint="next"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                 />
                 <Input
                   type="password"
                   placeholder="Password (min 8 characters)"
+                  autoComplete="new-password"
+                  enterKeyHint="go"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && handleSubmit("register")}
@@ -159,6 +177,16 @@ function AuthGate() {
   );
 }
 
+interface PaletteEntry {
+  id: string;
+  group: "Navigate" | "Files" | "LAN Nodes" | "Actions";
+  label: string;
+  meta?: string;
+  badge?: { text: string; variant: "success" | "secondary" | "outline" };
+  icon: React.ReactNode;
+  run: () => void;
+}
+
 export function AppShell({
   children,
   allowGuest = false,
@@ -166,15 +194,29 @@ export function AppShell({
   children: React.ReactNode;
   allowGuest?: boolean;
 }) {
-  const { user, authLoading, selfNode, peers, sseStatus, logout } = useApp();
+  const { user, authLoading, selfNode, peers, sseStatus, logout, refreshPeers } = useApp();
   const pathname = usePathname();
   const router = useRouter();
-  const { theme, setTheme } = useTheme();
+  const { resolvedTheme, setTheme } = useTheme();
   const [cmdOpen, setCmdOpen] = React.useState(false);
   const [cmdQuery, setCmdQuery] = React.useState("");
-  const [mobileOpen, setMobileOpen] = React.useState(false);
+  const [cmdIndex, setCmdIndex] = React.useState(0);
+  const [recentFiles, setRecentFiles] = React.useState<FileRecord[]>([]);
 
-  // Global Cmd/Ctrl+K command palette shortcut
+  // Keep mobile status bar theme-color synced when user manually toggles light/dark mode.
+  React.useEffect(() => {
+    if (typeof document === "undefined" || !resolvedTheme) return;
+    const color = resolvedTheme === "dark" ? "#080c14" : "#ffffff";
+    let tag = document.querySelector('meta[name="theme-color"]:not([media])');
+    if (!tag) {
+      tag = document.createElement("meta");
+      tag.setAttribute("name", "theme-color");
+      document.head.appendChild(tag);
+    }
+    tag.setAttribute("content", color);
+  }, [resolvedTheme]);
+
+  // Global Cmd/Ctrl+K command palette shortcut (0ms open/close — keyboard action)
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -186,9 +228,124 @@ export function AppShell({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // Load recent vault files lazily whenever Command Palette opens
+  React.useEffect(() => {
+    if (!cmdOpen) {
+      setCmdQuery("");
+      setCmdIndex(0);
+      return;
+    }
+    if (!user) return;
+    api
+      .listFiles({ limit: 12 })
+      .then((res) => setRecentFiles(res.items || []))
+      .catch(() => {});
+  }, [cmdOpen, user]);
+
+  const toggleTheme = React.useCallback(() => {
+    setTheme(resolvedTheme === "dark" ? "light" : "dark");
+  }, [resolvedTheme, setTheme]);
+
+  const paletteEntries = React.useMemo<PaletteEntry[]>(() => {
+    const q = cmdQuery.trim().toLowerCase();
+    const items: PaletteEntry[] = [];
+
+    for (const nav of NAV_ITEMS) {
+      if (!q || nav.label.toLowerCase().includes(q) || nav.shortLabel.toLowerCase().includes(q)) {
+        const Icon = nav.icon;
+        items.push({
+          id: `nav:${nav.href}`,
+          group: "Navigate",
+          label: nav.label,
+          icon: <Icon className="h-4 w-4 text-sky-500" />,
+          run: () => router.push(nav.href),
+        });
+      }
+    }
+
+    for (const f of recentFiles) {
+      const full = f.folder_path ? `${f.folder_path}/${f.name}` : f.name;
+      if (!q || full.toLowerCase().includes(q)) {
+        items.push({
+          id: `file:${f.id}`,
+          group: "Files",
+          label: f.name,
+          meta: `${f.folder_path ? `${f.folder_path} · ` : ""}${formatBytes(f.size)}`,
+          icon: <FileText className="h-4 w-4 text-muted-foreground" />,
+          run: () => router.push(f.folder_path ? `/?folder=${encodeURIComponent(f.folder_path)}` : "/"),
+        });
+      }
+    }
+
+    for (const p of peers) {
+      const display = p.name || p.hostname;
+      if (!q || display.toLowerCase().includes(q) || p.hostname.toLowerCase().includes(q)) {
+        const target = preferredNodeURL(p.urls);
+        items.push({
+          id: `peer:${p.node_id}`,
+          group: "LAN Nodes",
+          label: display,
+          meta: target || p.hostname,
+          badge: { text: p.online ? "Online" : "Offline", variant: p.online ? "success" : "secondary" },
+          icon: <Network className="h-4 w-4 text-emerald-500" />,
+          run: () => {
+            if (target) window.open(target, "_blank", "noopener");
+          },
+        });
+      }
+    }
+
+    const actions: PaletteEntry[] = [
+      {
+        id: "act:theme",
+        group: "Actions",
+        label: resolvedTheme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode",
+        icon: resolvedTheme === "dark" ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4 text-sky-500" />,
+        run: toggleTheme,
+      },
+      {
+        id: "act:refresh-mesh",
+        group: "Actions",
+        label: "Refresh LAN Mesh Peers",
+        icon: <RefreshCw className="h-4 w-4 text-sky-500" />,
+        run: () => {
+          void refreshPeers();
+          toast.success("Refreshed LAN mesh peers");
+        },
+      },
+    ];
+    if (user) {
+      actions.push({
+        id: "act:logout",
+        group: "Actions",
+        label: "Sign Out",
+        icon: <LogOut className="h-4 w-4 text-destructive" />,
+        run: logout,
+      });
+    }
+    for (const act of actions) {
+      if (!q || act.label.toLowerCase().includes(q)) {
+        items.push(act);
+      }
+    }
+
+    return items;
+  }, [cmdQuery, recentFiles, peers, resolvedTheme, toggleTheme, refreshPeers, user, logout, router]);
+
+  React.useEffect(() => {
+    setCmdIndex(0);
+  }, [cmdQuery]);
+
+  const executeEntry = (entry?: PaletteEntry) => {
+    if (!entry) return;
+    setCmdOpen(false);
+    setCmdQuery("");
+    entry.run();
+  };
+
   if (authLoading) {
     return (
-      <div className="flex min-h-screen items-center justify-center">
+      <div className="flex min-h-[100dvh] items-center justify-center">
         <div className="flex flex-col items-center gap-3">
           <BrandLogo size={48} live />
           <p className="text-sm text-muted-foreground">Loading Go-Share...</p>
@@ -202,56 +359,53 @@ export function AppShell({
   }
 
   const onlinePeers = peers.filter((p) => p.online).length;
-
-  const NavList = ({ onNavigate }: { onNavigate?: () => void }) => (
-    <nav className="flex-1 space-y-1">
-      {NAV_ITEMS.map((item) => {
-        const Icon = item.icon;
-        const active = pathname === item.href || (item.href === "/" && pathname === "/app");
-        return (
-          <Link
-            key={item.href}
-            href={item.href}
-            onClick={onNavigate}
-            className={cn(
-              "flex items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition-colors",
-              active
-                ? "bg-primary/15 text-primary"
-                : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-            )}
-          >
-            <span className="flex items-center gap-2.5">
-              <Icon className="h-4 w-4" />
-              {item.label}
-            </span>
-            {item.href === "/nodes" && onlinePeers > 0 && (
-              <Badge variant="success" className="h-5 px-1.5 text-[10px]">
-                {onlinePeers}
-              </Badge>
-            )}
-          </Link>
-        );
-      })}
-    </nav>
-  );
+  const isDark = resolvedTheme === "dark";
 
   return (
-    <div className="flex min-h-screen bg-background">
+    <div className="flex min-h-[100dvh] bg-background">
       {/* Desktop Sidebar */}
-      <aside className="hidden w-64 shrink-0 flex-col border-r bg-card/50 p-4 lg:flex">
+      <aside className="sticky top-0 hidden h-[100dvh] w-64 shrink-0 flex-col border-r bg-card/50 p-4 lg:flex">
         <Link href="/" className="mb-6 px-1">
           <BrandWordmark size={34} live={sseStatus === "connected"} />
         </Link>
-        <NavList />
+        <nav className="flex-1 space-y-1">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = pathname === item.href || (item.href === "/" && pathname === "/app");
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                className={cn(
+                  "flex items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
+                  active
+                    ? "bg-primary/15 text-primary"
+                    : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+                )}
+              >
+                <span className="flex items-center gap-2.5">
+                  <Icon className="h-4 w-4" />
+                  {item.label}
+                </span>
+                {item.href === "/nodes" && onlinePeers > 0 && (
+                  <Badge variant="success" className="h-5 px-1.5 font-mono text-[10px] tabular-nums">
+                    {onlinePeers}
+                  </Badge>
+                )}
+              </Link>
+            );
+          })}
+        </nav>
+
         <Separator className="my-4" />
         <div className="space-y-2.5 px-1 text-xs">
           {selfNode && (
             <div className="rounded-lg border bg-muted/30 p-2.5">
               <div className="flex items-center justify-between">
-                <span className="font-semibold text-foreground">{selfNode.name}</span>
+                <span className="truncate font-semibold text-foreground">{selfNode.name}</span>
                 <span
                   className={cn(
-                    "h-2 w-2 rounded-full",
+                    "h-2 w-2 shrink-0 rounded-full",
                     sseStatus === "connected" ? "bg-emerald-500" : "bg-amber-500"
                   )}
                   title={`SSE stream: ${sseStatus}`}
@@ -261,7 +415,7 @@ export function AppShell({
                 {selfNode.hostname}
               </p>
               <p className="mt-0.5 text-[10px] text-muted-foreground">
-                {selfNode.os}/{selfNode.arch} · FIPS 203/204
+                {selfNode.os}/{selfNode.arch} · {selfNode.version || "FIPS 203/204"}
               </p>
             </div>
           )}
@@ -279,29 +433,13 @@ export function AppShell({
         </div>
       </aside>
 
-      {/* Main Content */}
+      {/* Main Content Column */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b bg-background/85 px-4 backdrop-blur lg:px-6">
+        <header className="glass-chrome sticky top-0 z-30 flex min-h-14 items-center justify-between gap-3 border-b border-border/70 px-4 pt-[env(safe-area-inset-top,0px)] lg:px-6">
           <div className="flex items-center gap-2.5">
-            <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
-              <SheetTrigger asChild>
-                <Button variant="ghost" size="icon" className="lg:hidden">
-                  <Menu className="h-5 w-5" />
-                </Button>
-              </SheetTrigger>
-              <SheetContent side="left" className="gap-4">
-                <BrandWordmark size={32} live={sseStatus === "connected"} />
-                <NavList onNavigate={() => setMobileOpen(false)} />
-                {user && (
-                  <Button variant="outline" size="sm" onClick={logout}>
-                    <LogOut className="h-4 w-4" /> Sign Out
-                  </Button>
-                )}
-              </SheetContent>
-            </Sheet>
-            <div className="lg:hidden">
+            <Link href="/" className="lg:hidden">
               <BrandWordmark size={28} live={sseStatus === "connected"} />
-            </div>
+            </Link>
 
             <Button
               variant="outline"
@@ -316,16 +454,27 @@ export function AppShell({
             </Button>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            <Button
+              variant="ghost"
+              size="icon"
+              className="sm:hidden"
+              onClick={() => setCmdOpen(true)}
+              aria-label="Quick search"
+            >
+              <Search className="h-4 w-4" />
+            </Button>
+
             {user ? (
-              <Badge variant={sseStatus === "connected" ? "success" : "warning"} className="hidden sm:inline-flex">
+              <Badge variant={sseStatus === "connected" ? "success" : "warning"} className="inline-flex">
                 <span
                   className={cn(
                     "h-1.5 w-1.5 rounded-full",
                     sseStatus === "connected" ? "bg-emerald-500 animate-pulse" : "bg-amber-500"
                   )}
                 />
-                {sseStatus === "connected" ? "Live Mesh" : "Connecting"}
+                <span className="hidden sm:inline">{sseStatus === "connected" ? "Live Mesh" : "Connecting"}</span>
+                <span className="sm:hidden">{sseStatus === "connected" ? "Live" : "Sync"}</span>
               </Badge>
             ) : (
               <Link href="/">
@@ -334,73 +483,162 @@ export function AppShell({
                 </Button>
               </Link>
             )}
+
             <Button
               variant="ghost"
               size="icon"
-              onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+              onClick={toggleTheme}
               title="Toggle theme"
+              aria-label="Toggle theme"
+              className="relative"
             >
-              <Sun className="h-4 w-4 rotate-0 scale-100 transition-all dark:-rotate-90 dark:scale-0" />
-              <Moon className="absolute h-4 w-4 rotate-90 scale-0 transition-all dark:rotate-0 dark:scale-100" />
+              <Sun
+                className={cn(
+                  "h-4 w-4 transition-[transform,opacity,filter] duration-150 ease-out-quint",
+                  isDark ? "scale-[0.85] opacity-0 blur-[2px]" : "scale-100 opacity-100 blur-0"
+                )}
+              />
+              <Moon
+                className={cn(
+                  "absolute h-4 w-4 transition-[transform,opacity,filter] duration-150 ease-out-quint",
+                  isDark ? "scale-100 opacity-100 blur-0" : "scale-[0.85] opacity-0 blur-[2px]"
+                )}
+              />
             </Button>
+
+            {user && (
+              <Button
+                variant="ghost"
+                size="icon"
+                className="lg:hidden"
+                onClick={logout}
+                title="Sign Out"
+                aria-label="Sign Out"
+              >
+                <LogOut className="h-4 w-4" />
+              </Button>
+            )}
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-6xl flex-1 p-4 lg:p-6">{children}</main>
+        <main className="mx-auto w-full max-w-6xl flex-1 p-4 pb-[calc(5.25rem+env(safe-area-inset-bottom,0px))] lg:p-6 lg:pb-6">
+          {children}
+        </main>
       </div>
+
+      {/* Mobile Native-Style Frosted Bottom Tab Bar */}
+      <nav
+        aria-label="Primary navigation"
+        className="glass-chrome fixed inset-x-0 bottom-0 z-30 border-t border-border/70 px-2 pb-[env(safe-area-inset-bottom,0px)] pt-1 lg:hidden"
+      >
+        <div className="mx-auto grid max-w-md grid-cols-5 gap-1">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = pathname === item.href || (item.href === "/" && pathname === "/app");
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                className={cn(
+                  "relative flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-lg px-1 py-1.5 text-[11px] font-medium transition-[transform,color,background-color] duration-150 ease-out-quint active:scale-[0.94]",
+                  active ? "text-primary" : "text-muted-foreground"
+                )}
+              >
+                <span className="relative">
+                  <Icon className={cn("h-5 w-5", active && "stroke-[2.25]")} />
+                  {item.href === "/nodes" && onlinePeers > 0 && (
+                    <span className="absolute -right-2 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-emerald-500 px-1 font-mono text-[9px] font-bold text-white tabular-nums">
+                      {onlinePeers}
+                    </span>
+                  )}
+                </span>
+                <span className="truncate">{item.shortLabel}</span>
+              </Link>
+            );
+          })}
+        </div>
+      </nav>
 
       <UploadDock />
 
-      {/* Command Palette */}
+      {/* Instant 0ms Command Palette (keyboard-initiated action — zero open/close animation) */}
       <Dialog open={cmdOpen} onOpenChange={setCmdOpen}>
-        <DialogContent className="max-w-md p-4">
-          <DialogHeader>
-            <DialogTitle className="text-sm font-medium text-muted-foreground">Quick Navigation</DialogTitle>
+        <DialogContent instant className="max-w-lg gap-3 p-3.5">
+          <DialogHeader className="sr-only">
+            <DialogTitle>Quick Navigation &amp; Command Palette</DialogTitle>
           </DialogHeader>
-          <Input
-            autoFocus
-            placeholder="Jump to a workspace or paired LAN node..."
-            value={cmdQuery}
-            onChange={(e) => setCmdQuery(e.target.value)}
-          />
-          <div className="max-h-64 space-y-1 overflow-y-auto pt-1">
-            {NAV_ITEMS.filter((i) => i.label.toLowerCase().includes(cmdQuery.toLowerCase())).map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.href}
-                  type="button"
-                  className="flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-sm hover:bg-accent"
-                  onClick={() => {
-                    setCmdOpen(false);
-                    setCmdQuery("");
-                    router.push(item.href);
-                  }}
-                >
-                  <Icon className="h-4 w-4 text-sky-500" />
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
-            {peers
-              .filter((p) => (p.name || p.hostname).toLowerCase().includes(cmdQuery.toLowerCase()))
-              .map((p) => (
-                <button
-                  key={p.node_id}
-                  type="button"
-                  className="flex w-full items-center justify-between rounded-md px-3 py-2 text-sm hover:bg-accent"
-                  onClick={() => {
-                    setCmdOpen(false);
-                    if (p.urls?.[0]) window.open(p.urls[0], "_blank", "noopener");
-                  }}
-                >
-                  <span className="flex items-center gap-2">
-                    <Network className="h-4 w-4 text-emerald-500" />
-                    {p.name || p.hostname}
-                  </span>
-                  <Badge variant={p.online ? "success" : "secondary"}>{p.online ? "Online" : "Offline"}</Badge>
-                </button>
-              ))}
+          <div className="flex items-center gap-2 border-b pb-2.5 pr-6">
+            <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
+            <input
+              autoFocus
+              type="text"
+              enterKeyHint="go"
+              placeholder="Jump to workspace, file, LAN node, or action..."
+              value={cmdQuery}
+              onChange={(e) => setCmdQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setCmdIndex((i) => (paletteEntries.length ? (i + 1) % paletteEntries.length : 0));
+                } else if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setCmdIndex((i) =>
+                    paletteEntries.length ? (i - 1 + paletteEntries.length) % paletteEntries.length : 0
+                  );
+                } else if (e.key === "Enter") {
+                  e.preventDefault();
+                  executeEntry(paletteEntries[cmdIndex]);
+                }
+              }}
+              className="w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+            />
+          </div>
+
+          <div className="max-h-72 space-y-1 overflow-y-auto overscroll-contain">
+            {paletteEntries.length === 0 ? (
+              <p className="py-8 text-center text-xs text-muted-foreground">No matching workspaces, files, or nodes.</p>
+            ) : (
+              paletteEntries.map((entry, idx) => {
+                const prevGroup = idx > 0 ? paletteEntries[idx - 1].group : null;
+                const selected = idx === cmdIndex;
+                return (
+                  <React.Fragment key={entry.id}>
+                    {entry.group !== prevGroup && (
+                      <p className="px-2.5 pb-0.5 pt-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground first:pt-0">
+                        {entry.group}
+                      </p>
+                    )}
+                    <button
+                      type="button"
+                      onMouseEnter={() => setCmdIndex(idx)}
+                      onClick={() => executeEntry(entry)}
+                      className={cn(
+                        "flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-sm transition-colors duration-75",
+                        selected ? "bg-accent text-accent-foreground" : "text-foreground"
+                      )}
+                    >
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        <span className="shrink-0">{entry.icon}</span>
+                        <span className="truncate font-medium">{entry.label}</span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-2">
+                        {entry.meta && (
+                          <span className="hidden max-w-[160px] truncate font-mono text-[11px] text-muted-foreground tabular-nums sm:inline">
+                            {entry.meta}
+                          </span>
+                        )}
+                        {entry.badge && <Badge variant={entry.badge.variant}>{entry.badge.text}</Badge>}
+                      </span>
+                    </button>
+                  </React.Fragment>
+                );
+              })
+            )}
+          </div>
+
+          <div className="hidden items-center justify-between border-t pt-2 text-[11px] text-muted-foreground sm:flex">
+            <span>↑↓ Navigate · ↵ Select · Esc Close</span>
+            <span className="font-mono">{paletteEntries.length} results</span>
           </div>
         </DialogContent>
       </Dialog>
