@@ -12,6 +12,7 @@ import {
   LogOut,
   Moon,
   Network,
+  Radio,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -29,11 +30,12 @@ import { api, FileRecord } from "@/lib/api";
 import { cn, formatBytes } from "@/lib/utils";
 
 const NAV_ITEMS = [
-  { href: "/", label: "Files", shortLabel: "Files", icon: FolderOpen },
-  { href: "/nodes", label: "LAN Mesh", shortLabel: "Mesh", icon: Network },
-  { href: "/clipboard", label: "Clipboard", shortLabel: "Clip", icon: Clipboard },
-  { href: "/drop", label: "Quick-Drop", shortLabel: "Drop", icon: Inbox },
-  { href: "/security", label: "Security", shortLabel: "Security", icon: ShieldCheck },
+  { href: "/", label: "Files", shortLabel: "Files", icon: FolderOpen, mobile: true },
+  { href: "/nodes", label: "LAN Mesh", shortLabel: "Mesh", icon: Network, mobile: true },
+  { href: "/room", label: "Broadcast Room", shortLabel: "Room", icon: Radio, mobile: true },
+  { href: "/clipboard", label: "Clipboard", shortLabel: "Clip", icon: Clipboard, mobile: true },
+  { href: "/drop", label: "Quick-Drop", shortLabel: "Drop", icon: Inbox, mobile: true },
+  { href: "/security", label: "Security", shortLabel: "Security", icon: ShieldCheck, mobile: false },
 ] as const;
 
 function preferredNodeURL(urls?: string[]): string {
@@ -511,9 +513,12 @@ export function AppShell({
         className="glass-chrome fixed inset-x-0 bottom-0 z-30 border-t border-border/60 px-2 pb-[env(safe-area-inset-bottom,0px)] pt-1 lg:hidden"
       >
         <div className="mx-auto grid max-w-md grid-cols-5 gap-1">
-          {NAV_ITEMS.map((item) => {
+          {NAV_ITEMS.filter((i) => i.mobile).map((item) => {
             const Icon = item.icon;
-            const active = pathname === item.href || (item.href === "/" && pathname === "/app");
+            const active =
+              pathname === item.href ||
+              (item.href === "/" && pathname === "/app") ||
+              (item.href === "/room" && pathname.startsWith("/room"));
             return (
               <Link
                 key={item.href}

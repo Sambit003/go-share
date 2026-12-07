@@ -108,6 +108,17 @@ func ServeSharePage(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotFound)
 }
 
+// ServeRoomPage serves the Live LAN Broadcast Room page (GET /room and GET /room/{code}).
+func ServeRoomPage(w http.ResponseWriter, r *http.Request) {
+	for _, candidate := range []string{"dist/room.html", "dist/room/index.html", "dist/index.html"} {
+		if _, err := fs.Stat(distFS, candidate); err == nil {
+			serveEmbeddedFile(w, candidate, "text/html; charset=utf-8", "no-cache")
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNotFound)
+}
+
 // ServeManifest serves the air-gapped PWA manifest (GET /manifest.webmanifest).
 func ServeManifest(w http.ResponseWriter, r *http.Request) {
 	serveEmbeddedFile(w, "dist/manifest.webmanifest", "application/manifest+json; charset=utf-8", "no-cache")

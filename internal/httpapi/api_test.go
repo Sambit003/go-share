@@ -35,6 +35,7 @@ import (
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/repository/memory"
+	"go-share/internal/rooms"
 	"go-share/internal/service"
 	"go-share/internal/storage"
 	"go-share/internal/tlsutil"
@@ -199,6 +200,12 @@ func newTestEnvWithJWTAlg(t *testing.T, rps float64, burst int, jwtAlg string) *
 		},
 	)
 
+	roomMgr, err := rooms.NewManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("rooms.NewManager: %v", err)
+	}
+	t.Cleanup(roomMgr.Close)
+
 	handler := httpapi.NewHandler(httpapi.Dependencies{
 		Logger:             logger,
 		Tokens:             tokens,
@@ -229,6 +236,7 @@ func newTestEnvWithJWTAlg(t *testing.T, rps float64, burst int, jwtAlg string) *
 		MeshTransfers:      meshTransfers,
 		EventBroker:        eventBroker,
 		Clipboard:          clipStore,
+		Rooms:              roomMgr,
 		AuditLog:           auditLog,
 	})
 
@@ -2518,5 +2526,95 @@ func TestMeshBeamURLAndNoteDelivery(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for mesh.beam SSE event on Node B")
+	}
+}
+
+func TestBroadcastRoomHTTPAPI(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+	_, token, _ := env.registerUser(t, "host-room@lan.local", "Host", "Password123!")
+
+	// 1. Create room (authenticated)
+	createResp := env.doJSON(t, http.MethodPost, "/api/v1/rooms", token, map[string]any{
+		"name":             "Design Review",
+		"ttl_seconds":      1800,
+		"allow_guest_post": true,
+	}, nil)
+	var created struct {
+		Code     string `json:"code"`
+		Name     string `json:"name"`
+		ShareURL string `json:"share_url"`
+		QRURL    string `json:"qr_url"`
+	}
+	_ = json.NewDecoder(createResp.Body).Decode(&created)
+	_ = createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated || len(created.Code) != 6 || created.Name != "Design Review" {
+		t.Fatalf("unexpected create room response: status=%d body=%+v", createResp.StatusCode, created)
+	}
+
+	// 2. Guest fetches QR SVG & room metadata with ZERO auth
+	qrResp, err := http.Get(env.server.URL + created.QRURL)
+	if err != nil {
+		t.Fatalf("GET room QR: %v", err)
+	}
+	qrBytes, _ := io.ReadAll(qrResp.Body)
+	_ = qrResp.Body.Close()
+	if qrResp.StatusCode != http.StatusOK || !bytes.Contains(qrBytes, []byte("<svg")) {
+		t.Fatalf("expected SVG QR, got status=%d", qrResp.StatusCode)
+	}
+
+	// 3. Guest posts a URL message without auth
+	msgResp := env.doJSON(t, http.MethodPost, "/api/v1/rooms/"+created.Code+"/messages", "", map[string]any{
+		"author": "Phone",
+		"text":   "https://example.com/room-link",
+	}, nil)
+	var msgItem rooms.RoomItem
+	_ = json.NewDecoder(msgResp.Body).Decode(&msgItem)
+	_ = msgResp.Body.Close()
+	if msgResp.StatusCode != http.StatusCreated || msgItem.URL != "https://example.com/room-link" {
+		t.Fatalf("guest message post failed: status=%d item=%+v", msgResp.StatusCode, msgItem)
+	}
+
+	// 4. Guest drops a file via multipart upload and another guest downloads it
+	var bodyBuf bytes.Buffer
+	mw := multipart.NewWriter(&bodyBuf)
+	_ = mw.WriteField("author", "Phone")
+	fw, _ := mw.CreateFormFile("file", "notes.txt")
+	fileData := []byte("hello-lan-broadcast-room")
+	_, _ = fw.Write(fileData)
+	_ = mw.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/rooms/"+created.Code+"/files", &bodyBuf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	fileResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("guest file post: %v", err)
+	}
+	var fileItem rooms.RoomItem
+	_ = json.NewDecoder(fileResp.Body).Decode(&fileItem)
+	_ = fileResp.Body.Close()
+	if fileResp.StatusCode != http.StatusCreated || fileItem.FileName != "notes.txt" || fileItem.Size != int64(len(fileData)) {
+		t.Fatalf("unexpected file upload response: status=%d item=%+v", fileResp.StatusCode, fileItem)
+	}
+
+	dlResp, err := http.Get(env.server.URL + "/api/v1/rooms/" + created.Code + "/items/" + fileItem.ID + "/download")
+	if err != nil {
+		t.Fatalf("download room file: %v", err)
+	}
+	dlBytes, _ := io.ReadAll(dlResp.Body)
+	_ = dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK || !bytes.Equal(dlBytes, fileData) {
+		t.Fatalf("room file download mismatch: status=%d body=%q", dlResp.StatusCode, dlBytes)
+	}
+
+	// 5. Host closes room -> subsequent GET returns 404
+	closeResp := env.doJSON(t, http.MethodDelete, "/api/v1/rooms/"+created.Code, token, nil, nil)
+	_ = closeResp.Body.Close()
+	if closeResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 closing room, got %d", closeResp.StatusCode)
+	}
+	afterResp, _ := http.Get(env.server.URL + "/api/v1/rooms/" + created.Code)
+	_ = afterResp.Body.Close()
+	if afterResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 after room close, got %d", afterResp.StatusCode)
 	}
 }

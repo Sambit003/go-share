@@ -37,6 +37,7 @@ import (
 	"go-share/internal/repository/localdb"
 	"go-share/internal/repository/memory"
 	"go-share/internal/repository/postgres"
+	"go-share/internal/rooms"
 	"go-share/internal/service"
 	"go-share/internal/storage"
 	"go-share/internal/tlsutil"
@@ -584,6 +585,11 @@ func runServe(args []string, errOut io.Writer) error {
 	}
 
 	eventBroker := events.NewBroker()
+	roomManager, err := rooms.NewManager("")
+	if err != nil {
+		return fmt.Errorf("init broadcast room manager: %w", err)
+	}
+	defer roomManager.Close()
 	auditLog, err := audit.Open(cfg.AuditLogPath, pqcSigner, localNode.NodeID)
 	if err != nil {
 		return fmt.Errorf("initialize ML-DSA-87 audit log: %w", err)
@@ -692,6 +698,7 @@ func runServe(args []string, errOut io.Writer) error {
 		MeshTransfers:      meshTransfers,
 		EventBroker:        eventBroker,
 		Clipboard:          clipboardStore,
+		Rooms:              roomManager,
 		AuditLog:           auditLog,
 	})
 
@@ -765,6 +772,7 @@ func runServe(args []string, errOut io.Writer) error {
 		logger.Info("shutdown signal received, draining connections")
 		// Close active SSE streams first so srv.Shutdown drains immediately instead of timing out.
 		eventBroker.Close()
+		roomManager.Close()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if redirectSrv != nil {

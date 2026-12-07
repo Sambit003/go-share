@@ -133,6 +133,34 @@ export interface DropSession {
   created_at: string;
 }
 
+export interface RoomItem {
+  id: string;
+  kind: "message" | "file";
+  author: string;
+  is_host?: boolean;
+  text?: string;
+  url?: string;
+  file_name?: string;
+  content_type?: string;
+  size?: number;
+  sha384?: string;
+  created_at: string;
+}
+
+export interface BroadcastRoom {
+  code: string;
+  name: string;
+  allow_guest_post: boolean;
+  participants: number;
+  item_count: number;
+  created_at: string;
+  expires_at: string;
+  items?: RoomItem[];
+  share_url: string;
+  qr_url: string;
+  is_host?: boolean;
+}
+
 export interface AuditEntry {
   seq: number;
   timestamp: string;
@@ -464,6 +492,55 @@ export const api = {
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new APIError(resp.status, data.code || "drop_error", data.error || `HTTP ${resp.status}`);
     return data as FileRecord;
+  },
+
+  // Live LAN Broadcast Rooms
+  createRoom: (payload: { name?: string; ttl_seconds?: number; allow_guest_post?: boolean }) =>
+    apiJSON<BroadcastRoom>("/api/v1/rooms", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  listRooms: () => apiJSON<{ items: BroadcastRoom[] }>("/api/v1/rooms"),
+  closeRoom: (code: string) =>
+    apiJSON<void>(`/api/v1/rooms/${encodeURIComponent(code)}`, { method: "DELETE" }),
+  getRoom: async (code: string): Promise<BroadcastRoom> => {
+    const token = getAccessToken();
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const resp = await fetch(`/api/v1/rooms/${encodeURIComponent(code)}`, { headers });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new APIError(resp.status, data.code || "room_error", data.error || `HTTP ${resp.status}`);
+    return data as BroadcastRoom;
+  },
+  postRoomMessage: async (code: string, payload: { text?: string; url?: string; author?: string }): Promise<RoomItem> => {
+    const token = getAccessToken();
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const resp = await fetch(`/api/v1/rooms/${encodeURIComponent(code)}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new APIError(resp.status, data.code || "room_error", data.error || `HTTP ${resp.status}`);
+    return data as RoomItem;
+  },
+  postRoomFile: async (code: string, file: File, author?: string): Promise<RoomItem> => {
+    const token = getAccessToken();
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const fd = new FormData();
+    if (author) fd.append("author", author);
+    fd.append("file", file, file.name);
+    const resp = await fetch(`/api/v1/rooms/${encodeURIComponent(code)}/files`, {
+      method: "POST",
+      headers,
+      body: fd,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new APIError(resp.status, data.code || "room_error", data.error || `HTTP ${resp.status}`);
+    return data as RoomItem;
   },
 
   // System & Audit
