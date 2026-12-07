@@ -284,6 +284,15 @@ Contributions, security reviews, and issue reports are welcome!
 
 ---
 
+## Code Signing & Windows Trust
+
+Go-Share release binaries for Windows embed PE version metadata + an `asInvoker` UAC manifest and support automated Authenticode signing in GitHub Actions for **Windows 11 Smart App Control** compatibility (supporting both [SignPath Foundation](https://signpath.org/) free open-source code signing and Microsoft Azure Artifact Signing).
+
+- See **[CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)** for team roles, our zero-telemetry privacy policy, and setup instructions.
+- *Free code signing on Windows provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (pending/active upon OSS onboarding).*
+
+---
+
 ## License
 
 This project is licensed under the **GNU General Public License v3.0** — see the [LICENSE](LICENSE) file for full details.

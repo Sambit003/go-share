@@ -23,6 +23,7 @@ jobs:
         working-directory: web
         run: |
           npm ci --no-audit --no-fund
+          npm run check:craft
           npm run typecheck
           npm run build:embed
       - uses: actions/setup-go@v5
@@ -33,8 +34,136 @@ jobs:
           go vet ./...
           go test -race ./...
 
-  build-and-publish:
+  build-windows:
     needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "web/package-lock.json"
+      - name: Build Next.js + shadcn/ui static portal
+        working-directory: web
+        shell: pwsh
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build:embed
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+
+      - name: Embed Windows PE VersionInfo + UAC manifest and build go-share.exe
+        shell: pwsh
+        env:
+          VERSION: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $buildDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $shortCommit = $env:COMMIT.Substring(0, 7)
+
+          $winVer = "0.0.0.0"
+          if ($env:VERSION -match '^v?(\d+\.\d+\.\d+)') {
+            $winVer = "$($Matches[1]).0"
+          }
+
+          # Embed PE VERSIONINFO and Windows 10/11 asInvoker manifest without modifying go.mod
+          go run github.com/tc-hib/go-winres@v0.3.3 make `
+            --in deploy/windows/winres.json `
+            --out cmd/server/rsrc `
+            --arch amd64 `
+            --product-version $winVer `
+            --file-version $winVer
+
+          New-Item -ItemType Directory -Force -Path "out/windows" | Out-Null
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          $ldflags = "-s -w -X go-share/internal/buildinfo.Version=$($env:VERSION) -X go-share/internal/buildinfo.Commit=$shortCommit -X go-share/internal/buildinfo.Date=$buildDate"
+          go build -trimpath -ldflags $ldflags -o "out/windows/go-share.exe" ./cmd/server
+
+          # Keep workspace clean after compilation
+          Remove-Item -Force -ErrorAction SilentlyContinue cmd/server/rsrc_windows_*.syso
+
+      - name: Upload unsigned Windows artifact (for SignPath provenance)
+        id: upload-unsigned-win
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-amd64
+          path: out/windows/go-share.exe
+          retention-days: 5
+
+      - name: Sign Windows binary via SignPath Foundation (free OSS)
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'go-share' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-unsigned-win.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: out/signed-signpath
+
+      - name: Stage SignPath-signed binary and verify Authenticode signature
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path "out/signed-signpath" -Recurse -Filter "go-share.exe" | Select-Object -First 1
+          if (-not $signed) {
+            throw "SignPath did not return signed go-share.exe"
+          }
+          Copy-Item -Force $signed.FullName "out/windows/go-share.exe"
+          $sig = Get-AuthenticodeSignature "out/windows/go-share.exe"
+          Write-Host "Authenticode status: $($sig.Status) · Signer: $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne "Valid") {
+            throw "Authenticode verification failed: $($sig.Status)"
+          }
+
+      - name: Sign Windows binary via Microsoft Azure Artifact Signing
+        if: ${{ secrets.SIGNPATH_API_TOKEN == '' && secrets.AZURE_CLIENT_ID != '' && vars.AZURE_SIGNING_ENDPOINT != '' }}
+        uses: azure/artifact-signing-action@v2
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\out\windows
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify Azure Artifact Signing Authenticode signature
+        if: ${{ secrets.SIGNPATH_API_TOKEN == '' && secrets.AZURE_CLIENT_ID != '' && vars.AZURE_SIGNING_ENDPOINT != '' }}
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature "out/windows/go-share.exe"
+          Write-Host "Authenticode status: $($sig.Status) · Signer: $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne "Valid") {
+            throw "Authenticode verification failed: $($sig.Status)"
+          }
+
+      - name: Notice when Windows Authenticode signing is not configured
+        if: ${{ secrets.SIGNPATH_API_TOKEN == '' && secrets.AZURE_CLIENT_ID == '' }}
+        shell: pwsh
+        run: |
+          Write-Host "::notice::Windows Authenticode signing skipped (no SIGNPATH_API_TOKEN or AZURE_CLIENT_ID configured). See CODE_SIGNING_POLICY.md."
+
+      - name: Upload final Windows binary for release packaging
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-amd64-binary
+          path: out/windows/go-share.exe
+          retention-days: 5
+
+  build-and-publish:
+    needs: [verify, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -52,7 +181,13 @@ jobs:
         with:
           go-version: "1.27"
 
-      - name: Cross-compile release binaries
+      - name: Download built Windows binary
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-amd64-binary
+          path: out/windows
+
+      - name: Cross-compile Unix binaries and package all release archives
         env:
           VERSION: ${{ github.ref_name }}
           COMMIT: ${{ github.sha }}
@@ -69,31 +204,29 @@ jobs:
             "linux arm64"
             "darwin amd64"
             "darwin arm64"
-            "windows amd64"
           )
 
           for target in "${targets[@]}"; do
             read -r GOOS GOARCH <<< "${target}"
-            EXT=""
-            if [ "${GOOS}" = "windows" ]; then
-              EXT=".exe"
-            fi
             PKG_DIR="dist/go-share_${VERSION}_${GOOS}_${GOARCH}"
             mkdir -p "${PKG_DIR}"
 
             echo "Building ${GOOS}/${GOARCH}..."
             CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
-              go build -trimpath -ldflags "${LDFLAGS}" -o "${PKG_DIR}/go-share${EXT}" ./cmd/server
+              go build -trimpath -ldflags "${LDFLAGS}" -o "${PKG_DIR}/go-share" ./cmd/server
 
             cp README.md LICENSE "${PKG_DIR}/"
-
-            if [ "${GOOS}" = "windows" ]; then
-              (cd dist && zip -qr "go-share_${VERSION}_${GOOS}_${GOARCH}.zip" "go-share_${VERSION}_${GOOS}_${GOARCH}")
-            else
-              tar -C dist -czf "dist/go-share_${VERSION}_${GOOS}_${GOARCH}.tar.gz" "go-share_${VERSION}_${GOOS}_${GOARCH}"
-            fi
+            tar -C dist -czf "dist/go-share_${VERSION}_${GOOS}_${GOARCH}.tar.gz" "go-share_${VERSION}_${GOOS}_${GOARCH}"
             rm -rf "${PKG_DIR}"
           done
+
+          # Package the Windows binary (with embedded PE metadata + Authenticode signature when enabled)
+          WIN_DIR="dist/go-share_${VERSION}_windows_amd64"
+          mkdir -p "${WIN_DIR}"
+          cp out/windows/go-share.exe "${WIN_DIR}/go-share.exe"
+          cp README.md LICENSE "${WIN_DIR}/"
+          (cd dist && zip -qr "go-share_${VERSION}_windows_amd64.zip" "go-share_${VERSION}_windows_amd64")
+          rm -rf "${WIN_DIR}"
 
           (
             cd dist

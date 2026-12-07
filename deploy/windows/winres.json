@@ -1,0 +1,49 @@
+{
+  "RT_MANIFEST": {
+    "#1": {
+      "0409": {
+        "identity": {
+          "name": "Sambit003.GoShare",
+          "version": "0.0.0.0"
+        },
+        "description": "Go-Share — Local-Network-First Post-Quantum Encrypted File Mesh",
+        "minimum-os": "win10",
+        "execution-level": "as invoker",
+        "ui-access": false,
+        "auto-elevate": false,
+        "dpi-awareness": "system",
+        "disable-theming": false,
+        "disable-window-filtering": false,
+        "high-resolution-scrolling-aware": true,
+        "ultra-high-resolution-scrolling-aware": true,
+        "long-path-aware": true,
+        "printer-driver-isolation": false,
+        "gdi-scaling": false,
+        "segment-heap": false,
+        "use-common-controls-v6": false
+      }
+    }
+  },
+  "RT_VERSION": {
+    "#1": {
+      "0000": {
+        "fixed": {
+          "file_version": "0.0.0.0",
+          "product_version": "0.0.0.0"
+        },
+        "info": {
+          "0409": {
+            "CompanyName": "Go-Share Contributors",
+            "FileDescription": "Go-Share — Post-Quantum LAN File Mesh Server & CLI",
+            "FileVersion": "0.0.0.0",
+            "InternalName": "go-share",
+            "LegalCopyright": "Copyright (C) Go-Share Contributors. Licensed under GNU GPL v3.0.",
+            "OriginalFilename": "go-share.exe",
+            "ProductName": "Go-Share",
+            "ProductVersion": "0.0.0.0"
+          }
+        }
+      }
+    }
+  }
+}
