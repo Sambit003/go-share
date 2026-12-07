@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha512"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"go-share/internal/config"
 	"go-share/internal/discovery/mdns"
 	"go-share/internal/domain"
 	"go-share/internal/service"
@@ -28,6 +31,7 @@ import (
 
 type meshCLIOptions struct {
 	target          string
+	broadcastAll    bool
 	token           string
 	email           string
 	password        string
@@ -42,7 +46,8 @@ func runSend(args []string, out, errOut io.Writer) error {
 	flags.SetOutput(errOut)
 
 	var opts meshCLIOptions
-	flags.StringVar(&opts.target, "to", "", "Target peer URL (http(s)://...) or mDNS node name/ID")
+	flags.StringVar(&opts.target, "to", "", "Target peer URL (http(s)://...) or mDNS node name/ID (defaults to local node when --all is set)")
+	flags.BoolVar(&opts.broadcastAll, "all", false, "Broadcast each uploaded file to every paired node (queuing offline peers automatically)")
 	flags.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN)")
 	flags.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token is not set")
 	flags.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token is not set")
@@ -55,14 +60,22 @@ func runSend(args []string, out, errOut io.Writer) error {
 		return err
 	}
 	if flags.NArg() < 1 {
-		return errors.New("usage: go-share send <file-or-dir> --to <node-name-or-url> [--token JWT | --email E --password P]")
+		return errors.New("usage: go-share send <file-or-dir> (--to <node-name-or-url> | --all) [--token JWT | --email E --password P]")
 	}
 	srcPath := flags.Arg(0)
 
 	ctx := context.Background()
-	baseURL, err := resolveSendTarget(ctx, opts.target, opts.discoverTimeout)
-	if err != nil {
-		return err
+	var (
+		baseURL string
+		err     error
+	)
+	if strings.TrimSpace(opts.target) == "" && opts.broadcastAll {
+		baseURL, _ = resolveLocalServerURL("", "")
+	} else {
+		baseURL, err = resolveSendTarget(ctx, opts.target, opts.discoverTimeout)
+		if err != nil {
+			return err
+		}
 	}
 	client := newLANHTTPClient(5 * time.Minute)
 	token, err := resolveAuthToken(ctx, client, baseURL, opts)
@@ -80,7 +93,8 @@ func runWatch(args []string, out, errOut io.Writer) error {
 	var opts meshCLIOptions
 	var interval time.Duration
 	var once bool
-	flags.StringVar(&opts.target, "to", "", "Target peer URL (http(s)://...) or mDNS node name/ID")
+	flags.StringVar(&opts.target, "to", "", "Target peer URL (http(s)://...) or mDNS node name/ID (defaults to local node when --all is set)")
+	flags.BoolVar(&opts.broadcastAll, "all", false, "Broadcast each synced file to every paired node (queuing offline peers automatically)")
 	flags.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN)")
 	flags.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token is not set")
 	flags.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token is not set")
@@ -95,7 +109,7 @@ func runWatch(args []string, out, errOut io.Writer) error {
 		return err
 	}
 	if flags.NArg() < 1 {
-		return errors.New("usage: go-share watch <dir> --to <node-name-or-url> [--interval 2s] [--once]")
+		return errors.New("usage: go-share watch <dir> (--to <node-name-or-url> | --all) [--interval 2s] [--once]")
 	}
 	dirPath := flags.Arg(0)
 	info, err := os.Stat(dirPath)
@@ -112,9 +126,14 @@ func runWatch(args []string, out, errOut io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	baseURL, err := resolveSendTarget(ctx, opts.target, opts.discoverTimeout)
-	if err != nil {
-		return err
+	var baseURL string
+	if strings.TrimSpace(opts.target) == "" && opts.broadcastAll {
+		baseURL, _ = resolveLocalServerURL("", "")
+	} else {
+		baseURL, err = resolveSendTarget(ctx, opts.target, opts.discoverTimeout)
+		if err != nil {
+			return err
+		}
 	}
 	client := newLANHTTPClient(5 * time.Minute)
 	token, err := resolveAuthToken(ctx, client, baseURL, opts)
@@ -363,6 +382,54 @@ func uploadFileResumable(ctx context.Context, client *http.Client, baseURL, toke
 		displayPath = folderPath + "/" + fileName
 	}
 	fmt.Fprintf(out, "  [OK] %s (%d bytes, %.2f MiB/s, SHA-384 verified)\n", displayPath, totalSize, mbps)
+	if opts.broadcastAll && uploaded.ID != "" {
+		if err := broadcastUploadedFile(ctx, client, baseURL, token, uploaded.ID, out); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func broadcastUploadedFile(ctx context.Context, client *http.Client, baseURL, token, fileID string, out io.Writer) error {
+	payload, err := json.Marshal(map[string]any{
+		"file_id":          fileID,
+		"queue_if_offline": true,
+	})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/api/v1/mesh/broadcast", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("broadcast file %s: %w", fileID, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("broadcast failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	var summary struct {
+		TotalPeers int      `json:"total_peers"`
+		Pushed     []string `json:"pushed"`
+		Queued     []string `json:"queued"`
+		Skipped    []string `json:"skipped"`
+		Failed     []any    `json:"failed"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&summary); err != nil {
+		return fmt.Errorf("decode broadcast response: %w", err)
+	}
+	if summary.TotalPeers == 0 {
+		fmt.Fprintf(out, "       -> broadcast: no paired peers configured\n")
+		return nil
+	}
+	fmt.Fprintf(out, "       -> broadcast to %d paired node(s): pushed=%d queued=%d skipped=%d failed=%d\n",
+		summary.TotalPeers, len(summary.Pushed), len(summary.Queued), len(summary.Skipped), len(summary.Failed))
 	return nil
 }
 
@@ -446,11 +513,28 @@ func joinRemoteFolder(parts ...string) string {
 }
 
 func newLANHTTPClient(timeout time.Duration) *http.Client {
+	tr := &http.Transport{
+		Proxy: nil, // Direct LAN/loopback transport
+	}
+	if resolvedCfg := resolveExistingConfigPath(""); resolvedCfg != "" {
+		if cfg, err := config.Load(resolvedCfg); err == nil && cfg.TLSCertsDir != "" {
+			if caPEM, rErr := os.ReadFile(filepath.Join(cfg.TLSCertsDir, "ca.crt")); rErr == nil && len(caPEM) > 0 {
+				pool, _ := x509.SystemCertPool()
+				if pool == nil {
+					pool = x509.NewCertPool()
+				}
+				if pool.AppendCertsFromPEM(caPEM) {
+					tr.TLSClientConfig = &tls.Config{
+						MinVersion: tls.VersionTLS13,
+						RootCAs:    pool,
+					}
+				}
+			}
+		}
+	}
 	return &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Proxy: nil, // Direct LAN/loopback transport
-		},
+		Timeout:   timeout,
+		Transport: tr,
 	}
 }
 

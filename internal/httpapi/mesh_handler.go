@@ -6,11 +6,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
+	"sync"
 
 	"go-share/internal/audit"
 	"go-share/internal/domain"
@@ -308,9 +311,10 @@ func (h *meshHandler) rpcDownloadFile(w http.ResponseWriter, r *http.Request) {
 	streamDownload(w, r, h.logger, res)
 }
 
-// pushFile serves POST /api/v1/mesh/push (Bearer), pushing a local file blob to a paired peer.
-// If the target peer is temporarily offline and queue_if_offline is enabled (default true),
-// the transfer is durably enqueued and 202 Accepted is returned with the queued job.
+// pushFile serves POST /api/v1/mesh/push (Bearer), pushing a local file blob to a single paired peer
+// or—when all=true or target_node_id="*"—broadcasting it in parallel to every paired peer.
+// If a target peer is temporarily offline and queue_if_offline is enabled (default true),
+// the transfer is durably enqueued and 202 Accepted is returned with the queued job(s).
 func (h *meshHandler) pushFile(w http.ResponseWriter, r *http.Request) {
 	if h.catalog == nil {
 		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh catalog service is not configured", "")
@@ -319,6 +323,7 @@ func (h *meshHandler) pushFile(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		FileID         string `json:"file_id"`
 		TargetNodeID   string `json:"target_node_id"`
+		All            bool   `json:"all,omitempty"`
 		QueueIfOffline *bool  `json:"queue_if_offline,omitempty"`
 	}
 	if err := decodeJSON(r, &in, 32<<10); err != nil {
@@ -329,15 +334,19 @@ func (h *meshHandler) pushFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid file_id", "file_id")
 		return
 	}
+	queueAllowed := in.QueueIfOffline == nil || *in.QueueIfOffline
 	targetID := strings.TrimSpace(in.TargetNodeID)
+	if in.All || targetID == "*" {
+		h.executeBroadcast(w, r, in.FileID, queueAllowed)
+		return
+	}
 	if targetID == "" {
-		writeError(w, r, http.StatusBadRequest, "validation_error", "target_node_id is required", "target_node_id")
+		writeError(w, r, http.StatusBadRequest, "validation_error", "target_node_id is required (or set all=true)", "target_node_id")
 		return
 	}
 	ownerID := UserIDFromContext(r.Context())
 	updated, err := h.catalog.PushFileToPeer(r.Context(), ownerID, in.FileID, targetID)
 	if err != nil {
-		queueAllowed := in.QueueIfOffline == nil || *in.QueueIfOffline
 		if h.queue != nil && queueAllowed && mesh.IsTransientTransferError(err) {
 			job, qErr := h.queue.Enqueue(r.Context(), ownerID, in.FileID, targetID)
 			if qErr == nil {
@@ -361,6 +370,148 @@ func (h *meshHandler) pushFile(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// broadcastFile serves POST /api/v1/mesh/broadcast (Bearer), broadcasting a local file blob
+// in parallel to every paired peer that does not already hold a replica (queuing offline peers).
+func (h *meshHandler) broadcastFile(w http.ResponseWriter, r *http.Request) {
+	if h.catalog == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh catalog service is not configured", "")
+		return
+	}
+	var in struct {
+		FileID         string `json:"file_id"`
+		QueueIfOffline *bool  `json:"queue_if_offline,omitempty"`
+	}
+	if err := decodeJSON(r, &in, 32<<10); err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if !domain.IsValidUUID(in.FileID) {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid file_id", "file_id")
+		return
+	}
+	queueAllowed := in.QueueIfOffline == nil || *in.QueueIfOffline
+	h.executeBroadcast(w, r, in.FileID, queueAllowed)
+}
+
+type broadcastFailure struct {
+	NodeID string `json:"node_id"`
+	Name   string `json:"name,omitempty"`
+	Error  string `json:"error"`
+}
+
+func (h *meshHandler) executeBroadcast(w http.ResponseWriter, r *http.Request, fileID string, queueAllowed bool) {
+	if h.pairing == nil || h.pairing.Peers() == nil || h.fileSvc == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh pairing or file service is not configured", "")
+		return
+	}
+	ctx := r.Context()
+	ownerID := UserIDFromContext(ctx)
+
+	file, err := h.fileSvc.GetMetadata(ctx, ownerID, fileID)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if file.StorageKey == "" {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "file blob is not stored locally on this node", "file_id")
+		return
+	}
+
+	peers, err := h.pairing.Peers().List(ctx)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+
+	pushed := make([]string, 0)
+	queued := make([]string, 0)
+	skipped := make([]string, 0)
+	failed := make([]broadcastFailure, 0)
+	jobs := make([]domain.MeshTransferJob, 0)
+
+	targets := make([]domain.TrustedPeer, 0, len(peers))
+	for _, p := range peers {
+		if slices.Contains(file.Replicas, p.NodeID) {
+			skipped = append(skipped, p.NodeID)
+			continue
+		}
+		targets = append(targets, p)
+	}
+
+	const maxConcurrentBroadcasts = 4
+	sem := make(chan struct{}, maxConcurrentBroadcasts)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+
+	for _, peer := range targets {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(p domain.TrustedPeer) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			_, pushErr := h.catalog.PushFileToPeer(ctx, ownerID, fileID, p.NodeID)
+			if pushErr == nil {
+				mu.Lock()
+				pushed = append(pushed, p.NodeID)
+				mu.Unlock()
+				return
+			}
+			if h.queue != nil && queueAllowed && mesh.IsTransientTransferError(pushErr) {
+				job, qErr := h.queue.Enqueue(ctx, ownerID, fileID, p.NodeID)
+				if qErr == nil {
+					mu.Lock()
+					queued = append(queued, p.NodeID)
+					if job != nil {
+						jobs = append(jobs, *job)
+					}
+					mu.Unlock()
+					return
+				}
+			}
+			mu.Lock()
+			failed = append(failed, broadcastFailure{
+				NodeID: p.NodeID,
+				Name:   p.Name,
+				Error:  pushErr.Error(),
+			})
+			mu.Unlock()
+		}(peer)
+	}
+	wg.Wait()
+
+	// Refresh file metadata so replicas include all newly completed pushes.
+	if latest, err := h.fileSvc.GetMetadata(ctx, ownerID, fileID); err == nil && latest != nil {
+		file = latest
+	}
+
+	if h.auditLog != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  ownerID,
+			Action:   "file.broadcast",
+			TargetID: fileID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			Detail:   fmt.Sprintf("pushed=%d queued=%d skipped=%d failed=%d", len(pushed), len(queued), len(skipped), len(failed)),
+		})
+	}
+
+	status := http.StatusOK
+	if len(queued) > 0 {
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, map[string]any{
+		"broadcast":   true,
+		"file_id":     fileID,
+		"total_peers": len(peers),
+		"pushed":      pushed,
+		"queued":      queued,
+		"skipped":     skipped,
+		"failed":      failed,
+		"jobs":        jobs,
+		"file":        file,
+	})
 }
 
 // listTransfers serves GET /api/v1/mesh/transfers (Bearer).

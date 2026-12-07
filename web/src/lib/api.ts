@@ -388,6 +388,28 @@ export const api = {
     if (resp.status === 202) return { queued: true, job: data.job };
     return { queued: false, file: data as FileRecord };
   },
+  broadcastFile: async (
+    file_id: string
+  ): Promise<{
+    broadcast: boolean;
+    file_id: string;
+    total_peers: number;
+    pushed: string[];
+    queued: string[];
+    skipped: string[];
+    failed: Array<{ node_id: string; name?: string; error: string }>;
+    jobs: MeshTransferJob[];
+    file?: FileRecord;
+  }> => {
+    const resp = await apiFetch("/api/v1/mesh/broadcast", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file_id, queue_if_offline: true }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new APIError(resp.status, data.code || "broadcast_error", data.error || `HTTP ${resp.status}`);
+    return data;
+  },
   listTransfers: () => apiJSON<{ items: MeshTransferJob[] }>("/api/v1/mesh/transfers"),
   cancelTransfer: (id: string) =>
     apiJSON<void>(`/api/v1/mesh/transfers/${encodeURIComponent(id)}`, { method: "DELETE" }),
