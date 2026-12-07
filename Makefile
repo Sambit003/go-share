@@ -4,7 +4,7 @@ web-install:
 	cd web && npm ci
 
 web-build:
-	cd web && npm run typecheck && npm run build:embed
+	cd web && npm run check:craft && npm run typecheck && npm run build:embed
 
 build: web-build
 	go build -trimpath -o bin/go-share ./cmd/server

@@ -101,8 +101,11 @@ function QuickDropWorkspace() {
         <CardContent className="space-y-4">
           <Input
             maxLength={6}
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            enterKeyHint="done"
             placeholder="6-digit PIN (e.g. 482910)"
-            className="text-center font-mono text-2xl tracking-[0.35em] h-12"
+            className="h-12 text-center font-mono text-2xl tracking-[0.35em] tabular-nums"
             value={guestPin}
             onChange={(e) => setGuestPin(e.target.value.replace(/\D/g, ""))}
           />
