@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -18,15 +19,25 @@ import (
 
 func startTLSServer(t *testing.T, tlsCfg *tls.Config, h http.Handler) string {
 	t.Helper()
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("tls.Listen: %v", err)
+		t.Fatalf("net.Listen: %v", err)
 	}
-	srv := &http.Server{Handler: h}
-	go func() { _ = srv.Serve(ln) }()
+	srv := &http.Server{Handler: h, TLSConfig: tlsCfg}
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.ServeTLS(ln, "", ""); err != nil && err != http.ErrServerClosed {
+			errCh <- err
+		}
+	}()
 	t.Cleanup(func() {
 		_ = srv.Close()
 		_ = ln.Close()
+		select {
+		case err := <-errCh:
+			t.Errorf("ServeTLS failed: %v", err)
+		default:
+		}
 	})
 	return "https://" + ln.Addr().String()
 }
