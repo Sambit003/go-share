@@ -4,6 +4,7 @@ import * as React from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
+  Camera,
   Check,
   Copy,
   Download,
@@ -20,6 +21,7 @@ import {
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { BrandLogo } from "@/components/brand-logo";
+import { QRScannerDialog } from "@/components/qr-scanner-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -431,6 +433,18 @@ function BroadcastRoomsHub() {
   const [allowGuestPost, setAllowGuestPost] = React.useState(true);
   const [joinCode, setJoinCode] = React.useState("");
   const [busy, setBusy] = React.useState(false);
+  const [scannerOpen, setScannerOpen] = React.useState(false);
+
+  const handleScannedRoomQR = (raw: string) => {
+    const trimmed = raw.trim();
+    const m = trimmed.match(/\/room\/([A-Za-z0-9-]+)/i);
+    const code = m?.[1] ? m[1].toUpperCase() : /^[A-Za-z0-9-]{4,8}$/.test(trimmed) ? trimmed.toUpperCase() : "";
+    if (code) {
+      window.location.href = `/room/${encodeURIComponent(code)}`;
+      return;
+    }
+    toast.error("QR code did not contain a Broadcast Room link or code");
+  };
 
   const loadRooms = React.useCallback(async () => {
     try {
@@ -523,11 +537,16 @@ function BroadcastRoomsHub() {
         </form>
 
         <div className="space-y-4">
-          <div>
-            <h2 className="text-sm font-semibold tracking-tight">Join an Existing Room</h2>
-            <p className="mt-1 text-xs text-muted-foreground">
-              Enter a 6-character room code shared by another device on this network.
-            </p>
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold tracking-tight">Join an Existing Room</h2>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Scan a room QR or enter a 6-character code shared on this network.
+              </p>
+            </div>
+            <Button variant="outline" size="sm" onClick={() => setScannerOpen(true)}>
+              <Camera className="h-3.5 w-3.5" /> Scan QR
+            </Button>
           </div>
           <div className="flex gap-2">
             <Input
@@ -606,6 +625,14 @@ function BroadcastRoomsHub() {
           )}
         </div>
       </section>
+
+      <QRScannerDialog
+        open={scannerOpen}
+        onOpenChange={setScannerOpen}
+        title="Scan Broadcast Room QR"
+        description="Point your camera at a Broadcast Room QR code to join live."
+        onScan={handleScannedRoomQR}
+      />
     </div>
   );
 }

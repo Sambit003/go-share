@@ -70,6 +70,7 @@ export interface PairingOffer {
   url?: string;
   fingerprint_sha384: string;
   qr_payload?: string;
+  qr_svg?: string;
   expires_at: string;
 }
 
@@ -131,6 +132,8 @@ export interface DropSession {
   uploaded: number;
   expires_at: string;
   created_at: string;
+  drop_url?: string;
+  qr_svg?: string;
 }
 
 export interface RoomItem {

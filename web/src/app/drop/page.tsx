@@ -1,10 +1,11 @@
 "use client";
 
 import * as React from "react";
-import { CheckCircle2, KeyRound, Trash2, UploadCloud } from "lucide-react";
+import { Camera, CheckCircle2, KeyRound, Trash2, UploadCloud } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { useApp } from "@/components/providers";
+import { QRScannerDialog } from "@/components/qr-scanner-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { api, DropSession } from "@/lib/api";
@@ -17,6 +18,42 @@ function QuickDropWorkspace() {
   const [guestFile, setGuestFile] = React.useState<File | null>(null);
   const [guestResult, setGuestResult] = React.useState("");
   const [guestBusy, setGuestBusy] = React.useState(false);
+  const [scannerOpen, setScannerOpen] = React.useState(false);
+
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const pinParam = new URLSearchParams(window.location.search).get("pin");
+    if (pinParam) {
+      const digits = pinParam.replace(/\D/g, "").slice(0, 6);
+      if (digits.length === 6) setGuestPin(digits);
+    }
+  }, []);
+
+  const handleScannedDropQR = (raw: string) => {
+    const trimmed = raw.trim();
+    if (/^\d{6}$/.test(trimmed)) {
+      setGuestPin(trimmed);
+      toast.success(`Filled Quick-Drop PIN ${trimmed}`);
+      return;
+    }
+    try {
+      const u = new URL(trimmed);
+      const pinParam = u.searchParams.get("pin");
+      if (pinParam && /^\d{6}$/.test(pinParam.replace(/\D/g, ""))) {
+        const digits = pinParam.replace(/\D/g, "");
+        setGuestPin(digits);
+        toast.success(`Filled Quick-Drop PIN ${digits}`);
+        return;
+      }
+      if (/^\/(room|s)\/[A-Za-z0-9_-]+/.test(u.pathname)) {
+        window.location.href = u.pathname + u.search;
+        return;
+      }
+    } catch {
+      // not a URL
+    }
+    toast.error("QR code did not contain a 6-digit Quick-Drop PIN");
+  };
 
   const [ttl, setTtl] = React.useState("600");
   const [maxFiles, setMaxFiles] = React.useState("10");
@@ -94,11 +131,16 @@ function QuickDropWorkspace() {
       <div className="grid grid-cols-1 gap-10 lg:grid-cols-2 lg:divide-x lg:divide-border/60">
         {/* Send With PIN */}
         <section className="space-y-5">
-          <div>
-            <h2 className="text-sm font-semibold tracking-tight">Send to a PIN Inbox</h2>
-            <p className="mt-1 text-xs text-muted-foreground">
-              Enter the recipient&apos;s 6-digit PIN to drop a file directly into their encrypted vault.
-            </p>
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold tracking-tight">Send to a PIN Inbox</h2>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Scan a Quick-Drop QR or enter the recipient&apos;s 6-digit PIN to drop a file directly into their vault.
+              </p>
+            </div>
+            <Button variant="outline" size="sm" onClick={() => setScannerOpen(true)}>
+              <Camera className="h-3.5 w-3.5" /> Scan QR
+            </Button>
           </div>
 
           <Input
@@ -165,13 +207,23 @@ function QuickDropWorkspace() {
               </Button>
 
               {createdSession?.pin && (
-                <div className="rounded-xl border border-border bg-card p-5 text-center">
-                  <p className="font-mono text-3xl font-semibold tracking-[0.3em] text-foreground tabular-nums">
-                    {createdSession.pin.slice(0, 3)} {createdSession.pin.slice(3)}
-                  </p>
-                  <p className="mt-2 text-xs text-muted-foreground tabular-nums">
-                    Up to {createdSession.max_files} files · Expires {formatDateTime(createdSession.expires_at)}
-                  </p>
+                <div className="flex flex-col items-center gap-3 rounded-xl border border-border bg-card p-5 text-center">
+                  {createdSession.qr_svg && (
+                    /* eslint-disable-next-line @next/next/no-img-element */
+                    <img
+                      src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(createdSession.qr_svg)}`}
+                      alt="Quick-Drop PIN QR code"
+                      className="h-32 w-32 rounded-lg border border-border bg-white p-2"
+                    />
+                  )}
+                  <div>
+                    <p className="font-mono text-3xl font-semibold tracking-[0.3em] text-foreground tabular-nums">
+                      {createdSession.pin.slice(0, 3)} {createdSession.pin.slice(3)}
+                    </p>
+                    <p className="mt-2 text-xs text-muted-foreground tabular-nums">
+                      Up to {createdSession.max_files} files · Expires {formatDateTime(createdSession.expires_at)}
+                    </p>
+                  </div>
                 </div>
               )}
 
@@ -212,6 +264,14 @@ function QuickDropWorkspace() {
           )}
         </section>
       </div>
+
+      <QRScannerDialog
+        open={scannerOpen}
+        onOpenChange={setScannerOpen}
+        title="Scan Quick-Drop or Room QR"
+        description="Point your camera at a Quick-Drop PIN QR, Broadcast Room QR, or share link QR."
+        onScan={handleScannedDropQR}
+      />
     </div>
   );
 }

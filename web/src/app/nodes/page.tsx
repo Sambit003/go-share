@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import {
+  Camera,
   Check,
   Copy,
   ExternalLink,
@@ -14,6 +15,7 @@ import {
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { useApp } from "@/components/providers";
+import { QRScannerDialog } from "@/components/qr-scanner-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -34,6 +36,8 @@ function MeshNodesWorkspace() {
   const [offer, setOffer] = React.useState<PairingOffer | null>(null);
   const [peerURL, setPeerURL] = React.useState("");
   const [pairCode, setPairCode] = React.useState("");
+  const [expectedFP, setExpectedFP] = React.useState("");
+  const [scannerOpen, setScannerOpen] = React.useState(false);
   const [transfers, setTransfers] = React.useState<MeshTransferJob[]>([]);
   const [busy, setBusy] = React.useState(false);
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
@@ -78,16 +82,20 @@ function MeshNodesWorkspace() {
     }
   };
 
-  const handleAcceptPairing = async () => {
-    if (!peerURL.trim() || pairCode.trim().length !== 6) {
+  const handleAcceptPairing = async (overrideURL?: string, overrideCode?: string, overrideFP?: string) => {
+    const targetURL = (overrideURL ?? peerURL).trim();
+    const targetCode = (overrideCode ?? pairCode).trim();
+    const targetFP = (overrideFP ?? expectedFP).trim();
+    if (!targetURL || targetCode.length !== 6) {
       toast.error("Enter a valid peer URL and 6-digit pairing code");
       return;
     }
     setBusy(true);
     try {
-      const paired = await api.acceptPairing(peerURL.trim(), pairCode.trim());
+      const paired = await api.acceptPairing(targetURL, targetCode, targetFP || undefined);
       setPairCode("");
       setPeerURL("");
+      setExpectedFP("");
       toast.success(`Paired with ${paired.name || paired.node_id}`);
       await refreshPeers();
     } catch (err) {
@@ -95,6 +103,28 @@ function MeshNodesWorkspace() {
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleScannedPairingQR = (raw: string) => {
+    try {
+      const parsed = JSON.parse(raw) as { url?: string; code?: string; pqc_fp?: string };
+      if (parsed.url && parsed.code && parsed.code.length === 6) {
+        setPeerURL(parsed.url);
+        setPairCode(parsed.code);
+        setExpectedFP(parsed.pqc_fp || "");
+        toast.info(`Scanned pairing QR for ${parsed.url} — verifying ML-DSA-87 handshake…`);
+        void handleAcceptPairing(parsed.url, parsed.code, parsed.pqc_fp || "");
+        return;
+      }
+    } catch {
+      // Not JSON; check if it's a direct LAN URL
+    }
+    if (/^https?:\/\//i.test(raw)) {
+      setPeerURL(raw);
+      toast.info("Filled peer URL from QR — enter its 6-digit code");
+      return;
+    }
+    toast.error("Unrecognized pairing QR code");
   };
 
   const handleUnpair = async (nodeId: string, name: string) => {
@@ -351,24 +381,39 @@ function MeshNodesWorkspace() {
             <KeyRound className="h-3.5 w-3.5" /> Generate 6-Digit Code
           </Button>
           {offer && (
-            <div className="rounded-xl border border-border bg-card p-5 text-center">
-              <p className="font-mono text-3xl font-semibold tracking-[0.3em] text-foreground tabular-nums">
-                {offer.code.slice(0, 3)} {offer.code.slice(3)}
-              </p>
-              <p className="mt-2 font-mono text-xs text-muted-foreground">{offer.url || selfLANURL}</p>
-              <p className="mt-1 text-[11px] text-muted-foreground tabular-nums">
-                Expires {formatDateTime(offer.expires_at)}
-              </p>
+            <div className="flex flex-col items-center gap-3 rounded-xl border border-border bg-card p-5 text-center">
+              {offer.qr_svg && (
+                /* eslint-disable-next-line @next/next/no-img-element */
+                <img
+                  src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(offer.qr_svg)}`}
+                  alt="Node pairing QR code"
+                  className="h-36 w-36 rounded-lg border border-border bg-white p-2"
+                />
+              )}
+              <div>
+                <p className="font-mono text-3xl font-semibold tracking-[0.3em] text-foreground tabular-nums">
+                  {offer.code.slice(0, 3)} {offer.code.slice(3)}
+                </p>
+                <p className="mt-2 font-mono text-xs text-muted-foreground">{offer.url || selfLANURL}</p>
+                <p className="mt-1 text-[11px] text-muted-foreground tabular-nums">
+                  Expires {formatDateTime(offer.expires_at)}
+                </p>
+              </div>
             </div>
           )}
         </div>
 
         <div className="space-y-4">
-          <div>
-            <h2 className="text-sm font-semibold tracking-tight">Pair With Another Node</h2>
-            <p className="mt-1 text-xs text-muted-foreground">
-              Enter the other machine&apos;s LAN URL and 6-digit code to exchange ML-DSA-87 trust.
-            </p>
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold tracking-tight">Pair With Another Node</h2>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Scan the other node&apos;s QR code or enter its LAN URL and 6-digit code.
+              </p>
+            </div>
+            <Button variant="outline" size="sm" onClick={() => setScannerOpen(true)}>
+              <Camera className="h-3.5 w-3.5" /> Scan QR
+            </Button>
           </div>
           <div className="space-y-2.5">
             <Input
@@ -376,7 +421,7 @@ function MeshNodesWorkspace() {
               autoCapitalize="none"
               autoCorrect="off"
               enterKeyHint="next"
-              placeholder="http://192.168.0.129:8080"
+              placeholder="https://192.168.0.129:8443"
               value={peerURL}
               onChange={(e) => setPeerURL(e.target.value)}
             />
@@ -392,7 +437,7 @@ function MeshNodesWorkspace() {
                 onChange={(e) => setPairCode(e.target.value.replace(/\D/g, ""))}
                 onKeyDown={(e) => e.key === "Enter" && handleAcceptPairing()}
               />
-              <Button onClick={handleAcceptPairing} disabled={busy}>
+              <Button onClick={() => handleAcceptPairing()} disabled={busy}>
                 Pair Node
               </Button>
             </div>
@@ -471,6 +516,14 @@ function MeshNodesWorkspace() {
           )}
         </div>
       </section>
+      <QRScannerDialog
+        open={scannerOpen}
+        onOpenChange={setScannerOpen}
+        title="Scan Node Pairing QR"
+        description="Point your camera at the 6-digit pairing QR shown on the other Go-Share node."
+        onScan={handleScannedPairingQR}
+      />
+
       <Dialog open={beamOpen} onOpenChange={setBeamOpen}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
