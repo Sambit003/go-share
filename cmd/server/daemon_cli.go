@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"go-share/internal/config"
+	"go-share/internal/qr"
 )
 
 const (
@@ -239,7 +240,7 @@ func resolveDaemonPaths(configPath string) (cfgFile string, cfg config.Config, h
 	return cfgFile, config.Config{}, false, filepath.Join(".", "data", "state", "go-share.pid"), filepath.Join(".", "data", "logs", "server.log")
 }
 
-func spawnDetachedServe(configPath, dataDir string, autoInit bool, logFileOverride string, out, errOut io.Writer) error {
+func spawnDetachedServe(configPath, dataDir string, autoInit bool, logFileOverride string, noQR, quiet bool, out, errOut io.Writer) error {
 	cfgFile, _, err := prepareServeConfig(configPath, dataDir, autoInit)
 	if err != nil {
 		return err
@@ -331,7 +332,32 @@ func spawnDetachedServe(configPath, dataDir string, autoInit bool, logFileOverri
 				fmt.Fprintf(out, "  Log File: %s\n", st.LogFile)
 			}
 			fmt.Fprintf(out, "  Live Log: go-share logs -f\n")
+			fmt.Fprintf(out, "  QR Code:  go-share qr\n")
 			fmt.Fprintf(out, "  Stop:     go-share stop\n")
+
+			if cfg.StartupQR && !noQR && !quiet && isInteractiveTTY(out) {
+				details, qErr := inspectRunningNode("", cfgFile, 2*time.Second)
+				if qErr != nil {
+					details = nodeRuntimeDetails{
+						TargetURL:    st.URL,
+						PortalURL:    st.URL,
+						ConfigPath:   cfgFile,
+						TLSMode:      string(cfg.TLSMode),
+						PQCProfile:   string(cfg.PQCProfile),
+						RedirectAddr: cfg.HTTPRedirectAddr,
+						PID:          st.PID,
+						LogFile:      st.LogFile,
+					}
+					if strings.HasPrefix(strings.ToLower(st.URL), "https://") {
+						details.TrustURL = deriveTrustURL(st.URL, cfg.HTTPRedirectAddr)
+					}
+				}
+				if title, qrURL, pErr := pickQRTargetURL(details, false, false); pErr == nil {
+					style, _ := resolveQRStyle("", false, out)
+					useColor := shouldUseColor(out) && style != qr.TerminalASCII
+					_ = renderConnectionCard(out, title, qrURL, details, style, useColor)
+				}
+			}
 			return nil
 		}
 		time.Sleep(150 * time.Millisecond)
@@ -440,6 +466,7 @@ func runRestart(args []string, out, errOut io.Writer) error {
 		logFile    string
 		foreground bool
 		force      bool
+		noQR       bool
 		timeout    time.Duration
 	)
 	fs.StringVar(&configPath, "config", "", "Path to go-share.env configuration file")
@@ -447,6 +474,7 @@ func runRestart(args []string, out, errOut io.Writer) error {
 	fs.StringVar(&logFile, "log-file", "", "Override rotating server log file path")
 	fs.BoolVar(&foreground, "foreground", false, "Run restarted server in foreground instead of detached")
 	fs.BoolVar(&force, "force", false, "Force-kill existing server if graceful stop times out")
+	fs.BoolVar(&noQR, "no-qr", false, "Suppress startup terminal QR code")
 	fs.DurationVar(&timeout, "timeout", 10*time.Second, "Graceful shutdown wait timeout")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -459,9 +487,12 @@ func runRestart(args []string, out, errOut io.Writer) error {
 		}
 	}
 
-	serveArgs := make([]string, 0, 8)
+	serveArgs := make([]string, 0, 10)
 	if !foreground {
 		serveArgs = append(serveArgs, "--detach")
+	}
+	if noQR {
+		serveArgs = append(serveArgs, "--no-qr")
 	}
 	if configPath != "" {
 		serveArgs = append(serveArgs, "--config", configPath)
