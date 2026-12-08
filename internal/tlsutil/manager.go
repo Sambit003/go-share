@@ -694,6 +694,173 @@ func (m *Manager) InstallMeshCredentials(meshRootPEM, subCAPEM, crossCertPEM []b
 	return nil
 }
 
+// RootCreatedUnix returns the UTC Unix timestamp of the active Mesh Root CA's NotBefore,
+// used as a deterministic tie-breaker in split-brain mesh elections.
+func (m *Manager) RootCreatedUnix() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.meshRootCert == nil {
+		return 0
+	}
+	return m.meshRootCert.NotBefore.UTC().Unix()
+}
+
+// RotateRootResult describes the outcome of a zero-downtime Root CA rotation (or legacy v1->v2 upgrade).
+type RotateRootResult struct {
+	OldFingerprintSHA256 string `json:"old_fingerprint_sha256"`
+	NewFingerprintSHA256 string `json:"new_fingerprint_sha256"`
+	NewFingerprintShort  string `json:"new_fingerprint_short"`
+	HasTransitionCross   bool   `json:"has_transition_cross_cert"`
+	UpgradedFromV1       bool   `json:"upgraded_from_v1"`
+}
+
+// RotateRootCA generates a brand-new v2 ECDSA P-384 Mesh Root CA (CA_next, MaxPathLen: 2)
+// and hot-swaps the active hierarchy. When rotating from an existing v2 Root CA (MaxPathLen >= 2),
+// it signs a 90-day Name-Constrained transition CrossCert(CA_next by old_CA, MaxPathLen: 1) so
+// existing mobile devices trusting old_CA keep validating this node over raw LAN IPs with zero downtime.
+// When rotating from a legacy v1 Root CA (MaxPathLenZero=true), it performs a clean in-place upgrade to v2.
+func (m *Manager) RotateRootCA(newMeshID string, transitionTTL time.Duration) (*RotateRootResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := m.now().UTC()
+	oldRoot := m.localCACert
+	oldKey := m.localCAKey
+	wasV1 := m.legacyV1Root
+	var oldFP string
+	if m.meshRootCert != nil {
+		sum := sha256.Sum256(m.meshRootCert.Raw)
+		oldFP = hex.EncodeToString(sum[:])
+	}
+
+	// Generate fresh unique mesh ID for the new Root CA Subject CN.
+	m.meshID = sanitizeSubjectID(newMeshID)
+	if m.meshID == "" {
+		id, err := randomHexID(6)
+		if err != nil {
+			return nil, err
+		}
+		m.meshID = id
+	}
+
+	newRoot, newKey, newRootPEM, newKeyPEM, err := m.generateV2RootCA(now)
+	if err != nil {
+		return nil, err
+	}
+
+	// If rotating from a valid v2 root with MaxPathLen >= 2, mint a 90-day transition
+	// CrossCert(CA_next by oldRoot, MaxPathLen: 1) so phones trusting oldRoot stay green!
+	var transitionCross *x509.Certificate
+	var transitionCrossPEM []byte
+	if oldRoot != nil && oldKey != nil && !IsLegacyV1Root(oldRoot) && oldRoot.MaxPathLen >= 2 && now.Before(oldRoot.NotAfter) {
+		if transitionTTL <= 0 || transitionTTL > MaxCrossCertValidFor {
+			transitionTTL = DefaultCrossCertValidFor
+		}
+		serial, sErr := randomSerial()
+		if sErr != nil {
+			return nil, sErr
+		}
+		notAfter := now.Add(transitionTTL)
+		if notAfter.After(oldRoot.NotAfter) {
+			notAfter = oldRoot.NotAfter
+		}
+		aki := oldRoot.SubjectKeyId
+		if len(aki) == 0 {
+			aki, _ = ComputeSubjectKeyID(oldRoot.PublicKey)
+		}
+		crossTmpl := &x509.Certificate{
+			SerialNumber:                serial,
+			Subject:                     newRoot.Subject,
+			NotBefore:                   now.Add(-ClockSkewBackdate),
+			NotAfter:                    notAfter,
+			KeyUsage:                    x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+			ExtKeyUsage:                 []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			BasicConstraintsValid:       true,
+			IsCA:                        true,
+			MaxPathLen:                  1,
+			MaxPathLenZero:              false,
+			SubjectKeyId:                append([]byte(nil), newRoot.SubjectKeyId...),
+			AuthorityKeyId:              append([]byte(nil), aki...),
+			PermittedDNSDomainsCritical: true,
+			PermittedDNSDomains:         LANPermittedDNSDomains(),
+			PermittedIPRanges:           LANPermittedIPRanges(m.allowCGNAT),
+			SignatureAlgorithm:          x509.ECDSAWithSHA384,
+		}
+		cDER, cErr := x509.CreateCertificate(rand.Reader, crossTmpl, oldRoot, &newKey.PublicKey, oldKey)
+		if cErr != nil {
+			return nil, fmt.Errorf("create root rotation transition CrossCert: %w", cErr)
+		}
+		parsedCross, pErr := x509.ParseCertificate(cDER)
+		if pErr != nil {
+			return nil, fmt.Errorf("parse transition CrossCert: %w", pErr)
+		}
+		transitionCross = parsedCross
+		transitionCrossPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cDER})
+	}
+
+	// Persist new Root CA keys & certs atomically.
+	if err := writeAtomic(filepath.Join(m.certsDir, "local_ca.key"), newKeyPEM, 0o600); err != nil {
+		return nil, fmt.Errorf("write rotated local_ca.key: %w", err)
+	}
+	if err := writeAtomic(filepath.Join(m.certsDir, "local_ca.crt"), newRootPEM, 0o644); err != nil {
+		return nil, fmt.Errorf("write rotated local_ca.crt: %w", err)
+	}
+	if err := writeAtomic(filepath.Join(m.certsDir, "ca.key"), newKeyPEM, 0o600); err != nil {
+		return nil, fmt.Errorf("write rotated ca.key: %w", err)
+	}
+	if err := writeAtomic(filepath.Join(m.certsDir, "ca.crt"), newRootPEM, 0o644); err != nil {
+		return nil, fmt.Errorf("write rotated ca.crt: %w", err)
+	}
+
+	m.localCACert = newRoot
+	m.localCAKey = newKey
+	m.localCACertPEM = newRootPEM
+	m.meshRootCert = newRoot
+	m.meshRootPEM = newRootPEM
+	m.legacyV1Root = false
+
+	// Issue fresh per-node Sub-CA signed by CA_next.
+	if err := m.selfIssueSubCALocked(now); err != nil {
+		return nil, err
+	}
+
+	// Attach transition CrossCert(CA_next by oldRoot) to server wire chain so both
+	// phones trusting oldRoot (via CrossCert) AND phones trusting CA_next (directly) validate green!
+	crossPath := filepath.Join(m.certsDir, "crosscert.crt")
+	if transitionCross != nil {
+		if err := writeAtomic(crossPath, transitionCrossPEM, 0o644); err != nil {
+			return nil, fmt.Errorf("write transition crosscert.crt: %w", err)
+		}
+		m.crossCert = transitionCross
+		m.crossCertPEM = transitionCrossPEM
+	} else {
+		_ = os.Remove(crossPath)
+		m.crossCert = nil
+		m.crossCertPEM = nil
+	}
+
+	// Reissue leaf cert immediately and hot-swap atomically.
+	normHosts := filterHostnamesForCA(normalizeHostnames(m.lastHosts), m.subCACert)
+	normIPs := filterIPsForCA(normalizeIPs(m.lastIPs), m.subCACert)
+	tlsCert, x509Leaf, err := m.issueLeafLocked(normHosts, normIPs, now)
+	if err != nil {
+		return nil, fmt.Errorf("reissue leaf after root rotation: %w", err)
+	}
+	m.leafCert.Store(tlsCert)
+	m.updateInfoLocked(x509Leaf)
+
+	newSum := sha256.Sum256(newRoot.Raw)
+	newFP := hex.EncodeToString(newSum[:])
+	return &RotateRootResult{
+		OldFingerprintSHA256: oldFP,
+		NewFingerprintSHA256: newFP,
+		NewFingerprintShort:  FormatShortFingerprint(newFP),
+		HasTransitionCross:   transitionCross != nil,
+		UpgradedFromV1:       wasV1,
+	}, nil
+}
+
+// loadOrCreateRoots loads or provisions the persistent Root CA pair.
 func (m *Manager) loadOrCreateRoots() error {
 	localCertPath := filepath.Join(m.certsDir, "local_ca.crt")
 	localKeyPath := filepath.Join(m.certsDir, "local_ca.key")
@@ -1232,6 +1399,12 @@ func verifySubCAChain(subCA, crossCert, meshRoot *x509.Certificate, now time.Tim
 		if now.Before(crossCert.NotBefore) || now.After(crossCert.NotAfter) {
 			return errors.New("CrossCert is outside its validity window")
 		}
+		// Case A: Root rotation transition CrossCert(CA_next by old_CA) where SubCA is signed directly
+		// by meshRoot (CA_next) and crossCert carries CA_next's public key for legacy old_CA clients.
+		if publicKeysEqual(crossCert.PublicKey, meshRoot.PublicKey) && subCA.CheckSignatureFrom(meshRoot) == nil {
+			return nil
+		}
+		// Case B: Standby CA2 failover chain: SubCA(signed by CA2) -> CrossCert(CA2 by CA1) -> CA1 (meshRoot).
 		if err := subCA.CheckSignatureFrom(crossCert); err != nil {
 			return fmt.Errorf("Sub-CA signature does not verify under CrossCert: %w", err)
 		}

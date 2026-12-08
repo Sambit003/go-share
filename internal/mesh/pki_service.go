@@ -90,17 +90,25 @@ type PKIEnrollResponse struct {
 	SignatureB64    string `json:"signature_b64"`
 }
 
-// PKIStatus summarizes local Mesh PKI hierarchy, renewal readiness, and clock-skew state.
+// PKIStatus summarizes local Mesh PKI hierarchy, Dual-CA role, renewal readiness, and clock-skew state.
 type PKIStatus struct {
-	MeshID           string            `json:"mesh_id"`
-	Epoch            uint64            `json:"epoch"`
-	HierarchyVersion int               `json:"hierarchy_version"`
-	CanSignSubCA     bool              `json:"can_sign_subca"`
-	CanSignCrossCert bool              `json:"can_sign_cross_cert"`
-	NeedsRenewal     bool              `json:"needs_renewal"`
-	ClockOffsetSec   int64             `json:"clock_offset_sec"`
-	HighWaterUTC     int64             `json:"high_water_utc"`
-	CertInfo         *tlsutil.CertInfo `json:"cert_info,omitempty"`
+	MeshID               string            `json:"mesh_id"`
+	Epoch                uint64            `json:"epoch"`
+	Role                 string            `json:"role"`
+	PrimaryNodeID        string            `json:"primary_node_id,omitempty"`
+	StandbyNodeID        string            `json:"standby_node_id,omitempty"`
+	HasStandbyCrossCert  bool              `json:"has_standby_cross_cert,omitempty"`
+	StandbyCrossNotAfter *time.Time        `json:"standby_cross_not_after,omitempty"`
+	CAExportedAt         int64             `json:"ca_exported_at,omitempty"`
+	ActiveBridgeMeshID   string            `json:"active_bridge_mesh_id,omitempty"`
+	ClonedNodeDetected   bool              `json:"cloned_node_detected,omitempty"`
+	HierarchyVersion     int               `json:"hierarchy_version"`
+	CanSignSubCA         bool              `json:"can_sign_subca"`
+	CanSignCrossCert     bool              `json:"can_sign_cross_cert"`
+	NeedsRenewal         bool              `json:"needs_renewal"`
+	ClockOffsetSec       int64             `json:"clock_offset_sec"`
+	HighWaterUTC         int64             `json:"high_water_utc"`
+	CertInfo             *tlsutil.CertInfo `json:"cert_info,omitempty"`
 }
 
 type pendingPKIChallenge struct {
@@ -112,13 +120,19 @@ type pendingPKIChallenge struct {
 }
 
 type persistedClockState struct {
-	HighWaterUTC int64  `json:"high_water_utc"`
-	MeshID       string `json:"mesh_id,omitempty"`
-	Epoch        uint64 `json:"epoch,omitempty"`
+	HighWaterUTC       int64  `json:"high_water_utc"`
+	MeshID             string `json:"mesh_id,omitempty"`
+	Epoch              uint64 `json:"epoch,omitempty"`
+	Role               string `json:"role,omitempty"`
+	PrimaryNodeID      string `json:"primary_node_id,omitempty"`
+	StandbyNodeID      string `json:"standby_node_id,omitempty"`
+	CAExportedAt       int64  `json:"ca_exported_at,omitempty"`
+	ActiveBridgeMeshID string `json:"active_bridge_mesh_id,omitempty"`
 }
 
 // PKIService orchestrates TLS 1.3 channel-bound CSR enrollment, ML-DSA-87 challenge-response,
-// silent 15-day Sub-CA auto-renewal, and RTC-less clock-offset recovery across paired mesh nodes.
+// Dual-CA Active-Standby (CA1 + CA2 CrossCert), split-brain merging, silent 15-day Sub-CA
+// auto-renewal, root rotation, and RTC-less clock-offset recovery across paired mesh nodes.
 type PKIService struct {
 	tlsMgr   *tlsutil.Manager
 	pairing  *PairingService
@@ -126,11 +140,19 @@ type PKIService struct {
 	certsDir string
 	logger   *slog.Logger
 
-	mu         sync.Mutex
-	challenges map[string]pendingPKIChallenge
-	meshID     string
-	epoch      uint64
-	nowFn      func() time.Time
+	mu                 sync.Mutex
+	challenges         map[string]pendingPKIChallenge
+	meshID             string
+	epoch              uint64
+	role               string
+	primaryNodeID      string
+	standbyNodeID      string
+	caExportedAt       int64
+	activeBridgeMeshID string
+	standbyCrossCert   *x509.Certificate
+	standbyCrossPEM    []byte
+	clonedNodeDetected bool
+	nowFn              func() time.Time
 
 	clockOffsetSec atomic.Int64
 	highWaterUTC   atomic.Int64
@@ -158,10 +180,21 @@ func NewPKIService(
 		nowFn:      time.Now,
 	}
 	s.loadClockState()
+	s.loadStandbyCrossCert()
 	if s.meshID == "" && tlsMgr != nil {
 		info := tlsMgr.Info()
 		if len(info.CAFingerprintSHA256) >= 16 {
 			s.meshID = info.CAFingerprintSHA256[:16]
+		}
+	}
+	if s.role == "" {
+		if tlsMgr != nil && bytes.Equal(bytes.TrimSpace(tlsMgr.CACertPEM()), bytes.TrimSpace(tlsMgr.LocalRootCAPEM())) {
+			s.role = PKIRoleFounder
+			if pairing != nil && pairing.Signer() != nil {
+				s.primaryNodeID = pairing.Signer().KeyID()
+			}
+		} else {
+			s.role = PKIRoleMember
 		}
 	}
 	// Advance high-water mark if local wall clock is sane (> 2024-01-01).
@@ -204,20 +237,38 @@ func (s *PKIService) Status() PKIStatus {
 	s.mu.Lock()
 	meshID := s.meshID
 	epoch := s.epoch
+	role := s.role
+	primaryID := s.primaryNodeID
+	standbyID := s.standbyNodeID
+	caExportedAt := s.caExportedAt
+	bridgeMesh := s.activeBridgeMeshID
+	cloned := s.clonedNodeDetected
+	standbyCert := s.standbyCrossCert
 	s.mu.Unlock()
 
 	st := PKIStatus{
-		MeshID:         meshID,
-		Epoch:          epoch,
-		ClockOffsetSec: s.clockOffsetSec.Load(),
-		HighWaterUTC:   s.highWaterUTC.Load(),
+		MeshID:             meshID,
+		Epoch:              epoch,
+		Role:               role,
+		PrimaryNodeID:      primaryID,
+		StandbyNodeID:      standbyID,
+		CAExportedAt:       caExportedAt,
+		ActiveBridgeMeshID: bridgeMesh,
+		ClonedNodeDetected: cloned,
+		ClockOffsetSec:     s.clockOffsetSec.Load(),
+		HighWaterUTC:       s.highWaterUTC.Load(),
+	}
+	if standbyCert != nil {
+		st.HasStandbyCrossCert = true
+		t := standbyCert.NotAfter.UTC()
+		st.StandbyCrossNotAfter = &t
 	}
 	if s.tlsMgr != nil {
 		info := s.tlsMgr.Info()
 		st.CertInfo = &info
 		st.HierarchyVersion = info.HierarchyVersion
-		st.CanSignSubCA = s.tlsMgr.CanSignSubCA()
-		st.CanSignCrossCert = s.tlsMgr.CanSignCrossCert()
+		st.CanSignSubCA = s.canActAsSubCACustodian()
+		st.CanSignCrossCert = s.role == PKIRoleFounder && s.tlsMgr.CanSignCrossCert()
 		st.NeedsRenewal = s.tlsMgr.SubCANeedsRenewal()
 	}
 	return st
@@ -288,7 +339,7 @@ func (s *PKIService) IssueChallenge(ctx context.Context, cs *tls.ConnectionState
 	epoch := s.epoch
 	s.mu.Unlock()
 
-	canSign := s.tlsMgr != nil && s.tlsMgr.CanSignSubCA()
+	canSign := s.canActAsSubCACustodian()
 	custodianID := s.pairing.Signer().KeyID()
 	payload := buildPKIChallengePayload(peer.NodeID, custodianID, ekm, nonce, custodianUTC, meshID, epoch, canSign)
 	sig, err := s.pairing.Signer().Sign(ContextMeshPKI, payload)
@@ -374,8 +425,8 @@ func (s *PKIService) HandleEnroll(ctx context.Context, cs *tls.ConnectionState, 
 		return nil, domain.ErrUnauthorized
 	}
 
-	if !s.tlsMgr.CanSignSubCA() {
-		return nil, domain.NewValidationError("pki", "custodian cannot sign Sub-CAs (legacy v1 root)")
+	if !s.canActAsSubCACustodian() {
+		return nil, domain.NewValidationError("pki", "custodian cannot sign Sub-CAs")
 	}
 
 	subCAPEM, _, err := s.tlsMgr.SignNodeSubCACSR(csrDER, peer.NodeID, tlsutil.DefaultSubCAValidFor)
@@ -385,6 +436,12 @@ func (s *PKIService) HandleEnroll(ctx context.Context, cs *tls.ConnectionState, 
 
 	rootPEM := s.tlsMgr.CACertPEM()
 	crossPEM := s.tlsMgr.CrossCertPEM()
+	// When operating as Standby CA2 custodian (signing with local CA2 while Mesh Root is CA1),
+	// attach our valid CrossCert(CA2 by CA1) so the enrolled peer serves [Leaf, SubCA, CrossCert]
+	// and validates green on phones trusting ONLY CA1!
+	if standbyCross := s.activeStandbyCrossCertPEM(now); len(standbyCross) > 0 && !bytes.Equal(bytes.TrimSpace(rootPEM), bytes.TrimSpace(s.tlsMgr.LocalRootCAPEM())) {
+		crossPEM = standbyCross
+	}
 	custodianUTC := now.Unix()
 	custodianID := s.pairing.Signer().KeyID()
 
@@ -666,6 +723,13 @@ func (s *PKIService) enrollFromSingleBaseURL(
 	if out.Epoch > s.epoch {
 		s.epoch = out.Epoch
 	}
+	if s.role == PKIRoleFounder && !bytes.Equal(bytes.TrimSpace(out.RootCAPEM), bytes.TrimSpace(s.tlsMgr.LocalRootCAPEM())) {
+		s.role = PKIRoleMember
+	}
+	// If we enrolled directly from the Mesh Root Founder (no standby CrossCert), remember primaryNodeID.
+	if len(out.CrossCertPEM) == 0 && out.CustodianNodeID != "" {
+		s.primaryNodeID = out.CustodianNodeID
+	}
 	s.saveClockStateLocked()
 	s.mu.Unlock()
 
@@ -689,17 +753,11 @@ func (s *PKIService) enrollFromSingleBaseURL(
 	return &out, nil
 }
 
-// RenewIfNeeded checks whether this node's Sub-CA is within its 15-day renewal window (or expired)
-// and attempts silent renewal from paired peers (CA1 primary or any signing custodian fallback).
+// RenewIfNeeded checks whether this node's Sub-CA is within its 15-day renewal window (or expired),
+// whether a Standby CA2 CrossCert needs its 30-day refresh, or whether a failover 4-cert chain can
+// collapse back to a direct 3-cert CA1 chain now that Founder CA1 is reachable again.
 func (s *PKIService) RenewIfNeeded(ctx context.Context) bool {
 	if s.tlsMgr == nil || s.pairing == nil || s.pairing.Peers() == nil {
-		return false
-	}
-	if !s.tlsMgr.SubCANeedsRenewal() {
-		return false
-	}
-	// Standalone/founder node with local active root renews locally via RefreshSANs.
-	if bytes.Equal(bytes.TrimSpace(s.tlsMgr.CACertPEM()), bytes.TrimSpace(s.tlsMgr.LocalRootCAPEM())) && s.tlsMgr.CanSignSubCA() {
 		return false
 	}
 
@@ -707,7 +765,48 @@ func (s *PKIService) RenewIfNeeded(ctx context.Context) bool {
 	if err != nil || len(peers) == 0 {
 		return false
 	}
-	for _, p := range peers {
+
+	// 1. If this node is Standby CA2 and its rolling 90-day CrossCert has <= 30d remaining, refresh from Founder CA1.
+	if s.StandbyNeedsRefresh() {
+		for _, p := range s.orderCustodianPeers(peers) {
+			if ctx.Err() != nil {
+				return false
+			}
+			if _, err := s.PromoteToStandbyFromPeer(ctx, p); err == nil {
+				break
+			}
+		}
+	}
+
+	// Standalone/founder node with local active root renews its own Sub-CA locally via RefreshSANs.
+	if bytes.Equal(bytes.TrimSpace(s.tlsMgr.CACertPEM()), bytes.TrimSpace(s.tlsMgr.LocalRootCAPEM())) && s.tlsMgr.CanSignSubCA() {
+		return false
+	}
+
+	needsSubCARenew := s.tlsMgr.SubCANeedsRenewal()
+	hasFailoverCross := s.tlsMgr.Info().HasCrossCert
+	if !needsSubCARenew && !hasFailoverCross {
+		return false
+	}
+
+	orderedPeers := s.orderCustodianPeers(peers)
+	if !needsSubCARenew && hasFailoverCross {
+		// Collapse depth-4 failover chain back to depth-3 ONLY if the direct Primary Founder CA1 is reachable.
+		s.mu.Lock()
+		primaryID := s.primaryNodeID
+		s.mu.Unlock()
+		for _, p := range orderedPeers {
+			if primaryID != "" && !strings.EqualFold(p.NodeID, primaryID) {
+				continue
+			}
+			if resp, err := s.EnrollFromPeer(ctx, p, true); err == nil && len(resp.CrossCertPEM) == 0 {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, p := range orderedPeers {
 		if ctx.Err() != nil {
 			return false
 		}
@@ -808,6 +907,13 @@ func (s *PKIService) loadClockState() {
 	if st.Epoch > 0 {
 		s.epoch = st.Epoch
 	}
+	if st.Role != "" {
+		s.role = st.Role
+	}
+	s.primaryNodeID = st.PrimaryNodeID
+	s.standbyNodeID = st.StandbyNodeID
+	s.caExportedAt = st.CAExportedAt
+	s.activeBridgeMeshID = st.ActiveBridgeMeshID
 }
 
 func (s *PKIService) saveClockStateLocked() {
@@ -816,9 +922,14 @@ func (s *PKIService) saveClockStateLocked() {
 		return
 	}
 	st := persistedClockState{
-		HighWaterUTC: s.highWaterUTC.Load(),
-		MeshID:       s.meshID,
-		Epoch:        s.epoch,
+		HighWaterUTC:       s.highWaterUTC.Load(),
+		MeshID:             s.meshID,
+		Epoch:              s.epoch,
+		Role:               s.role,
+		PrimaryNodeID:      s.primaryNodeID,
+		StandbyNodeID:      s.standbyNodeID,
+		CAExportedAt:       s.caExportedAt,
+		ActiveBridgeMeshID: s.activeBridgeMeshID,
 	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {

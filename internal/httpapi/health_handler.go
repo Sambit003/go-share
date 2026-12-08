@@ -26,6 +26,7 @@ type healthHandler struct {
 	cryptoPosture crypto.CryptoPosture
 	tlsMode       tlsutil.Mode
 	tlsManager    *tlsutil.Manager
+	onCAExported  func()
 	caCertPEM     []byte
 	tlsCertInfo   *tlsutil.CertInfo
 	nodeName      string
@@ -158,6 +159,9 @@ func (h *healthHandler) caCert(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "not_found", "local Root CA certificate is not enabled", "")
 		return
 	}
+	if h.onCAExported != nil {
+		h.onCAExported()
+	}
 	tlsutil.WriteCACertResponse(w, caPEM)
 }
 
@@ -166,6 +170,9 @@ func (h *healthHandler) caMobileConfig(w http.ResponseWriter, r *http.Request) {
 	if len(caPEM) == 0 {
 		writeError(w, r, http.StatusNotFound, "not_found", "local Root CA profile is not enabled", "")
 		return
+	}
+	if h.onCAExported != nil {
+		h.onCAExported()
 	}
 	tlsutil.WriteMobileConfigResponse(w, h.nodeName, caPEM, info)
 }

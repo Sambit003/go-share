@@ -880,3 +880,59 @@ func (h *meshHandler) pkiEnroll(action string) http.HandlerFunc {
 		writeJSON(w, http.StatusOK, resp)
 	}
 }
+
+// pkiStandbyCrossCert serves POST /api/v1/mesh/pki/standby-crosscert enforcing TLS 1.3 channel binding
+// and ML-DSA-87 peer authentication to issue a 90-day Name-Constrained CrossCert(CA2 by CA1).
+func (h *meshHandler) pkiStandbyCrossCert(w http.ResponseWriter, r *http.Request) {
+	if h.pki == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_pki_unavailable", "mesh PKI service is not configured", "")
+		return
+	}
+	var req mesh.PKIStandbyRequest
+	if err := decodeJSON(r, &req, 128<<10); err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	resp, err := h.pki.HandleStandbyCrossCert(r.Context(), r.TLS, req)
+	if err != nil {
+		if errors.Is(err, mesh.ErrTLS13Required) {
+			writeError(w, r, http.StatusUpgradeRequired, "tls13_required", err.Error(), "")
+			return
+		}
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if h.auditLog != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  req.NodeID,
+			Action:   "mesh.pki.standby_crosscert",
+			TargetID: resp.MeshID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			Detail:   fmt.Sprintf("epoch=%d", resp.Epoch),
+		})
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// pkiRotateRoot serves POST /api/v1/mesh/pki/rotate-root (Bearer) performing zero-downtime Root CA rotation.
+func (h *meshHandler) pkiRotateRoot(w http.ResponseWriter, r *http.Request) {
+	if h.pki == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_pki_unavailable", "mesh PKI service is not configured", "")
+		return
+	}
+	res, err := h.pki.RotateRootCA(r.Context())
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if h.auditLog != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  UserIDFromContext(r.Context()),
+			Action:   "mesh.pki.rotate_root",
+			TargetID: res.NewFingerprintSHA256,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			Detail:   fmt.Sprintf("transition_cross=%t upgraded_v1=%t", res.HasTransitionCross, res.UpgradedFromV1),
+		})
+	}
+	writeJSON(w, http.StatusOK, res)
+}

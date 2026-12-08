@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"crypto/rand"
 	"crypto/sha512"
 	"encoding/hex"
 	"os"
@@ -23,6 +24,7 @@ type NodeInfo struct {
 	URLs         []string  `json:"urls"`
 	TLS          bool      `json:"tls"`
 	SigningKeyFP  string         `json:"signing_key_fp"`
+	BootNonce     string         `json:"boot_nonce,omitempty"`
 	Paired        bool           `json:"paired"`
 	Online        bool           `json:"online"`
 	LastSeenAt    time.Time      `json:"last_seen_at"`
@@ -120,6 +122,9 @@ func BuildLocalNodeInfo(signer crypto.Signer, nodeName, mdnsHostname string, url
 	copiedURLs := make([]string, len(urls))
 	copy(copiedURLs, urls)
 
+	var nonceBuf [16]byte
+	_, _ = rand.Read(nonceBuf[:])
+
 	return NodeInfo{
 		NodeID:       nodeID,
 		Name:         name,
@@ -130,6 +135,7 @@ func BuildLocalNodeInfo(signer crypto.Signer, nodeName, mdnsHostname string, url
 		URLs:         copiedURLs,
 		TLS:          tlsEnabled,
 		SigningKeyFP: fp,
+		BootNonce:    hex.EncodeToString(nonceBuf[:]),
 		Paired:       false,
 		Online:       true,
 		LastSeenAt:   time.Now().UTC(),

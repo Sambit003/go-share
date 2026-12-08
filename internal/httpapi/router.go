@@ -51,6 +51,7 @@ type Dependencies struct {
 	CryptoPosture      crypto.CryptoPosture
 	TLSMode            tlsutil.Mode
 	TLSManager         *tlsutil.Manager
+	OnCAExported       func()
 	CACertPEM          []byte
 	TLSCertInfo        *tlsutil.CertInfo
 	NodeName           string
@@ -176,6 +177,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		cryptoPosture: deps.CryptoPosture,
 		tlsMode:       deps.TLSMode,
 		tlsManager:    deps.TLSManager,
+		onCAExported:  deps.OnCAExported,
 		caCertPEM:     deps.CACertPEM,
 		tlsCertInfo:   deps.TLSCertInfo,
 		nodeName:      nodeName,
@@ -325,6 +327,8 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodPost, "/api/v1/mesh/pki/challenge", limitMW(http.HandlerFunc(meshH.pkiChallenge)))
 	rt.handle(http.MethodPost, "/api/v1/mesh/pki/enroll", limitMW(http.HandlerFunc(meshH.pkiEnroll("mesh.pki.enroll"))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/pki/renew", limitMW(http.HandlerFunc(meshH.pkiEnroll("mesh.pki.renew"))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/pki/standby-crosscert", limitMW(http.HandlerFunc(meshH.pkiStandbyCrossCert)))
+	rt.handle(http.MethodPost, "/api/v1/mesh/pki/rotate-root", limitMW(requireAuth(http.HandlerFunc(meshH.pkiRotateRoot))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/rpc/ping", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.rpcPing))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/sync/users", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.syncUsers))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/sync/catalog", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.syncCatalog))))
