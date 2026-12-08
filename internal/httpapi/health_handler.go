@@ -27,6 +27,7 @@ type healthHandler struct {
 	tlsMode       tlsutil.Mode
 	caCertPEM     []byte
 	tlsCertInfo   *tlsutil.CertInfo
+	nodeName      string
 	jwtAlg        string
 	pqcSigner     crypto.Signer
 }
@@ -147,8 +148,23 @@ func (h *healthHandler) caCert(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "not_found", "local Root CA certificate is not enabled", "")
 		return
 	}
-	w.Header().Set("Content-Type", "application/x-x509-ca-cert")
-	w.Header().Set("Content-Disposition", `attachment; filename="go-share-ca.crt"`)
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(h.caCertPEM)
+	tlsutil.WriteCACertResponse(w, h.caCertPEM)
+}
+
+func (h *healthHandler) caMobileConfig(w http.ResponseWriter, r *http.Request) {
+	if len(h.caCertPEM) == 0 {
+		writeError(w, r, http.StatusNotFound, "not_found", "local Root CA profile is not enabled", "")
+		return
+	}
+	tlsutil.WriteMobileConfigResponse(w, h.nodeName, h.caCertPEM, h.tlsCertInfo)
+}
+
+func (h *healthHandler) trustPage(w http.ResponseWriter, r *http.Request) {
+	if len(h.caCertPEM) == 0 {
+		writeError(w, r, http.StatusNotFound, "not_found", "local Root CA onboarding is only available in TLS_MODE=auto", "")
+		return
+	}
+	// On the HTTPS listener, link back to "/" on the current origin so the page never
+	// interpolates an untrusted Host header into HTML hrefs.
+	tlsutil.WriteTrustOnboardingResponse(w, h.nodeName, "/", h.tlsCertInfo)
 }

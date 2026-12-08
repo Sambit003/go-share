@@ -58,6 +58,25 @@ func TestHTTPRedirectHandlerServesTrustAndCACertWithoutRedirect(t *testing.T) {
 	if loc := recEvil.Header().Get("Location"); loc != "https://localhost:8443/evil.example.com/phish" {
 		t.Fatalf("expected sanitized localhost redirect, got %q", loc)
 	}
+
+	// 5. /ca.mobileconfig serves valid Apple Configuration Profile over plain HTTP
+	mgr, err := tlsutil.NewManager(tlsutil.ManagerOptions{
+		CertsDir:  t.TempDir(),
+		Hostnames: []string{"localhost"},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	realInfo := mgr.Info()
+	hReal := newHTTPRedirectHandler("8443", "TEST-NODE", mgr.CACertPEM(), &realInfo)
+	recMC := httptest.NewRecorder()
+	reqMC := httptest.NewRequest(http.MethodGet, "http://192.168.0.129:8080/ca.mobileconfig", nil)
+	hReal.ServeHTTP(recMC, reqMC)
+	if recMC.Code != http.StatusOK ||
+		recMC.Header().Get("Content-Type") != "application/x-apple-aspen-config" ||
+		!strings.Contains(recMC.Body.String(), "com.apple.security.root") {
+		t.Fatalf("unexpected /ca.mobileconfig response: status=%d ct=%q", recMC.Code, recMC.Header().Get("Content-Type"))
+	}
 }
 
 func clearTLSTestEnv(t *testing.T) {

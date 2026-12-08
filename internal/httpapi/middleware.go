@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -89,11 +90,33 @@ func SecurityHeadersMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 		w.Header().Set("Permissions-Policy", "camera=(self), microphone=(), geolocation=()")
-		if r.TLS != nil {
+		if r.TLS != nil && shouldEmitHSTS(r.Host) {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// shouldEmitHSTS returns true only for real public FQDNs. Emitting HSTS on local
+// IP literals violates RFC 6797 §8.1.1, and emitting HSTS on .local / localhost
+// hostnames causes mobile browsers to forcibly upgrade http://<host>:8080/trust
+// CA onboarding links to https://<host>:8080/trust (breaking plain-HTTP onboarding).
+func shouldEmitHSTS(hostHeader string) bool {
+	h := strings.TrimSpace(hostHeader)
+	if h == "" {
+		return false
+	}
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		h = parsedHost
+	}
+	h = strings.ToLower(strings.Trim(strings.TrimSuffix(h, "."), "[]"))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".localhost") {
+		return false
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return false
+	}
+	return strings.Contains(h, ".")
 }
 
 // RecoveryMiddleware catches panics and returns a clean JSON 500 response.

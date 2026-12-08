@@ -10,7 +10,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"html"
 	"io"
 	"net"
 	"net/http"
@@ -38,27 +37,15 @@ func newHTTPRedirectHandler(httpsPort, nodeName string, caCertPEM []byte, certIn
 			_, _ = w.Write([]byte(`{"status":"ok","redirect_to_https":true}`))
 			return
 		case "/ca.crt":
-			if len(caCertPEM) == 0 {
-				http.Error(w, "Local Root CA is only available in TLS_MODE=auto", http.StatusNotFound)
-				return
-			}
-			w.Header().Set("Content-Type", "application/x-x509-ca-cert")
-			w.Header().Set("Content-Disposition", `attachment; filename="go-share-ca.crt"`)
-			w.Header().Set("Cache-Control", "no-store")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(caCertPEM)
+			tlsutil.WriteCACertResponse(w, caCertPEM)
+			return
+		case "/ca.mobileconfig":
+			tlsutil.WriteMobileConfigResponse(w, nodeName, caCertPEM, certInfo)
 			return
 		case "/trust":
 			host := sanitizeRedirectHost(r.Host)
 			httpsURL := buildHTTPSURL(host, httpsPort, "/")
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.Header().Set("X-Frame-Options", "DENY")
-			w.Header().Set("Referrer-Policy", "no-referrer")
-			w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, renderTrustOnboardingHTML(nodeName, httpsURL, certInfo))
+			tlsutil.WriteTrustOnboardingResponse(w, nodeName, httpsURL, certInfo)
 			return
 		}
 
@@ -124,79 +111,7 @@ func buildHTTPSURL(host, httpsPort, reqURI string) string {
 }
 
 func renderTrustOnboardingHTML(nodeName, httpsURL string, info *tlsutil.CertInfo) string {
-	if strings.TrimSpace(nodeName) == "" {
-		nodeName = "Go-Share"
-	}
-	sha256FP := "auto-managed"
-	sha384FP := ""
-	if info != nil {
-		if info.CAFingerprintSHA256 != "" {
-			sha256FP = info.CAFingerprintSHA256
-		}
-		sha384FP = info.CAFingerprintSHA384
-	}
-	escName := html.EscapeString(nodeName)
-	escHTTPS := html.EscapeString(httpsURL)
-	escSHA256 := html.EscapeString(sha256FP)
-	escSHA384 := html.EscapeString(sha384FP)
-
-	var sha384Row string
-	if escSHA384 != "" {
-		sha384Row = fmt.Sprintf(`<div class="row"><span>CA SHA-384</span><code>%s…%s</code></div>`, escSHA384[:min(16, len(escSHA384))], escSHA384[max(0, len(escSHA384)-12):])
-	}
-
-	return fmt.Sprintf(`<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Trust %s — Go-Share HTTPS</title>
-<style>
-  :root{color-scheme:light dark;--bg:#fcfcfc;--fg:#09090b;--card:#fff;--muted:#71717a;--bd:#e4e4e7;--btn-bg:#09090b;--btn-fg:#fafafa}
-  @media(prefers-color-scheme:dark){:root{--bg:#09090b;--fg:#fafafa;--card:#101012;--muted:#a1a1aa;--bd:#27272a;--btn-bg:#fafafa;--btn-fg:#09090b}}
-  *{box-sizing:border-box}
-  body{margin:0;min-height:100svh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--fg);font:14px/1.55 system-ui,-apple-system,sans-serif;padding:24px}
-  .wrap{width:100%%;max-width:440px}
-  .brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px;margin-bottom:20px;letter-spacing:-.02em}
-  .card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:24px}
-  h1{margin:0 0 6px;font-size:20px;letter-spacing:-.03em}
-  p{margin:0 0 16px;color:var(--muted);font-size:13px}
-  .btn{display:flex;align-items:center;justify-content:center;width:100%%;padding:11px 16px;border-radius:8px;text-decoration:none;font-weight:500;font-size:14px;margin-bottom:10px}
-  .primary{background:var(--btn-bg);color:var(--btn-fg)}
-  .outline{border:1px solid var(--bd);color:var(--fg);background:transparent}
-  .meta{border-top:1px solid var(--bd);border-bottom:1px solid var(--bd);margin:18px 0;padding:10px 0;font-size:12px}
-  .row{display:flex;justify-content:space-between;gap:12px;padding:4px 0}
-  .row span{color:var(--muted)}
-  code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;word-break:break-all}
-  ol{margin:12px 0 0;padding-left:18px;color:var(--muted);font-size:12px}
-  li{margin:6px 0}
-  strong{color:var(--fg)}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <div class="brand">
-    <svg width="24" height="24" viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="currentColor"/><path d="M11.5 11.5H20.5V20.5" stroke="var(--bg)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M20.5 11.5L11.5 20.5" stroke="var(--bg)" stroke-width="2.5" stroke-linecap="round"/><circle cx="11.5" cy="20.5" r="2" fill="var(--bg)"/></svg>
-    <span>Go-Share</span>
-  </div>
-  <div class="card">
-    <h1>Trust %s on HTTPS</h1>
-    <p>Install this node's local Root CA once for padlock-trusted Hybrid Post-Quantum TLS 1.3 (and camera QR / clipboard APIs on mobile).</p>
-    <a class="btn primary" href="/ca.crt">1. Download Root CA (go-share-ca.crt)</a>
-    <a class="btn outline" href="%s">2. Open HTTPS Portal &rarr;</a>
-    <div class="meta">
-      <div class="row"><span>CA SHA-256</span><code>%s</code></div>
-      %s
-    </div>
-    <ol>
-      <li><strong>iPhone / iPad:</strong> Tap Download &rarr; Settings &rarr; Profile Downloaded &rarr; Install &rarr; General &rarr; About &rarr; Certificate Trust Settings &rarr; enable full trust.</li>
-      <li><strong>Android:</strong> Settings &rarr; Security &rarr; Encryption &amp; credentials &rarr; Install a certificate &rarr; CA certificate.</li>
-      <li><strong>Windows / Linux / macOS:</strong> Run <code>go-share trust-ca</code> in a terminal.</li>
-    </ol>
-  </div>
-</div>
-</body>
-</html>`, escName, escName, escHTTPS, escSHA256, sha384Row)
+	return tlsutil.RenderTrustOnboardingHTML(nodeName, httpsURL, info)
 }
 
 func runTLS(args []string, out, errOut io.Writer) error {
