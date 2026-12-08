@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -124,5 +127,127 @@ func TestTrayAutostartInstallAndUninstall(t *testing.T) {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Fatalf("expected autostart file removed for %s", goos)
 		}
+	}
+}
+
+func TestResolveLinuxTrayPythonPrefersSystemWithAppIndicator(t *testing.T) {
+	t.Run("skips homebrew python without gi and picks system python", func(t *testing.T) {
+		candidates := []string{
+			"/home/linuxbrew/.linuxbrew/bin/python3",
+			"/usr/bin/python3",
+		}
+		got, err := resolveLinuxTrayPythonWith(candidates, func(bin string) linuxPythonCaps {
+			if bin == "/usr/bin/python3" {
+				return linuxPythonCaps{hasGTK: true, hasAppIndicator: true}
+			}
+			return linuxPythonCaps{}
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != "/usr/bin/python3" {
+			t.Fatalf("expected /usr/bin/python3, got %q", got)
+		}
+	})
+
+	t.Run("prefers interpreter with AppIndicator over GTK-only", func(t *testing.T) {
+		candidates := []string{"/opt/custom/python3", "/usr/bin/python3"}
+		got, err := resolveLinuxTrayPythonWith(candidates, func(bin string) linuxPythonCaps {
+			switch bin {
+			case "/opt/custom/python3":
+				return linuxPythonCaps{hasGTK: true}
+			case "/usr/bin/python3":
+				return linuxPythonCaps{hasGTK: true, hasAppIndicator: true}
+			default:
+				return linuxPythonCaps{}
+			}
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != "/usr/bin/python3" {
+			t.Fatalf("expected AppIndicator-capable /usr/bin/python3, got %q", got)
+		}
+	})
+
+	t.Run("returns actionable error when no python has PyGObject", func(t *testing.T) {
+		_, err := resolveLinuxTrayPythonWith([]string{"/home/linuxbrew/.linuxbrew/bin/python3"}, func(string) linuxPythonCaps {
+			return linuxPythonCaps{}
+		})
+		if err == nil {
+			t.Fatal("expected error when no python has gi/Gtk")
+		}
+		if !strings.Contains(err.Error(), "python3-gi") {
+			t.Fatalf("expected actionable python3-gi hint, got: %v", err)
+		}
+	})
+}
+
+func TestFormatTrayHostExitErrorSurfacesCrashAndStderr(t *testing.T) {
+	err := formatTrayHostExitError(nil, nil, errors.New("exit status 1"), "ModuleNotFoundError: No module named 'gi'\n")
+	if err == nil {
+		t.Fatal("expected non-nil error on unexpected tray host crash")
+	}
+	if !strings.Contains(err.Error(), "No module named 'gi'") {
+		t.Fatalf("expected stderr details in error, got: %v", err)
+	}
+
+	if err := formatTrayHostExitError(context.Canceled, nil, errors.New("signal: killed"), ""); err != nil {
+		t.Fatalf("expected nil error on graceful context cancellation, got: %v", err)
+	}
+}
+
+func TestLinuxTrayScriptSyntaxAndFeatures(t *testing.T) {
+	for _, want := range []string{
+		`set_title("Go-Share")`,
+		`set_icon_theme_path`,
+		`go-share-running`,
+		`go-share-stopped`,
+		`"NOTIFY"`,
+	} {
+		if !strings.Contains(linuxTrayPy, want) {
+			t.Fatalf("expected linuxTrayPy to contain %q", want)
+		}
+	}
+
+	if py, err := exec.LookPath("python3"); err == nil {
+		script := filepath.Join(t.TempDir(), "tray_check.py")
+		if err := os.WriteFile(script, []byte(linuxTrayPy), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(py, "-m", "py_compile", script).CombinedOutput(); err != nil {
+			t.Fatalf("linuxTrayPy syntax error: %v\n%s", err, out)
+		}
+	}
+}
+
+func TestTrayControllerDeduplicatesUnchangedStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/mesh/self" {
+			_ = json.NewEncoder(w).Encode(mesh.NodeInfo{
+				NodeID: "node-tray-2",
+				Name:   "Desktop",
+				URLs:   []string{"https://192.168.0.105:8443"},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	var hostIn, out, errOut bytes.Buffer
+	ctrl := newTrayController(trayDeps{
+		serverURL:    srv.URL,
+		autoStart:    false,
+		pollInterval: 10 * time.Second,
+		httpClient:   srv.Client(),
+	}, &hostIn, &out, &errOut)
+
+	ctrl.probeStatus(t.Context())
+	ctrl.probeStatus(t.Context())
+	ctrl.probeStatus(t.Context())
+
+	if count := strings.Count(hostIn.String(), "STATUS|running|"); count != 1 {
+		t.Fatalf("expected unchanged STATUS emitted once, got %d:\n%s", count, hostIn.String())
 	}
 }

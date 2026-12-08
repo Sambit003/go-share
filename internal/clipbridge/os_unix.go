@@ -6,13 +6,100 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"go-share/internal/clipboard"
 )
+
+type linuxClipBackend int
+
+const (
+	linuxClipNone linuxClipBackend = iota
+	linuxClipWayland
+	linuxClipXclip
+	linuxClipXsel
+)
+
+var (
+	linuxBackendOnce   sync.Once
+	linuxBackendCached linuxClipBackend
+)
+
+// selectLinuxClipboardBackend chooses the safest clipboard backend for the active Linux session.
+// On Wayland compositors that lack zwlr_data_control_v1 (such as GNOME Mutter), invoking wl-paste
+// spawns a temporary focus-stealing Wayland window on every poll, causing desktop/tray flicker and
+// GNOME Shell stack errors. When XWayland (DISPLAY) is available, xclip/xsel reads the bridged
+// clipboard silently with zero window creation.
+func selectLinuxClipboardBackend(waylandDisplay, x11Display string, hasWlPaste, hasXclip, hasXsel, wlDataControl bool) linuxClipBackend {
+	if waylandDisplay != "" && hasWlPaste && wlDataControl {
+		return linuxClipWayland
+	}
+	if x11Display != "" {
+		if hasXclip {
+			return linuxClipXclip
+		}
+		if hasXsel {
+			return linuxClipXsel
+		}
+	}
+	if waylandDisplay != "" && hasWlPaste {
+		return linuxClipWayland
+	}
+	if hasXclip {
+		return linuxClipXclip
+	}
+	if hasXsel {
+		return linuxClipXsel
+	}
+	return linuxClipNone
+}
+
+func probeWLDataControl() bool {
+	if !hasCmd("wl-paste") {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "wl-paste", "--watch", "/bin/true").CombinedOutput()
+	if err == nil {
+		return true
+	}
+	msg := strings.ToLower(string(out))
+	if strings.Contains(msg, "data-control") || strings.Contains(msg, "watch mode requires") {
+		return false
+	}
+	// If the command stayed running until our short timeout without rejecting watch mode,
+	// the compositor supports zwlr_data_control_v1.
+	return ctx.Err() != nil
+}
+
+func detectLinuxClipboardBackend() linuxClipBackend {
+	linuxBackendOnce.Do(func() {
+		waylandDisplay := strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY"))
+		x11Display := strings.TrimSpace(os.Getenv("DISPLAY"))
+		hasWlPaste := hasCmd("wl-paste")
+		hasXclip := hasCmd("xclip")
+		hasXsel := hasCmd("xsel")
+		wlDataControl := false
+		if waylandDisplay != "" && hasWlPaste {
+			wlDataControl = probeWLDataControl()
+		}
+		linuxBackendCached = selectLinuxClipboardBackend(
+			waylandDisplay,
+			x11Display,
+			hasWlPaste,
+			hasXclip,
+			hasXsel,
+			wlDataControl,
+		)
+	})
+	return linuxBackendCached
+}
 
 type unixAdapter struct{}
 
@@ -25,16 +112,16 @@ func (a *unixAdapter) Name() string {
 	if runtime.GOOS == "darwin" {
 		return "macOS Pasteboard"
 	}
-	if hasCmd("wl-paste") {
+	switch detectLinuxClipboardBackend() {
+	case linuxClipWayland:
 		return "Linux Wayland (wl-clipboard)"
-	}
-	if hasCmd("xclip") {
+	case linuxClipXclip:
 		return "Linux X11 (xclip)"
-	}
-	if hasCmd("xsel") {
+	case linuxClipXsel:
 		return "Linux X11 (xsel)"
+	default:
+		return "Unix clipboard"
 	}
-	return "Unix clipboard"
 }
 
 func (a *unixAdapter) SequenceNumber() (uint32, bool) {
@@ -121,7 +208,8 @@ func writeDarwin(ctx context.Context, p Payload) error {
 }
 
 func readLinux(ctx context.Context) (*Payload, error) {
-	if hasCmd("wl-paste") {
+	switch detectLinuxClipboardBackend() {
+	case linuxClipWayland:
 		if typesRaw, err := exec.CommandContext(ctx, "wl-paste", "--list-types").Output(); err == nil {
 			typesStr := string(typesRaw)
 			if strings.Contains(typesStr, "x-kde-passwordManagerHint") {
@@ -152,9 +240,8 @@ func readLinux(ctx context.Context) (*Payload, error) {
 		p := &Payload{Kind: clipboard.KindText, MimeType: "text/plain; charset=utf-8", Text: text}
 		p.ComputeHash()
 		return p, nil
-	}
 
-	if hasCmd("xclip") {
+	case linuxClipXclip:
 		if targets, err := exec.CommandContext(ctx, "xclip", "-o", "-selection", "clipboard", "-t", "TARGETS").Output(); err == nil {
 			tStr := string(targets)
 			if strings.Contains(tStr, "x-kde-passwordManagerHint") {
@@ -185,9 +272,8 @@ func readLinux(ctx context.Context) (*Payload, error) {
 		p := &Payload{Kind: clipboard.KindText, MimeType: "text/plain; charset=utf-8", Text: text}
 		p.ComputeHash()
 		return p, nil
-	}
 
-	if hasCmd("xsel") {
+	case linuxClipXsel:
 		out, err := exec.CommandContext(ctx, "xsel", "-ob").Output()
 		if err != nil {
 			return nil, ErrEmpty
@@ -199,14 +285,16 @@ func readLinux(ctx context.Context) (*Payload, error) {
 		p := &Payload{Kind: clipboard.KindText, MimeType: "text/plain; charset=utf-8", Text: text}
 		p.ComputeHash()
 		return p, nil
-	}
 
-	return nil, errors.New("no clipboard utility found (install wl-clipboard, xclip, or xsel)")
+	default:
+		return nil, errors.New("no clipboard utility found (install wl-clipboard, xclip, or xsel)")
+	}
 }
 
 func writeLinux(ctx context.Context, p Payload) error {
+	backend := detectLinuxClipboardBackend()
 	if p.Kind == clipboard.KindImage && len(p.Data) > 0 {
-		if hasCmd("wl-copy") {
+		if backend == linuxClipWayland && hasCmd("wl-copy") {
 			cmd := exec.CommandContext(ctx, "wl-copy", "--type", p.MimeType)
 			cmd.Stdin = bytes.NewReader(p.Data)
 			return cmd.Run()
@@ -216,10 +304,26 @@ func writeLinux(ctx context.Context, p Payload) error {
 			cmd.Stdin = bytes.NewReader(p.Data)
 			return cmd.Run()
 		}
+		if hasCmd("wl-copy") {
+			cmd := exec.CommandContext(ctx, "wl-copy", "--type", p.MimeType)
+			cmd.Stdin = bytes.NewReader(p.Data)
+			return cmd.Run()
+		}
 		return errors.New("image clipboard write requires wl-copy or xclip")
 	}
-	if hasCmd("wl-copy") {
-		cmd := exec.CommandContext(ctx, "wl-copy")
+	switch backend {
+	case linuxClipWayland:
+		if hasCmd("wl-copy") {
+			cmd := exec.CommandContext(ctx, "wl-copy")
+			cmd.Stdin = strings.NewReader(p.Text)
+			return cmd.Run()
+		}
+	case linuxClipXclip:
+		cmd := exec.CommandContext(ctx, "xclip", "-i", "-selection", "clipboard")
+		cmd.Stdin = strings.NewReader(p.Text)
+		return cmd.Run()
+	case linuxClipXsel:
+		cmd := exec.CommandContext(ctx, "xsel", "-ib")
 		cmd.Stdin = strings.NewReader(p.Text)
 		return cmd.Run()
 	}
@@ -230,6 +334,11 @@ func writeLinux(ctx context.Context, p Payload) error {
 	}
 	if hasCmd("xsel") {
 		cmd := exec.CommandContext(ctx, "xsel", "-ib")
+		cmd.Stdin = strings.NewReader(p.Text)
+		return cmd.Run()
+	}
+	if hasCmd("wl-copy") {
+		cmd := exec.CommandContext(ctx, "wl-copy")
 		cmd.Stdin = strings.NewReader(p.Text)
 		return cmd.Run()
 	}
