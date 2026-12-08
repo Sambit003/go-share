@@ -84,6 +84,8 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runTLS(args[1:], out, errOut)
 	case "discover":
 		return runDiscover(args[1:], out, errOut)
+	case "mesh":
+		return runMesh(args[1:], out, errOut)
 	case "send":
 		return runSend(args[1:], out, errOut)
 	case "watch":
@@ -145,6 +147,7 @@ Usage:
   go-share tls      <enable|rotate-root> [--config PATH] [--https-addr :8443] [--redirect-addr :8080]
   go-share trust-ca [--config PATH] [--ca PATH] [--url URL] [--print-only]
   go-share discover  [--timeout 2s] [--service _goshare._tcp]
+  go-share mesh      <status|peers|pair|unpair|rotate-root> [--url URL] [--token JWT | --email E --password P]
   go-share send      <file-or-dir> (--to <node-name-or-url> | --all) [--token JWT | --email E --password P]
   go-share watch     <dir> (--to <node-name-or-url> | --all) [--interval 2s] [--once]
   go-share sync      <dir> [--to URL] [--folder PREFIX] [--interval 3s] [--all] [--once]
@@ -174,6 +177,7 @@ Commands:
   tls       Upgrade an existing go-share.env config to enforced HTTPS-first LAN TLS
   trust-ca  Install this node's (or a peer's) local Root CA into your OS trust store
   discover  Browse the local network for active go-share nodes via mDNS/DNS-SD
+  mesh      Inspect Dual-CA PKI status, list/pair/unpair mesh peers, or live-rotate the Mesh Root CA headlessly
   send      Upload a file or directory to a LAN node via verified resumable chunks (or --all paired nodes)
   watch     Watch a local directory and automatically upload new/modified files to a LAN node
   sync      Bidirectionally sync a local directory with Go-Share (.goshareignore + conflict copies)
