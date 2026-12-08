@@ -68,6 +68,8 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runRestart(args[1:], out, errOut)
 	case "logs":
 		return runLogs(args[1:], out, errOut)
+	case "qr":
+		return runQR(args[1:], out, errOut)
 	case "init":
 		return runInit(args[1:], in, out, errOut)
 	case "doctor":
@@ -126,14 +128,15 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, `go-share — Encrypted local-network-first file-sharing server
 
 Usage:
-  go-share [serve] [--config PATH] [--auto-init] [-d|--detach] [--quiet] [--log-file PATH]
-  go-share start    [--config PATH] [--auto-init] [--log-file PATH]
+  go-share [serve] [--config PATH] [--auto-init] [-d|--detach] [--quiet] [--no-qr] [--log-file PATH]
+  go-share start    [--config PATH] [--auto-init] [--no-qr] [--log-file PATH]
   go-share stop     [--config PATH] [--timeout 10s] [--force]
-  go-share restart  [--config PATH] [--foreground] [--force]
+  go-share restart  [--config PATH] [--foreground] [--no-qr] [--force]
   go-share logs     [-f|--follow] [-n 100] [--level info] [--grep TEXT] [--since 15m] [--json] [--url URL]
+  go-share qr       [--trust] [--mdns] [--style compact|large|invert|ascii] [--url URL] [--config PATH]
   go-share init     [--config PATH] [--data-dir PATH] [--http-addr ADDR] [--insecure-http] [--non-interactive] [--force]
   go-share doctor   [--config PATH]
-  go-share status   [--url URL] [--config PATH]
+  go-share status   [--qr] [--trust] [--style compact|large|invert|ascii] [--url URL] [--config PATH]
   go-share open     [--url URL] [--config PATH]
   go-share tls      enable [--config PATH] [--https-addr :8443] [--redirect-addr :8080]
   go-share trust-ca [--config PATH] [--ca PATH] [--url URL] [--print-only]
@@ -159,6 +162,7 @@ Commands:
   stop      Gracefully stop a running detached server (draining SSE, mDNS, and local DB WAL)
   restart   Gracefully restart a running server
   logs      Inspect or live-tail structured server logs locally or remotely via SSE (-f)
+  qr        Print a crisp terminal QR code & connection details card for the running server (or --trust CA page)
   init      Generate a secure first-run configuration file with random 256-bit secrets
   doctor    Validate configuration, file permissions, key strength, and storage writability
   status    Check whether a local go-share server is running and print node/mesh info
@@ -273,6 +277,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		autoInit        bool
 		detach          bool
 		quiet           bool
+		noQR            bool
 		logFileOverride string
 	)
 	fs.StringVar(&configPath, "config", "", "Path to configuration file")
@@ -282,13 +287,14 @@ func runServe(args []string, out, errOut io.Writer) error {
 	fs.BoolVar(&detach, "detach", false, "Run server detached in the background")
 	fs.BoolVar(&quiet, "q", false, "Suppress terminal log output while still writing to the rotating log file")
 	fs.BoolVar(&quiet, "quiet", false, "Suppress terminal log output while still writing to the rotating log file")
+	fs.BoolVar(&noQR, "no-qr", false, "Suppress startup terminal QR code")
 	fs.StringVar(&logFileOverride, "log-file", "", "Override rotating JSONL log file path (use 'off' to disable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
 	if detach && !isDetachedChild() {
-		return spawnDetachedServe(configPath, dataDir, autoInit, logFileOverride, out, errOut)
+		return spawnDetachedServe(configPath, dataDir, autoInit, logFileOverride, noQR, quiet, out, errOut)
 	}
 
 	cfgFile, bootstrapCreated, err := prepareServeConfig(configPath, dataDir, autoInit)
@@ -890,10 +896,24 @@ func runServe(args []string, out, errOut io.Writer) error {
 	}
 
 	errCh := make(chan error, 1)
-	if cfg.StartupQR && !detached && !quiet && len(reachableURLs) > 0 {
-		if sym, qrErr := qr.Encode(reachableURLs[0], qr.Low); qrErr == nil {
-			fmt.Fprintf(errOut, "\nScan to open Go-Share LAN Portal (%s):\n%s\n", reachableURLs[0], sym.RenderTerminalANSI())
+	if cfg.StartupQR && !noQR && !detached && !quiet && len(reachableURLs) > 0 {
+		details := nodeRuntimeDetails{
+			Info:         &localNode,
+			TargetURL:    reachableURLs[0],
+			ConfigPath:   cfgFile,
+			TLSMode:      string(cfg.TLSMode),
+			PQCProfile:   string(posture.Profile),
+			RedirectAddr: cfg.HTTPRedirectAddr,
+			PID:          os.Getpid(),
+			LogFile:      effectiveLogFile,
 		}
+		if tlsCertInfo != nil {
+			details.CASHA256 = tlsCertInfo.CAFingerprintSHA256
+		}
+		populateDerivedURLs(&details, reachableURLs)
+		style, _ := resolveQRStyle("", false, errOut)
+		useColor := shouldUseColor(errOut) && style != qr.TerminalASCII
+		_ = renderConnectionCard(errOut, "Go-Share LAN Portal", details.PortalURL, details, style, useColor)
 	}
 	go func() {
 		logger.Info("starting go-share server",

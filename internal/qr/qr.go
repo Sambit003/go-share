@@ -645,10 +645,56 @@ func (m *Matrix) RenderSVG(modulePx, quietZone int) string {
 	return sb.String()
 }
 
-// RenderTerminalANSI renders the QR code using compact UTF-8 half-block characters
-// with a white quiet zone so phones can scan directly from a dark or light terminal.
-func (m *Matrix) RenderTerminalANSI() string {
-	const qz = 2
+// TerminalStyle selects how a QR code is rendered to a terminal.
+type TerminalStyle string
+
+const (
+	// TerminalCompact uses Unicode half-blocks with 24-bit TrueColor (#000000 on #FFFFFF)
+	// and a symmetric bottom half-row quiet zone.
+	TerminalCompact TerminalStyle = "compact"
+	// TerminalLarge renders each module as a double-width colored cell ("  ") with zero
+	// Unicode glyph seam lines on terminals with custom line-height.
+	TerminalLarge TerminalStyle = "large"
+	// TerminalInvert uses Unicode half-blocks with crisp TrueColor #FFFFFF modules on #000000.
+	TerminalInvert TerminalStyle = "invert"
+	// TerminalASCII renders plain ASCII ("##" / "  ") with no ANSI escape codes.
+	TerminalASCII TerminalStyle = "ascii"
+)
+
+// ParseTerminalStyle parses a user-supplied terminal QR style name.
+func ParseTerminalStyle(raw string) (TerminalStyle, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "compact", "half", "default":
+		return TerminalCompact, nil
+	case "large", "full", "wide":
+		return TerminalLarge, nil
+	case "invert", "inverted", "dark":
+		return TerminalInvert, nil
+	case "ascii", "plain":
+		return TerminalASCII, nil
+	default:
+		return "", fmt.Errorf("invalid QR style %q (use compact, large, invert, or ascii)", raw)
+	}
+}
+
+// TerminalOptions configures terminal QR rendering.
+type TerminalOptions struct {
+	Style     TerminalStyle
+	QuietZone int // default 2 when <= 0 (set NegativeQuietZone=-1 not needed; 0 defaults to 2)
+}
+
+// RenderTerminalLines renders the QR code into terminal lines and returns both the
+// lines (without trailing newlines) and the visible character-cell width of each line.
+func (m *Matrix) RenderTerminalLines(opts TerminalOptions) ([]string, int) {
+	qz := opts.QuietZone
+	if qz <= 0 {
+		qz = 2
+	}
+	style := opts.Style
+	if style == "" {
+		style = TerminalCompact
+	}
+
 	total := m.Size + 2*qz
 	isDark := func(x, y int) bool {
 		mx, my := x-qz, y-qz
@@ -658,27 +704,124 @@ func (m *Matrix) RenderTerminalANSI() string {
 		return m.Bits[my*m.Size+mx]
 	}
 
-	var sb strings.Builder
-	// Black foreground (30) on bright white background (107) guarantees contrast on any terminal theme.
-	for y := 0; y < total; y += 2 {
-		sb.WriteString("\x1b[30;107m")
-		for x := 0; x < total; x++ {
-			top := isDark(x, y)
-			bot := y+1 < total && isDark(x, y+1)
-			switch {
-			case top && bot:
-				sb.WriteRune('█')
-			case top && !bot:
-				sb.WriteRune('▀')
-			case !top && bot:
-				sb.WriteRune('▄')
-			default:
-				sb.WriteRune(' ')
+	switch style {
+	case TerminalASCII:
+		lines := make([]string, 0, total)
+		for y := 0; y < total; y++ {
+			var sb strings.Builder
+			sb.Grow(total * 2)
+			for x := 0; x < total; x++ {
+				if isDark(x, y) {
+					sb.WriteString("##")
+				} else {
+					sb.WriteString("  ")
+				}
 			}
+			lines = append(lines, sb.String())
 		}
-		sb.WriteString("\x1b[0m\n")
+		return lines, total * 2
+
+	case TerminalLarge:
+		const (
+			bgDark  = "\x1b[48;2;0;0;0m"
+			bgLight = "\x1b[48;2;255;255;255m"
+		)
+		lines := make([]string, 0, total)
+		for y := 0; y < total; y++ {
+			var sb strings.Builder
+			prevDark := false
+			sb.WriteString(bgLight)
+			for x := 0; x < total; x++ {
+				d := isDark(x, y)
+				if d != prevDark {
+					if d {
+						sb.WriteString(bgDark)
+					} else {
+						sb.WriteString(bgLight)
+					}
+					prevDark = d
+				}
+				sb.WriteString("  ")
+			}
+			sb.WriteString("\x1b[0m")
+			lines = append(lines, sb.String())
+		}
+		return lines, total * 2
+
+	default:
+		// Half-block TrueColor rendering (compact or invert) with symmetric bottom half-row.
+		const (
+			pairNormal   = "\x1b[38;2;0;0;0;48;2;255;255;255m"
+			pairInvert   = "\x1b[38;2;255;255;255;48;2;0;0;0m"
+			fgDarkDefBG  = "\x1b[38;2;0;0;0;49m"
+			fgLightDefBG = "\x1b[38;2;255;255;255;49m"
+		)
+		inverted := style == TerminalInvert
+		pairSeq := pairNormal
+		oddDarkSeq := fgDarkDefBG
+		oddLightSeq := fgLightDefBG
+		if inverted {
+			pairSeq = pairInvert
+			oddDarkSeq = fgLightDefBG
+			oddLightSeq = fgDarkDefBG
+		}
+
+		lines := make([]string, 0, (total+1)/2)
+		for y := 0; y < total; y += 2 {
+			var sb strings.Builder
+			if y+1 < total {
+				sb.WriteString(pairSeq)
+				for x := 0; x < total; x++ {
+					top := isDark(x, y)
+					bot := isDark(x, y+1)
+					switch {
+					case top && bot:
+						sb.WriteRune('█')
+					case top && !bot:
+						sb.WriteRune('▀')
+					case !top && bot:
+						sb.WriteRune('▄')
+					default:
+						sb.WriteRune(' ')
+					}
+				}
+			} else {
+				// Trailing odd row: draw only the top half-block against default terminal background
+				// so the bottom quiet zone matches the top quiet zone pixel-for-pixel.
+				lastMode := -1
+				for x := 0; x < total; x++ {
+					mode := 0
+					if isDark(x, y) {
+						mode = 1
+					}
+					if mode != lastMode {
+						if mode == 1 {
+							sb.WriteString(oddDarkSeq)
+						} else {
+							sb.WriteString(oddLightSeq)
+						}
+						lastMode = mode
+					}
+					sb.WriteRune('▀')
+				}
+			}
+			sb.WriteString("\x1b[0m")
+			lines = append(lines, sb.String())
+		}
+		return lines, total
 	}
-	return sb.String()
+}
+
+// RenderTerminal renders the QR code with the given terminal options.
+func (m *Matrix) RenderTerminal(opts TerminalOptions) string {
+	lines, _ := m.RenderTerminalLines(opts)
+	return strings.Join(lines, "\n") + "\n"
+}
+
+// RenderTerminalANSI renders the QR code using compact TrueColor UTF-8 half-block characters
+// with a symmetric white quiet zone so phones can scan directly from any terminal theme.
+func (m *Matrix) RenderTerminalANSI() string {
+	return m.RenderTerminal(TerminalOptions{Style: TerminalCompact, QuietZone: 2})
 }
 
 func absInt(v int) int {

@@ -113,10 +113,7 @@ func runLogs(args []string, out, errOut io.Writer) error {
 	return tailLocalLogFile(ctx, resolvedLog, lines, follow, filter, rawJSON, useColor, out)
 }
 
-func shouldUseColor(w io.Writer) bool {
-	if os.Getenv("NO_COLOR") != "" || strings.EqualFold(os.Getenv("TERM"), "dumb") {
-		return false
-	}
+func isInteractiveTTY(w io.Writer) bool {
 	f, ok := w.(*os.File)
 	if !ok {
 		return false
@@ -126,6 +123,13 @@ func shouldUseColor(w io.Writer) bool {
 		return false
 	}
 	return info.Mode()&os.ModeCharDevice != 0
+}
+
+func shouldUseColor(w io.Writer) bool {
+	if os.Getenv("NO_COLOR") != "" || strings.EqualFold(os.Getenv("TERM"), "dumb") {
+		return false
+	}
+	return isInteractiveTTY(w)
 }
 
 func renderLogEntry(e logging.Entry, rawJSON, useColor bool, out io.Writer) {

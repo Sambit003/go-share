@@ -11,15 +11,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
 	"go-share/internal/config"
 	"go-share/internal/mesh"
+	"go-share/internal/qr"
 )
 
 func runStatus(args []string, out, errOut io.Writer) error {
@@ -30,34 +29,43 @@ func runStatus(args []string, out, errOut io.Writer) error {
 		baseURL    string
 		configPath string
 		timeout    time.Duration
+		showQR     bool
+		wantTrust  bool
+		wantMDNS   bool
+		styleStr   string
+		noColor    bool
 	)
 	fs.StringVar(&baseURL, "url", "", "Target server base URL (auto-detected from config if omitted)")
 	fs.StringVar(&configPath, "config", "", "Path to configuration file")
 	fs.DurationVar(&timeout, "timeout", 3*time.Second, "HTTP probe timeout")
+	fs.BoolVar(&showQR, "qr", false, "Render the scannable terminal QR code and connection card")
+	fs.BoolVar(&wantTrust, "trust", false, "With --qr, encode the HTTP /trust CA onboarding URL")
+	fs.BoolVar(&wantMDNS, "mdns", false, "With --qr, encode the .local mDNS URL")
+	fs.StringVar(&styleStr, "style", "", "With --qr, rendering style: compact, large, invert, or ascii (default: compact)")
+	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI colors")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	targetURL, cfgUsed := resolveLocalServerURL(baseURL, configPath)
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	var caPEM []byte
-	if cfgUsed != "" {
-		if cfg, err := config.Load(cfgUsed); err == nil && cfg.TLSCertsDir != "" {
-			caPEM, _ = os.ReadFile(filepath.Join(cfg.TLSCertsDir, "ca.crt"))
+	var style qr.TerminalStyle
+	if showQR {
+		var sErr error
+		style, sErr = resolveQRStyle(styleStr, noColor, out)
+		if sErr != nil {
+			return sErr
 		}
 	}
 
-	info, err := fetchNodeSelf(ctx, targetURL, caPEM, timeout)
+	details, err := inspectRunningNode(baseURL, configPath, timeout)
 	if err != nil {
-		fmt.Fprintf(out, "Go-Share Status: OFFLINE (%s)\n", targetURL)
-		if cfgUsed != "" {
-			fmt.Fprintf(out, "Config:          %s\n", cfgUsed)
+		fmt.Fprintf(out, "Go-Share Status: OFFLINE (%s)\n", details.TargetURL)
+		if details.ConfigPath != "" {
+			fmt.Fprintf(out, "Config:          %s\n", details.ConfigPath)
 		}
-		return fmt.Errorf("server unreachable at %s: %w", targetURL, err)
+		return fmt.Errorf("server unreachable at %s: %w", details.TargetURL, err)
 	}
 
+	info := details.Info
 	fmt.Fprintf(out, "Go-Share Status: RUNNING\n")
 	fmt.Fprintf(out, "Node:            %s (%s/%s)\n", info.Name, info.OS, info.Arch)
 	fmt.Fprintf(out, "Version:         %s\n", info.Version)
@@ -68,19 +76,41 @@ func runStatus(args []string, out, errOut io.Writer) error {
 	if len(info.URLs) > 0 {
 		fmt.Fprintf(out, "Reachable URLs:  %s\n", strings.Join(info.URLs, ", "))
 	} else {
-		fmt.Fprintf(out, "Endpoint:        %s\n", targetURL)
+		fmt.Fprintf(out, "Endpoint:        %s\n", details.TargetURL)
 	}
-	if cfgUsed != "" {
-		fmt.Fprintf(out, "Config:          %s\n", cfgUsed)
+	if details.TrustURL != "" {
+		fmt.Fprintf(out, "Trust / CA URL:  %s\n", details.TrustURL)
 	}
-	_, _, _, pidFile, cfgLogFile := resolveDaemonPaths(configPath)
-	if st, pErr := readDaemonState(pidFile); pErr == nil && processAlive(st.PID) {
-		fmt.Fprintf(out, "PID:             %d\n", st.PID)
-		if st.LogFile != "" {
-			fmt.Fprintf(out, "Log File:        %s\n", st.LogFile)
+	if details.TLSMode != "" || details.PQCProfile != "" {
+		tlsSummary := details.TLSMode
+		if tlsSummary == "" {
+			tlsSummary = "auto"
 		}
-	} else if cfgLogFile != "" {
-		fmt.Fprintf(out, "Log File:        %s\n", cfgLogFile)
+		if details.PQCProfile != "" {
+			tlsSummary = fmt.Sprintf("%s (PQC: %s)", tlsSummary, details.PQCProfile)
+		}
+		fmt.Fprintf(out, "TLS / PQC:       %s\n", tlsSummary)
+	}
+	if details.CASHA256 != "" {
+		fmt.Fprintf(out, "CA SHA-256:      %s\n", details.CASHA256)
+	}
+	if details.ConfigPath != "" {
+		fmt.Fprintf(out, "Config:          %s\n", details.ConfigPath)
+	}
+	if details.PID > 0 {
+		fmt.Fprintf(out, "PID:             %d\n", details.PID)
+	}
+	if details.LogFile != "" {
+		fmt.Fprintf(out, "Log File:        %s\n", details.LogFile)
+	}
+
+	if showQR {
+		title, qrURL, qrErr := pickQRTargetURL(details, wantTrust, wantMDNS)
+		if qrErr != nil {
+			return qrErr
+		}
+		useColor := !noColor && shouldUseColor(out) && style != qr.TerminalASCII
+		return renderConnectionCard(out, title, qrURL, details, style, useColor)
 	}
 	return nil
 }

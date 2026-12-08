@@ -62,12 +62,57 @@ func TestEncodeAndRenderFormats(t *testing.T) {
 				t.Fatalf("unexpected SVG output: %s", svg[:min(len(svg), 120)])
 			}
 
-			// Verify Terminal ANSI half-block rendering
+			// Verify Terminal ANSI TrueColor half-block rendering & symmetric bottom half-row
 			ansi := m.RenderTerminalANSI()
-			if !strings.Contains(ansi, "\x1b[30;107m") || !strings.ContainsAny(ansi, "█▀▄") {
+			if !strings.Contains(ansi, "\x1b[38;2;0;0;0;48;2;255;255;255m") || !strings.ContainsAny(ansi, "█▀▄") {
 				t.Fatal("unexpected ANSI terminal QR output")
 			}
+			if !strings.Contains(ansi, "\x1b[38;2;255;255;255;49m▀") {
+				t.Fatal("expected symmetric trailing half-row in compact TrueColor QR output")
+			}
+
+			// Verify alternate styles (large, invert, ascii)
+			largeLines, largeWidth := m.RenderTerminalLines(TerminalOptions{Style: TerminalLarge})
+			if len(largeLines) != m.Size+4 || largeWidth != (m.Size+4)*2 {
+				t.Fatalf("unexpected large QR geometry: lines=%d width=%d", len(largeLines), largeWidth)
+			}
+			if !strings.Contains(strings.Join(largeLines, "\n"), "\x1b[48;2;0;0;0m") {
+				t.Fatal("expected TrueColor background codes in large QR output")
+			}
+
+			invLines, invWidth := m.RenderTerminalLines(TerminalOptions{Style: TerminalInvert})
+			if len(invLines) != (m.Size+4+1)/2 || invWidth != m.Size+4 {
+				t.Fatalf("unexpected invert QR geometry: lines=%d width=%d", len(invLines), invWidth)
+			}
+			if !strings.Contains(invLines[0], "\x1b[38;2;255;255;255;48;2;0;0;0m") {
+				t.Fatal("expected inverted TrueColor ANSI sequence")
+			}
+
+			asciiOut := m.RenderTerminal(TerminalOptions{Style: TerminalASCII})
+			if strings.Contains(asciiOut, "\x1b[") || !strings.Contains(asciiOut, "##") {
+				t.Fatal("expected plain ASCII QR output without ANSI escapes")
+			}
 		})
+	}
+}
+
+func TestParseTerminalStyle(t *testing.T) {
+	cases := map[string]TerminalStyle{
+		"":        TerminalCompact,
+		"compact": TerminalCompact,
+		"large":   TerminalLarge,
+		"invert":  TerminalInvert,
+		"dark":    TerminalInvert,
+		"ascii":   TerminalASCII,
+	}
+	for in, want := range cases {
+		got, err := ParseTerminalStyle(in)
+		if err != nil || got != want {
+			t.Fatalf("ParseTerminalStyle(%q) = (%q, %v), want (%q, nil)", in, got, err, want)
+		}
+	}
+	if _, err := ParseTerminalStyle("sixel-nope"); err == nil {
+		t.Fatal("expected error for unknown style")
 	}
 }
 
