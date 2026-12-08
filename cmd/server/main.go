@@ -576,8 +576,10 @@ func runServe(args []string, out, errOut io.Writer) error {
 		}
 		mgr, err := tlsutil.NewManager(tlsutil.ManagerOptions{
 			CertsDir:   cfg.TLSCertsDir,
+			NodeID:     pqcSigner.KeyID(),
 			Hostnames:  hostnames,
 			IPs:        lanIPs,
+			AllowCGNAT: cfg.TLSAllowCGNAT,
 			PQCProfile: cfg.PQCProfile,
 		})
 		if err != nil {
@@ -591,6 +593,9 @@ func runServe(args []string, out, errOut io.Writer) error {
 		tlsCertInfo = &info
 		scheme = "https"
 		logger.Info("initialized automatic hybrid PQC LAN TLS",
+			"hierarchy_version", info.HierarchyVersion,
+			"legacy_v1_root", info.LegacyV1Root,
+			"ca_fp_short", info.CAFingerprintShort,
 			"ca_sha256", info.CAFingerprintSHA256,
 			"ca_sha384", info.CAFingerprintSHA384,
 			"san_hosts", info.SANHostnames,
@@ -828,6 +833,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		ReachableURLs:      reachableURLs,
 		CryptoPosture:      posture,
 		TLSMode:            cfg.TLSMode,
+		TLSManager:         tlsMgr,
 		CACertPEM:          caCertPEM,
 		TLSCertInfo:        tlsCertInfo,
 		NodeName:           cfg.NodeName,
@@ -857,7 +863,13 @@ func runServe(args []string, out, errOut io.Writer) error {
 	var redirectSrv *http.Server
 	if tlsConfig != nil && strings.TrimSpace(cfg.HTTPRedirectAddr) != "" {
 		_, httpsPort, _ := net.SplitHostPort(listenAddr)
-		redirectHandler := newHTTPRedirectHandler(httpsPort, localNode.Name, caCertPEM, tlsCertInfo)
+		redirectHandler := newDynamicHTTPRedirectHandler(httpsPort, localNode.Name, func() ([]byte, *tlsutil.CertInfo) {
+			if tlsMgr != nil {
+				info := tlsMgr.Info()
+				return tlsMgr.CACertPEM(), &info
+			}
+			return caCertPEM, tlsCertInfo
+		})
 		if len(allowedCIDRs) > 0 {
 			redirectHandler = lan.AllowlistMiddleware(allowedCIDRs, cfg.TrustedProxies, logger)(redirectHandler)
 		}

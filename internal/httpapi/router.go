@@ -50,6 +50,7 @@ type Dependencies struct {
 	ReachableURLs      []string
 	CryptoPosture      crypto.CryptoPosture
 	TLSMode            tlsutil.Mode
+	TLSManager         *tlsutil.Manager
 	CACertPEM          []byte
 	TLSCertInfo        *tlsutil.CertInfo
 	NodeName           string
@@ -173,6 +174,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		reachableURLs: deps.ReachableURLs,
 		cryptoPosture: deps.CryptoPosture,
 		tlsMode:       deps.TLSMode,
+		tlsManager:    deps.TLSManager,
 		caCertPEM:     deps.CACertPEM,
 		tlsCertInfo:   deps.TLSCertInfo,
 		nodeName:      nodeName,

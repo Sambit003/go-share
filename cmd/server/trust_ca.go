@@ -29,7 +29,16 @@ import (
 // newHTTPRedirectHandler serves plain-HTTP /trust onboarding and /ca.crt downloads without
 // triggering a browser TLS warning, while permanently redirecting all other traffic to HTTPS.
 func newHTTPRedirectHandler(httpsPort, nodeName string, caCertPEM []byte, certInfo *tlsutil.CertInfo) http.Handler {
+	return newDynamicHTTPRedirectHandler(httpsPort, nodeName, func() ([]byte, *tlsutil.CertInfo) {
+		return caCertPEM, certInfo
+	})
+}
+
+// newDynamicHTTPRedirectHandler dynamically reads the active Mesh Root CA and CertInfo on every
+// request so hot-swapping credentials (mesh join / root rotation) updates /trust & /ca.crt live.
+func newDynamicHTTPRedirectHandler(httpsPort, nodeName string, getCA func() ([]byte, *tlsutil.CertInfo)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		caPEM, certInfo := getCA()
 		switch r.URL.Path {
 		case "/healthz":
 			w.Header().Set("Content-Type", "application/json")
@@ -37,10 +46,10 @@ func newHTTPRedirectHandler(httpsPort, nodeName string, caCertPEM []byte, certIn
 			_, _ = w.Write([]byte(`{"status":"ok","redirect_to_https":true}`))
 			return
 		case "/ca.crt":
-			tlsutil.WriteCACertResponse(w, caCertPEM)
+			tlsutil.WriteCACertResponse(w, caPEM)
 			return
 		case "/ca.mobileconfig":
-			tlsutil.WriteMobileConfigResponse(w, nodeName, caCertPEM, certInfo)
+			tlsutil.WriteMobileConfigResponse(w, nodeName, caPEM, certInfo)
 			return
 		case "/trust":
 			host := sanitizeRedirectHost(r.Host)
@@ -242,6 +251,7 @@ func runTrustCA(args []string, out, errOut io.Writer) error {
 	fmt.Fprintf(out, "Go-Share Local Root CA\n")
 	fmt.Fprintf(out, "  Subject:    %s\n", cert.Subject.CommonName)
 	fmt.Fprintf(out, "  Expires:    %s\n", cert.NotAfter.UTC().Format(time.RFC3339))
+	fmt.Fprintf(out, "  Verify (OS): %s\n", tlsutil.FormatShortFingerprint(fp256))
 	fmt.Fprintf(out, "  SHA-256:    %s\n", fp256)
 	fmt.Fprintf(out, "  SHA-384:    %s\n", fp384)
 	fmt.Fprintf(out, "  Cert Path:  %s\n", caPath)
