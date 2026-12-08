@@ -11,6 +11,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"log/slog"
 	"mime/multipart"
@@ -2616,5 +2620,85 @@ func TestBroadcastRoomHTTPAPI(t *testing.T) {
 	_ = afterResp.Body.Close()
 	if afterResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 after room close, got %d", afterResp.StatusCode)
+	}
+}
+
+func TestDirectMediaStreamTokenRangeAndThumbnail(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+	_, token, _ := env.registerUser(t, "media@lan.local", "Media", "Password123!")
+
+	// 1. Encrypted media file -> stream token -> 206 Partial Content seeking without Bearer header
+	mediaBytes := bytes.Repeat([]byte("0123456789"), 20) // 200 bytes
+	upResp, mediaFile := env.uploadFile(t, token, "clip.mp4", mediaBytes, map[string]string{
+		"encryption_mode": "managed",
+	}, nil)
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload media failed: %d", upResp.StatusCode)
+	}
+
+	tokResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+mediaFile.ID+"/stream-token", token, map[string]any{
+		"ttl_seconds": 3600,
+	}, nil)
+	var tokOut struct {
+		Token      string `json:"token"`
+		StreamPath string `json:"stream_path"`
+		StreamURL  string `json:"stream_url"`
+	}
+	_ = json.NewDecoder(tokResp.Body).Decode(&tokOut)
+	_ = tokResp.Body.Close()
+	if tokResp.StatusCode != http.StatusCreated || len(tokOut.Token) < 32 || !strings.HasPrefix(tokOut.StreamPath, "/api/v1/stream/") {
+		t.Fatalf("unexpected stream-token response: status=%d body=%+v", tokResp.StatusCode, tokOut)
+	}
+
+	rangeReq, _ := http.NewRequest(http.MethodGet, env.server.URL+tokOut.StreamPath, nil)
+	rangeReq.Header.Set("Range", "bytes=15-34")
+	streamResp, err := http.DefaultClient.Do(rangeReq)
+	if err != nil {
+		t.Fatalf("GET stream range: %v", err)
+	}
+	gotSlice, _ := io.ReadAll(streamResp.Body)
+	_ = streamResp.Body.Close()
+	if streamResp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("expected 206 Partial Content, got %d", streamResp.StatusCode)
+	}
+	if !strings.HasPrefix(streamResp.Header.Get("Content-Disposition"), "inline") {
+		t.Fatalf("expected inline disposition for media streaming, got %q", streamResp.Header.Get("Content-Disposition"))
+	}
+	if !bytes.Equal(gotSlice, mediaBytes[15:35]) {
+		t.Fatalf("range bytes mismatch: got=%q want=%q", gotSlice, mediaBytes[15:35])
+	}
+
+	// 2. Encrypted 800x400 PNG -> downscaled 200x100 JPEG thumbnail via /thumbnail?w=200
+	srcImg := image.NewRGBA(image.Rect(0, 0, 800, 400))
+	for y := 0; y < 400; y++ {
+		for x := 0; x < 800; x++ {
+			srcImg.Set(x, y, color.RGBA{R: 40, G: 120, B: 200, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, srcImg); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	imgResp, imgFile := env.uploadFile(t, token, "photo.png", pngBuf.Bytes(), map[string]string{
+		"encryption_mode": "managed",
+	}, nil)
+	_ = imgResp.Body.Close()
+	if imgResp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload png failed: %d", imgResp.StatusCode)
+	}
+
+	thumbResp := env.doJSON(t, http.MethodGet, "/api/v1/files/"+imgFile.ID+"/thumbnail?w=200", token, nil, nil)
+	thumbBytes, _ := io.ReadAll(thumbResp.Body)
+	_ = thumbResp.Body.Close()
+	if thumbResp.StatusCode != http.StatusOK || thumbResp.Header.Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("expected 200 image/jpeg thumbnail, got status=%d ct=%q", thumbResp.StatusCode, thumbResp.Header.Get("Content-Type"))
+	}
+	decodedThumb, err := jpeg.Decode(bytes.NewReader(thumbBytes))
+	if err != nil {
+		t.Fatalf("decode JPEG thumbnail: %v", err)
+	}
+	if decodedThumb.Bounds().Dx() != 200 || decodedThumb.Bounds().Dy() != 100 {
+		t.Fatalf("expected 200x100 thumbnail, got %dx%d", decodedThumb.Bounds().Dx(), decodedThumb.Bounds().Dy())
 	}
 }

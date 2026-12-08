@@ -246,6 +246,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		trustedProxies: deps.TrustedProxies,
 		logger:         deps.Logger,
 	}
+	mediaH := newMediaHandler(deps.FileService, deps.MeshCatalog, deps.ReachableURLs, deps.Logger)
 
 	requireAuth := AuthMiddleware(deps.Tokens)
 	limiter := NewRateLimiter(deps.RateLimitRPS, deps.RateLimitBurst)
@@ -346,6 +347,10 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/files/{id}", limitMW(requireAuth(http.HandlerFunc(fileH.getMetadata))))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/download", limitMW(requireAuth(http.HandlerFunc(fileH.download))))
 	rt.handle(http.MethodHead, "/api/v1/files/{id}/download", limitMW(requireAuth(http.HandlerFunc(fileH.download))))
+	rt.handle(http.MethodPost, "/api/v1/files/{id}/stream-token", limitMW(requireAuth(http.HandlerFunc(mediaH.issueStreamToken))))
+	rt.handle(http.MethodGet, "/api/v1/files/{id}/thumbnail", limitMW(requireAuth(http.HandlerFunc(mediaH.thumbnail))))
+	rt.handle(http.MethodGet, "/api/v1/stream/{token}", http.HandlerFunc(mediaH.streamByToken))
+	rt.handle(http.MethodHead, "/api/v1/stream/{token}", http.HandlerFunc(mediaH.streamByToken))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/envelope", limitMW(requireAuth(http.HandlerFunc(pqcH.getFileEnvelope))))
 	rt.handle(http.MethodPut, "/api/v1/files/{id}/envelopes/{recipientId}", limitMW(requireAuth(http.HandlerFunc(pqcH.putRecipientEnvelope))))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/manifest", limitMW(requireAuth(http.HandlerFunc(manifestH.fileManifest))))

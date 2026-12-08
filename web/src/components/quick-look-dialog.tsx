@@ -2,13 +2,17 @@
 
 import * as React from "react";
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Download,
   FileText,
   Lock,
+  Play,
   Share2,
 } from "lucide-react";
+import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -19,7 +23,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { apiFetch, FileRecord } from "@/lib/api";
+import { api, apiFetch, FileRecord } from "@/lib/api";
 import { formatBytes, formatDateTime } from "@/lib/utils";
 
 type PreviewKind = "image" | "video" | "audio" | "pdf" | "text" | "unsupported";
@@ -70,12 +74,16 @@ export function QuickLookDialog({
   const file = index >= 0 && index < files.length ? files[index] : null;
   const [passphrase, setPassphrase] = React.useState("");
   const [blobURL, setBlobURL] = React.useState("");
+  const [streamPath, setStreamPath] = React.useState("");
+  const [streamShareURL, setStreamShareURL] = React.useState("");
+  const [copiedStream, setCopiedStream] = React.useState(false);
   const [textContent, setTextContent] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState("");
 
   const kind = file ? detectPreviewKind(file) : "unsupported";
   const needsPassphrase = file?.encryption_mode === "passphrase";
+  const isStreamableMedia = (kind === "video" || kind === "audio") && (file?.encryption_mode === "managed" || file?.encryption_mode === "none");
 
   const loadPreview = React.useCallback(
     async (target: FileRecord, pass: string) => {
@@ -88,7 +96,16 @@ export function QuickLookDialog({
       setLoading(true);
       setError("");
       setTextContent(null);
+      setStreamPath("");
+      setStreamShareURL("");
       try {
+        // Direct O(1) HTTP Range streaming for video/audio without downloading the full file into RAM!
+        if ((k === "video" || k === "audio") && !pass && (target.encryption_mode === "managed" || target.encryption_mode === "none")) {
+          const tok = await api.createStreamToken(target.id);
+          setStreamPath(tok.stream_path);
+          setStreamShareURL(tok.stream_url);
+          return;
+        }
         const headers: Record<string, string> = {};
         if (pass) headers["X-File-Passphrase"] = pass;
         const resp = await apiFetch(`/api/v1/files/${encodeURIComponent(target.id)}/download`, { headers });
@@ -119,6 +136,9 @@ export function QuickLookDialog({
     setPassphrase("");
     setError("");
     setTextContent(null);
+    setStreamPath("");
+    setStreamShareURL("");
+    setCopiedStream(false);
     setBlobURL((prev) => {
       if (prev) URL.revokeObjectURL(prev);
       return "";
@@ -195,10 +215,13 @@ export function QuickLookDialog({
           ) : kind === "image" && blobURL ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img src={blobURL} alt={file.name} className="max-h-[55dvh] rounded-lg object-contain" />
-          ) : kind === "video" && blobURL ? (
-            <video src={blobURL} controls playsInline className="max-h-[55dvh] w-full rounded-lg" />
-          ) : kind === "audio" && blobURL ? (
-            <audio src={blobURL} controls className="w-full max-w-md" />
+          ) : kind === "video" && (streamPath || blobURL) ? (
+            <video src={streamPath || blobURL} controls playsInline preload="metadata" className="max-h-[55dvh] w-full rounded-lg bg-black" />
+          ) : kind === "audio" && (streamPath || blobURL) ? (
+            <div className="flex w-full max-w-md flex-col items-center gap-3 py-6">
+              <Play className="h-8 w-8 text-muted-foreground" />
+              <audio src={streamPath || blobURL} controls preload="metadata" className="w-full" />
+            </div>
           ) : kind === "pdf" && blobURL ? (
             <iframe src={blobURL} title={file.name} className="h-[55dvh] w-full rounded-lg border-0 bg-white" />
           ) : kind === "text" && textContent !== null ? (
@@ -241,7 +264,22 @@ export function QuickLookDialog({
             </Button>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {isStreamableMedia && streamShareURL && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  navigator.clipboard.writeText(streamShareURL).catch(() => {});
+                  setCopiedStream(true);
+                  setTimeout(() => setCopiedStream(false), 1800);
+                  toast.success("Copied direct stream URL (paste into VLC / MPV)");
+                }}
+              >
+                {copiedStream ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                Stream URL (VLC)
+              </Button>
+            )}
             <Button variant="outline" size="sm" onClick={() => onShare(file)}>
               <Share2 className="h-4 w-4" /> Share &amp; QR
             </Button>
