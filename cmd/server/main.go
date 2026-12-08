@@ -110,6 +110,8 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runUpdate(args[1:], out, errOut)
 	case "tray":
 		return runTray(args[1:], out, errOut)
+	case "context-menu":
+		return runContextMenu(args[1:], out, errOut)
 	case "version", "--version", "-v":
 		fmt.Fprintln(out, buildinfo.String())
 		return nil
@@ -160,6 +162,7 @@ Usage:
   go-share restore   --input ARCHIVE.tar.gz --target-dir PATH [--force]
   go-share update    [--check] [--version vX.Y.Z] [--force]
   go-share tray      [--config PATH] [--install-autostart | --uninstall-autostart]
+  go-share context-menu <install|uninstall|status> [--to NODE_OR_URL] [--exe PATH]
   go-share version
   go-share help
 
@@ -189,7 +192,8 @@ Commands:
   backup    Create a verified tar.gz backup of config, local DB state, certs, and blobs
   restore   Extract and SHA-256 verify a go-share backup archive
   update    Download, SHA-384 verify, and atomically install the latest Go-Share release
-  tray      Launch native Windows/Linux system tray icon (Open Portal, Paste & Broadcast, Start/Stop)
+  tray          Launch native Windows/Linux system tray icon (Open Portal, Paste & Broadcast, Start/Stop)
+  context-menu  Install/uninstall OS file-manager right-click 'Send with Go-Share' menu (Windows HKCU / Linux / macOS)
   version   Print embedded version, commit, and Go toolchain build metadata
 `)
 }
