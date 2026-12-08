@@ -13,6 +13,7 @@ import {
   FileVideo,
   Folder,
   FolderUp,
+  HardDrive,
   History,
   LayoutGrid,
   List as ListIcon,
@@ -480,6 +481,16 @@ function FilesWorkspace() {
       loadFiles();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Version restore failed");
+    }
+  };
+
+  const handleEvictLocalCopy = async (f: FileRecord) => {
+    try {
+      await api.evictLocalCopy(f.id);
+      toast.success(`Freed ${formatBytes(f.size)} locally — "${f.name}" remains downloadable from paired peer`);
+      loadFiles();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not evict local copy");
     }
   };
 
@@ -953,6 +964,7 @@ function FilesWorkspace() {
               const selfId = selfNode?.node_id || "";
               const reps = f.replicas && f.replicas.length > 0 ? f.replicas : f.origin_node_id ? [f.origin_node_id] : [];
               const isLocal = !selfId || reps.includes(selfId);
+              const hasRemoteCopy = Boolean(selfId && reps.some((r) => r !== selfId));
               const pushTargets = isLocal ? pairedPeers.filter((p) => !reps.includes(p.node_id)) : [];
               const isSelected = selectedIds.has(f.id);
               const kind = detectPreviewKind(f);
@@ -1055,6 +1067,11 @@ function FilesWorkspace() {
                             <span className="ml-auto font-mono text-[10px] text-muted-foreground">v{f.version}</span>
                           )}
                         </DropdownMenuItem>
+                        {isLocal && hasRemoteCopy && (
+                          <DropdownMenuItem onClick={() => handleEvictLocalCopy(f)}>
+                            <HardDrive className="h-3.5 w-3.5 text-muted-foreground" /> Evict Local Copy
+                          </DropdownMenuItem>
+                        )}
                         <DropdownMenuItem
                           className="text-destructive focus:text-destructive"
                           onClick={() => handleMoveToTrash(f)}
@@ -1094,6 +1111,7 @@ function FilesWorkspace() {
                 const selfId = selfNode?.node_id || "";
                 const reps = f.replicas && f.replicas.length > 0 ? f.replicas : f.origin_node_id ? [f.origin_node_id] : [];
                 const isLocal = !selfId || reps.includes(selfId);
+                const hasRemoteCopy = Boolean(selfId && reps.some((r) => r !== selfId));
                 const pushTargets = isLocal ? pairedPeers.filter((p) => !reps.includes(p.node_id)) : [];
                 const isSelected = selectedIds.has(f.id);
 
@@ -1253,6 +1271,11 @@ function FilesWorkspace() {
                                 <span className="ml-auto font-mono text-[10px] text-muted-foreground">v{f.version}</span>
                               )}
                             </DropdownMenuItem>
+                            {isLocal && hasRemoteCopy && (
+                              <DropdownMenuItem onClick={() => handleEvictLocalCopy(f)}>
+                                <HardDrive className="h-3.5 w-3.5 text-muted-foreground" /> Evict Local Copy
+                              </DropdownMenuItem>
+                            )}
                             <DropdownMenuItem
                               className="text-destructive focus:text-destructive"
                               onClick={() => handleMoveToTrash(f)}
