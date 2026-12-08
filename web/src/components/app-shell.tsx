@@ -21,13 +21,14 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { BrandLogo, BrandWordmark } from "@/components/brand-logo";
-import { useApp } from "@/components/providers";
+import { useAuth, useMesh, useSSE } from "@/components/providers";
 import { UploadDock } from "@/components/upload-dock";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, FileRecord, StorageSummary } from "@/lib/api";
+import { isSafeHTTPURL } from "@/lib/preview";
 import { cn, formatBytes } from "@/lib/utils";
 
 const NAV_ITEMS = [
@@ -39,14 +40,19 @@ const NAV_ITEMS = [
   { href: "/security", label: "Security", shortLabel: "Security", icon: ShieldCheck, mobile: false },
 ] as const;
 
+const MOBILE_NAV_ITEMS = NAV_ITEMS.filter((i) => i.mobile);
+
 function preferredNodeURL(urls?: string[]): string {
   if (!urls || urls.length === 0) return "";
-  const direct = urls.find((u) => !u.includes(".local") && !u.includes("127.0.0.1") && !u.includes("localhost"));
-  return direct || urls[0];
+  const safe = urls.filter((u) => isSafeHTTPURL(u));
+  if (safe.length === 0) return "";
+  const direct = safe.find((u) => !u.includes(".local") && !u.includes("127.0.0.1") && !u.includes("localhost"));
+  return direct || safe[0];
 }
 
 function AuthGate() {
-  const { selfNode, loginWithTokens } = useApp();
+  const { loginWithTokens } = useAuth();
+  const { selfNode } = useMesh();
   const [email, setEmail] = React.useState("");
   const [name, setName] = React.useState("");
   const [password, setPassword] = React.useState("");
@@ -101,20 +107,20 @@ function AuthGate() {
   };
 
   return (
-    <div className="flex min-h-[100svh] flex-col items-center justify-center bg-background px-4 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] pt-[calc(1.5rem+env(safe-area-inset-top,0px))]">
+    <div className="flex min-h-[100svh] flex-col items-center justify-center bg-background px-4 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[calc(1.5rem+env(safe-area-inset-top,0px))]">
       <div className="w-full max-w-[360px] space-y-7">
         <div className="flex flex-col items-center text-center">
           <BrandLogo size={40} />
           <h1 className="mt-5 text-2xl font-semibold tracking-[-0.03em]">Sign in to Go-Share</h1>
-          <p className="mt-1.5 text-sm text-muted-foreground">
+          <p className="mt-1.5 max-w-full truncate text-sm text-muted-foreground">
             {selfNode ? `${selfNode.name} · ${selfNode.hostname}` : "Zero-cloud encrypted LAN file mesh"}
           </p>
         </div>
 
         {unreachable && !selfNode && (
-          <div className="space-y-2.5 rounded-xl border border-border bg-muted/40 p-3.5 text-xs">
+          <div className="gs-bar-enter space-y-2.5 rounded-xl border border-border bg-muted/40 p-3.5 text-xs">
             <p className="font-medium text-foreground">
-              Server unreachable at <span className="font-mono">{currentHost || "this address"}</span>
+              Server unreachable at <span className="break-all font-mono">{currentHost || "this address"}</span>
             </p>
             <p className="text-muted-foreground">
               {localhostURL
@@ -125,7 +131,7 @@ function AuthGate() {
               {localhostURL && (
                 <a
                   href={localhostURL}
-                  className="inline-flex h-7 items-center rounded-md bg-foreground px-2.5 text-xs font-medium text-background hover:opacity-90"
+                  className="inline-flex h-7 items-center rounded-md bg-foreground px-2.5 text-xs font-medium text-background transition-[opacity,transform] duration-150 ease-out-quint hover:opacity-90 active:scale-[0.97]"
                 >
                   Open localhost
                 </a>
@@ -234,77 +240,42 @@ interface PaletteEntry {
   run: () => void;
 }
 
-export function AppShell({
-  children,
-  allowGuest = false,
+const CommandPalette = React.memo(function CommandPalette({
+  open,
+  onOpenChange,
+  onToggleTheme,
 }: {
-  children: React.ReactNode;
-  allowGuest?: boolean;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onToggleTheme: () => void;
 }) {
-  const { user, authLoading, selfNode, peers, sseStatus, eventTick, logout, refreshPeers } = useApp();
-  const pathname = usePathname();
+  const { user, logout } = useAuth();
+  const { peers, refreshPeers } = useMesh();
   const router = useRouter();
-  const { resolvedTheme, setTheme } = useTheme();
-  const [cmdOpen, setCmdOpen] = React.useState(false);
+  const { resolvedTheme } = useTheme();
   const [cmdQuery, setCmdQuery] = React.useState("");
   const [cmdIndex, setCmdIndex] = React.useState(0);
   const [recentFiles, setRecentFiles] = React.useState<FileRecord[]>([]);
-  const [storage, setStorage] = React.useState<StorageSummary | null>(null);
+  const listRef = React.useRef<HTMLDivElement | null>(null);
 
   React.useEffect(() => {
-    if (!user) {
-      setStorage(null);
-      return;
-    }
-    api
-      .getStorageSummary()
-      .then((s) => setStorage(s))
-      .catch(() => {});
-  }, [user, eventTick["file.created"], eventTick["file.deleted"], eventTick["drop.received"]]);
-
-  // Keep mobile status bar theme-color synced when user toggles theme manually
-  React.useEffect(() => {
-    if (typeof document === "undefined" || !resolvedTheme) return;
-    const color = resolvedTheme === "dark" ? "#09090b" : "#fcfcfc";
-    let tag = document.querySelector('meta[name="theme-color"]:not([media])');
-    if (!tag) {
-      tag = document.createElement("meta");
-      tag.setAttribute("name", "theme-color");
-      document.head.appendChild(tag);
-    }
-    tag.setAttribute("content", color);
-  }, [resolvedTheme]);
-
-  // Global Cmd/Ctrl+K command palette shortcut (0ms open/close)
-  React.useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setCmdOpen((o) => !o);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
-
-  React.useEffect(() => {
-    if (!cmdOpen) {
+    if (!open) {
       setCmdQuery("");
       setCmdIndex(0);
+      setRecentFiles([]);
       return;
     }
     if (!user) return;
+    const controller = new AbortController();
     api
-      .listFiles({ limit: 12 })
+      .listFiles({ limit: 12 }, controller.signal)
       .then((res) => setRecentFiles(res.items || []))
       .catch(() => {});
-  }, [cmdOpen, user]);
-
-  const toggleTheme = React.useCallback(() => {
-    setTheme(resolvedTheme === "dark" ? "light" : "dark");
-  }, [resolvedTheme, setTheme]);
+    return () => controller.abort();
+  }, [open, user]);
 
   const paletteEntries = React.useMemo<PaletteEntry[]>(() => {
+    if (!open) return [];
     const q = cmdQuery.trim().toLowerCase();
     const items: PaletteEntry[] = [];
 
@@ -347,7 +318,7 @@ export function AppShell({
           online: p.online,
           icon: <Network className="h-4 w-4 text-muted-foreground" />,
           run: () => {
-            if (target) window.open(target, "_blank", "noopener");
+            if (target) window.open(target, "_blank", "noopener,noreferrer");
           },
         });
       }
@@ -358,8 +329,13 @@ export function AppShell({
         id: "act:theme",
         group: "Actions",
         label: resolvedTheme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode",
-        icon: resolvedTheme === "dark" ? <Sun className="h-4 w-4 text-muted-foreground" /> : <Moon className="h-4 w-4 text-muted-foreground" />,
-        run: toggleTheme,
+        icon:
+          resolvedTheme === "dark" ? (
+            <Sun className="h-4 w-4 text-muted-foreground" />
+          ) : (
+            <Moon className="h-4 w-4 text-muted-foreground" />
+          ),
+        run: onToggleTheme,
       },
       {
         id: "act:refresh-mesh",
@@ -388,18 +364,184 @@ export function AppShell({
     }
 
     return items;
-  }, [cmdQuery, recentFiles, peers, resolvedTheme, toggleTheme, refreshPeers, user, logout, router]);
+  }, [open, cmdQuery, recentFiles, peers, resolvedTheme, onToggleTheme, refreshPeers, user, logout, router]);
 
   React.useEffect(() => {
     setCmdIndex(0);
   }, [cmdQuery]);
 
+  // Keep active keyboard-selected item scrolled into view inside the palette list.
+  React.useEffect(() => {
+    if (!open || !listRef.current) return;
+    const activeEl = listRef.current.querySelector<HTMLElement>(`[data-palette-idx="${cmdIndex}"]`);
+    activeEl?.scrollIntoView({ block: "nearest" });
+  }, [open, cmdIndex]);
+
   const executeEntry = (entry?: PaletteEntry) => {
     if (!entry) return;
-    setCmdOpen(false);
+    onOpenChange(false);
     setCmdQuery("");
     entry.run();
   };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent instant className="max-w-lg gap-3 p-3.5">
+        <DialogHeader className="sr-only">
+          <DialogTitle>Quick Navigation &amp; Command Palette</DialogTitle>
+        </DialogHeader>
+        <div className="flex items-center gap-2 border-b border-border/60 pb-2.5 pr-6">
+          <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
+          <input
+            autoFocus
+            type="text"
+            enterKeyHint="go"
+            placeholder="Jump to workspace, file, LAN node, or action..."
+            value={cmdQuery}
+            onChange={(e) => setCmdQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setCmdIndex((i) => (paletteEntries.length ? (i + 1) % paletteEntries.length : 0));
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setCmdIndex((i) =>
+                  paletteEntries.length ? (i - 1 + paletteEntries.length) % paletteEntries.length : 0
+                );
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                executeEntry(paletteEntries[cmdIndex]);
+              }
+            }}
+            className="w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+          />
+        </div>
+
+        <div ref={listRef} className="max-h-[45dvh] space-y-0.5 overflow-y-auto overscroll-contain sm:max-h-72">
+          {paletteEntries.length === 0 ? (
+            <p className="py-8 text-center text-xs text-muted-foreground">No matching workspaces, files, or nodes.</p>
+          ) : (
+            paletteEntries.map((entry, idx) => {
+              const prevGroup = idx > 0 ? paletteEntries[idx - 1].group : null;
+              const selected = idx === cmdIndex;
+              return (
+                <React.Fragment key={entry.id}>
+                  {entry.group !== prevGroup && (
+                    <p className="px-2.5 pb-1 pt-2.5 text-[10px] font-medium uppercase tracking-wider text-muted-foreground first:pt-0">
+                      {entry.group}
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    data-palette-idx={idx}
+                    onMouseEnter={() => setCmdIndex(idx)}
+                    onClick={() => executeEntry(entry)}
+                    className={cn(
+                      "flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-sm transition-colors duration-75",
+                      selected ? "bg-secondary text-foreground" : "text-foreground/85"
+                    )}
+                  >
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <span className="shrink-0">{entry.icon}</span>
+                      <span className="truncate font-medium">{entry.label}</span>
+                    </span>
+                    <span className="flex shrink-0 items-center gap-2">
+                      {entry.meta && (
+                        <span className="hidden max-w-[160px] truncate font-mono text-[11px] text-muted-foreground tabular-nums sm:inline">
+                          {entry.meta}
+                        </span>
+                      )}
+                      {typeof entry.online === "boolean" && (
+                        <span
+                          className={cn(
+                            "h-1.5 w-1.5 rounded-full",
+                            entry.online ? "bg-emerald-500" : "bg-muted-foreground/40"
+                          )}
+                        />
+                      )}
+                    </span>
+                  </button>
+                </React.Fragment>
+              );
+            })
+          )}
+        </div>
+
+        <div className="hidden items-center justify-between border-t border-border/60 pt-2 text-[11px] text-muted-foreground sm:flex">
+          <span>↑↓ Navigate · ↵ Open · Esc Close</span>
+          <span className="font-mono tabular-nums">{paletteEntries.length}</span>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+});
+
+export function AppShell({
+  children,
+  allowGuest = false,
+}: {
+  children: React.ReactNode;
+  allowGuest?: boolean;
+}) {
+  const { user, authLoading, logout } = useAuth();
+  const { selfNode, peers } = useMesh();
+  const { sseStatus, eventTick } = useSSE();
+  const pathname = usePathname();
+  const { resolvedTheme, setTheme } = useTheme();
+  const [cmdOpen, setCmdOpen] = React.useState(false);
+  const [storage, setStorage] = React.useState<StorageSummary | null>(null);
+
+  const fileCreatedTick = eventTick["file.created"] || 0;
+  const fileDeletedTick = eventTick["file.deleted"] || 0;
+  const dropReceivedTick = eventTick["drop.received"] || 0;
+
+  React.useEffect(() => {
+    if (!user) {
+      setStorage(null);
+      return;
+    }
+    let active = true;
+    api
+      .getStorageSummary()
+      .then((s) => {
+        if (active) setStorage(s);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [user, fileCreatedTick, fileDeletedTick, dropReceivedTick]);
+
+  // Keep mobile status bar theme-color synced when user toggles theme manually
+  React.useEffect(() => {
+    if (typeof document === "undefined" || !resolvedTheme) return;
+    const color = resolvedTheme === "dark" ? "#09090b" : "#fcfcfc";
+    let tag = document.querySelector('meta[name="theme-color"]:not([media])');
+    if (!tag) {
+      tag = document.createElement("meta");
+      tag.setAttribute("name", "theme-color");
+      document.head.appendChild(tag);
+    }
+    tag.setAttribute("content", color);
+  }, [resolvedTheme]);
+
+  // Global Cmd/Ctrl+K command palette shortcut (0ms open/close)
+  React.useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdOpen((o) => !o);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const toggleTheme = React.useCallback(() => {
+    setTheme(resolvedTheme === "dark" ? "light" : "dark");
+  }, [resolvedTheme, setTheme]);
+
+  const onlinePeers = React.useMemo(() => peers.filter((p) => p.online).length, [peers]);
 
   if (authLoading) {
     return (
@@ -416,8 +558,11 @@ export function AppShell({
     return <AuthGate />;
   }
 
-  const onlinePeers = peers.filter((p) => p.online).length;
   const isDark = resolvedTheme === "dark";
+  const storageRatio =
+    storage && storage.user_quota_bytes > 0
+      ? Math.min(1, Math.max(0, storage.user_used_bytes / storage.user_quota_bytes))
+      : 0;
 
   return (
     <div className="flex min-h-[100dvh] bg-background">
@@ -457,7 +602,7 @@ export function AppShell({
           })}
         </nav>
 
-        {/* Quiet Borderless Footer (no nested card box) */}
+        {/* Quiet Borderless Footer */}
         <div className="mt-4 space-y-3 border-t border-border/60 px-2 pt-4 text-xs">
           {selfNode && (
             <div className="space-y-0.5">
@@ -478,10 +623,10 @@ export function AppShell({
           {storage && (
             <div className="space-y-1.5 border-t border-border/50 pt-2.5 text-[11px] text-muted-foreground">
               <div className="flex items-center justify-between gap-2 tabular-nums">
-                <span className="inline-flex items-center gap-1.5">
+                <span className="inline-flex shrink-0 items-center gap-1.5">
                   <HardDrive className="h-3 w-3" /> Local
                 </span>
-                <span className="font-mono text-foreground">
+                <span className="truncate whitespace-nowrap font-mono text-foreground">
                   {formatBytes(storage.user_used_bytes)}
                   {storage.user_quota_bytes > 0 ? ` / ${formatBytes(storage.user_quota_bytes)}` : ""}
                 </span>
@@ -489,15 +634,13 @@ export function AppShell({
               {storage.user_quota_bytes > 0 && (
                 <div className="h-1 w-full overflow-hidden rounded-full bg-secondary">
                   <div
-                    className="h-full rounded-full bg-foreground transition-[width] duration-200"
-                    style={{
-                      width: `${Math.min(100, Math.round((storage.user_used_bytes / storage.user_quota_bytes) * 100))}%`,
-                    }}
+                    className="h-full w-full origin-left rounded-full bg-foreground transition-transform duration-200 ease-out-quint"
+                    style={{ transform: `scaleX(${storageRatio})` }}
                   />
                 </div>
               )}
               {storage.reclaimable_bytes > 0 && (
-                <p className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                <p className="truncate font-mono text-[10px] text-muted-foreground tabular-nums">
                   {formatBytes(storage.reclaimable_bytes)} safely replicated
                 </p>
               )}
@@ -513,6 +656,7 @@ export function AppShell({
                 className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
                 onClick={logout}
                 title="Sign Out"
+                aria-label="Sign Out"
               >
                 <LogOut className="h-3.5 w-3.5" />
               </Button>
@@ -523,27 +667,27 @@ export function AppShell({
 
       {/* Main Content Column */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="glass-chrome sticky top-0 z-30 flex min-h-13 items-center justify-between gap-3 border-b border-border/60 px-4 pt-[env(safe-area-inset-top,0px)] lg:px-8">
-          <div className="flex items-center gap-3">
-            <Link href="/" className="lg:hidden">
+        <header className="glass-chrome sticky top-0 z-30 flex min-h-[3.25rem] items-center justify-between gap-3 border-b border-border/60 pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[env(safe-area-inset-top,0px)] lg:px-8">
+          <div className="flex min-w-0 items-center gap-3">
+            <Link href="/" className="shrink-0 lg:hidden">
               <BrandWordmark size={22} />
             </Link>
 
             <button
               type="button"
               onClick={() => setCmdOpen(true)}
-              className="hidden h-8 w-64 items-center justify-between rounded-md border border-border/80 bg-secondary/40 px-2.5 text-xs text-muted-foreground transition-[background-color,border-color,transform] duration-150 ease-out-quint hover:bg-secondary/80 active:scale-[0.98] sm:flex"
+              className="hidden h-8 w-56 items-center justify-between rounded-md border border-border/80 bg-secondary/40 px-2.5 text-xs text-muted-foreground transition-[background-color,border-color,transform] duration-150 ease-out-quint hover:bg-secondary/80 active:scale-[0.98] sm:flex md:w-64"
             >
-              <span className="flex items-center gap-2">
-                <Search className="h-3.5 w-3.5" /> Search files, nodes, actions...
+              <span className="flex min-w-0 items-center gap-2 truncate">
+                <Search className="h-3.5 w-3.5 shrink-0" /> <span className="truncate">Search files, nodes, actions...</span>
               </span>
-              <kbd className="rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+              <kbd className="shrink-0 rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
                 ⌘K
               </kbd>
             </button>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <Button
               variant="ghost"
               size="icon"
@@ -555,22 +699,33 @@ export function AppShell({
             </Button>
 
             {user ? (
-              <span className="inline-flex items-center gap-1.5 px-2 text-xs text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5 px-1.5 text-xs text-muted-foreground sm:px-2">
                 <span
                   className={cn(
                     "h-1.5 w-1.5 rounded-full",
-                    sseStatus === "connected" ? "bg-emerald-500" : "bg-amber-500 animate-pulse"
+                    sseStatus === "connected" ? "bg-emerald-500" : "animate-pulse bg-amber-500 motion-reduce:animate-none"
                   )}
                 />
                 <span className="hidden sm:inline">{sseStatus === "connected" ? "Live" : "Connecting"}</span>
               </span>
             ) : (
-              <Link href="/">
-                <Button size="sm" variant="outline">
-                  Sign In
-                </Button>
-              </Link>
+              <Button size="sm" variant="outline" asChild>
+                <Link href="/">Sign In</Link>
+              </Button>
             )}
+
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-8 w-8 text-muted-foreground hover:text-foreground lg:hidden"
+              title="Security & Root CA"
+              aria-label="Security & Root CA"
+              asChild
+            >
+              <Link href="/security">
+                <ShieldCheck className={cn("h-4 w-4", pathname === "/security" && "text-foreground")} />
+              </Link>
+            </Button>
 
             <Button
               variant="ghost"
@@ -582,14 +737,14 @@ export function AppShell({
             >
               <Sun
                 className={cn(
-                  "h-4 w-4 transition-[transform,opacity,filter] duration-150 ease-out-quint",
-                  isDark ? "scale-[0.85] opacity-0 blur-[2px]" : "scale-100 opacity-100 blur-0"
+                  "h-4 w-4 transition-[transform,opacity] duration-150 ease-out-quint",
+                  isDark ? "-rotate-45 scale-75 opacity-0" : "rotate-0 scale-100 opacity-100"
                 )}
               />
               <Moon
                 className={cn(
-                  "absolute h-4 w-4 transition-[transform,opacity,filter] duration-150 ease-out-quint",
-                  isDark ? "scale-100 opacity-100 blur-0" : "scale-[0.85] opacity-0 blur-[2px]"
+                  "absolute h-4 w-4 transition-[transform,opacity] duration-150 ease-out-quint",
+                  isDark ? "rotate-0 scale-100 opacity-100" : "rotate-45 scale-75 opacity-0"
                 )}
               />
             </Button>
@@ -609,7 +764,7 @@ export function AppShell({
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6 pb-[calc(5.5rem+env(safe-area-inset-bottom,0px))] lg:px-8 lg:py-8">
+        <main className="mx-auto w-full max-w-5xl flex-1 py-6 pb-[calc(5.5rem+env(safe-area-inset-bottom,0px))] pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] lg:px-8 lg:py-8 lg:pb-8">
           {children}
         </main>
       </div>
@@ -617,10 +772,10 @@ export function AppShell({
       {/* Mobile Native-Style Frosted Bottom Tab Bar */}
       <nav
         aria-label="Primary navigation"
-        className="glass-chrome fixed inset-x-0 bottom-0 z-30 border-t border-border/60 px-2 pb-[env(safe-area-inset-bottom,0px)] pt-1 lg:hidden"
+        className="glass-chrome fixed inset-x-0 bottom-0 z-30 border-t border-border/60 pb-[env(safe-area-inset-bottom,0px)] pl-[max(0.5rem,env(safe-area-inset-left,0px))] pr-[max(0.5rem,env(safe-area-inset-right,0px))] pt-1 lg:hidden"
       >
         <div className="mx-auto grid max-w-md grid-cols-5 gap-1">
-          {NAV_ITEMS.filter((i) => i.mobile).map((item) => {
+          {MOBILE_NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active =
               pathname === item.href ||
@@ -650,94 +805,7 @@ export function AppShell({
 
       <UploadDock />
 
-      {/* Instant 0ms Command Palette */}
-      <Dialog open={cmdOpen} onOpenChange={setCmdOpen}>
-        <DialogContent instant className="max-w-lg gap-3 p-3.5">
-          <DialogHeader className="sr-only">
-            <DialogTitle>Quick Navigation &amp; Command Palette</DialogTitle>
-          </DialogHeader>
-          <div className="flex items-center gap-2 border-b border-border/60 pb-2.5 pr-6">
-            <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
-            <input
-              autoFocus
-              type="text"
-              enterKeyHint="go"
-              placeholder="Jump to workspace, file, LAN node, or action..."
-              value={cmdQuery}
-              onChange={(e) => setCmdQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "ArrowDown") {
-                  e.preventDefault();
-                  setCmdIndex((i) => (paletteEntries.length ? (i + 1) % paletteEntries.length : 0));
-                } else if (e.key === "ArrowUp") {
-                  e.preventDefault();
-                  setCmdIndex((i) =>
-                    paletteEntries.length ? (i - 1 + paletteEntries.length) % paletteEntries.length : 0
-                  );
-                } else if (e.key === "Enter") {
-                  e.preventDefault();
-                  executeEntry(paletteEntries[cmdIndex]);
-                }
-              }}
-              className="w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
-            />
-          </div>
-
-          <div className="max-h-72 space-y-0.5 overflow-y-auto overscroll-contain">
-            {paletteEntries.length === 0 ? (
-              <p className="py-8 text-center text-xs text-muted-foreground">No matching workspaces, files, or nodes.</p>
-            ) : (
-              paletteEntries.map((entry, idx) => {
-                const prevGroup = idx > 0 ? paletteEntries[idx - 1].group : null;
-                const selected = idx === cmdIndex;
-                return (
-                  <React.Fragment key={entry.id}>
-                    {entry.group !== prevGroup && (
-                      <p className="px-2.5 pb-1 pt-2.5 text-[10px] font-medium uppercase tracking-wider text-muted-foreground first:pt-0">
-                        {entry.group}
-                      </p>
-                    )}
-                    <button
-                      type="button"
-                      onMouseEnter={() => setCmdIndex(idx)}
-                      onClick={() => executeEntry(entry)}
-                      className={cn(
-                        "flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-sm transition-colors duration-75",
-                        selected ? "bg-secondary text-foreground" : "text-foreground/85"
-                      )}
-                    >
-                      <span className="flex min-w-0 items-center gap-2.5">
-                        <span className="shrink-0">{entry.icon}</span>
-                        <span className="truncate font-medium">{entry.label}</span>
-                      </span>
-                      <span className="flex shrink-0 items-center gap-2">
-                        {entry.meta && (
-                          <span className="hidden max-w-[160px] truncate font-mono text-[11px] text-muted-foreground tabular-nums sm:inline">
-                            {entry.meta}
-                          </span>
-                        )}
-                        {typeof entry.online === "boolean" && (
-                          <span
-                            className={cn(
-                              "h-1.5 w-1.5 rounded-full",
-                              entry.online ? "bg-emerald-500" : "bg-muted-foreground/40"
-                            )}
-                          />
-                        )}
-                      </span>
-                    </button>
-                  </React.Fragment>
-                );
-              })
-            )}
-          </div>
-
-          <div className="hidden items-center justify-between border-t border-border/60 pt-2 text-[11px] text-muted-foreground sm:flex">
-            <span>↑↓ Navigate · ↵ Open · Esc Close</span>
-            <span className="font-mono tabular-nums">{paletteEntries.length}</span>
-          </div>
-        </DialogContent>
-      </Dialog>
+      <CommandPalette open={cmdOpen} onOpenChange={setCmdOpen} onToggleTheme={toggleTheme} />
     </div>
   );
 }

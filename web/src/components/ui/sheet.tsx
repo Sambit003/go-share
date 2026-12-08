@@ -18,7 +18,7 @@ const SheetContent = React.forwardRef<
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        "fixed inset-y-0 z-50 flex w-72 flex-col overflow-y-auto overscroll-contain border bg-background p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] pt-[calc(1.25rem+env(safe-area-inset-top,0px))] shadow-2xl",
+        "fixed inset-y-0 z-50 flex w-72 max-w-[85vw] flex-col overflow-y-auto overscroll-contain border bg-background p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] pt-[calc(1.25rem+env(safe-area-inset-top,0px))] shadow-2xl",
         side === "left" ? "gs-sheet-left left-0 border-r" : "gs-sheet-right right-0 border-l",
         className
       )}

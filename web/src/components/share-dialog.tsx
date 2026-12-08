@@ -11,9 +11,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, FileManifest, FileRecord, ShareLink } from "@/lib/api";
+import { downloadBlobSafely, safeCopyText } from "@/lib/preview";
 import { formatDateTime, truncateHash } from "@/lib/utils";
 
-export function ShareDialog({
+export const ShareDialog = React.memo(function ShareDialog({
   file,
   onClose,
 }: {
@@ -31,22 +32,51 @@ export function ShareDialog({
   const [shareRole, setShareRole] = React.useState<"viewer" | "editor">("viewer");
   const [copied, setCopied] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
+  const copyTimerRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   React.useEffect(() => {
     if (!file) return;
+    let active = true;
     setCreatedToken("");
     setCreatedShareURL("");
     setPassword("");
+    setCopied(false);
+    setLinks([]);
     setManifest(null);
-    api.listShareLinks(file.id).then((res) => setLinks(res.items || [])).catch(() => setLinks([]));
-    api.getManifest(file.id).then(setManifest).catch(() => setManifest(null));
+    api
+      .listShareLinks(file.id)
+      .then((res) => {
+        if (active) setLinks(res.items || []);
+      })
+      .catch(() => {
+        if (active) setLinks([]);
+      });
+    api
+      .getManifest(file.id)
+      .then((m) => {
+        if (active) setManifest(m);
+      })
+      .catch(() => {
+        if (active) setManifest(null);
+      });
+    return () => {
+      active = false;
+    };
   }, [file]);
 
   if (!file) return null;
 
   const shareURL =
     createdShareURL ||
-    (createdToken && typeof window !== "undefined" ? `${window.location.origin}/s/${createdToken}` : "");
+    (createdToken && typeof window !== "undefined"
+      ? `${window.location.origin}/s/${encodeURIComponent(createdToken)}`
+      : "");
 
   const handleCreateLink = async () => {
     setBusy(true);
@@ -60,6 +90,7 @@ export function ShareDialog({
       const res = await api.createShareLink(file.id, body);
       setCreatedToken(res.token);
       setCreatedShareURL(res.share_url || "");
+      setPassword("");
       toast.success("Public share link & QR created");
       const updated = await api.listShareLinks(file.id);
       setLinks(updated.items || []);
@@ -96,32 +127,37 @@ export function ShareDialog({
 
   const copyURL = async () => {
     if (!shareURL) return;
-    await navigator.clipboard.writeText(shareURL).catch(() => {});
+    const ok = await safeCopyText(shareURL);
+    if (!ok) {
+      toast.error("Clipboard unavailable on this origin");
+      return;
+    }
     setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
     toast.success("Share URL copied");
   };
 
   return (
     <Dialog open={!!file} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-xl">
-        <DialogHeader>
-          <DialogTitle className="truncate pr-6">Share &amp; Provenance: {file.name}</DialogTitle>
+      <DialogContent className="max-w-xl p-4 sm:p-6">
+        <DialogHeader className="min-w-0 pr-6">
+          <DialogTitle className="truncate">Share &amp; Provenance: {file.name}</DialogTitle>
           <DialogDescription>
             Create expiring QR links, share directly with LAN accounts, or inspect the FIPS 204 ML-DSA-87 signature.
           </DialogDescription>
         </DialogHeader>
 
-        <Tabs defaultValue="links">
+        <Tabs defaultValue="links" className="min-w-0">
           <TabsList className="grid w-full grid-cols-3">
-            <TabsTrigger value="links">
-              <Link2 className="mr-1.5 h-3.5 w-3.5" /> Public Link
+            <TabsTrigger value="links" className="px-2 text-xs sm:px-3 sm:text-sm">
+              <Link2 className="mr-1 h-3.5 w-3.5 shrink-0" /> <span className="truncate">Link</span>
             </TabsTrigger>
-            <TabsTrigger value="users">
-              <UserPlus className="mr-1.5 h-3.5 w-3.5" /> LAN User
+            <TabsTrigger value="users" className="px-2 text-xs sm:px-3 sm:text-sm">
+              <UserPlus className="mr-1 h-3.5 w-3.5 shrink-0" /> <span className="truncate">LAN User</span>
             </TabsTrigger>
-            <TabsTrigger value="manifest">
-              <ShieldCheck className="mr-1.5 h-3.5 w-3.5" /> ML-DSA-87
+            <TabsTrigger value="manifest" className="px-2 text-xs sm:px-3 sm:text-sm">
+              <ShieldCheck className="mr-1 h-3.5 w-3.5 shrink-0" /> <span className="truncate">ML-DSA</span>
             </TabsTrigger>
           </TabsList>
 
@@ -129,6 +165,7 @@ export function ShareDialog({
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <Input
                 type="number"
+                inputMode="numeric"
                 min={60}
                 value={ttl}
                 onChange={(e) => setTtl(e.target.value)}
@@ -136,6 +173,7 @@ export function ShareDialog({
               />
               <Input
                 type="number"
+                inputMode="numeric"
                 min={1}
                 value={maxDl}
                 onChange={(e) => setMaxDl(e.target.value)}
@@ -153,16 +191,27 @@ export function ShareDialog({
             </Button>
 
             {shareURL && (
-              <div className="flex flex-col items-center gap-3 rounded-xl border bg-muted/30 p-4">
-                <div className="flex w-full items-center gap-2">
-                  <Input readOnly value={shareURL} className="font-mono text-xs" />
-                  <Button variant="secondary" size="icon" onClick={copyURL}>
-                    {copied ? <Check className="h-4 w-4 text-emerald-500" /> : <Copy className="h-4 w-4" />}
+              <div className="gs-bar-enter flex flex-col items-center gap-3 rounded-xl border bg-muted/30 p-4">
+                <div className="flex w-full min-w-0 items-center gap-2">
+                  <Input readOnly value={shareURL} className="min-w-0 flex-1 font-mono text-xs" />
+                  <Button
+                    variant="secondary"
+                    size="icon"
+                    className="shrink-0"
+                    onClick={copyURL}
+                    aria-label="Copy share link"
+                    title="Copy share link"
+                  >
+                    {copied ? <Check className="gs-check-pop h-4 w-4 text-emerald-500" /> : <Copy className="h-4 w-4" />}
                   </Button>
                 </div>
                 <div className="rounded-lg bg-white p-2.5 shadow-sm">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={`/api/v1/s/${createdToken}/qr`} alt="Share QR code" className="h-40 w-40" />
+                  <img
+                    src={`/api/v1/s/${encodeURIComponent(createdToken)}/qr`}
+                    alt="Share QR code"
+                    className="h-40 w-40"
+                  />
                 </div>
                 <p className="text-center text-[11px] text-muted-foreground">
                   Scan from any phone on the same Wi-Fi network (uses direct LAN IP).
@@ -174,11 +223,11 @@ export function ShareDialog({
               <div className="space-y-2">
                 <Separator />
                 <p className="text-xs font-medium text-muted-foreground">Active Share Links ({links.length})</p>
-                <div className="max-h-36 space-y-1.5 overflow-y-auto">
+                <div className="max-h-36 space-y-1.5 overflow-y-auto overscroll-contain">
                   {links.map((l) => (
-                    <div key={l.id} className="flex items-center justify-between rounded-lg border px-3 py-2 text-xs">
-                      <div className="space-y-0.5">
-                        <div className="flex items-center gap-2">
+                    <div key={l.id} className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-mono">{l.id.slice(0, 8)}</span>
                           {l.has_password && <Badge variant="secondary">Password</Badge>}
                           <Badge variant="outline">
@@ -186,11 +235,18 @@ export function ShareDialog({
                             {l.max_downloads ? ` / ${l.max_downloads}` : ""} downloads
                           </Badge>
                         </div>
-                        <p className="text-muted-foreground">
+                        <p className="truncate text-muted-foreground">
                           {l.expires_at ? `Expires ${formatDateTime(l.expires_at)}` : "No expiration"}
                         </p>
                       </div>
-                      <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" onClick={() => handleRevoke(l.id)}>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8 shrink-0 text-destructive"
+                        onClick={() => handleRevoke(l.id)}
+                        aria-label={`Revoke link ${l.id.slice(0, 8)}`}
+                        title="Revoke share link"
+                      >
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>
                     </div>
@@ -204,15 +260,16 @@ export function ShareDialog({
             <p className="text-xs text-muted-foreground">
               Grant direct access to another account registered on this node or any paired LAN node.
             </p>
-            <div className="flex gap-2">
+            <div className="flex flex-col gap-2 sm:flex-row">
               <Input
                 type="email"
                 placeholder="collaborator@lan.local"
+                className="min-w-0 flex-1"
                 value={shareEmail}
                 onChange={(e) => setShareEmail(e.target.value)}
               />
               <Select value={shareRole} onValueChange={(v) => setShareRole(v as "viewer" | "editor")}>
-                <SelectTrigger className="w-32">
+                <SelectTrigger className="w-full sm:w-32">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -229,21 +286,21 @@ export function ShareDialog({
           <TabsContent value="manifest" className="space-y-3">
             {manifest ? (
               <div className="space-y-2 rounded-lg border bg-muted/30 p-3 font-mono text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="text-muted-foreground">Algorithm</span>
-                  <Badge variant="success">{manifest.algorithm}</Badge>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="shrink-0 text-muted-foreground">Algorithm</span>
+                  <Badge variant="success" className="shrink-0">{manifest.algorithm}</Badge>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-muted-foreground">Key ID</span>
-                  <span className="truncate">{manifest.key_id}</span>
+                  <span className="shrink-0 text-muted-foreground">Key ID</span>
+                  <span className="min-w-0 truncate">{manifest.key_id}</span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-muted-foreground">SHA-384</span>
-                  <span>{truncateHash(manifest.sha384 || manifest.sha256, 16, 12)}</span>
+                  <span className="shrink-0 text-muted-foreground">SHA-384</span>
+                  <span className="min-w-0 truncate">{truncateHash(manifest.sha384 || manifest.sha256, 12, 10)}</span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-muted-foreground">Signed At</span>
-                  <span>{formatDateTime(manifest.signed_at)}</span>
+                  <span className="shrink-0 text-muted-foreground">Signed At</span>
+                  <span className="min-w-0 truncate">{formatDateTime(manifest.signed_at)}</span>
                 </div>
                 <Separator />
                 <Button
@@ -252,12 +309,7 @@ export function ShareDialog({
                   className="w-full"
                   onClick={() => {
                     const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: "application/json" });
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement("a");
-                    a.href = url;
-                    a.download = `${file.name}.manifest.json`;
-                    a.click();
-                    URL.revokeObjectURL(url);
+                    downloadBlobSafely(blob, `${file.name}.manifest.json`);
                   }}
                 >
                   Download Signed Manifest (.json)
@@ -271,4 +323,4 @@ export function ShareDialog({
       </DialogContent>
     </Dialog>
   );
-}
+});

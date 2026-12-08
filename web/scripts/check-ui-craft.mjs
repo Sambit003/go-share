@@ -21,6 +21,16 @@ const RULES = [
     regex: /\bmin-h-screen\b/g,
     message: "Use min-h-[100dvh] (app shell) or min-h-[100svh] (hero/auth) instead of min-h-screen (mobile URL bar bug).",
   },
+  {
+    name: "no-layout-width-transition",
+    regex: /\btransition-\[width\]/g,
+    message: "Animate transform: scaleX(...) instead of width to stay on the GPU compositor.",
+  },
+  {
+    name: "no-invalid-tailwind-spacing",
+    regex: /\b(min-h-13|pl-4\.5)\b/g,
+    message: "Invalid Tailwind v3 spacing token; use arbitrary value or standard scale.",
+  },
 ];
 
 const violations = [];

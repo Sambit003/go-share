@@ -3,14 +3,17 @@
 import { apiFetch, EncryptionMode, FileRecord, SyncPolicy } from "./api";
 
 export const CHUNK_SIZE = 256 * 1024; // 256 KiB resumable chunks
+const PROGRESS_THROTTLE_MS = 100; // Cap React state updates to ~10 Hz on gigabit LAN
+const MAX_OFFSET_RETRIES = 8;
 
 export interface QueuedUploadItem {
   clientId: string;
-  file: File;
+  file?: File; // Released once completed/cancelled/errored so large File refs don't pin RAM
+  fileName: string;
   folderPath: string;
   description: string;
   encryptionMode: EncryptionMode;
-  passphrase: string;
+  passphrase: string; // Scrubbed to "" once completed/cancelled/errored
   syncPolicy: SyncPolicy;
   sessionId?: string;
   offset: number;
@@ -25,12 +28,22 @@ export async function runResumableUpload(
   item: QueuedUploadItem,
   isPaused: () => boolean,
   isCancelled: () => boolean,
-  onProgress: (patch: Partial<QueuedUploadItem>) => void
+  onProgress: (patch: Partial<QueuedUploadItem>) => void,
+  signal?: AbortSignal
 ): Promise<FileRecord | null> {
-  // If sync_policy is "replicate", use multipart POST /api/v1/files directly (or resumable if local)
+  const fileObj = item.file;
+  if (!fileObj) {
+    throw new Error("File handle is no longer available");
+  }
+
+  // If sync_policy is "replicate", use multipart POST /api/v1/files directly
   if (item.syncPolicy === "replicate") {
+    if (isCancelled() || signal?.aborted) {
+      onProgress({ status: "cancelled", passphrase: "", file: undefined });
+      return null;
+    }
     const fd = new FormData();
-    fd.append("file", item.file, item.file.name);
+    fd.append("file", fileObj, fileObj.name);
     fd.append("encryption_mode", item.encryptionMode);
     fd.append("sync_policy", "replicate");
     if (item.folderPath) fd.append("folder_path", item.folderPath);
@@ -40,7 +53,16 @@ export async function runResumableUpload(
 
     const started = performance.now();
     onProgress({ status: "uploading" });
-    const resp = await apiFetch("/api/v1/files", { method: "POST", headers, body: fd });
+    let resp: Response;
+    try {
+      resp = await apiFetch("/api/v1/files", { method: "POST", headers, body: fd, signal });
+    } catch (err) {
+      if (isCancelled() || signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        onProgress({ status: "cancelled", passphrase: "", file: undefined });
+        return null;
+      }
+      throw err;
+    }
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       throw new Error(data.error || `Upload failed (HTTP ${resp.status})`);
@@ -51,6 +73,8 @@ export async function runResumableUpload(
       speedBps: item.totalSize / elapsedSec,
       status: "completed",
       result: data as FileRecord,
+      passphrase: "",
+      file: undefined,
     });
     return data as FileRecord;
   }
@@ -59,18 +83,28 @@ export async function runResumableUpload(
   let offset = item.offset;
 
   if (!sessionId) {
-    const createResp = await apiFetch("/api/v1/uploads", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        file_name: item.file.name,
-        folder_path: item.folderPath || undefined,
-        content_type: item.file.type || "application/octet-stream",
-        description: item.description,
-        encryption_mode: item.encryptionMode,
-        total_size: item.file.size,
-      }),
-    });
+    let createResp: Response;
+    try {
+      createResp = await apiFetch("/api/v1/uploads", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          file_name: fileObj.name,
+          folder_path: item.folderPath || undefined,
+          content_type: fileObj.type || "application/octet-stream",
+          description: item.description,
+          encryption_mode: item.encryptionMode,
+          total_size: fileObj.size,
+        }),
+        signal,
+      });
+    } catch (err) {
+      if (isCancelled() || signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        onProgress({ status: "cancelled", passphrase: "", file: undefined });
+        return null;
+      }
+      throw err;
+    }
     const sess = await createResp.json().catch(() => ({}));
     if (!createResp.ok) {
       throw new Error(sess.error || `Could not start upload (HTTP ${createResp.status})`);
@@ -82,13 +116,16 @@ export async function runResumableUpload(
     onProgress({ status: "uploading" });
   }
 
+  const encodedSessionId = encodeURIComponent(sessionId);
   const startedAt = performance.now();
   const baseOffset = offset;
+  let lastProgressEmit = 0;
+  let offsetRetries = 0;
 
-  while (offset < item.file.size) {
-    if (isCancelled()) {
-      await apiFetch(`/api/v1/uploads/${sessionId}`, { method: "DELETE" }).catch(() => {});
-      onProgress({ status: "cancelled" });
+  while (offset < fileObj.size) {
+    if (isCancelled() || signal?.aborted) {
+      await apiFetch(`/api/v1/uploads/${encodedSessionId}`, { method: "DELETE" }).catch(() => {});
+      onProgress({ status: "cancelled", passphrase: "", file: undefined });
       return null;
     }
     if (isPaused()) {
@@ -96,43 +133,75 @@ export async function runResumableUpload(
       return null;
     }
 
-    const end = Math.min(offset + CHUNK_SIZE, item.file.size);
-    const slice = item.file.slice(offset, end);
-    const resp = await apiFetch(`/api/v1/uploads/${sessionId}`, {
-      method: "PATCH",
-      headers: {
-        "Content-Type": "application/offset+octet-stream",
-        "Upload-Offset": String(offset),
-      },
-      body: slice,
-    });
+    const end = Math.min(offset + CHUNK_SIZE, fileObj.size);
+    const slice = fileObj.slice(offset, end);
+    let resp: Response;
+    try {
+      resp = await apiFetch(`/api/v1/uploads/${encodedSessionId}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/offset+octet-stream",
+          "Upload-Offset": String(offset),
+        },
+        body: slice,
+        signal,
+      });
+    } catch (err) {
+      if (isCancelled() || signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        await apiFetch(`/api/v1/uploads/${encodedSessionId}`, { method: "DELETE" }).catch(() => {});
+        onProgress({ status: "cancelled", passphrase: "", file: undefined });
+        return null;
+      }
+      if (isPaused()) {
+        onProgress({ status: "paused", offset });
+        return null;
+      }
+      throw err;
+    }
 
     if (resp.status === 409) {
+      offsetRetries++;
+      if (offsetRetries > MAX_OFFSET_RETRIES) {
+        throw new Error("Upload offset repeatedly conflicted with server; please retry.");
+      }
       const serverOff = parseInt(resp.headers.get("Upload-Offset") || "0", 10);
-      offset = Number.isFinite(serverOff) ? serverOff : offset;
+      offset = Number.isFinite(serverOff) && serverOff >= 0 ? serverOff : offset;
       onProgress({ offset });
       continue;
     }
+    offsetRetries = 0;
+
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({}));
       throw new Error(err.error || `Chunk upload failed (HTTP ${resp.status})`);
     }
     offset = end;
-    const elapsedSec = Math.max(0.05, (performance.now() - startedAt) / 1000);
-    onProgress({ offset, speedBps: (offset - baseOffset) / elapsedSec });
+    const now = performance.now();
+    if (now - lastProgressEmit >= PROGRESS_THROTTLE_MS || offset >= fileObj.size) {
+      lastProgressEmit = now;
+      const elapsedSec = Math.max(0.05, (now - startedAt) / 1000);
+      onProgress({ offset, speedBps: (offset - baseOffset) / elapsedSec });
+    }
   }
 
   const headers: Record<string, string> = {};
   if (item.passphrase) headers["X-File-Passphrase"] = item.passphrase;
-  const doneResp = await apiFetch(`/api/v1/uploads/${sessionId}/complete`, {
+  const doneResp = await apiFetch(`/api/v1/uploads/${encodedSessionId}/complete`, {
     method: "POST",
     headers,
+    signal,
   });
   const file = await doneResp.json().catch(() => ({}));
   if (!doneResp.ok) {
     throw new Error(file.error || `Finalizing upload failed (HTTP ${doneResp.status})`);
   }
-  onProgress({ status: "completed", offset: item.file.size, result: file as FileRecord });
+  onProgress({
+    status: "completed",
+    offset: fileObj.size,
+    result: file as FileRecord,
+    passphrase: "",
+    file: undefined,
+  });
   return file as FileRecord;
 }
 
@@ -147,26 +216,32 @@ export async function extractDroppedFiles(dataTransfer: DataTransfer): Promise<D
   const items = Array.from(dataTransfer.items || []);
 
   const readEntry = async (entry: FileSystemEntry, prefix: string): Promise<void> => {
-    if (entry.isFile) {
-      const file = await new Promise<File>((resolve, reject) =>
-        (entry as FileSystemFileEntry).file(resolve, reject)
-      );
-      results.push({ file, relativeFolder: prefix });
-    } else if (entry.isDirectory) {
-      const reader = (entry as FileSystemDirectoryEntry).createReader();
-      const subPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
-      const readAll = async (): Promise<FileSystemEntry[]> => {
-        const batch = await new Promise<FileSystemEntry[]>((resolve, reject) =>
-          reader.readEntries(resolve, reject)
+    try {
+      if (entry.isFile) {
+        const file = await new Promise<File>((resolve, reject) =>
+          (entry as FileSystemFileEntry).file(resolve, reject)
         );
-        if (batch.length === 0) return [];
-        const rest = await readAll();
-        return [...batch, ...rest];
-      };
-      const children = await readAll();
-      for (const child of children) {
-        await readEntry(child, subPrefix);
+        results.push({ file, relativeFolder: prefix });
+      } else if (entry.isDirectory) {
+        const reader = (entry as FileSystemDirectoryEntry).createReader();
+        const subPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const children: FileSystemEntry[] = [];
+        // Iterative loop avoids O(N^2) array copying and deep recursion on large directories.
+        while (true) {
+          const batch = await new Promise<FileSystemEntry[]>((resolve, reject) =>
+            reader.readEntries(resolve, reject)
+          );
+          if (batch.length === 0) break;
+          for (const entryItem of batch) {
+            children.push(entryItem);
+          }
+        }
+        for (const child of children) {
+          await readEntry(child, subPrefix);
+        }
       }
+    } catch {
+      // Skip unreadable entry rather than aborting the entire batch drop.
     }
   };
 
