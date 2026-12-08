@@ -1,0 +1,171 @@
+package main
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha512"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func buildTestReleaseArchive(t *testing.T, tag, goos, goarch string, binContent []byte) (assetName string, archiveBytes []byte) {
+	t.Helper()
+	assetName = expectedReleaseAssetName(tag, goos, goarch)
+	var buf bytes.Buffer
+	if goos == "windows" {
+		zw := zip.NewWriter(&buf)
+		w, err := zw.Create(fmt.Sprintf("go-share_%s_windows_%s/go-share.exe", tag, goarch))
+		if err != nil {
+			t.Fatalf("zip create: %v", err)
+		}
+		_, _ = w.Write(binContent)
+		_ = zw.Close()
+	} else {
+		gw := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gw)
+		entryName := fmt.Sprintf("go-share_%s_%s_%s/go-share", tag, goos, goarch)
+		_ = tw.WriteHeader(&tar.Header{
+			Name:     entryName,
+			Mode:     0o755,
+			Size:     int64(len(binContent)),
+			Typeflag: tar.TypeReg,
+		})
+		_, _ = tw.Write(binContent)
+		_ = tw.Close()
+		_ = gw.Close()
+	}
+	return assetName, buf.Bytes()
+}
+
+func TestSelfUpdaterVerifiesSHA384AndReplacesBinary(t *testing.T) {
+	newBin := []byte("#!/bin/sh\necho go-share v0.3.0\n")
+	assetName, archiveBytes := buildTestReleaseArchive(t, "v0.3.0", runtime.GOOS, runtime.GOARCH, newBin)
+	sum := sha512.Sum384(archiveBytes)
+	sumsTxt := fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), assetName)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/Sambit003/go-share/releases/latest":
+			_ = json.NewEncoder(w).Encode(githubRelease{
+				TagName: "v0.3.0",
+				Assets: []githubAsset{
+					{Name: assetName, BrowserDownloadURL: srv.URL + "/dl/" + assetName},
+					{Name: "SHA384SUMS.txt", BrowserDownloadURL: srv.URL + "/dl/SHA384SUMS.txt"},
+				},
+			})
+		case "/dl/" + assetName:
+			_, _ = w.Write(archiveBytes)
+		case "/dl/SHA384SUMS.txt":
+			_, _ = w.Write([]byte(sumsTxt))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	exePath := filepath.Join(t.TempDir(), "go-share-test-bin")
+	if runtime.GOOS == "windows" {
+		exePath += ".exe"
+	}
+	if err := os.WriteFile(exePath, []byte("old-binary-v0.2.3"), 0o755); err != nil {
+		t.Fatalf("seed exe: %v", err)
+	}
+
+	// 1. --check does not modify binary
+	var checkOut bytes.Buffer
+	err := performSelfUpdate(t.Context(), updateOptions{
+		repo:           defaultUpdateRepo,
+		apiBaseURL:     srv.URL,
+		checkOnly:      true,
+		goos:           runtime.GOOS,
+		goarch:         runtime.GOARCH,
+		currentVersion: "v0.2.3",
+		exePath:        exePath,
+		httpClient:     srv.Client(),
+	}, &checkOut)
+	if err != nil || !strings.Contains(checkOut.String(), "Update available") {
+		t.Fatalf("checkOnly failed: err=%v out=%q", err, checkOut.String())
+	}
+	stillOld, _ := os.ReadFile(exePath)
+	if string(stillOld) != "old-binary-v0.2.3" {
+		t.Fatal("expected --check not to modify binary")
+	}
+
+	// 2. Full verified update replaces binary atomically
+	var updOut bytes.Buffer
+	err = performSelfUpdate(t.Context(), updateOptions{
+		repo:           defaultUpdateRepo,
+		apiBaseURL:     srv.URL,
+		goos:           runtime.GOOS,
+		goarch:         runtime.GOARCH,
+		currentVersion: "v0.2.3",
+		exePath:        exePath,
+		httpClient:     srv.Client(),
+	}, &updOut)
+	if err != nil {
+		t.Fatalf("performSelfUpdate failed: %v\nout=%s", err, updOut.String())
+	}
+	gotBin, err := os.ReadFile(exePath)
+	if err != nil || !bytes.Equal(gotBin, newBin) {
+		t.Fatalf("updated binary mismatch: got=%q err=%v", gotBin, err)
+	}
+}
+
+func TestSelfUpdaterRejectsTamperedArchive(t *testing.T) {
+	assetName, archiveBytes := buildTestReleaseArchive(t, "v0.3.0", runtime.GOOS, runtime.GOARCH, []byte("tampered"))
+	// Wrong SHA-384 digest in SHA384SUMS.txt
+	wrongSums := strings.Repeat("a", 96) + "  " + assetName + "\n"
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/Sambit003/go-share/releases/latest":
+			_ = json.NewEncoder(w).Encode(githubRelease{
+				TagName: "v0.3.0",
+				Assets: []githubAsset{
+					{Name: assetName, BrowserDownloadURL: srv.URL + "/dl/" + assetName},
+					{Name: "SHA384SUMS.txt", BrowserDownloadURL: srv.URL + "/dl/SHA384SUMS.txt"},
+				},
+			})
+		case "/dl/" + assetName:
+			_, _ = w.Write(archiveBytes)
+		case "/dl/SHA384SUMS.txt":
+			_, _ = w.Write([]byte(wrongSums))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	exePath := filepath.Join(t.TempDir(), "go-share-orig")
+	_ = os.WriteFile(exePath, []byte("intact-original"), 0o755)
+
+	var out bytes.Buffer
+	err := performSelfUpdate(t.Context(), updateOptions{
+		repo:           defaultUpdateRepo,
+		apiBaseURL:     srv.URL,
+		goos:           runtime.GOOS,
+		goarch:         runtime.GOARCH,
+		currentVersion: "v0.2.3",
+		exePath:        exePath,
+		httpClient:     srv.Client(),
+	}, &out)
+	if err == nil || !strings.Contains(err.Error(), "SHA-384 checksum mismatch") {
+		t.Fatalf("expected SHA-384 checksum mismatch error, got: %v", err)
+	}
+	got, _ := os.ReadFile(exePath)
+	if string(got) != "intact-original" {
+		t.Fatalf("CRITICAL: original binary was modified despite checksum failure!")
+	}
+}

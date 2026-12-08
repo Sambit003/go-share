@@ -1,0 +1,459 @@
+package main
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha512"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"go-share/internal/buildinfo"
+)
+
+const (
+	defaultUpdateRepo   = "Sambit003/go-share"
+	defaultGitHubAPIURL = "https://api.github.com"
+	maxUpdateBinarySize = 256 << 20 // 256 MiB safety bound
+)
+
+type githubRelease struct {
+	TagName string        `json:"tag_name"`
+	HTMLURL string        `json:"html_url"`
+	Assets  []githubAsset `json:"assets"`
+}
+
+type githubAsset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+	Size               int64  `json:"size"`
+}
+
+type updateOptions struct {
+	repo           string
+	apiBaseURL     string
+	targetVersion  string
+	checkOnly      bool
+	force          bool
+	goos           string
+	goarch         string
+	currentVersion string
+	exePath        string
+	httpClient     *http.Client
+}
+
+func runUpdate(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+
+	var opts updateOptions
+	fs.StringVar(&opts.repo, "repo", defaultUpdateRepo, "GitHub repository (owner/repo)")
+	fs.StringVar(&opts.targetVersion, "version", "", "Specific release tag to install (e.g. v0.3.0; defaults to latest)")
+	fs.BoolVar(&opts.checkOnly, "check", false, "Check for updates without installing")
+	fs.BoolVar(&opts.force, "force", false, "Install even if already running the target version")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	exePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve current executable path: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+		exePath = resolved
+	}
+
+	opts.apiBaseURL = defaultGitHubAPIURL
+	opts.goos = runtime.GOOS
+	opts.goarch = runtime.GOARCH
+	opts.currentVersion = buildinfo.Version
+	opts.exePath = exePath
+	opts.httpClient = &http.Client{Timeout: 2 * time.Minute}
+
+	return performSelfUpdate(context.Background(), opts, out)
+}
+
+func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) error {
+	if opts.httpClient == nil {
+		opts.httpClient = &http.Client{Timeout: 2 * time.Minute}
+	}
+	if opts.apiBaseURL == "" {
+		opts.apiBaseURL = defaultGitHubAPIURL
+	}
+	if opts.repo == "" {
+		opts.repo = defaultUpdateRepo
+	}
+	if opts.goos == "" {
+		opts.goos = runtime.GOOS
+	}
+	if opts.goarch == "" {
+		opts.goarch = runtime.GOARCH
+	}
+
+	rel, err := fetchGitHubRelease(ctx, opts.httpClient, opts.apiBaseURL, opts.repo, opts.targetVersion)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(rel.TagName) == "" {
+		return errors.New("release metadata missing tag_name")
+	}
+
+	cmp := compareSemver(opts.currentVersion, rel.TagName)
+	fmt.Fprintf(out, "Current version: %s\n", opts.currentVersion)
+	fmt.Fprintf(out, "Target release:  %s\n", rel.TagName)
+
+	if opts.checkOnly {
+		if cmp >= 0 && !isDevVersion(opts.currentVersion) {
+			fmt.Fprintln(out, "Status:          Up to date.")
+		} else {
+			fmt.Fprintf(out, "Status:          Update available (%s -> %s). Run `go-share update` to install.\n", opts.currentVersion, rel.TagName)
+		}
+		return nil
+	}
+
+	if !opts.force && !isDevVersion(opts.currentVersion) && cmp >= 0 {
+		fmt.Fprintln(out, "Already running the latest release (use --force to reinstall).")
+		return nil
+	}
+
+	assetName := expectedReleaseAssetName(rel.TagName, opts.goos, opts.goarch)
+	var (
+		archiveAsset *githubAsset
+		sumsAsset    *githubAsset
+	)
+	for i := range rel.Assets {
+		a := &rel.Assets[i]
+		switch a.Name {
+		case assetName:
+			archiveAsset = a
+		case "SHA384SUMS.txt":
+			sumsAsset = a
+		}
+	}
+	if archiveAsset == nil {
+		return fmt.Errorf("release %s does not contain asset %q for %s/%s", rel.TagName, assetName, opts.goos, opts.goarch)
+	}
+	if sumsAsset == nil {
+		return fmt.Errorf("release %s is missing SHA384SUMS.txt; refusing unverified binary update", rel.TagName)
+	}
+
+	fmt.Fprintf(out, "Fetching SHA384SUMS.txt...\n")
+	sumsBytes, err := downloadBytes(ctx, opts.httpClient, sumsAsset.BrowserDownloadURL, 1<<20)
+	if err != nil {
+		return fmt.Errorf("download SHA384SUMS.txt: %w", err)
+	}
+	expectedHex, err := lookupChecksum(sumsBytes, assetName)
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(out, "Downloading %s...\n", assetName)
+	tmpArchive, err := os.CreateTemp("", "go-share-release-*")
+	if err != nil {
+		return err
+	}
+	tmpArchivePath := tmpArchive.Name()
+	defer os.Remove(tmpArchivePath)
+
+	gotHex, err := downloadToFileSHA384(ctx, opts.httpClient, archiveAsset.BrowserDownloadURL, tmpArchive, maxUpdateBinarySize)
+	_ = tmpArchive.Close()
+	if err != nil {
+		return fmt.Errorf("download %s: %w", assetName, err)
+	}
+
+	if subtle.ConstantTimeCompare([]byte(strings.ToLower(gotHex)), []byte(strings.ToLower(expectedHex))) != 1 {
+		return fmt.Errorf("SHA-384 checksum mismatch for %s (expected=%s got=%s)", assetName, expectedHex, gotHex)
+	}
+	fmt.Fprintf(out, "SHA-384 verified: %s\n", gotHex[:24]+"...")
+
+	wantBinName := "go-share"
+	if opts.goos == "windows" {
+		wantBinName = "go-share.exe"
+	}
+
+	exeDir := filepath.Dir(opts.exePath)
+	stagedFile, err := os.CreateTemp(exeDir, ".go-share-update-*")
+	if err != nil {
+		return fmt.Errorf("create staged binary in %s (check permissions): %w", exeDir, err)
+	}
+	stagedPath := stagedFile.Name()
+	cleanupStaged := true
+	defer func() {
+		if cleanupStaged {
+			_ = os.Remove(stagedPath)
+		}
+	}()
+
+	var extractErr error
+	if strings.HasSuffix(assetName, ".zip") {
+		extractErr = extractBinaryFromZip(tmpArchivePath, wantBinName, stagedFile)
+	} else {
+		extractErr = extractBinaryFromTarGz(tmpArchivePath, wantBinName, stagedFile)
+	}
+	closeErr := stagedFile.Close()
+	if extractErr != nil {
+		return fmt.Errorf("extract %s from %s: %w", wantBinName, assetName, extractErr)
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if opts.goos != "windows" {
+		if err := os.Chmod(stagedPath, 0o755); err != nil {
+			return fmt.Errorf("chmod staged binary: %w", err)
+		}
+	}
+
+	if err := atomicReplaceExecutable(stagedPath, opts.exePath, opts.goos); err != nil {
+		return err
+	}
+	cleanupStaged = false
+
+	fmt.Fprintf(out, "Updated %s to %s successfully.\n", opts.exePath, rel.TagName)
+	return nil
+}
+
+func expectedReleaseAssetName(tag, goos, goarch string) string {
+	ext := ".tar.gz"
+	if goos == "windows" {
+		ext = ".zip"
+	}
+	return fmt.Sprintf("go-share_%s_%s_%s%s", tag, goos, goarch, ext)
+}
+
+func fetchGitHubRelease(ctx context.Context, client *http.Client, apiBaseURL, repo, tag string) (*githubRelease, error) {
+	base := strings.TrimRight(apiBaseURL, "/")
+	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", base, repo)
+	if strings.TrimSpace(tag) != "" {
+		t := strings.TrimSpace(tag)
+		if !strings.HasPrefix(t, "v") {
+			t = "v" + t
+		}
+		endpoint = fmt.Sprintf("%s/repos/%s/releases/tags/%s", base, repo, t)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "go-share-updater/"+buildinfo.Version)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("query GitHub release %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return nil, fmt.Errorf("GitHub release query failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	var rel githubRelease
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
+		return nil, fmt.Errorf("decode GitHub release JSON: %w", err)
+	}
+	return &rel, nil
+}
+
+func downloadBytes(ctx context.Context, client *http.Client, rawURL string, maxBytes int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "go-share-updater/"+buildinfo.Version)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d downloading %s", resp.StatusCode, rawURL)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+}
+
+func downloadToFileSHA384(ctx context.Context, client *http.Client, rawURL string, dst io.Writer, maxBytes int64) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "go-share-updater/"+buildinfo.Version)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d downloading %s", resp.StatusCode, rawURL)
+	}
+	h384 := sha512.New384()
+	n, err := io.Copy(io.MultiWriter(dst, h384), io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if n > maxBytes {
+		return "", fmt.Errorf("release archive exceeds %d MiB limit", maxBytes>>20)
+	}
+	return hex.EncodeToString(h384.Sum(nil)), nil
+}
+
+func lookupChecksum(sumsBytes []byte, assetName string) (string, error) {
+	for _, line := range strings.Split(string(sumsBytes), "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 2 {
+			continue
+		}
+		digest := strings.ToLower(fields[0])
+		name := strings.TrimPrefix(fields[1], "*")
+		name = path.Base(strings.ReplaceAll(name, "\\", "/"))
+		if name == assetName {
+			if len(digest) != 96 {
+				return "", fmt.Errorf("invalid SHA-384 digest length for %s", assetName)
+			}
+			return digest, nil
+		}
+	}
+	return "", fmt.Errorf("no SHA-384 checksum entry found for %q in SHA384SUMS.txt", assetName)
+}
+
+func extractBinaryFromZip(zipPath, wantBase string, dst io.Writer) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		base := path.Base(strings.ReplaceAll(f.Name, "\\", "/"))
+		if !strings.EqualFold(base, wantBase) {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		n, copyErr := io.Copy(dst, io.LimitReader(rc, maxUpdateBinarySize+1))
+		_ = rc.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if n == 0 || n > maxUpdateBinarySize {
+			return fmt.Errorf("invalid extracted binary size: %d", n)
+		}
+		return nil
+	}
+	return fmt.Errorf("binary %q not found in zip archive", wantBase)
+}
+
+func extractBinaryFromTarGz(tgzPath, wantBase string, dst io.Writer) error {
+	f, err := os.Open(tgzPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	gr, err := gzip.NewReader(f)
+	if err != nil {
+		return err
+	}
+	defer gr.Close()
+	tr := tar.NewReader(gr)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		base := path.Base(strings.ReplaceAll(hdr.Name, "\\", "/"))
+		if base != wantBase {
+			continue
+		}
+		n, copyErr := io.Copy(dst, io.LimitReader(tr, maxUpdateBinarySize+1))
+		if copyErr != nil {
+			return copyErr
+		}
+		if n == 0 || n > maxUpdateBinarySize {
+			return fmt.Errorf("invalid extracted binary size: %d", n)
+		}
+		return nil
+	}
+	return fmt.Errorf("binary %q not found in tar.gz archive", wantBase)
+}
+
+func atomicReplaceExecutable(stagedPath, targetPath, goos string) error {
+	if goos == "windows" {
+		backupPath := targetPath + ".old"
+		_ = os.Remove(backupPath)
+		if _, err := os.Stat(targetPath); err == nil {
+			if err := os.Rename(targetPath, backupPath); err != nil {
+				return fmt.Errorf("move running executable aside: %w", err)
+			}
+		}
+		if err := os.Rename(stagedPath, targetPath); err != nil {
+			// Best-effort rollback
+			_ = os.Rename(backupPath, targetPath)
+			return fmt.Errorf("install updated executable: %w", err)
+		}
+		// Clean up old executable if not locked by the running process
+		_ = os.Remove(backupPath)
+		return nil
+	}
+	if err := os.Rename(stagedPath, targetPath); err != nil {
+		return fmt.Errorf("replace executable %s: %w", targetPath, err)
+	}
+	return nil
+}
+
+func isDevVersion(v string) bool {
+	low := strings.ToLower(strings.TrimSpace(v))
+	return low == "" || low == "dev" || strings.HasPrefix(low, "dev-")
+}
+
+func compareSemver(a, b string) int {
+	pa := parseSemverParts(a)
+	pb := parseSemverParts(b)
+	for i := 0; i < 3; i++ {
+		if pa[i] < pb[i] {
+			return -1
+		}
+		if pa[i] > pb[i] {
+			return 1
+		}
+	}
+	return 0
+}
+
+func parseSemverParts(v string) [3]int {
+	var out [3]int
+	s := strings.TrimPrefix(strings.TrimSpace(v), "v")
+	if idx := strings.IndexAny(s, "-+"); idx >= 0 {
+		s = s[:idx]
+	}
+	parts := strings.Split(s, ".")
+	for i := 0; i < len(parts) && i < 3; i++ {
+		n, _ := strconv.Atoi(parts[i])
+		out[i] = n
+	}
+	return out
+}
+
+// bytesReader is a helper used in tests; keep bytes imported cleanly via check.
+var _ = bytes.NewReader
