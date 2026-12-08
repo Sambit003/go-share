@@ -31,6 +31,7 @@ import (
 	"go-share/internal/events"
 	"go-share/internal/httpapi"
 	"go-share/internal/lan"
+	"go-share/internal/logging"
 	"go-share/internal/mesh"
 	"go-share/internal/qr"
 	"go-share/internal/repository"
@@ -53,12 +54,20 @@ func main() {
 
 func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 	if len(args) == 0 {
-		return runServe(nil, errOut)
+		return runServe(nil, out, errOut)
 	}
 
 	switch args[0] {
 	case "serve":
-		return runServe(args[1:], errOut)
+		return runServe(args[1:], out, errOut)
+	case "start":
+		return runStart(args[1:], out, errOut)
+	case "stop":
+		return runStop(args[1:], out, errOut)
+	case "restart":
+		return runRestart(args[1:], out, errOut)
+	case "logs":
+		return runLogs(args[1:], out, errOut)
 	case "init":
 		return runInit(args[1:], in, out, errOut)
 	case "doctor":
@@ -106,7 +115,7 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 	default:
 		// Backward compatibility: flags passed directly without a subcommand target `serve`.
 		if strings.HasPrefix(args[0], "-") {
-			return runServe(args, errOut)
+			return runServe(args, out, errOut)
 		}
 		printUsage(errOut)
 		return fmt.Errorf("unknown command %q", args[0])
@@ -117,7 +126,11 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, `go-share — Encrypted local-network-first file-sharing server
 
 Usage:
-  go-share [serve] [--config PATH] [--auto-init]
+  go-share [serve] [--config PATH] [--auto-init] [-d|--detach] [--quiet] [--log-file PATH]
+  go-share start    [--config PATH] [--auto-init] [--log-file PATH]
+  go-share stop     [--config PATH] [--timeout 10s] [--force]
+  go-share restart  [--config PATH] [--foreground] [--force]
+  go-share logs     [-f|--follow] [-n 100] [--level info] [--grep TEXT] [--since 15m] [--json] [--url URL]
   go-share init     [--config PATH] [--data-dir PATH] [--http-addr ADDR] [--insecure-http] [--non-interactive] [--force]
   go-share doctor   [--config PATH]
   go-share status   [--url URL] [--config PATH]
@@ -141,7 +154,11 @@ Usage:
   go-share help
 
 Commands:
-  serve     Start the HTTP API server (default command)
+  serve     Start the HTTP API server (default command; pass -d/--detach for background mode)
+  start     Start the server detached in the background with rotating file logs
+  stop      Gracefully stop a running detached server (draining SSE, mDNS, and local DB WAL)
+  restart   Gracefully restart a running server
+  logs      Inspect or live-tail structured server logs locally or remotely via SSE (-f)
   init      Generate a secure first-run configuration file with random 256-bit secrets
   doctor    Validate configuration, file permissions, key strength, and storage writability
   status    Check whether a local go-share server is running and print node/mesh info
@@ -246,20 +263,32 @@ func runDiscover(args []string, out, errOut io.Writer) error {
 	return nil
 }
 
-func runServe(args []string, errOut io.Writer) error {
+func runServe(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 
 	var (
-		configPath string
-		dataDir    string
-		autoInit   bool
+		configPath      string
+		dataDir         string
+		autoInit        bool
+		detach          bool
+		quiet           bool
+		logFileOverride string
 	)
 	fs.StringVar(&configPath, "config", "", "Path to configuration file")
 	fs.StringVar(&dataDir, "data-dir", "", "Data directory used if --auto-init generates a config")
 	fs.BoolVar(&autoInit, "auto-init", false, "Automatically generate a secure default config if none exists")
+	fs.BoolVar(&detach, "d", false, "Run server detached in the background (alias for --detach)")
+	fs.BoolVar(&detach, "detach", false, "Run server detached in the background")
+	fs.BoolVar(&quiet, "q", false, "Suppress terminal log output while still writing to the rotating log file")
+	fs.BoolVar(&quiet, "quiet", false, "Suppress terminal log output while still writing to the rotating log file")
+	fs.StringVar(&logFileOverride, "log-file", "", "Override rotating JSONL log file path (use 'off' to disable)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	if detach && !isDetachedChild() {
+		return spawnDetachedServe(configPath, dataDir, autoInit, logFileOverride, out, errOut)
 	}
 
 	cfgFile, bootstrapCreated, err := prepareServeConfig(configPath, dataDir, autoInit)
@@ -277,7 +306,46 @@ func runServe(args []string, errOut io.Writer) error {
 		return fmt.Errorf("load configuration: %w (tip: run `go-share init` or pass `--auto-init`)", err)
 	}
 
-	logger := newLogger(cfg.LogLevel, cfg.LogFormat)
+	detached := isDetachedChild()
+	effectiveLogFile := cfg.ResolvedLogFile()
+	if strings.TrimSpace(logFileOverride) != "" {
+		if strings.EqualFold(strings.TrimSpace(logFileOverride), "off") || strings.EqualFold(strings.TrimSpace(logFileOverride), "none") {
+			effectiveLogFile = ""
+		} else {
+			effectiveLogFile = strings.TrimSpace(logFileOverride)
+		}
+	}
+
+	logHub := logging.NewHub(logging.DefaultRingCapacity)
+	defer logHub.Close()
+
+	var rotWriter *logging.RotatingWriter
+	if effectiveLogFile != "" {
+		rw, rwErr := logging.NewRotatingWriter(effectiveLogFile, cfg.LogMaxSizeMB, cfg.LogMaxBackups)
+		if rwErr != nil {
+			fmt.Fprintf(errOut, "warning: could not open rotating log file %s: %v\n", effectiveLogFile, rwErr)
+		} else {
+			rotWriter = rw
+			effectiveLogFile = rw.Path()
+			defer func() { _ = rotWriter.Close() }()
+		}
+	}
+
+	var termWriter io.Writer
+	if !detached && !quiet {
+		termWriter = os.Stdout
+	}
+	var fileWriter io.Writer
+	if rotWriter != nil {
+		fileWriter = rotWriter
+	}
+	logger := logging.NewLogger(logging.BuildLoggerOptions{
+		Level:          cfg.LogLevel,
+		TerminalFormat: cfg.LogFormat,
+		TerminalWriter: termWriter,
+		FileWriter:     fileWriter,
+		Hub:            logHub,
+	})
 	slog.SetDefault(logger)
 
 	if bootstrapCreated {
@@ -293,8 +361,10 @@ func runServe(args []string, errOut io.Writer) error {
 		}
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	ctx, cancelRun := context.WithCancel(sigCtx)
+	defer cancelRun()
 
 	// Initialize repositories
 	var (
@@ -755,6 +825,7 @@ func runServe(args []string, errOut io.Writer) error {
 		Clipboard:          clipboardStore,
 		Rooms:              roomManager,
 		AuditLog:           auditLog,
+		LogHub:             logHub,
 	})
 
 	srv := &http.Server{
@@ -790,8 +861,36 @@ func runServe(args []string, errOut io.Writer) error {
 		}()
 	}
 
+	// Start loopback-only authenticated control listener so `go-share stop` / `restart`
+	// can trigger graceful shutdown on Windows, Linux, and macOS.
+	pidFile := cfg.ResolvedPIDFile()
+	ctrlAddr, ctrlToken, closeCtrl, ctrlErr := startLoopbackControlServer(cancelRun)
+	if ctrlErr != nil {
+		logger.Warn("loopback daemon control listener unavailable", "error", ctrlErr)
+	} else {
+		defer closeCtrl()
+	}
+	primaryURL := ""
+	if len(reachableURLs) > 0 {
+		primaryURL = reachableURLs[0]
+	}
+	if err := writeDaemonState(pidFile, daemonState{
+		PID:          os.Getpid(),
+		Version:      buildinfo.Version,
+		StartedAt:    time.Now().UTC(),
+		ConfigPath:   cfgFile,
+		URL:          primaryURL,
+		LogFile:      effectiveLogFile,
+		ControlAddr:  ctrlAddr,
+		ControlToken: ctrlToken,
+	}); err != nil {
+		logger.Warn("could not write daemon pid state file", "pid_file", pidFile, "error", err)
+	} else {
+		defer removeDaemonStateIfOwned(pidFile, os.Getpid())
+	}
+
 	errCh := make(chan error, 1)
-	if cfg.StartupQR && len(reachableURLs) > 0 {
+	if cfg.StartupQR && !detached && !quiet && len(reachableURLs) > 0 {
 		if sym, qrErr := qr.Encode(reachableURLs[0], qr.Low); qrErr == nil {
 			fmt.Fprintf(errOut, "\nScan to open Go-Share LAN Portal (%s):\n%s\n", reachableURLs[0], sym.RenderTerminalANSI())
 		}
@@ -804,6 +903,8 @@ func runServe(args []string, errOut io.Writer) error {
 			"bind_mode", cfg.BindMode,
 			"lan_only", len(allowedCIDRs) > 0,
 			"reachable_urls", reachableURLs,
+			"log_file", effectiveLogFile,
+			"detached", detached,
 			"pqc_profile", posture.Profile,
 			"stream_suite", posture.StreamSuite,
 			"env", cfg.AppEnv,
@@ -831,6 +932,7 @@ func runServe(args []string, errOut io.Writer) error {
 		// Close active SSE streams first so srv.Shutdown drains immediately instead of timing out.
 		eventBroker.Close()
 		roomManager.Close()
+		logHub.Close()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if redirectSrv != nil {
@@ -940,21 +1042,3 @@ func insertMDNSReachableURL(urls []string, mdnsURL string) []string {
 	return out
 }
 
-func newLogger(levelStr, format string) *slog.Logger {
-	var level slog.Level
-	switch strings.ToLower(levelStr) {
-	case "debug":
-		level = slog.LevelDebug
-	case "warn", "warning":
-		level = slog.LevelWarn
-	case "error":
-		level = slog.LevelError
-	default:
-		level = slog.LevelInfo
-	}
-	opts := &slog.HandlerOptions{Level: level}
-	if strings.EqualFold(format, "json") {
-		return slog.New(slog.NewJSONHandler(os.Stdout, opts))
-	}
-	return slog.New(slog.NewTextHandler(os.Stdout, opts))
-}

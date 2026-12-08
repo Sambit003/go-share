@@ -32,6 +32,7 @@ type Paths struct {
 	StateDir   string
 	UploadsDir string
 	CertsDir   string
+	LogsDir    string
 }
 
 // InitOptions controls first-run configuration creation.
@@ -124,6 +125,7 @@ func ResolvePaths(configOverride, dataDirOverride string) (Paths, error) {
 		StateDir:   filepath.Join(dataDir, "state"),
 		UploadsDir: filepath.Join(dataDir, "uploads"),
 		CertsDir:   filepath.Join(dataDir, "certs"),
+		LogsDir:    filepath.Join(dataDir, "logs"),
 	}, nil
 }
 
@@ -535,6 +537,9 @@ func renderEnvFile(opts InitOptions, paths Paths, jwtSecret, masterKeyHex string
 	fmt.Fprintf(&b, "PQC_PROFILE=hybrid\n")
 	fmt.Fprintf(&b, "LOG_LEVEL=info\n")
 	fmt.Fprintf(&b, "LOG_FORMAT=text\n")
+	fmt.Fprintf(&b, "LOG_FILE=%s\n", filepath.ToSlash(filepath.Join(paths.LogsDir, "server.log")))
+	fmt.Fprintf(&b, "LOG_MAX_SIZE_MB=20\n")
+	fmt.Fprintf(&b, "LOG_MAX_BACKUPS=5\n")
 	fmt.Fprintf(&b, "CORS_ALLOWED_ORIGINS=*\n")
 	fmt.Fprintf(&b, "MAX_UPLOAD_BYTES=104857600\n")
 	fmt.Fprintf(&b, "RATE_LIMIT_RPS=20\n")
