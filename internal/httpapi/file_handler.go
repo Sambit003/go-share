@@ -482,3 +482,190 @@ func (h *fileHandler) downloadFolderArchive(w http.ResponseWriter, r *http.Reque
 		}
 	}
 }
+
+const (
+	maxBatchArchiveFiles = 500
+	maxDedupCheckHashes  = 500
+)
+
+// downloadSelectedArchive serves POST /api/v1/files/archive streaming an on-the-fly ZIP
+// for up to 500 caller-authorized files in O(1) memory with Zip-Slip sanitization.
+func (h *fileHandler) downloadSelectedArchive(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		FileIDs     []string `json:"file_ids"`
+		ArchiveName string   `json:"archive_name,omitempty"`
+	}
+	if err := decodeJSON(r, &in, 128<<10); err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if len(in.FileIDs) == 0 {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "file_ids must not be empty", "file_ids")
+		return
+	}
+	if len(in.FileIDs) > maxBatchArchiveFiles {
+		writeError(w, r, http.StatusBadRequest, "validation_error", fmt.Sprintf("at most %d files may be archived at once", maxBatchArchiveFiles), "file_ids")
+		return
+	}
+
+	userID := UserIDFromContext(r.Context())
+	seen := make(map[string]struct{}, len(in.FileIDs))
+	targets := make([]domain.File, 0, len(in.FileIDs))
+	for _, rawID := range in.FileIDs {
+		id := strings.TrimSpace(rawID)
+		if !domain.IsValidUUID(id) {
+			writeError(w, r, http.StatusBadRequest, "validation_error", "invalid file id in file_ids", "file_ids")
+			return
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		f, err := h.svc.GetMetadata(r.Context(), userID, id)
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrForbidden) {
+				continue
+			}
+			writeDomainError(w, r, h.logger, err)
+			return
+		}
+		if f.StorageKey != "" && f.IsActive() {
+			targets = append(targets, *f)
+		}
+	}
+	if len(targets) == 0 {
+		writeDomainError(w, r, h.logger, domain.ErrNotFound)
+		return
+	}
+
+	secret := r.Header.Get("X-File-Passphrase")
+	if decapKey := strings.TrimSpace(r.Header.Get("X-PQC-Decap-Key")); decapKey != "" {
+		secret = decapKey
+	}
+
+	zipName := "go-share-selected.zip"
+	if clean := domain.SanitizeFilename(in.ArchiveName); clean != "" {
+		if !strings.HasSuffix(strings.ToLower(clean), ".zip") {
+			clean += ".zip"
+		}
+		zipName = clean
+	}
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": zipName})
+	if disposition == "" {
+		disposition = "attachment"
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", disposition)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+
+	zw := zip.NewWriter(w)
+	defer zw.Close()
+
+	usedNames := make(map[string]int, len(targets))
+	for _, f := range targets {
+		res, dlErr := h.svc.Download(r.Context(), userID, f.ID, secret)
+		if dlErr != nil {
+			continue
+		}
+		safeDir, _ := domain.SanitizeFolderPath(f.FolderPath)
+		safeName := domain.SanitizeFilename(f.Name)
+		if safeName == "" {
+			safeName = f.ID
+		}
+		entryPath := safeName
+		if safeDir != "" {
+			entryPath = safeDir + "/" + safeName
+		}
+		if cnt := usedNames[entryPath]; cnt > 0 {
+			ext := path.Ext(safeName)
+			stem := strings.TrimSuffix(safeName, ext)
+			alt := fmt.Sprintf("%s_%d%s", stem, cnt, ext)
+			if safeDir != "" {
+				entryPath = safeDir + "/" + alt
+			} else {
+				entryPath = alt
+			}
+		}
+		usedNames[entryPath]++
+
+		hdr := &zip.FileHeader{
+			Name:     entryPath,
+			Method:   zip.Deflate,
+			Modified: f.UpdatedAt.UTC(),
+		}
+		entryW, err := zw.CreateHeader(hdr)
+		if err != nil {
+			_ = res.Reader.Close()
+			return
+		}
+		_, copyErr := io.Copy(entryW, res.Reader)
+		_ = res.Reader.Close()
+		if copyErr != nil {
+			return
+		}
+	}
+}
+
+// dedupCheck serves POST /api/v1/files/dedup-check returning which caller-owned SHA-256 / SHA-384
+// content digests already exist in the user's active vault (used by Mobile Camera Roll Backup).
+func (h *fileHandler) dedupCheck(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		SHA256 []string `json:"sha256,omitempty"`
+		SHA384 []string `json:"sha384,omitempty"`
+	}
+	if err := decodeJSON(r, &in, 128<<10); err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if len(in.SHA256)+len(in.SHA384) > maxDedupCheckHashes {
+		writeError(w, r, http.StatusBadRequest, "validation_error", fmt.Sprintf("at most %d hashes per dedup-check request", maxDedupCheckHashes), "")
+		return
+	}
+
+	userID := UserIDFromContext(r.Context())
+	files, err := h.svc.ListFolderFiles(r.Context(), userID, "")
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	have256 := make(map[string]struct{}, len(files))
+	have384 := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		if f.SHA256 != "" {
+			have256[strings.ToLower(f.SHA256)] = struct{}{}
+		}
+		if f.SHA384 != "" {
+			have384[strings.ToLower(f.SHA384)] = struct{}{}
+		}
+	}
+
+	existing256 := make([]string, 0)
+	seen256 := make(map[string]struct{})
+	for _, hHex := range in.SHA256 {
+		k := strings.ToLower(strings.TrimSpace(hHex))
+		if _, ok := have256[k]; ok {
+			if _, dup := seen256[k]; !dup {
+				seen256[k] = struct{}{}
+				existing256 = append(existing256, k)
+			}
+		}
+	}
+	existing384 := make([]string, 0)
+	seen384 := make(map[string]struct{})
+	for _, hHex := range in.SHA384 {
+		k := strings.ToLower(strings.TrimSpace(hHex))
+		if _, ok := have384[k]; ok {
+			if _, dup := seen384[k]; !dup {
+				seen384[k] = struct{}{}
+				existing384 = append(existing384, k)
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"existing_sha256": existing256,
+		"existing_sha384": existing384,
+	})
+}

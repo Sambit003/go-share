@@ -394,6 +394,8 @@ func NewHandler(deps Dependencies) http.Handler {
 
 	// File endpoints (authenticated)
 	rt.handle(http.MethodPost, "/api/v1/files", limitMW(requireAuth(http.HandlerFunc(fileH.upload))))
+	rt.handle(http.MethodPost, "/api/v1/files/archive", limitMW(requireAuth(http.HandlerFunc(fileH.downloadSelectedArchive))))
+	rt.handle(http.MethodPost, "/api/v1/files/dedup-check", limitMW(requireAuth(http.HandlerFunc(fileH.dedupCheck))))
 	rt.handle(http.MethodGet, "/api/v1/files", limitMW(requireAuth(http.HandlerFunc(fileH.list))))
 	rt.handle(http.MethodGet, "/api/v1/files/trash", limitMW(requireAuth(http.HandlerFunc(fileH.listTrash))))
 	rt.handle(http.MethodDelete, "/api/v1/files/trash", limitMW(requireAuth(http.HandlerFunc(fileH.emptyTrash))))
