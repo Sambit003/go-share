@@ -7,11 +7,13 @@ import {
   ArrowLeft,
   Camera,
   Check,
+  Code2,
   Copy,
   Download,
   ExternalLink,
   File as FileIcon,
   Loader2,
+  Lock,
   Plus,
   QrCode,
   Radio,
@@ -29,6 +31,7 @@ import { HoldButton } from "@/components/ui/hold-button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { api, BroadcastRoom, RoomItem } from "@/lib/api";
 import { isSafeHTTPURL, isSafeRelativePath, safeCopyText } from "@/lib/preview";
 import { formatBytes, formatDateTime } from "@/lib/utils";
@@ -56,15 +59,66 @@ function appendBoundedRoomItem(prev: RoomItem[], item: RoomItem): RoomItem[] {
   return next.length > MAX_ROOM_ITEMS ? next.slice(next.length - MAX_ROOM_ITEMS) : next;
 }
 
+type TextSegment =
+  | { type: "text"; content: string }
+  | { type: "code"; lang: string; content: string };
+
+// Pure-React fenced-code parser (zero dangerouslySetInnerHTML, 100% XSS-safe).
+function parseRoomMessageSegments(raw: string, explicitLang?: string): TextSegment[] {
+  if (explicitLang) {
+    return [{ type: "code", lang: explicitLang, content: raw }];
+  }
+  const segments: TextSegment[] = [];
+  const regex = /```([a-zA-Z0-9_+#-]{0,24})\r?\n([\s\S]*?)```/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(raw)) !== null) {
+    if (match.index > lastIndex) {
+      const before = raw.slice(lastIndex, match.index).trim();
+      if (before) segments.push({ type: "text", content: before });
+    }
+    segments.push({
+      type: "code",
+      lang: (match[1] || "code").toLowerCase(),
+      content: match[2].replace(/\r?\n$/, ""),
+    });
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < raw.length) {
+    const tail = raw.slice(lastIndex).trim();
+    if (tail) segments.push({ type: "text", content: tail });
+  }
+  if (segments.length === 0 && raw) {
+    segments.push({ type: "text", content: raw });
+  }
+  return segments;
+}
+
+function renderInlineCodeText(text: string): React.ReactNode {
+  const parts = text.split(/(`[^`\n]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.length > 2 && part.startsWith("`") && part.endsWith("`")) {
+      return (
+        <code key={idx} className="rounded bg-secondary px-1 py-0.5 font-mono text-[12px] text-foreground">
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
 const RoomFeedItem = React.memo(function RoomFeedItem({
   item,
   roomCode,
+  roomToken,
 }: {
   item: RoomItem;
   roomCode: string;
+  roomToken?: string;
 }) {
   const safeItemUrl = isSafeHTTPURL(item.url) ? item.url : "";
-  const [copied, setCopied] = React.useState(false);
+  const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
   const timerRef = React.useRef<number | null>(null);
 
   React.useEffect(() => {
@@ -73,19 +127,28 @@ const RoomFeedItem = React.memo(function RoomFeedItem({
     };
   }, []);
 
-  const copyPayload = (val: string, label: string) => {
+  const copyPayload = (key: string, val: string, label: string) => {
     void safeCopyText(val).then((ok) => {
       if (!ok) return;
-      setCopied(true);
+      setCopiedKey(key);
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-      timerRef.current = window.setTimeout(() => setCopied(false), 1500);
+      timerRef.current = window.setTimeout(() => setCopiedKey(null), 1500);
       toast.success(label);
     });
   };
 
+  const segments = React.useMemo(
+    () => (item.text && item.text !== safeItemUrl ? parseRoomMessageSegments(item.text, item.language) : []),
+    [item.text, item.language, safeItemUrl]
+  );
+
+  const downloadHref = `/api/v1/rooms/${encodeURIComponent(roomCode)}/items/${encodeURIComponent(item.id)}/download${
+    roomToken ? `?rt=${encodeURIComponent(roomToken)}` : ""
+  }`;
+
   return (
-    <div className="gs-bar-enter flex flex-col justify-between gap-3 rounded-xl border border-border/80 bg-card px-4 py-3.5 sm:flex-row sm:items-center">
-      <div className="min-w-0 flex-1 space-y-1">
+    <div className="gs-bar-enter flex flex-col justify-between gap-3 rounded-xl border border-border/80 bg-card px-4 py-3.5 sm:flex-row sm:items-start">
+      <div className="min-w-0 flex-1 space-y-2">
         <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
           <span className="max-w-[160px] truncate font-medium text-foreground">{item.author}</span>
           {item.is_host && <Badge variant="default" className="shrink-0">Host</Badge>}
@@ -101,9 +164,34 @@ const RoomFeedItem = React.memo(function RoomFeedItem({
             </span>
           </div>
         ) : (
-          <div className="min-w-0 space-y-1">
-            {item.text && item.text !== safeItemUrl && (
-              <p className="whitespace-pre-wrap break-words text-sm text-foreground">{item.text}</p>
+          <div className="min-w-0 space-y-2">
+            {segments.map((seg, idx) =>
+              seg.type === "code" ? (
+                <div key={idx} className="overflow-hidden rounded-lg border border-border/80 bg-secondary/40">
+                  <div className="flex items-center justify-between border-b border-border/60 px-3 py-1.5 text-[11px] text-muted-foreground">
+                    <span className="font-mono uppercase tracking-wider">{seg.lang || "code"}</span>
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 text-xs text-foreground hover:opacity-80"
+                      onClick={() => copyPayload(`code-${idx}`, seg.content, "Code snippet copied")}
+                    >
+                      {copiedKey === `code-${idx}` ? (
+                        <Check className="gs-check-pop h-3 w-3 text-emerald-500" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}{" "}
+                      Copy
+                    </button>
+                  </div>
+                  <pre className="max-h-72 overflow-auto p-3 font-mono text-xs leading-relaxed text-foreground">
+                    <code>{seg.content}</code>
+                  </pre>
+                </div>
+              ) : (
+                <p key={idx} className="whitespace-pre-wrap break-words text-sm text-foreground">
+                  {renderInlineCodeText(seg.content)}
+                </p>
+              )
             )}
             {safeItemUrl && (
               <a
@@ -123,10 +211,7 @@ const RoomFeedItem = React.memo(function RoomFeedItem({
       <div className="flex shrink-0 items-center gap-1.5">
         {item.kind === "file" ? (
           <Button size="sm" variant="outline" asChild>
-            <a
-              href={`/api/v1/rooms/${encodeURIComponent(roomCode)}/items/${encodeURIComponent(item.id)}/download`}
-              download={item.file_name || true}
-            >
+            <a href={downloadHref} download={item.file_name || true}>
               <Download className="h-3.5 w-3.5" /> Download
             </a>
           </Button>
@@ -136,9 +221,13 @@ const RoomFeedItem = React.memo(function RoomFeedItem({
               size="sm"
               variant="ghost"
               aria-label="Copy link"
-              onClick={() => copyPayload(safeItemUrl, "Link copied")}
+              onClick={() => copyPayload("main", safeItemUrl, "Link copied")}
             >
-              {copied ? <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+              {copiedKey === "main" ? (
+                <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
             </Button>
             <Button size="sm" variant="outline" asChild>
               <a href={safeItemUrl} target="_blank" rel="noopener noreferrer">
@@ -150,9 +239,14 @@ const RoomFeedItem = React.memo(function RoomFeedItem({
           <Button
             size="sm"
             variant="outline"
-            onClick={() => copyPayload(item.text || "", "Copied text")}
+            onClick={() => copyPayload("main", item.text || "", "Copied text")}
           >
-            {copied ? <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />} Copy
+            {copiedKey === "main" ? (
+              <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}{" "}
+            Copy
           </Button>
         )}
       </div>
@@ -162,11 +256,13 @@ const RoomFeedItem = React.memo(function RoomFeedItem({
 
 const RoomComposer = React.memo(function RoomComposer({
   roomCode,
+  roomToken,
   uploading,
   onUploaded,
   onUploadFiles,
 }: {
   roomCode: string;
+  roomToken?: string;
   uploading: boolean;
   onUploaded: (item: RoomItem) => void;
   onUploadFiles: (files: FileList | File[], author: string) => void;
@@ -176,15 +272,19 @@ const RoomComposer = React.memo(function RoomComposer({
   const [sending, setSending] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
 
-  const handleSendMessage = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitMessage = async () => {
     if (!message.trim() || sending) return;
     setSending(true);
     try {
-      const item = await api.postRoomMessage(roomCode, {
-        text: message.trim(),
-        author: author.trim() || undefined,
-      });
+      const item = await api.postRoomMessage(
+        roomCode,
+        {
+          text: message.trim(),
+          author: author.trim() || undefined,
+        },
+        undefined,
+        roomToken
+      );
       onUploaded(item);
       setMessage("");
     } catch (err) {
@@ -192,6 +292,11 @@ const RoomComposer = React.memo(function RoomComposer({
     } finally {
       setSending(false);
     }
+  };
+
+  const handleSendMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitMessage();
   };
 
   return (
@@ -233,16 +338,36 @@ const RoomComposer = React.memo(function RoomComposer({
           )}
           {uploading ? "Uploading…" : "Drop File"}
         </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="h-9 text-xs text-muted-foreground hover:text-foreground"
+          onClick={() =>
+            setMessage((prev) =>
+              prev.includes("```") ? prev : prev.trim() ? `\`\`\`\n${prev.trim()}\n\`\`\`` : "```bash\n\n```"
+            )
+          }
+          title="Insert fenced code block"
+        >
+          <Code2 className="h-3.5 w-3.5" /> Code
+        </Button>
       </div>
-      <div className="flex items-center gap-2">
-        <Input
-          placeholder="Broadcast a link (https://...) or note to everyone in this room…"
-          enterKeyHint="send"
-          className="min-w-0 flex-1"
+      <div className="flex items-end gap-2">
+        <Textarea
+          rows={2}
+          placeholder="Broadcast a link, note, or ```code snippet``` (Enter to send · Shift+Enter for newline)…"
+          className="min-h-[44px] max-h-36 min-w-0 flex-1 resize-none text-sm"
           value={message}
           onChange={(e) => setMessage(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              void submitMessage();
+            }
+          }}
         />
-        <Button type="submit" disabled={sending || !message.trim()} className="shrink-0">
+        <Button type="submit" disabled={sending || !message.trim()} className="h-10 shrink-0">
           <Send className="h-3.5 w-3.5" /> Send
         </Button>
       </div>
@@ -253,6 +378,9 @@ const RoomComposer = React.memo(function RoomComposer({
 function LiveRoomSession({ initialCode }: { initialCode: string }) {
   const [code] = React.useState(initialCode);
   const [room, setRoom] = React.useState<BroadcastRoom | null>(null);
+  const [roomToken, setRoomToken] = React.useState("");
+  const [unlockPass, setUnlockPass] = React.useState("");
+  const [unlockBusy, setUnlockBusy] = React.useState(false);
   const [items, setItems] = React.useState<RoomItem[]>([]);
   const [participants, setParticipants] = React.useState(1);
   const [loading, setLoading] = React.useState(true);
@@ -294,7 +422,7 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
     return () => controller.abort();
   }, [code]);
 
-  const activeRoomCode = room?.code || "";
+  const activeRoomCode = room && !room.locked ? room.code : "";
   React.useEffect(() => {
     if (!activeRoomCode || closedMsg) return;
     let es: EventSource | null = null;
@@ -307,7 +435,10 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
         es.close();
         es = null;
       }
-      const source = new EventSource(`/api/v1/rooms/${encodeURIComponent(activeRoomCode)}/events`);
+      const eventsURL = `/api/v1/rooms/${encodeURIComponent(activeRoomCode)}/events${
+        roomToken ? `?rt=${encodeURIComponent(roomToken)}` : ""
+      }`;
+      const source = new EventSource(eventsURL);
       es = source;
       source.addEventListener("room.item", (ev) => {
         if (disposed || es !== source) return;
@@ -359,7 +490,27 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       if (es) es.close();
     };
-  }, [activeRoomCode, closedMsg]);
+  }, [activeRoomCode, closedMsg, roomToken]);
+
+  const handleUnlockRoom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!unlockPass.trim() || unlockBusy) return;
+    setUnlockBusy(true);
+    try {
+      const res = await api.unlockRoom(code, unlockPass.trim());
+      setRoomToken(res.room_token || "");
+      setRoom(res.room);
+      const initial = res.room.items || [];
+      setItems(initial.length > MAX_ROOM_ITEMS ? initial.slice(initial.length - MAX_ROOM_ITEMS) : initial);
+      setParticipants(Math.max(1, res.room.participants || 1));
+      setUnlockPass("");
+      toast.success("Room unlocked");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Invalid room passphrase");
+    } finally {
+      setUnlockBusy(false);
+    }
+  };
 
   // Smoothly scroll newest room item into view
   React.useEffect(() => {
@@ -368,7 +519,7 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
     }
   }, [items.length]);
 
-  const canPost = Boolean(room && (room.allow_guest_post || room.is_host));
+  const canPost = Boolean(room && !room.locked && (room.allow_guest_post || room.is_host));
 
   const handleAppendItem = React.useCallback((item: RoomItem) => {
     setItems((prev) => appendBoundedRoomItem(prev, item));
@@ -386,7 +537,7 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
       try {
         for (const f of list) {
           if (controller.signal.aborted) break;
-          const item = await api.postRoomFile(activeRoomCode, f, authorName || undefined, controller.signal);
+          const item = await api.postRoomFile(activeRoomCode, f, authorName || undefined, controller.signal, roomToken);
           setItems((prev) => appendBoundedRoomItem(prev, item));
         }
         toast.success(`Broadcasted ${list.length} file${list.length === 1 ? "" : "s"} to room`);
@@ -397,7 +548,7 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
         setUploading(false);
       }
     },
-    [activeRoomCode, uploading]
+    [activeRoomCode, uploading, roomToken]
   );
 
   const handleCloseRoom = async () => {
@@ -522,6 +673,29 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
               <Link href="/room">Back to Broadcast Rooms</Link>
             </Button>
           </div>
+        ) : room.locked ? (
+          <form
+            onSubmit={handleUnlockRoom}
+            className="my-auto mx-auto w-full max-w-sm space-y-4 rounded-xl border border-border/80 bg-card p-6 text-center"
+          >
+            <Lock className="mx-auto h-7 w-7 text-muted-foreground" />
+            <div className="space-y-1">
+              <h2 className="text-base font-semibold tracking-tight">Passphrase Required</h2>
+              <p className="text-xs text-muted-foreground">
+                Room <span className="font-mono font-medium text-foreground">{room.code}</span> is protected by the host.
+              </p>
+            </div>
+            <Input
+              type="password"
+              autoFocus
+              placeholder="Enter room passphrase"
+              value={unlockPass}
+              onChange={(e) => setUnlockPass(e.target.value)}
+            />
+            <Button type="submit" className="w-full" disabled={unlockBusy || !unlockPass.trim()}>
+              {unlockBusy ? "Unlocking…" : "Unlock Room"}
+            </Button>
+          </form>
         ) : (
           <>
             {showQR && safeQRUrl && (
@@ -555,7 +729,7 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
                   </p>
                 </div>
               ) : (
-                items.map((item) => <RoomFeedItem key={item.id} item={item} roomCode={room.code} />)
+                items.map((item) => <RoomFeedItem key={item.id} item={item} roomCode={room.code} roomToken={roomToken} />)
               )}
               <div ref={feedEndRef} />
             </div>
@@ -563,6 +737,7 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
             {canPost && (
               <RoomComposer
                 roomCode={room.code}
+                roomToken={roomToken}
                 uploading={uploading}
                 onUploaded={handleAppendItem}
                 onUploadFiles={(fl, authorName) => void handleUploadFiles(fl, authorName)}
@@ -591,6 +766,7 @@ function BroadcastRoomsHub() {
   const [rooms, setRooms] = React.useState<BroadcastRoom[]>([]);
   const [name, setName] = React.useState("");
   const [ttl, setTtl] = React.useState("3600");
+  const [roomPassphrase, setRoomPassphrase] = React.useState("");
   const [allowGuestPost, setAllowGuestPost] = React.useState(true);
   const [joinCode, setJoinCode] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -628,8 +804,10 @@ function BroadcastRoomsHub() {
         name: name.trim() || undefined,
         ttl_seconds: parseInt(ttl, 10) || 3600,
         allow_guest_post: allowGuestPost,
+        passphrase: roomPassphrase.trim() || undefined,
       });
       setName("");
+      setRoomPassphrase("");
       toast.success(`Broadcast room ${created.code} created`);
       window.location.href = `/room/${encodeURIComponent(created.code)}`;
     } catch (err) {
@@ -673,6 +851,12 @@ function BroadcastRoomsHub() {
             value={name}
             onChange={(e) => setName(e.target.value)}
           />
+          <Input
+            type="password"
+            placeholder="Optional room passphrase (min 4 chars)"
+            value={roomPassphrase}
+            onChange={(e) => setRoomPassphrase(e.target.value)}
+          />
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="w-36">
               <Select value={ttl} onValueChange={setTtl}>
@@ -680,6 +864,7 @@ function BroadcastRoomsHub() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
+                  <SelectItem value="900">Expires in 15m</SelectItem>
                   <SelectItem value="1800">Expires in 30m</SelectItem>
                   <SelectItem value="3600">Expires in 1h</SelectItem>
                   <SelectItem value="14400">Expires in 4h</SelectItem>

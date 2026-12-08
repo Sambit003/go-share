@@ -192,6 +192,7 @@ export interface RoomItem {
   author: string;
   is_host?: boolean;
   text?: string;
+  language?: string;
   url?: string;
   file_name?: string;
   content_type?: string;
@@ -204,6 +205,8 @@ export interface BroadcastRoom {
   code: string;
   name: string;
   allow_guest_post: boolean;
+  has_passphrase?: boolean;
+  locked?: boolean;
   participants: number;
   item_count: number;
   created_at: string;
@@ -654,7 +657,7 @@ export const api = {
   },
 
   // Live LAN Broadcast Rooms
-  createRoom: (payload: { name?: string; ttl_seconds?: number; allow_guest_post?: boolean }) =>
+  createRoom: (payload: { name?: string; ttl_seconds?: number; allow_guest_post?: boolean; passphrase?: string }) =>
     apiJSON<BroadcastRoom>("/api/v1/rooms", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -663,20 +666,35 @@ export const api = {
   listRooms: () => apiJSON<{ items: BroadcastRoom[] }>("/api/v1/rooms"),
   closeRoom: (code: string) =>
     apiJSON<void>(`/api/v1/rooms/${encodeURIComponent(code)}`, { method: "DELETE" }),
-  getRoom: async (code: string, signal?: AbortSignal): Promise<BroadcastRoom> => {
-    const resp = await apiFetch(`/api/v1/rooms/${encodeURIComponent(code)}`, { signal });
+  getRoom: async (code: string, signal?: AbortSignal, roomToken?: string): Promise<BroadcastRoom> => {
+    const headers: Record<string, string> = {};
+    if (roomToken) headers["X-Room-Token"] = roomToken;
+    const resp = await apiFetch(`/api/v1/rooms/${encodeURIComponent(code)}`, { signal, headers });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new APIError(resp.status, data.code || "room_error", data.error || `HTTP ${resp.status}`);
     return data as BroadcastRoom;
   },
-  postRoomMessage: async (
-    code: string,
-    payload: { text?: string; url?: string; author?: string },
-    signal?: AbortSignal
-  ): Promise<RoomItem> => {
-    const resp = await apiFetch(`/api/v1/rooms/${encodeURIComponent(code)}/messages`, {
+  unlockRoom: async (code: string, passphrase: string): Promise<{ room: BroadcastRoom; room_token: string }> => {
+    const resp = await apiFetch(`/api/v1/rooms/${encodeURIComponent(code)}/unlock`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ passphrase }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new APIError(resp.status, data.code || "room_error", data.error || `HTTP ${resp.status}`);
+    return data as { room: BroadcastRoom; room_token: string };
+  },
+  postRoomMessage: async (
+    code: string,
+    payload: { text?: string; url?: string; author?: string; language?: string },
+    signal?: AbortSignal,
+    roomToken?: string
+  ): Promise<RoomItem> => {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (roomToken) headers["X-Room-Token"] = roomToken;
+    const resp = await apiFetch(`/api/v1/rooms/${encodeURIComponent(code)}/messages`, {
+      method: "POST",
+      headers,
       body: JSON.stringify(payload),
       signal,
     });
@@ -684,12 +702,21 @@ export const api = {
     if (!resp.ok) throw new APIError(resp.status, data.code || "room_error", data.error || `HTTP ${resp.status}`);
     return data as RoomItem;
   },
-  postRoomFile: async (code: string, file: File, author?: string, signal?: AbortSignal): Promise<RoomItem> => {
+  postRoomFile: async (
+    code: string,
+    file: File,
+    author?: string,
+    signal?: AbortSignal,
+    roomToken?: string
+  ): Promise<RoomItem> => {
     const fd = new FormData();
     if (author) fd.append("author", author);
     fd.append("file", file, file.name);
+    const headers: Record<string, string> = {};
+    if (roomToken) headers["X-Room-Token"] = roomToken;
     const resp = await apiFetch(`/api/v1/rooms/${encodeURIComponent(code)}/files`, {
       method: "POST",
+      headers,
       body: fd,
       signal,
     });

@@ -2,7 +2,9 @@ package rooms
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/sha512"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -25,6 +27,8 @@ const (
 	MaxRoomFileBytes      = 256 << 20 // 256 MiB per ephemeral room drop
 	MaxRoomsPerOwner      = 10
 	MaxSubscribersPerRoom = 128
+	MaxUnlockTokens       = 256
+	MaxPassphraseFails    = 10
 
 	codeAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 	codeLength   = 6
@@ -37,6 +41,9 @@ var (
 	ErrRoomLimitReached       = errors.New("maximum number of active broadcast rooms reached")
 	ErrSubscriberLimitReached = errors.New("maximum number of room SSE subscribers reached")
 	ErrItemNotFound           = errors.New("room item not found")
+	ErrPassphraseRequired     = errors.New("room passphrase is required")
+	ErrInvalidPassphrase      = errors.New("invalid room passphrase")
+	ErrRoomLockedOut          = errors.New("too many invalid room passphrase attempts; try again in a minute")
 )
 
 type ItemKind string
@@ -52,6 +59,7 @@ type RoomItem struct {
 	Author      string    `json:"author"`
 	IsHost      bool      `json:"is_host,omitempty"`
 	Text        string    `json:"text,omitempty"`
+	Language    string    `json:"language,omitempty"`
 	URL         string    `json:"url,omitempty"`
 	FileName    string    `json:"file_name,omitempty"`
 	ContentType string    `json:"content_type,omitempty"`
@@ -66,6 +74,7 @@ type RoomSnapshot struct {
 	Name           string     `json:"name"`
 	OwnerID        string     `json:"-"`
 	AllowGuestPost bool       `json:"allow_guest_post"`
+	HasPassphrase  bool       `json:"has_passphrase,omitempty"`
 	Participants   int        `json:"participants"`
 	ItemCount      int        `json:"item_count"`
 	CreatedAt      time.Time  `json:"created_at"`
@@ -83,6 +92,12 @@ type roomState struct {
 	name           string
 	ownerID        string
 	allowGuestPost bool
+	hasPassphrase  bool
+	passSalt       [16]byte
+	passHash       [32]byte
+	failedAttempts int
+	lockedUntil    time.Time
+	unlockTokens   map[string]time.Time
 	createdAt      time.Time
 	expiresAt      time.Time
 	dir            string
@@ -185,6 +200,11 @@ func generateCode() (string, error) {
 
 // CreateRoom opens a new ephemeral LAN broadcast room owned by ownerID.
 func (m *Manager) CreateRoom(ownerID, name string, ttl time.Duration, allowGuestPost bool) (RoomSnapshot, error) {
+	return m.CreateRoomWithPassphrase(ownerID, name, ttl, allowGuestPost, "")
+}
+
+// CreateRoomWithPassphrase opens a new ephemeral LAN broadcast room with an optional passphrase.
+func (m *Manager) CreateRoomWithPassphrase(ownerID, name string, ttl time.Duration, allowGuestPost bool, passphrase string) (RoomSnapshot, error) {
 	if ttl <= 0 {
 		ttl = DefaultRoomTTL
 	}
@@ -197,6 +217,10 @@ func (m *Manager) CreateRoom(ownerID, name string, ttl time.Duration, allowGuest
 	}
 	if len(cleanName) > 80 {
 		cleanName = cleanName[:80]
+	}
+	cleanPass := strings.TrimSpace(passphrase)
+	if cleanPass != "" && (len(cleanPass) < 4 || len(cleanPass) > 128) {
+		return RoomSnapshot{}, domain.NewValidationError("passphrase", "must be between 4 and 128 characters")
 	}
 
 	m.mu.Lock()
@@ -242,14 +266,117 @@ func (m *Manager) CreateRoom(ownerID, name string, ttl time.Duration, allowGuest
 		name:           cleanName,
 		ownerID:        ownerID,
 		allowGuestPost: allowGuestPost,
+		unlockTokens:   make(map[string]time.Time),
 		createdAt:      now,
 		expiresAt:      now.Add(ttl),
 		dir:            dir,
 		items:          make([]RoomItem, 0, 16),
 		subs:           make(map[uint64]chan RoomEvent),
 	}
+	if cleanPass != "" {
+		if _, err := io.ReadFull(rand.Reader, rm.passSalt[:]); err != nil {
+			_ = os.RemoveAll(dir)
+			return RoomSnapshot{}, fmt.Errorf("generate room passphrase salt: %w", err)
+		}
+		rm.passHash = hashRoomPassphrase(cleanPass, rm.passSalt[:])
+		rm.hasPassphrase = true
+	}
 	m.rooms[code] = rm
 	return snapshotLocked(rm, true), nil
+}
+
+// UnlockRoom verifies a room passphrase in constant time, issues an opaque session token
+// safe for SSE/download URLs (never exposing raw passphrases in query strings), and returns the full snapshot.
+func (m *Manager) UnlockRoom(code, passphrase string) (RoomSnapshot, string, error) {
+	norm := NormalizeCode(code)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneExpiredLocked()
+	rm, ok := m.rooms[norm]
+	if !ok || rm.closed {
+		return RoomSnapshot{}, "", ErrRoomNotFound
+	}
+	if !rm.hasPassphrase {
+		return snapshotLocked(rm, true), "", nil
+	}
+	now := m.now().UTC()
+	if now.Before(rm.lockedUntil) {
+		return RoomSnapshot{}, "", ErrRoomLockedOut
+	}
+	candidate := hashRoomPassphrase(strings.TrimSpace(passphrase), rm.passSalt[:])
+	if subtle.ConstantTimeCompare(candidate[:], rm.passHash[:]) != 1 {
+		rm.failedAttempts++
+		if rm.failedAttempts >= MaxPassphraseFails {
+			rm.lockedUntil = now.Add(time.Minute)
+			rm.failedAttempts = 0
+			return RoomSnapshot{}, "", ErrRoomLockedOut
+		}
+		return RoomSnapshot{}, "", ErrInvalidPassphrase
+	}
+	rm.failedAttempts = 0
+
+	var tokBuf [24]byte
+	if _, err := io.ReadFull(rand.Reader, tokBuf[:]); err != nil {
+		return RoomSnapshot{}, "", err
+	}
+	tok := hex.EncodeToString(tokBuf[:])
+	if len(rm.unlockTokens) >= MaxUnlockTokens {
+		for k, exp := range rm.unlockTokens {
+			if now.After(exp) {
+				delete(rm.unlockTokens, k)
+			}
+		}
+		if len(rm.unlockTokens) >= MaxUnlockTokens {
+			rm.unlockTokens = make(map[string]time.Time)
+		}
+	}
+	rm.unlockTokens[tok] = rm.expiresAt
+	return snapshotLocked(rm, true), tok, nil
+}
+
+// AuthorizeAccess checks whether a caller (host JWT, opaque room token, or passphrase) may view/interact with code.
+func (m *Manager) AuthorizeAccess(code, callerUserID, passphrase, roomToken string) (bool, error) {
+	norm := NormalizeCode(code)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneExpiredLocked()
+	rm, ok := m.rooms[norm]
+	if !ok || rm.closed {
+		return false, ErrRoomNotFound
+	}
+	if !rm.hasPassphrase {
+		return true, nil
+	}
+	if callerUserID != "" && callerUserID == rm.ownerID {
+		return true, nil
+	}
+	now := m.now().UTC()
+	if tok := strings.TrimSpace(roomToken); tok != "" {
+		if exp, exists := rm.unlockTokens[tok]; exists && now.Before(exp) {
+			return true, nil
+		}
+	}
+	if pass := strings.TrimSpace(passphrase); pass != "" {
+		if now.Before(rm.lockedUntil) {
+			return false, ErrRoomLockedOut
+		}
+		h := hashRoomPassphrase(pass, rm.passSalt[:])
+		if subtle.ConstantTimeCompare(h[:], rm.passHash[:]) == 1 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func hashRoomPassphrase(pass string, salt []byte) [32]byte {
+	h := sha256.New()
+	h.Write([]byte("go-share-room-pass-v1:"))
+	h.Write(salt)
+	h.Write([]byte{0})
+	h.Write([]byte(pass))
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
 }
 
 // ListByOwner returns all active rooms owned by ownerID.
@@ -349,9 +476,15 @@ func (m *Manager) Subscribe(code string) (<-chan RoomEvent, func(), error) {
 
 // PostMessage broadcasts a text or URL message to everyone in the room.
 func (m *Manager) PostMessage(code, callerUserID, author, text, linkURL string) (RoomItem, error) {
+	return m.PostMessageWithLanguage(code, callerUserID, author, text, linkURL, "")
+}
+
+// PostMessageWithLanguage broadcasts a text, code snippet, or URL message to everyone in the room.
+func (m *Manager) PostMessageWithLanguage(code, callerUserID, author, text, linkURL, language string) (RoomItem, error) {
 	norm := NormalizeCode(code)
 	cleanText := strings.TrimSpace(text)
 	cleanURL := strings.TrimSpace(linkURL)
+	cleanLang := sanitizeLanguageTag(language)
 	if cleanText == "" && cleanURL == "" {
 		return RoomItem{}, domain.NewValidationError("text", "message text or url is required")
 	}
@@ -390,6 +523,7 @@ func (m *Manager) PostMessage(code, callerUserID, author, text, linkURL string) 
 		Author:    cleanAuthor,
 		IsHost:    isHost,
 		Text:      cleanText,
+		Language:  cleanLang,
 		URL:       cleanURL,
 		CreatedAt: m.now().UTC(),
 	}
@@ -571,6 +705,7 @@ func snapshotLocked(rm *roomState, includeItems bool) RoomSnapshot {
 		Name:           rm.name,
 		OwnerID:        rm.ownerID,
 		AllowGuestPost: rm.allowGuestPost,
+		HasPassphrase:  rm.hasPassphrase,
 		Participants:   len(rm.subs),
 		ItemCount:      len(rm.items),
 		CreatedAt:      rm.createdAt,
@@ -581,6 +716,19 @@ func snapshotLocked(rm *roomState, includeItems bool) RoomSnapshot {
 		copy(snap.Items, rm.items)
 	}
 	return snap
+}
+
+func sanitizeLanguageTag(raw string) string {
+	var sb strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '+' || r == '#' || r == '-' || r == '_' {
+			sb.WriteRune(r)
+		}
+		if sb.Len() >= 24 {
+			break
+		}
+	}
+	return sb.String()
 }
 
 func sanitizeAuthor(raw string) string {

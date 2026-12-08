@@ -56,6 +56,7 @@ func (h *roomHandler) roomResponse(r *http.Request, snap rooms.RoomSnapshot) map
 		"code":             snap.Code,
 		"name":             snap.Name,
 		"allow_guest_post": snap.AllowGuestPost,
+		"has_passphrase":   snap.HasPassphrase,
 		"participants":     snap.Participants,
 		"item_count":       snap.ItemCount,
 		"created_at":       snap.CreatedAt,
@@ -66,6 +67,26 @@ func (h *roomHandler) roomResponse(r *http.Request, snap rooms.RoomSnapshot) map
 	}
 }
 
+func roomTokenFromRequest(r *http.Request) string {
+	if tok := strings.TrimSpace(r.Header.Get("X-Room-Token")); tok != "" {
+		return tok
+	}
+	return strings.TrimSpace(r.URL.Query().Get("rt"))
+}
+
+func (h *roomHandler) requireRoomAccess(w http.ResponseWriter, r *http.Request, code string) bool {
+	ok, err := h.manager.AuthorizeAccess(code, h.optionalUserID(r), r.Header.Get("X-Room-Passphrase"), roomTokenFromRequest(r))
+	if err != nil {
+		h.writeRoomError(w, r, err)
+		return false
+	}
+	if !ok {
+		writeError(w, r, http.StatusUnauthorized, "room_passphrase_required", "room passphrase is required", "passphrase")
+		return false
+	}
+	return true
+}
+
 func (h *roomHandler) writeRoomError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, rooms.ErrRoomNotFound), errors.Is(err, rooms.ErrItemNotFound):
@@ -74,7 +95,9 @@ func (h *roomHandler) writeRoomError(w http.ResponseWriter, r *http.Request, err
 		writeError(w, r, http.StatusGone, "room_closed", err.Error(), "")
 	case errors.Is(err, rooms.ErrGuestPostDisabled):
 		writeError(w, r, http.StatusForbidden, "guest_post_disabled", err.Error(), "")
-	case errors.Is(err, rooms.ErrRoomLimitReached), errors.Is(err, rooms.ErrSubscriberLimitReached):
+	case errors.Is(err, rooms.ErrPassphraseRequired), errors.Is(err, rooms.ErrInvalidPassphrase):
+		writeError(w, r, http.StatusUnauthorized, "invalid_room_passphrase", err.Error(), "passphrase")
+	case errors.Is(err, rooms.ErrRoomLimitReached), errors.Is(err, rooms.ErrSubscriberLimitReached), errors.Is(err, rooms.ErrRoomLockedOut):
 		writeError(w, r, http.StatusTooManyRequests, "room_limit_reached", err.Error(), "")
 	default:
 		writeDomainError(w, r, h.logger, err)
@@ -91,6 +114,7 @@ func (h *roomHandler) createRoom(w http.ResponseWriter, r *http.Request) {
 		Name           string `json:"name,omitempty"`
 		TTLSeconds     int64  `json:"ttl_seconds,omitempty"`
 		AllowGuestPost *bool  `json:"allow_guest_post,omitempty"`
+		Passphrase     string `json:"passphrase,omitempty"`
 	}
 	if r.ContentLength != 0 {
 		if err := decodeJSON(r, &in, 16<<10); err != nil {
@@ -103,7 +127,7 @@ func (h *roomHandler) createRoom(w http.ResponseWriter, r *http.Request) {
 		allowGuests = *in.AllowGuestPost
 	}
 	ownerID := UserIDFromContext(r.Context())
-	snap, err := h.manager.CreateRoom(ownerID, in.Name, time.Duration(in.TTLSeconds)*time.Second, allowGuests)
+	snap, err := h.manager.CreateRoomWithPassphrase(ownerID, in.Name, time.Duration(in.TTLSeconds)*time.Second, allowGuests, in.Passphrase)
 	if err != nil {
 		h.writeRoomError(w, r, err)
 		return
@@ -157,22 +181,61 @@ func (h *roomHandler) closeRoom(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// getRoom serves GET /api/v1/rooms/{code} (public with room code).
+// getRoom serves GET /api/v1/rooms/{code} (public with room code; hides items if passphrase-locked).
 func (h *roomHandler) getRoom(w http.ResponseWriter, r *http.Request) {
 	if h.manager == nil {
 		writeError(w, r, http.StatusNotImplemented, "rooms_unavailable", "broadcast rooms are not configured", "")
 		return
 	}
-	snap, err := h.manager.GetRoom(PathParam(r, "code"))
+	code := PathParam(r, "code")
+	snap, err := h.manager.GetRoom(code)
 	if err != nil {
 		h.writeRoomError(w, r, err)
 		return
 	}
-	resp := h.roomResponse(r, snap)
 	callerID := h.optionalUserID(r)
+	authorized, authErr := h.manager.AuthorizeAccess(code, callerID, r.Header.Get("X-Room-Passphrase"), roomTokenFromRequest(r))
+	if authErr != nil {
+		h.writeRoomError(w, r, authErr)
+		return
+	}
+	if !authorized {
+		snap.Items = nil
+	}
+	resp := h.roomResponse(r, snap)
 	resp["is_host"] = callerID != "" && callerID == snap.OwnerID
+	resp["locked"] = !authorized
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// unlockRoom serves POST /api/v1/rooms/{code}/unlock verifying the room passphrase and returning an opaque session token.
+func (h *roomHandler) unlockRoom(w http.ResponseWriter, r *http.Request) {
+	if h.manager == nil {
+		writeError(w, r, http.StatusNotImplemented, "rooms_unavailable", "broadcast rooms are not configured", "")
+		return
+	}
+	var in struct {
+		Passphrase string `json:"passphrase"`
+	}
+	if err := decodeJSON(r, &in, 8<<10); err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	snap, tok, err := h.manager.UnlockRoom(PathParam(r, "code"), in.Passphrase)
+	if err != nil {
+		h.writeRoomError(w, r, err)
+		return
+	}
+	roomResp := h.roomResponse(r, snap)
+	callerID := h.optionalUserID(r)
+	roomResp["is_host"] = callerID != "" && callerID == snap.OwnerID
+	roomResp["locked"] = false
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"room":       roomResp,
+		"room_token": tok,
+	})
 }
 
 // roomQR serves GET /api/v1/rooms/{code}/qr returning a crisp SVG QR code for the LAN room URL.
@@ -207,6 +270,9 @@ func (h *roomHandler) streamRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code := PathParam(r, "code")
+	if !h.requireRoomAccess(w, r, code) {
+		return
+	}
 	ch, cancel, err := h.manager.Subscribe(code)
 	if err != nil {
 		h.writeRoomError(w, r, err)
@@ -261,10 +327,15 @@ func (h *roomHandler) postMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotImplemented, "rooms_unavailable", "broadcast rooms are not configured", "")
 		return
 	}
+	code := PathParam(r, "code")
+	if !h.requireRoomAccess(w, r, code) {
+		return
+	}
 	var in struct {
-		Text   string `json:"text,omitempty"`
-		URL    string `json:"url,omitempty"`
-		Author string `json:"author,omitempty"`
+		Text     string `json:"text,omitempty"`
+		URL      string `json:"url,omitempty"`
+		Author   string `json:"author,omitempty"`
+		Language string `json:"language,omitempty"`
 	}
 	if err := decodeJSON(r, &in, 32<<10); err != nil {
 		writeDomainError(w, r, h.logger, err)
@@ -282,7 +353,7 @@ func (h *roomHandler) postMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	item, err := h.manager.PostMessage(PathParam(r, "code"), h.optionalUserID(r), in.Author, cleanText, cleanURL)
+	item, err := h.manager.PostMessageWithLanguage(code, h.optionalUserID(r), in.Author, cleanText, cleanURL, in.Language)
 	if err != nil {
 		h.writeRoomError(w, r, err)
 		return
@@ -294,6 +365,10 @@ func (h *roomHandler) postMessage(w http.ResponseWriter, r *http.Request) {
 func (h *roomHandler) postFile(w http.ResponseWriter, r *http.Request) {
 	if h.manager == nil {
 		writeError(w, r, http.StatusNotImplemented, "rooms_unavailable", "broadcast rooms are not configured", "")
+		return
+	}
+	code := PathParam(r, "code")
+	if !h.requireRoomAccess(w, r, code) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, rooms.MaxRoomFileBytes+(2<<20))
@@ -358,6 +433,10 @@ func (h *roomHandler) postFile(w http.ResponseWriter, r *http.Request) {
 func (h *roomHandler) downloadItem(w http.ResponseWriter, r *http.Request) {
 	if h.manager == nil {
 		writeError(w, r, http.StatusNotImplemented, "rooms_unavailable", "broadcast rooms are not configured", "")
+		return
+	}
+	code := PathParam(r, "code")
+	if !h.requireRoomAccess(w, r, code) {
 		return
 	}
 	itemID := PathParam(r, "itemId")
