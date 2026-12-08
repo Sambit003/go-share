@@ -210,7 +210,18 @@ func TestLinuxTrayScriptSyntaxAndFeatures(t *testing.T) {
 		}
 	}
 
-	if py, err := exec.LookPath("python3"); err == nil {
+	var py string
+	for _, cand := range []string{"python3", "python"} {
+		p, err := exec.LookPath(cand)
+		if err != nil {
+			continue
+		}
+		if out, err := exec.Command(p, "--version").CombinedOutput(); err == nil && strings.Contains(string(out), "Python 3.") {
+			py = p
+			break
+		}
+	}
+	if py != "" {
 		script := filepath.Join(t.TempDir(), "tray_check.py")
 		if err := os.WriteFile(script, []byte(linuxTrayPy), 0o600); err != nil {
 			t.Fatal(err)
