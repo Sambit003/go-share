@@ -132,6 +132,26 @@ func startTestPKINode(t *testing.T, name string, nowFn func() time.Time) *testPK
 	}
 	mux.HandleFunc("/api/v1/mesh/pki/enroll", enrollHandler)
 	mux.HandleFunc("/api/v1/mesh/pki/renew", enrollHandler)
+	mux.HandleFunc("/api/v1/mesh/pki/standby-crosscert", func(w http.ResponseWriter, r *http.Request) {
+		var req PKIStandbyRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		resp, err := pki.HandleStandbyCrossCert(r.Context(), r.TLS, req)
+		if err != nil {
+			code := http.StatusUnauthorized
+			if errors.Is(err, ErrTLS13Required) {
+				code = http.StatusUpgradeRequired
+			} else if errors.Is(err, domain.ErrForbidden) {
+				code = http.StatusForbidden
+			}
+			http.Error(w, err.Error(), code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	})
 	mux.HandleFunc("/ping-ok", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "ok:"+name)
 	})

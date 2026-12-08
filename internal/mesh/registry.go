@@ -53,6 +53,7 @@ type PeerRegistry struct {
 	probeTimeout        time.Duration
 	logger              *slog.Logger
 	onPeerOnlineHooks   []func(NodeInfo)
+	onCloneDetectedFns  []func(NodeInfo)
 }
 
 // NewPeerRegistry creates a PeerRegistry initialized with the local node's identity.
@@ -136,6 +137,17 @@ func (r *PeerRegistry) SetOnPeerOnline(fn func(NodeInfo)) {
 	r.mu.Unlock()
 }
 
+// SetOnCloneDetected registers a security callback fired if another host on the LAN announces
+// this node's exact NodeID with a different ephemeral BootNonce (cloned VM / copied ML-DSA key).
+func (r *PeerRegistry) SetOnCloneDetected(fn func(NodeInfo)) {
+	if fn == nil {
+		return
+	}
+	r.mu.Lock()
+	r.onCloneDetectedFns = append(r.onCloneDetectedFns, fn)
+	r.mu.Unlock()
+}
+
 // Self returns a snapshot of the local node's identity with a current timestamp.
 func (r *PeerRegistry) Self() NodeInfo {
 	r.mu.RLock()
@@ -166,7 +178,30 @@ func (r *PeerRegistry) UpsertDiscovered(info NodeInfo) {
 
 	r.mu.Lock()
 	if r.isSelfLocked(info) {
+		isClone := info.NodeID != "" &&
+			strings.EqualFold(info.NodeID, r.self.NodeID) &&
+			info.BootNonce != "" &&
+			r.self.BootNonce != "" &&
+			info.BootNonce != r.self.BootNonce
+		var cloneFns []func(NodeInfo)
+		if isClone && len(r.onCloneDetectedFns) > 0 {
+			cloneFns = make([]func(NodeInfo), len(r.onCloneDetectedFns))
+			copy(cloneFns, r.onCloneDetectedFns)
+		}
 		r.mu.Unlock()
+		if isClone {
+			if r.logger != nil {
+				r.logger.Error("SECURITY ALERT: duplicate NodeID with different boot_nonce detected on LAN (cloned VM or copied signing key)",
+					"node_id", info.NodeID,
+					"local_boot_nonce", r.self.BootNonce,
+					"remote_boot_nonce", info.BootNonce,
+					"remote_urls", info.URLs,
+				)
+			}
+			for _, fn := range cloneFns {
+				fn(cloneNodeInfo(info))
+			}
+		}
 		return
 	}
 
@@ -715,6 +750,7 @@ func nodeInfoFromMDNSPeer(p mdns.DiscoveredPeer) NodeInfo {
 		URLs:         urls,
 		TLS:          tlsEnabled,
 		SigningKeyFP: strings.TrimSpace(p.TXT["pqc_fp"]),
+		BootNonce:    strings.TrimSpace(p.TXT["boot_nonce"]),
 		Online:       true,
 	}
 }

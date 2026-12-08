@@ -31,12 +31,12 @@ import (
 func newHTTPRedirectHandler(httpsPort, nodeName string, caCertPEM []byte, certInfo *tlsutil.CertInfo) http.Handler {
 	return newDynamicHTTPRedirectHandler(httpsPort, nodeName, func() ([]byte, *tlsutil.CertInfo) {
 		return caCertPEM, certInfo
-	})
+	}, nil)
 }
 
 // newDynamicHTTPRedirectHandler dynamically reads the active Mesh Root CA and CertInfo on every
 // request so hot-swapping credentials (mesh join / root rotation) updates /trust & /ca.crt live.
-func newDynamicHTTPRedirectHandler(httpsPort, nodeName string, getCA func() ([]byte, *tlsutil.CertInfo)) http.Handler {
+func newDynamicHTTPRedirectHandler(httpsPort, nodeName string, getCA func() ([]byte, *tlsutil.CertInfo), onExported func()) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caPEM, certInfo := getCA()
 		switch r.URL.Path {
@@ -46,9 +46,15 @@ func newDynamicHTTPRedirectHandler(httpsPort, nodeName string, getCA func() ([]b
 			_, _ = w.Write([]byte(`{"status":"ok","redirect_to_https":true}`))
 			return
 		case "/ca.crt":
+			if onExported != nil && len(caPEM) > 0 {
+				onExported()
+			}
 			tlsutil.WriteCACertResponse(w, caPEM)
 			return
 		case "/ca.mobileconfig":
+			if onExported != nil && len(caPEM) > 0 {
+				onExported()
+			}
 			tlsutil.WriteMobileConfigResponse(w, nodeName, caPEM, certInfo)
 			return
 		case "/trust":
@@ -124,10 +130,65 @@ func renderTrustOnboardingHTML(nodeName, httpsURL string, info *tlsutil.CertInfo
 }
 
 func runTLS(args []string, out, errOut io.Writer) error {
-	if len(args) == 0 || args[0] != "enable" {
-		fmt.Fprintln(errOut, "Usage: go-share tls enable [--config PATH] [--https-addr :8443] [--redirect-addr :8080]")
-		return errors.New("expected subcommand `enable`")
+	if len(args) == 0 {
+		fmt.Fprintln(errOut, "Usage: go-share tls <enable|rotate-root> [--config PATH] ...")
+		return errors.New("expected subcommand `enable` or `rotate-root`")
 	}
+	switch args[0] {
+	case "enable":
+		return runTLSEnable(args[1:], out, errOut)
+	case "rotate-root":
+		return runTLSRotateRoot(args[1:], out, errOut)
+	default:
+		fmt.Fprintln(errOut, "Usage: go-share tls <enable|rotate-root> [--config PATH] ...")
+		return fmt.Errorf("unknown tls subcommand %q (expected `enable` or `rotate-root`)", args[0])
+	}
+}
+
+func runTLSRotateRoot(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("tls rotate-root", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	var configPath string
+	fs.StringVar(&configPath, "config", "", "Path to go-share.env configuration file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	resolved := resolveExistingConfigPath(configPath)
+	certsDir := "./data/certs"
+	allowCGNAT := false
+	if resolved != "" {
+		if cfg, err := config.Load(resolved); err == nil {
+			if cfg.TLSCertsDir != "" {
+				certsDir = cfg.TLSCertsDir
+			}
+			allowCGNAT = cfg.TLSAllowCGNAT
+		}
+	}
+	mgr, err := tlsutil.NewManager(tlsutil.ManagerOptions{
+		CertsDir:   certsDir,
+		AllowCGNAT: allowCGNAT,
+	})
+	if err != nil {
+		return fmt.Errorf("load TLS manager in %s: %w", certsDir, err)
+	}
+	res, err := mgr.RotateRootCA("", tlsutil.DefaultCrossCertValidFor)
+	if err != nil {
+		return fmt.Errorf("rotate Root CA: %w", err)
+	}
+	fmt.Fprintf(out, "Rotated Go-Share Mesh Root CA in %s:\n", certsDir)
+	fmt.Fprintf(out, "  Old SHA-256:    %s\n", res.OldFingerprintSHA256)
+	fmt.Fprintf(out, "  New SHA-256:    %s\n", res.NewFingerprintSHA256)
+	fmt.Fprintf(out, "  Verify (OS):    %s\n", res.NewFingerprintShort)
+	if res.HasTransitionCross {
+		fmt.Fprintln(out, "  Transition:     90-day CrossCert(CA_next by old_CA) active — existing phones remain trusted with zero downtime.")
+	} else if res.UpgradedFromV1 {
+		fmt.Fprintln(out, "  Upgrade:        Migrated legacy v1 Root CA to v2 3-tier Name-Constrained Mesh PKI (re-trust /ca.crt on clients).")
+	}
+	fmt.Fprintln(out, "\nNext step: restart Go-Share (`go-share restart`) if running in background, or call POST /api/v1/mesh/pki/rotate-root for live zero-downtime rotation.")
+	return nil
+}
+
+func runTLSEnable(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("tls enable", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	var (
@@ -138,7 +199,7 @@ func runTLS(args []string, out, errOut io.Writer) error {
 	fs.StringVar(&configPath, "config", "", "Path to go-share.env configuration file")
 	fs.StringVar(&httpsAddr, "https-addr", ":8443", "HTTPS listen address")
 	fs.StringVar(&redirectAddr, "redirect-addr", ":8080", "Plain HTTP redirect & /trust onboarding address")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(args); err != nil {
 		return err
 	}
 

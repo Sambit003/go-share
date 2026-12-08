@@ -142,7 +142,7 @@ Usage:
   go-share doctor   [--config PATH]
   go-share status   [--qr] [--trust] [--style compact|large|invert|ascii] [--url URL] [--config PATH]
   go-share open     [--url URL] [--config PATH]
-  go-share tls      enable [--config PATH] [--https-addr :8443] [--redirect-addr :8080]
+  go-share tls      <enable|rotate-root> [--config PATH] [--https-addr :8443] [--redirect-addr :8080]
   go-share trust-ca [--config PATH] [--ca PATH] [--url URL] [--print-only]
   go-share discover  [--timeout 2s] [--service _goshare._tcp]
   go-share send      <file-or-dir> (--to <node-name-or-url> | --all) [--token JWT | --email E --password P]
@@ -645,9 +645,10 @@ func runServe(args []string, out, errOut io.Writer) error {
 					"api":       "/api/v1",
 					"node_id":   localNode.NodeID,
 					"node_name": localNode.Name,
-					"os":        localNode.OS,
-					"arch":      localNode.Arch,
-					"pqc_fp":    pqcFPShort,
+					"os":         localNode.OS,
+					"arch":       localNode.Arch,
+					"pqc_fp":     pqcFPShort,
+					"boot_nonce": localNode.BootNonce,
 				},
 				Logger: logger,
 			})
@@ -713,6 +714,19 @@ func runServe(args []string, out, errOut io.Writer) error {
 			go meshPKI.RenewIfNeeded(ctx)
 		}
 	})
+	meshRegistry.SetOnCloneDetected(func(remote mesh.NodeInfo) {
+		if meshPKI != nil {
+			meshPKI.RecordCloneDetected(remote)
+		}
+		if auditLog != nil {
+			_, _ = auditLog.Record(audit.RecordInput{
+				ActorID:  remote.NodeID,
+				Action:   "mesh.security.cloned_node_detected",
+				TargetID: localNode.NodeID,
+				Detail:   fmt.Sprintf("local_nonce=%s remote_nonce=%s", localNode.BootNonce, remote.BootNonce),
+			})
+		}
+	})
 	fileSvc.SetLocalNodeID(localNode.NodeID)
 	meshPairing, err := mesh.NewPairingService(ctx, meshRegistry, peerRepo, pqcSigner, caCertPEM)
 	if err != nil {
@@ -725,10 +739,16 @@ func runServe(args []string, out, errOut io.Writer) error {
 		meshPKI = mesh.NewPKIService(tlsMgr, meshPairing, meshRegistry, cfg.TLSCertsDir, logger)
 		meshPairing.SetOnAcceptPaired(func(peer domain.TrustedPeer) {
 			go func() {
-				eCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				eCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 				defer cancel()
 				if _, err := meshPKI.EnrollFromPeer(eCtx, peer, false); err != nil {
 					logger.Warn("automatic mesh Sub-CA enrollment deferred", "peer_node_id", peer.NodeID, "error", err)
+					return
+				}
+				// Attempt Dual-CA Standby (CA2) promotion on Founder CA1; succeeds for the first
+				// standby candidate and cleanly stays regular member if a standby is already elected.
+				if _, sErr := meshPKI.PromoteToStandbyFromPeer(eCtx, peer); sErr != nil {
+					logger.Debug("standby CA2 promotion not elected (node remains mesh member)", "peer_node_id", peer.NodeID, "detail", sErr)
 				}
 			}()
 		})
@@ -827,6 +847,10 @@ func runServe(args []string, out, errOut io.Writer) error {
 		}
 	}()
 
+	var onCAExported func()
+	if meshPKI != nil {
+		onCAExported = meshPKI.RecordCAExported
+	}
 	// Wire HTTP API
 	handler := httpapi.NewHandler(httpapi.Dependencies{
 		Logger:             logger,
@@ -854,6 +878,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		CryptoPosture:      posture,
 		TLSMode:            cfg.TLSMode,
 		TLSManager:         tlsMgr,
+		OnCAExported:       onCAExported,
 		CACertPEM:          caCertPEM,
 		TLSCertInfo:        tlsCertInfo,
 		NodeName:           cfg.NodeName,
@@ -890,7 +915,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 				return tlsMgr.CACertPEM(), &info
 			}
 			return caCertPEM, tlsCertInfo
-		})
+		}, onCAExported)
 		if len(allowedCIDRs) > 0 {
 			redirectHandler = lan.AllowlistMiddleware(allowedCIDRs, cfg.TrustedProxies, logger)(redirectHandler)
 		}
