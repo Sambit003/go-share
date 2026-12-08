@@ -166,11 +166,41 @@ export interface PublicLinkPreview {
 
 export interface ClipboardSnippet {
   id: string;
+  kind?: "text" | "image";
+  mime_type?: string;
+  category?: "text" | "link" | "code" | "color" | "secret" | "image";
+  sensitive?: boolean;
+  pinned?: boolean;
   text: string;
   size: number;
+  sha256?: string;
   origin_node_id?: string;
+  seq?: number;
+  updated_at_ms?: number;
   created_at: string;
   expires_at: string;
+}
+
+export interface ClipboardBridgeStatus {
+  available: boolean;
+  running: boolean;
+  paused: boolean;
+  adapter: string;
+  owner_id?: string;
+  synced_out: number;
+  synced_in: number;
+  skipped_concealed: number;
+  last_sync_at?: string;
+  last_error?: string;
+}
+
+export interface ClipboardShortcutToken {
+  id: string;
+  label: string;
+  prefix: string;
+  created_at: string;
+  expires_at: string;
+  last_used_at?: string;
 }
 
 export interface DropSession {
@@ -703,7 +733,7 @@ export const api = {
   cancelTransfer: (id: string) =>
     apiJSON<void>(`/api/v1/mesh/transfers/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
-  // RAM Clipboard
+  // RAM Clipboard v2 (history ring, images, native OS bridge, scoped shortcut tokens)
   getClipboard: async (signal?: AbortSignal): Promise<ClipboardSnippet | null> => {
     const resp = await apiFetch("/api/v1/clipboard", { signal });
     if (resp.status === 404) return null;
@@ -711,13 +741,74 @@ export const api = {
     if (!resp.ok) throw new APIError(resp.status, data.code || "clipboard_error", data.error || `HTTP ${resp.status}`);
     return data as ClipboardSnippet;
   },
-  setClipboard: (text: string, ttl_seconds: number, gossip: boolean) =>
+  listClipboardHistory: (signal?: AbortSignal) =>
+    apiJSON<{ items: ClipboardSnippet[]; max_items: number; max_ram_bytes: number }>("/api/v1/clipboard/history", { signal }),
+  setClipboard: (text: string, ttl_seconds: number, gossip: boolean, target_node_id?: string) =>
     apiJSON<ClipboardSnippet>("/api/v1/clipboard", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, ttl_seconds, gossip }),
+      body: JSON.stringify({
+        text,
+        ttl_seconds,
+        gossip,
+        target_node_id: target_node_id || undefined,
+      }),
     }),
+  setClipboardImage: async (
+    blob: Blob,
+    ttl_seconds: number,
+    gossip: boolean,
+    target_node_id?: string
+  ): Promise<ClipboardSnippet> => {
+    const fd = new FormData();
+    const ext = blob.type === "image/jpeg" ? "jpg" : blob.type === "image/webp" ? "webp" : "png";
+    fd.append("image", blob, `clipboard.${ext}`);
+    fd.append("ttl_seconds", String(ttl_seconds));
+    fd.append("gossip", String(gossip));
+    if (target_node_id) fd.append("target_node_id", target_node_id);
+    const resp = await apiFetch("/api/v1/clipboard/image", { method: "POST", body: fd });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new APIError(resp.status, data.code || "clipboard_image_error", data.error || `HTTP ${resp.status}`);
+    return data as ClipboardSnippet;
+  },
+  fetchClipboardItemBlob: async (id: string, signal?: AbortSignal): Promise<Blob> => {
+    const resp = await apiFetch(`/api/v1/clipboard/items/${encodeURIComponent(id)}/content`, { signal });
+    if (!resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      throw new APIError(resp.status, data.code || "clipboard_content_error", data.error || `HTTP ${resp.status}`);
+    }
+    return resp.blob();
+  },
+  pinClipboardItem: (id: string, pinned: boolean) =>
+    apiJSON<ClipboardSnippet>(`/api/v1/clipboard/items/${encodeURIComponent(id)}/pin`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pinned }),
+    }),
+  deleteClipboardItem: (id: string) =>
+    apiJSON<void>(`/api/v1/clipboard/items/${encodeURIComponent(id)}`, { method: "DELETE" }),
   deleteClipboard: () => apiJSON<void>("/api/v1/clipboard", { method: "DELETE" }),
+  getClipboardBridge: (signal?: AbortSignal) =>
+    apiJSON<ClipboardBridgeStatus>("/api/v1/clipboard/bridge", { signal }),
+  toggleClipboardBridge: (enabled: boolean) =>
+    apiJSON<ClipboardBridgeStatus>("/api/v1/clipboard/bridge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    }),
+  listShortcutTokens: (signal?: AbortSignal) =>
+    apiJSON<{ items: ClipboardShortcutToken[] }>("/api/v1/clipboard/shortcut-tokens", { signal }),
+  createShortcutToken: (label: string, ttl_days: number, sudoToken?: string) => {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (sudoToken) headers["X-GoShare-Sudo"] = sudoToken;
+    return apiJSON<{ item: ClipboardShortcutToken; token: string }>("/api/v1/clipboard/shortcut-tokens", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ label, ttl_days }),
+    });
+  },
+  revokeShortcutToken: (id: string) =>
+    apiJSON<void>(`/api/v1/clipboard/shortcut-tokens/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   // Quick-Drop PIN
   createDropSession: (ttl_seconds: number, max_files: number) =>

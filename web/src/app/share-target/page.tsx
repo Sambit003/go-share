@@ -143,6 +143,31 @@ function ShareTargetWorkspace() {
     }
   };
 
+  const handleSendImageToClipboard = async () => {
+    const img = files.find(
+      (f) =>
+        (f.type === "image/png" || f.type === "image/jpeg" || f.type === "image/webp") &&
+        f.size > 0 &&
+        f.size <= 8 * 1024 * 1024
+    );
+    if (!img) return;
+    setBusy(true);
+    try {
+      await api.setClipboardImage(img, 600, true);
+      toast.success("Screenshot sent to encrypted LAN clipboard (10m TTL)");
+      router.push("/clipboard");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Clipboard image sync failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const singleClipboardImage =
+    files.length === 1 &&
+    (files[0].type === "image/png" || files[0].type === "image/jpeg" || files[0].type === "image/webp") &&
+    files[0].size <= 8 * 1024 * 1024;
+
   const handleSendToClipboard = async () => {
     const content = sharedURL || text || title;
     if (!content) return;
@@ -202,6 +227,11 @@ function ShareTargetWorkspace() {
                   <Button variant="ghost" size="sm" onClick={() => setFiles([])}>
                     <Trash2 className="h-3.5 w-3.5" /> Clear
                   </Button>
+                  {singleClipboardImage && (
+                    <Button variant="outline" size="sm" disabled={busy} onClick={() => void handleSendImageToClipboard()}>
+                      <ClipboardCopy className="h-3.5 w-3.5" /> Send to LAN Clipboard
+                    </Button>
+                  )}
                   <Button size="sm" onClick={() => handleUploadToVault(false)}>
                     <Upload className="h-3.5 w-3.5" /> Upload to Vault
                   </Button>

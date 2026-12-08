@@ -8,15 +8,18 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
 
+	"go-share/internal/audit"
 	"go-share/internal/auth"
 	"go-share/internal/clipbridge"
 	"go-share/internal/clipboard"
 	"go-share/internal/domain"
 	"go-share/internal/events"
+	"go-share/internal/lan"
 	"go-share/internal/mesh"
 )
 
@@ -100,12 +103,16 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 }
 
 type clipboardHandler struct {
-	store    *clipboard.Store
-	bridge   *clipbridge.Bridge
-	broker   *events.Broker
-	pairing  *mesh.PairingService
-	registry *mesh.PeerRegistry
-	logger   *slog.Logger
+	store          *clipboard.Store
+	shortcutTokens *clipboard.ShortcutTokenStore
+	tokens         *auth.TokenManager
+	bridge         *clipbridge.Bridge
+	broker         *events.Broker
+	pairing        *mesh.PairingService
+	registry       *mesh.PeerRegistry
+	auditLog       *audit.Logger
+	trustedProxies []netip.Prefix
+	logger         *slog.Logger
 }
 
 type clipboardSyncPayload struct {
@@ -541,6 +548,110 @@ func (h *clipboardHandler) toggleBridge(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	writeJSON(w, http.StatusOK, h.bridge.Status())
+}
+
+// requireClipboardAuth accepts either a normal access JWT OR a scoped revocable "gsc_..." shortcut token
+// (via X-Clipboard-Token or Authorization: Bearer gsc_...) ONLY on clipboard data endpoints.
+func (h *clipboardHandler) requireClipboardAuth(next http.Handler) http.Handler {
+	standardAuth := AuthMiddleware(h.tokens)(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawShortcut := strings.TrimSpace(r.Header.Get("X-Clipboard-Token"))
+		if rawShortcut == "" {
+			if hdr := strings.TrimSpace(r.Header.Get("Authorization")); hdr != "" {
+				parts := strings.SplitN(hdr, " ", 2)
+				if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") &&
+					strings.HasPrefix(strings.TrimSpace(parts[1]), clipboard.ShortcutTokenPrefix) {
+					rawShortcut = strings.TrimSpace(parts[1])
+				}
+			}
+		}
+		if rawShortcut != "" {
+			if h.shortcutTokens == nil {
+				writeError(w, r, http.StatusUnauthorized, "unauthorized", "shortcut tokens are not enabled", "")
+				return
+			}
+			ownerID, _, ok := h.shortcutTokens.Verify(rawShortcut)
+			if !ok {
+				writeError(w, r, http.StatusUnauthorized, "invalid_shortcut_token", "invalid or revoked clipboard shortcut token", "")
+				return
+			}
+			ctx := context.WithValue(r.Context(), ctxKeyUserID, ownerID)
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+		standardAuth.ServeHTTP(w, r)
+	})
+}
+
+func (h *clipboardHandler) listShortcutTokens(w http.ResponseWriter, r *http.Request) {
+	if h.shortcutTokens == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []clipboard.ShortcutToken{}})
+		return
+	}
+	items := h.shortcutTokens.List(UserIDFromContext(r.Context()))
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *clipboardHandler) createShortcutToken(w http.ResponseWriter, r *http.Request) {
+	if h.shortcutTokens == nil {
+		writeError(w, r, http.StatusNotImplemented, "shortcut_tokens_unavailable", "clipboard shortcut tokens are not configured", "")
+		return
+	}
+	if !validateOptionalSudoHeader(w, r, h.tokens) {
+		return
+	}
+	var in struct {
+		Label   string `json:"label"`
+		TTLDays int    `json:"ttl_days,omitempty"`
+	}
+	if r.ContentLength != 0 {
+		if err := decodeJSON(r, &in, 16<<10); err != nil {
+			writeDomainError(w, r, h.logger, err)
+			return
+		}
+	}
+	ttl := clipboard.DefaultShortcutTTL
+	if in.TTLDays > 0 {
+		ttl = time.Duration(in.TTLDays) * 24 * time.Hour
+	}
+	ownerID := UserIDFromContext(r.Context())
+	rec, rawToken, err := h.shortcutTokens.Create(ownerID, in.Label, ttl)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if h.auditLog != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  ownerID,
+			Action:   "clipboard.shortcut_token_create",
+			TargetID: rec.ID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			Detail:   rec.Label,
+		})
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"item":  rec,
+		"token": rawToken,
+	})
+}
+
+func (h *clipboardHandler) revokeShortcutToken(w http.ResponseWriter, r *http.Request) {
+	if h.shortcutTokens == nil {
+		writeError(w, r, http.StatusNotImplemented, "shortcut_tokens_unavailable", "clipboard shortcut tokens are not configured", "")
+		return
+	}
+	ownerID := UserIDFromContext(r.Context())
+	tokenID := strings.TrimSpace(PathParam(r, "id"))
+	if h.shortcutTokens.Revoke(ownerID, tokenID) && h.auditLog != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  ownerID,
+			Action:   "clipboard.shortcut_token_revoke",
+			TargetID: tokenID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+		})
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // syncFromPeer handles POST /api/v1/mesh/sync/clipboard authenticated via PeerAuthMiddleware.

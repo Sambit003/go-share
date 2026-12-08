@@ -879,6 +879,12 @@ func runServe(args []string, out, errOut io.Writer) error {
 		_ = clipBridge.Run(ctx)
 	}()
 
+	var clipTokenPath string
+	if cfg.DBDriver == "local" && strings.TrimSpace(cfg.DBLocalDir) != "" {
+		clipTokenPath = filepath.Join(cfg.DBLocalDir, "clip-tokens.json")
+	}
+	clipTokens := clipboard.NewShortcutTokenStore(clipTokenPath)
+
 	// Wire HTTP API
 	handler := httpapi.NewHandler(httpapi.Dependencies{
 		Logger:             logger,
@@ -920,6 +926,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		EventBroker:        eventBroker,
 		Clipboard:          clipboardStore,
 		ClipboardBridge:    clipBridge,
+		ClipboardTokens:    clipTokens,
 		Rooms:              roomManager,
 		AuditLog:           auditLog,
 		LogHub:             logHub,
