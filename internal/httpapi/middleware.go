@@ -158,11 +158,14 @@ func LoggingMiddleware(logger *slog.Logger, trustedProxies []netip.Prefix) Middl
 	}
 }
 
-// sanitizeLogPath redacts raw share tokens and quick-drop PINs from access logs.
+// sanitizeLogPath redacts raw share tokens, media stream tokens, room codes, and quick-drop PINs from access logs.
 func sanitizeLogPath(path string) string {
-	for _, prefix := range []string{"/api/v1/s/", "/api/v1/drop/", "/s/"} {
+	for _, prefix := range []string{"/api/v1/s/", "/api/v1/drop/", "/api/v1/stream/", "/api/v1/rooms/", "/s/", "/room/"} {
 		if strings.HasPrefix(path, prefix) {
 			rest := strings.TrimPrefix(path, prefix)
+			if rest == "" {
+				return path
+			}
 			if idx := strings.IndexByte(rest, '/'); idx >= 0 {
 				return prefix + "[REDACTED]" + rest[idx:]
 			}

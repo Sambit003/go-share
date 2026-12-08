@@ -15,7 +15,6 @@ import (
 	"io"
 	"math/big"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -312,9 +311,8 @@ func (s *PairingService) AcceptPairing(ctx context.Context, in AcceptPairingInpu
 	if peerURL == "" {
 		return nil, domain.NewValidationError("peer_url", "is required")
 	}
-	parsed, err := url.Parse(peerURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return nil, domain.NewValidationError("peer_url", "must be a valid http:// or https:// URL")
+	if !IsSafePeerBaseURL(peerURL) {
+		return nil, domain.NewValidationError("peer_url", "must be a valid LAN http:// or https:// base URL")
 	}
 	code := strings.TrimSpace(in.Code)
 	if len(code) != 6 {

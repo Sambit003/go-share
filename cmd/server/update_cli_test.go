@@ -169,3 +169,27 @@ func TestSelfUpdaterRejectsTamperedArchive(t *testing.T) {
 		t.Fatalf("CRITICAL: original binary was modified despite checksum failure!")
 	}
 }
+
+func TestValidateUpdateURLBlocksInsecureRemoteHTTP(t *testing.T) {
+	for _, allowed := range []string{
+		"https://api.github.com/repos/Sambit003/go-share/releases/latest",
+		"https://github.com/Sambit003/go-share/releases/download/v0.2.4/SHA384SUMS.txt",
+		"http://127.0.0.1:54321/releases",
+		"http://localhost:8080/test.zip",
+	} {
+		if err := validateUpdateURL(allowed); err != nil {
+			t.Fatalf("expected %q allowed, got %v", allowed, err)
+		}
+	}
+	for _, blocked := range []string{
+		"http://evil.example.com/go-share.zip",
+		"http://192.168.0.50:8080/go-share.zip",
+		"ftp://github.com/release.zip",
+		"file:///tmp/go-share.zip",
+	} {
+		if err := validateUpdateURL(blocked); err == nil {
+			t.Fatalf("expected %q blocked as insecure updater URL", blocked)
+		}
+	}
+}
+

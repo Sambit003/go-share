@@ -546,7 +546,10 @@ func listRemoteSyncFiles(ctx context.Context, client *http.Client, baseURL, toke
 }
 
 func downloadRemoteSyncFile(ctx context.Context, client *http.Client, baseURL, token, localDir, rel string, f domain.File) (syncStateEntry, error) {
-	fullPath := filepath.Join(localDir, filepath.FromSlash(rel))
+	fullPath, err := resolveSafeSyncPath(localDir, rel)
+	if err != nil {
+		return syncStateEntry{}, err
+	}
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
 		return syncStateEntry{}, err
 	}
@@ -652,7 +655,49 @@ func listenFileEventsSSE(ctx context.Context, client *http.Client, baseURL, toke
 	return scanner.Err()
 }
 
+// resolveSafeSyncPath verifies rel is a clean relative POSIX path inside localDir and that no
+// existing path component inside localDir is a symbolic link (preventing remote path-traversal or symlink escapes).
+func resolveSafeSyncPath(localDir, rel string) (string, error) {
+	if rel == "" || strings.ContainsRune(rel, 0) || strings.ContainsAny(rel, `\:`) || strings.HasPrefix(rel, "/") {
+		return "", fmt.Errorf("refusing unsafe remote sync path %q", rel)
+	}
+	segments := strings.Split(rel, "/")
+	for _, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." || seg == syncStateFileName || strings.HasSuffix(seg, ".goshare-tmp") {
+			return "", fmt.Errorf("refusing unsafe remote sync path %q", rel)
+		}
+	}
+	absBase, err := filepath.Abs(localDir)
+	if err != nil {
+		return "", err
+	}
+	fullPath := filepath.Join(absBase, filepath.FromSlash(rel))
+	relCheck, err := filepath.Rel(absBase, fullPath)
+	if err != nil || relCheck == "." || strings.HasPrefix(relCheck, "..") || filepath.IsAbs(relCheck) {
+		return "", fmt.Errorf("remote sync path %q escapes %s", rel, absBase)
+	}
+	cur := absBase
+	for _, seg := range segments {
+		cur = filepath.Join(cur, seg)
+		fi, lErr := os.Lstat(cur)
+		if lErr != nil {
+			if errors.Is(lErr, os.ErrNotExist) {
+				continue
+			}
+			return "", lErr
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing to write through symbolic link %s", cur)
+		}
+	}
+	return fullPath, nil
+}
+
 func remoteRelPath(folderPath, fileName, remoteRoot string) string {
+	name := strings.TrimSpace(fileName)
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:`) || strings.ContainsRune(name, 0) {
+		return ""
+	}
 	fp := strings.Trim(strings.TrimSpace(folderPath), "/")
 	root := strings.Trim(strings.TrimSpace(remoteRoot), "/")
 	var sub string
@@ -666,10 +711,18 @@ func remoteRelPath(folderPath, fileName, remoteRoot string) string {
 	default:
 		return ""
 	}
+	var rel string
 	if sub == "" {
-		return fileName
+		rel = name
+	} else {
+		rel = sub + "/" + name
 	}
-	return sub + "/" + fileName
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, `\:`) {
+			return ""
+		}
+	}
+	return rel
 }
 
 func relDirPosix(rel string) string {

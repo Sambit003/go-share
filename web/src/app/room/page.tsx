@@ -280,7 +280,9 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
                   </p>
                 </div>
               ) : (
-                items.map((item) => (
+                items.map((item) => {
+                  const safeItemUrl = item.url && /^https?:\/\//i.test(item.url) ? item.url : "";
+                  return (
                   <div
                     key={item.id}
                     className="flex flex-col justify-between gap-3 rounded-xl border border-border/80 bg-card px-4 py-3.5 sm:flex-row sm:items-center"
@@ -302,17 +304,17 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
                         </div>
                       ) : (
                         <div className="space-y-1">
-                          {item.text && item.text !== item.url && (
+                          {item.text && item.text !== safeItemUrl && (
                             <p className="whitespace-pre-wrap break-words text-sm text-foreground">{item.text}</p>
                           )}
-                          {item.url && (
+                          {safeItemUrl && (
                             <a
-                              href={item.url}
+                              href={safeItemUrl}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="inline-flex max-w-full items-center gap-1 truncate font-mono text-xs text-foreground underline underline-offset-4"
                             >
-                              {item.url} <ExternalLink className="h-3 w-3 shrink-0" />
+                              {safeItemUrl} <ExternalLink className="h-3 w-3 shrink-0" />
                             </a>
                           )}
                         </div>
@@ -326,19 +328,19 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
                             <Download className="h-3.5 w-3.5" /> Download
                           </Button>
                         </a>
-                      ) : item.url ? (
+                      ) : safeItemUrl ? (
                         <>
                           <Button
                             size="sm"
                             variant="ghost"
                             onClick={() => {
-                              navigator.clipboard.writeText(item.url || "").catch(() => {});
+                              navigator.clipboard.writeText(safeItemUrl).catch(() => {});
                               toast.success("Link copied");
                             }}
                           >
                             <Copy className="h-3.5 w-3.5" />
                           </Button>
-                          <a href={item.url} target="_blank" rel="noopener noreferrer">
+                          <a href={safeItemUrl} target="_blank" rel="noopener noreferrer">
                             <Button size="sm" variant="outline">
                               <ExternalLink className="h-3.5 w-3.5" /> Open
                             </Button>
@@ -358,7 +360,8 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
                       )}
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
 

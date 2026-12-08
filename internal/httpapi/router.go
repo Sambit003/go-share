@@ -317,7 +317,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodPost, "/api/v1/mesh/sync/clipboard", limitMW(meshH.requireSignedPeer(http.HandlerFunc(clipH.syncFromPeer))))
 
 	// Real-time SSE events & RAM-only encrypted LAN clipboard
-	rt.handle(http.MethodGet, "/api/v1/events", http.HandlerFunc(eventsH.stream))
+	rt.handle(http.MethodGet, "/api/v1/events", limitMW(http.HandlerFunc(eventsH.stream)))
 	rt.handle(http.MethodPost, "/api/v1/clipboard", limitMW(requireAuth(http.HandlerFunc(clipH.set))))
 	rt.handle(http.MethodGet, "/api/v1/clipboard", limitMW(requireAuth(http.HandlerFunc(clipH.get))))
 	rt.handle(http.MethodDelete, "/api/v1/clipboard", limitMW(requireAuth(http.HandlerFunc(clipH.delete))))
@@ -328,7 +328,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodDelete, "/api/v1/rooms/{code}", limitMW(requireAuth(http.HandlerFunc(roomH.closeRoom))))
 	rt.handle(http.MethodGet, "/api/v1/rooms/{code}", limitMW(http.HandlerFunc(roomH.getRoom)))
 	rt.handle(http.MethodGet, "/api/v1/rooms/{code}/qr", limitMW(http.HandlerFunc(roomH.roomQR)))
-	rt.handle(http.MethodGet, "/api/v1/rooms/{code}/events", http.HandlerFunc(roomH.streamRoom))
+	rt.handle(http.MethodGet, "/api/v1/rooms/{code}/events", limitMW(http.HandlerFunc(roomH.streamRoom)))
 	rt.handle(http.MethodPost, "/api/v1/rooms/{code}/messages", limitMW(http.HandlerFunc(roomH.postMessage)))
 	rt.handle(http.MethodPost, "/api/v1/rooms/{code}/files", dropLimitMW(http.HandlerFunc(roomH.postFile)))
 	rt.handle(http.MethodGet, "/api/v1/rooms/{code}/items/{itemId}/download", limitMW(http.HandlerFunc(roomH.downloadItem)))
@@ -358,8 +358,8 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/versions", limitMW(requireAuth(http.HandlerFunc(fileH.listVersions))))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/versions/{versionId}/download", limitMW(requireAuth(http.HandlerFunc(fileH.downloadVersion))))
 	rt.handle(http.MethodPost, "/api/v1/files/{id}/versions/{versionId}/restore", limitMW(requireAuth(http.HandlerFunc(fileH.restoreVersion))))
-	rt.handle(http.MethodGet, "/api/v1/stream/{token}", http.HandlerFunc(mediaH.streamByToken))
-	rt.handle(http.MethodHead, "/api/v1/stream/{token}", http.HandlerFunc(mediaH.streamByToken))
+	rt.handle(http.MethodGet, "/api/v1/stream/{token}", limitMW(http.HandlerFunc(mediaH.streamByToken)))
+	rt.handle(http.MethodHead, "/api/v1/stream/{token}", limitMW(http.HandlerFunc(mediaH.streamByToken)))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/envelope", limitMW(requireAuth(http.HandlerFunc(pqcH.getFileEnvelope))))
 	rt.handle(http.MethodPut, "/api/v1/files/{id}/envelopes/{recipientId}", limitMW(requireAuth(http.HandlerFunc(pqcH.putRecipientEnvelope))))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/manifest", limitMW(requireAuth(http.HandlerFunc(manifestH.fileManifest))))

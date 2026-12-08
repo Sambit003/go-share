@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,10 +49,7 @@ func newHTTPRedirectHandler(httpsPort, nodeName string, caCertPEM []byte, certIn
 			_, _ = w.Write(caCertPEM)
 			return
 		case "/trust":
-			host := stripPort(r.Host)
-			if host == "" {
-				host = "localhost"
-			}
+			host := sanitizeRedirectHost(r.Host)
 			httpsURL := buildHTTPSURL(host, httpsPort, "/")
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
@@ -60,20 +58,52 @@ func newHTTPRedirectHandler(httpsPort, nodeName string, caCertPEM []byte, certIn
 			return
 		}
 
-		host := stripPort(r.Host)
-		if host == "" {
-			host = "localhost"
-		}
-		target := buildHTTPSURL(host, httpsPort, r.URL.RequestURI())
+		host := sanitizeRedirectHost(r.Host)
+		target := buildHTTPSURL(host, httpsPort, sanitizeRedirectRequestURI(r.URL.RequestURI()))
 		http.Redirect(w, r, target, http.StatusPermanentRedirect)
 	})
 }
 
 func stripPort(hostport string) string {
 	if h, _, err := net.SplitHostPort(hostport); err == nil {
-		return h
+		return strings.Trim(h, "[]")
 	}
 	return strings.Trim(hostport, "[]")
+}
+
+// sanitizeRedirectHost validates an untrusted HTTP Host header into a clean hostname or IP literal,
+// falling back to "localhost" to block Host-header open redirects and link injection on /trust.
+func sanitizeRedirectHost(rawHostPort string) string {
+	h := strings.TrimSpace(stripPort(strings.TrimSpace(rawHostPort)))
+	if h == "" || len(h) > 253 {
+		return "localhost"
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return addr.String()
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' && c != '_' && c != '.' {
+			return "localhost"
+		}
+	}
+	if strings.HasPrefix(h, ".") || strings.HasPrefix(h, "-") {
+		return "localhost"
+	}
+	return h
+}
+
+func sanitizeRedirectRequestURI(reqURI string) string {
+	if reqURI == "" || reqURI[0] != '/' {
+		return "/"
+	}
+	// Collapse leading "//evil.com" protocol-relative paths to "/"
+	trimmed := strings.TrimLeft(reqURI, "/")
+	if strings.ContainsAny(reqURI, "\r\n\\") {
+		return "/"
+	}
+	return "/" + trimmed
 }
 
 func buildHTTPSURL(host, httpsPort, reqURI string) string {
@@ -322,11 +352,17 @@ func runTrustCA(args []string, out, errOut io.Writer) error {
 		return nil
 	default:
 		dst := fmt.Sprintf("/usr/local/share/ca-certificates/go-share-%s.crt", fp256[:12])
-		cmd := exec.Command("sudo", "sh", "-c", fmt.Sprintf("cp %q %q && update-ca-certificates", caPath, dst))
-		cmd.Stdout = out
-		cmd.Stderr = errOut
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("linux CA install failed (manual command: sudo cp %q %q && sudo update-ca-certificates): %w", caPath, dst, err)
+		cpCmd := exec.Command("sudo", "cp", "--", caPath, dst)
+		cpCmd.Stdout = out
+		cpCmd.Stderr = errOut
+		if err := cpCmd.Run(); err != nil {
+			return fmt.Errorf("linux CA copy failed (manual command: sudo cp -- %q %q && sudo update-ca-certificates): %w", caPath, dst, err)
+		}
+		updCmd := exec.Command("sudo", "update-ca-certificates")
+		updCmd.Stdout = out
+		updCmd.Stderr = errOut
+		if err := updCmd.Run(); err != nil {
+			return fmt.Errorf("linux update-ca-certificates failed: %w", err)
 		}
 		fmt.Fprintf(out, "\nInstalled Go-Share Root CA into %s and updated system certificates.\n", dst)
 		return nil

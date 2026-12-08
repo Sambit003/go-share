@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -488,6 +489,9 @@ func autostartEntryPath(goos, baseOverride string) (string, error) {
 }
 
 func installTrayAutostart(goos, baseOverride, exePath, configPath string) (string, error) {
+	if strings.ContainsAny(exePath, "\r\n") || strings.ContainsAny(configPath, "\r\n") {
+		return "", errors.New("refusing autostart paths containing newline control characters")
+	}
 	entryPath, err := autostartEntryPath(goos, baseOverride)
 	if err != nil {
 		return "", err
@@ -499,15 +503,18 @@ func installTrayAutostart(goos, baseOverride, exePath, configPath string) (strin
 	var content string
 	switch goos {
 	case "windows":
-		cmd := fmt.Sprintf(`""%s"" tray`, exePath)
+		vbsEscape := func(s string) string {
+			return strings.ReplaceAll(s, `"`, `""`)
+		}
+		cmd := fmt.Sprintf(`""%s"" tray`, vbsEscape(exePath))
 		if configPath != "" {
-			cmd += fmt.Sprintf(` --config ""%s""`, configPath)
+			cmd += fmt.Sprintf(` --config ""%s""`, vbsEscape(configPath))
 		}
 		content = fmt.Sprintf("Set WshShell = CreateObject(\"WScript.Shell\")\r\nWshShell.Run \"%s\", 0, False\r\n", cmd)
 	case "darwin":
-		argsXML := fmt.Sprintf("    <string>%s</string>\n    <string>tray</string>\n", exePath)
+		argsXML := fmt.Sprintf("    <string>%s</string>\n    <string>tray</string>\n", html.EscapeString(exePath))
 		if configPath != "" {
-			argsXML += fmt.Sprintf("    <string>--config</string>\n    <string>%s</string>\n", configPath)
+			argsXML += fmt.Sprintf("    <string>--config</string>\n    <string>%s</string>\n", html.EscapeString(configPath))
 		}
 		content = fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -519,9 +526,13 @@ func installTrayAutostart(goos, baseOverride, exePath, configPath string) (strin
 </dict></plist>
 `, argsXML)
 	default:
-		execLine := fmt.Sprintf("%q tray", exePath)
+		desktopQuote := func(s string) string {
+			r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "$", `\$`, "`", "\\`")
+			return `"` + r.Replace(s) + `"`
+		}
+		execLine := fmt.Sprintf("%s tray", desktopQuote(exePath))
 		if configPath != "" {
-			execLine += fmt.Sprintf(" --config %q", configPath)
+			execLine += fmt.Sprintf(" --config %s", desktopQuote(configPath))
 		}
 		content = fmt.Sprintf("[Desktop Entry]\nType=Application\nName=Go-Share\nComment=Encrypted Local-Network File Mesh\nExec=%s\nTerminal=false\nX-GNOME-Autostart-enabled=true\n", execLine)
 	}

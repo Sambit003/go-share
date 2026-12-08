@@ -428,6 +428,9 @@ func (s *FileService) UpdateMetadata(ctx context.Context, userID, fileID string,
 	if err != nil {
 		return nil, err
 	}
+	if !file.IsActive() {
+		return nil, domain.ErrNotFound
+	}
 	if err := s.authorizeEdit(ctx, userID, file); err != nil {
 		return nil, err
 	}

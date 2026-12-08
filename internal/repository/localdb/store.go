@@ -990,7 +990,7 @@ func (r *shareRepo) ListSharedWithUser(ctx context.Context, recipientID string, 
 			continue
 		}
 		f, ok := r.s.files[sh.FileID]
-		if !ok {
+		if !ok || !f.IsActive() {
 			continue
 		}
 		views = append(views, domain.SharedFileView{

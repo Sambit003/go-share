@@ -22,8 +22,9 @@ const (
 	DefaultRoomTTL   = 1 * time.Hour
 	MaxRoomTTL       = 24 * time.Hour
 	MaxRoomItems     = 200
-	MaxRoomFileBytes = 256 << 20 // 256 MiB per ephemeral room drop
-	MaxRoomsPerOwner = 10
+	MaxRoomFileBytes      = 256 << 20 // 256 MiB per ephemeral room drop
+	MaxRoomsPerOwner      = 10
+	MaxSubscribersPerRoom = 128
 
 	codeAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 	codeLength   = 6
@@ -33,8 +34,9 @@ var (
 	ErrRoomNotFound      = errors.New("broadcast room not found or expired")
 	ErrRoomClosed        = errors.New("broadcast room is closed")
 	ErrGuestPostDisabled = errors.New("only the room host can post in this broadcast room")
-	ErrRoomLimitReached  = errors.New("maximum number of active broadcast rooms reached")
-	ErrItemNotFound      = errors.New("room item not found")
+	ErrRoomLimitReached       = errors.New("maximum number of active broadcast rooms reached")
+	ErrSubscriberLimitReached = errors.New("maximum number of room SSE subscribers reached")
+	ErrItemNotFound           = errors.New("room item not found")
 )
 
 type ItemKind string
@@ -310,6 +312,10 @@ func (m *Manager) Subscribe(code string) (<-chan RoomEvent, func(), error) {
 	if !ok || rm.closed || m.closed {
 		m.mu.Unlock()
 		return nil, nil, ErrRoomNotFound
+	}
+	if len(rm.subs) >= MaxSubscribersPerRoom {
+		m.mu.Unlock()
+		return nil, nil, ErrSubscriberLimitReached
 	}
 	m.seq++
 	id := m.seq

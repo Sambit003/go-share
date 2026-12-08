@@ -682,7 +682,11 @@ func (r *ShareRepo) ListSharedWithUser(ctx context.Context, recipientID string, 
 	}
 
 	var total int
-	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM file_shares WHERE recipient_id = $1`, recipientID).Scan(&total); err != nil {
+	if err := r.db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM file_shares fs
+		JOIN files f ON f.id = fs.file_id
+		WHERE fs.recipient_id = $1 AND f.deleted_at IS NULL AND COALESCE(f.parent_file_id, '') = ''`, recipientID).Scan(&total); err != nil {
 		return domain.Page[domain.SharedFileView]{}, fmt.Errorf("count shared files: %w", err)
 	}
 
@@ -691,7 +695,7 @@ func (r *ShareRepo) ListSharedWithUser(ctx context.Context, recipientID string, 
 		       fs.id, fs.role, fs.created_at
 		FROM file_shares fs
 		JOIN files f ON f.id = fs.file_id
-		WHERE fs.recipient_id = $1
+		WHERE fs.recipient_id = $1 AND f.deleted_at IS NULL AND COALESCE(f.parent_file_id, '') = ''
 		ORDER BY fs.created_at DESC
 		LIMIT $2 OFFSET $3`
 	rows, err := r.db.QueryContext(ctx, q, recipientID, limit, offset)

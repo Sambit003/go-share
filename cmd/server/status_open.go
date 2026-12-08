@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -154,14 +155,23 @@ func fetchNodeSelf(ctx context.Context, baseURL string, caPEM []byte, timeout ti
 }
 
 func openBrowser(targetURL string) error {
+	clean := strings.TrimSpace(targetURL)
+	if strings.ContainsAny(clean, " \t\r\n") {
+		return errors.New("refusing to open URL containing whitespace or control characters")
+	}
+	parsed, err := url.Parse(clean)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return errors.New("refusing to open non-HTTP(S) URL")
+	}
+	safeURL := parsed.String()
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL)
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", safeURL)
 	case "darwin":
-		cmd = exec.Command("open", targetURL)
+		cmd = exec.Command("open", safeURL)
 	default:
-		cmd = exec.Command("xdg-open", targetURL)
+		cmd = exec.Command("xdg-open", safeURL)
 	}
 	return cmd.Start()
 }

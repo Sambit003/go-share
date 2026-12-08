@@ -99,6 +99,9 @@ func (s *ShareService) CreateLink(ctx context.Context, userID, fileID string, in
 	if err != nil {
 		return nil, err
 	}
+	if !file.IsActive() {
+		return nil, domain.ErrNotFound
+	}
 	if file.OwnerID != userID {
 		return nil, domain.ErrForbidden
 	}
@@ -160,6 +163,9 @@ func (s *ShareService) ListLinks(ctx context.Context, userID, fileID string) ([]
 	if err != nil {
 		return nil, err
 	}
+	if !file.IsActive() {
+		return nil, domain.ErrNotFound
+	}
 	if file.OwnerID != userID {
 		return nil, domain.ErrForbidden
 	}
@@ -198,6 +204,9 @@ func (s *ShareService) InspectPublicLink(ctx context.Context, rawToken string) (
 	if err != nil {
 		return nil, err
 	}
+	if !file.IsActive() {
+		return nil, domain.ErrNotFound
+	}
 
 	var remaining *int
 	if link.MaxDownloads != nil {
@@ -234,7 +243,14 @@ func (s *ShareService) GetPublicLinkFile(ctx context.Context, rawToken string) (
 	if err := link.ValidateActive(s.now().UTC()); err != nil {
 		return nil, err
 	}
-	return s.files.GetByID(ctx, link.FileID)
+	file, err := s.files.GetByID(ctx, link.FileID)
+	if err != nil {
+		return nil, err
+	}
+	if !file.IsActive() {
+		return nil, domain.ErrNotFound
+	}
+	return file, nil
 }
 
 // DownloadPublicLink validates link constraints, password, and file decryption before atomically
@@ -263,6 +279,9 @@ func (s *ShareService) DownloadPublicLink(ctx context.Context, rawToken, linkPas
 	file, err := s.files.GetByID(ctx, link.FileID)
 	if err != nil {
 		return nil, err
+	}
+	if !file.IsActive() {
+		return nil, domain.ErrNotFound
 	}
 
 	// Verify file decryption key before consuming a download slot.
@@ -303,6 +322,9 @@ func (s *ShareService) ShareWithUser(ctx context.Context, ownerID, fileID string
 	file, err := s.files.GetByID(ctx, fileID)
 	if err != nil {
 		return nil, err
+	}
+	if !file.IsActive() {
+		return nil, domain.ErrNotFound
 	}
 	if file.OwnerID != ownerID {
 		return nil, domain.ErrForbidden
@@ -347,6 +369,9 @@ func (s *ShareService) ListFileShares(ctx context.Context, ownerID, fileID strin
 	file, err := s.files.GetByID(ctx, fileID)
 	if err != nil {
 		return nil, err
+	}
+	if !file.IsActive() {
+		return nil, domain.ErrNotFound
 	}
 	if file.OwnerID != ownerID {
 		return nil, domain.ErrForbidden

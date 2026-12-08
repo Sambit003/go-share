@@ -180,3 +180,28 @@ func TestTwoWayFolderSyncIgnoreDownloadAndConflictCopy(t *testing.T) {
 		t.Fatalf("expected from-remote.txt safely in Trash, got %+v", trashOut.Items)
 	}
 }
+
+func TestSyncResolveSafePathRejectsTraversalAndReservedNames(t *testing.T) {
+	base := t.TempDir()
+	for _, unsafe := range []string{
+		"../outside.txt",
+		"sub/../../outside.txt",
+		"/etc/passwd",
+		`sub\escape.txt`,
+		"C:escape.txt",
+		".goshare-sync-state.json",
+		"sub/.goshare-sync-state.json",
+		"payload.goshare-tmp",
+	} {
+		if _, err := resolveSafeSyncPath(base, unsafe); err == nil {
+			t.Fatalf("expected resolveSafeSyncPath to reject %q", unsafe)
+		}
+	}
+	if got := remoteRelPath("Sync/../../etc", "passwd", "Sync"); got != "" {
+		t.Fatalf("expected remoteRelPath to reject traversal folder, got %q", got)
+	}
+	if got := remoteRelPath("Sync", "../authorized_keys", "Sync"); got != "" {
+		t.Fatalf("expected remoteRelPath to reject traversal filename, got %q", got)
+	}
+}
+

@@ -49,6 +49,15 @@ func TestHTTPRedirectHandlerServesTrustAndCACertWithoutRedirect(t *testing.T) {
 	if loc := recRoot.Header().Get("Location"); loc != "https://192.168.0.129:8443/nodes?tab=peers" {
 		t.Fatalf("unexpected redirect Location: %q", loc)
 	}
+
+	// 4. Malicious Host headers and protocol-relative request URIs cannot cause open redirects
+	recEvil := httptest.NewRecorder()
+	reqEvil := httptest.NewRequest(http.MethodGet, "http://localhost:8080//evil.example.com/phish", nil)
+	reqEvil.Host = "attacker@evil.example.com/steal"
+	h.ServeHTTP(recEvil, reqEvil)
+	if loc := recEvil.Header().Get("Location"); loc != "https://localhost:8443/evil.example.com/phish" {
+		t.Fatalf("expected sanitized localhost redirect, got %q", loc)
+	}
 }
 
 func clearTLSTestEnv(t *testing.T) {

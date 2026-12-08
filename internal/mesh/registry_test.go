@@ -169,6 +169,27 @@ func TestFilterRemotePeerURLsAndDialOrder(t *testing.T) {
 	if got := filterRemotePeerURLs(loopOnly); !reflect.DeepEqual(got, loopOnly) {
 		t.Fatalf("loopback-only URLs should be preserved, got %v", got)
 	}
+
+	// Cloud metadata (169.254.169.254), link-local IPv6, unspecified, multicast, userinfo, and non-root paths must be rejected.
+	unsafe := []string{
+		"http://169.254.169.254",
+		"http://169.254.169.254:80/latest/meta-data",
+		"http://[fe80::1]:8080",
+		"http://0.0.0.0:8080",
+		"http://224.0.0.251:5353",
+		"http://admin:secret@192.168.0.50:8080",
+		"https://192.168.0.50:8443/evil/subpath",
+		"https://192.168.0.50:8443?token=leak",
+		"file:///etc/passwd",
+	}
+	for _, u := range unsafe {
+		if IsSafePeerBaseURL(u) {
+			t.Fatalf("expected IsSafePeerBaseURL(%q) == false", u)
+		}
+	}
+	if got := filterRemotePeerURLs(append(unsafe, "https://192.168.0.50:8443/")); !reflect.DeepEqual(got, []string{"https://192.168.0.50:8443"}) {
+		t.Fatalf("filterRemotePeerURLs failed to drop unsafe URLs: got %v", got)
+	}
 }
 
 func TestPeerRegistryHTTPProbeMarksPairedPeerOnlineWhenMDNSBlocked(t *testing.T) {
