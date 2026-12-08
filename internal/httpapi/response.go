@@ -114,11 +114,19 @@ func decodeJSON(r *http.Request, dst any, maxBytes int64) error {
 }
 
 func streamDownload(w http.ResponseWriter, r *http.Request, logger *slog.Logger, res *service.DownloadResult) {
+	streamWithDisposition(w, r, logger, res, "attachment")
+}
+
+func streamMediaInline(w http.ResponseWriter, r *http.Request, logger *slog.Logger, res *service.DownloadResult) {
+	streamWithDisposition(w, r, logger, res, "inline")
+}
+
+func streamWithDisposition(w http.ResponseWriter, r *http.Request, logger *slog.Logger, res *service.DownloadResult, dispType string) {
 	defer res.Reader.Close()
 
-	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": res.File.Name})
+	disposition := mime.FormatMediaType(dispType, map[string]string{"filename": res.File.Name})
 	if disposition == "" {
-		disposition = "attachment"
+		disposition = dispType
 	}
 	contentType := res.File.ContentType
 	if contentType == "" {

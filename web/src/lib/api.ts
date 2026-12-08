@@ -352,6 +352,15 @@ export const api = {
       body: JSON.stringify(body),
     }),
   deleteFile: (id: string) => apiJSON<void>(`/api/v1/files/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  createStreamToken: (id: string, ttl_seconds = 14400) =>
+    apiJSON<{ token: string; stream_path: string; stream_url: string; expires_at: string }>(
+      `/api/v1/files/${encodeURIComponent(id)}/stream-token`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ttl_seconds }),
+      }
+    ),
   getManifest: (id: string) => apiJSON<FileManifest>(`/api/v1/files/${encodeURIComponent(id)}/manifest`),
 
   // Sharing

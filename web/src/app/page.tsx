@@ -13,9 +13,12 @@ import {
   FileVideo,
   Folder,
   FolderUp,
+  LayoutGrid,
+  List as ListIcon,
   Lock,
   MoreHorizontal,
   Pencil,
+  Play,
   Radio,
   RefreshCw,
   Search,
@@ -28,6 +31,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
+import { FileThumbnail } from "@/components/file-thumbnail";
 import { useApp } from "@/components/providers";
 import { detectPreviewKind, QuickLookDialog } from "@/components/quick-look-dialog";
 import { ShareDialog } from "@/components/share-dialog";
@@ -78,6 +82,20 @@ function FilesWorkspace() {
   const [query, setQuery] = React.useState("");
   const [folder, setFolder] = React.useState("");
   const [scope, setScope] = React.useState<"mesh" | "local">("mesh");
+  const [viewMode, setViewMode] = React.useState<"list" | "grid">("list");
+
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const saved = window.localStorage.getItem("goshare_view_mode");
+    if (saved === "grid" || saved === "list") setViewMode(saved);
+  }, []);
+
+  const changeViewMode = (mode: "list" | "grid") => {
+    setViewMode(mode);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("goshare_view_mode", mode);
+    }
+  };
 
   const [encMode, setEncMode] = React.useState<EncryptionMode>("managed");
   const [passphrase, setPassphrase] = React.useState("");
@@ -204,6 +222,16 @@ function FilesWorkspace() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [selectedIds, files, quickLookIndex, shareFile, renameFile, deleteTarget]);
+
+  const handleCopyStreamURL = async (f: FileRecord) => {
+    try {
+      const tok = await api.createStreamToken(f.id);
+      await navigator.clipboard.writeText(tok.stream_url).catch(() => {});
+      toast.success(`Copied direct stream URL for "${f.name}" (paste into VLC / MPV)`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not generate stream URL");
+    }
+  };
 
   const handleDownload = async (f: FileRecord) => {
     const headers: Record<string, string> = {};
@@ -629,6 +657,32 @@ function FilesWorkspace() {
               className="h-8 pl-8 text-xs"
             />
           </div>
+          <div className="inline-flex rounded-lg border border-border/80 bg-secondary/40 p-0.5">
+            <button
+              type="button"
+              onClick={() => changeViewMode("list")}
+              title="List view"
+              aria-label="List view"
+              className={cn(
+                "rounded-md p-1.5 transition-[background-color,color] duration-150 ease-out-quint",
+                viewMode === "list" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <ListIcon className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => changeViewMode("grid")}
+              title="Gallery grid view"
+              aria-label="Gallery grid view"
+              className={cn(
+                "rounded-md p-1.5 transition-[background-color,color] duration-150 ease-out-quint",
+                viewMode === "grid" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+            </button>
+          </div>
           <Button variant="outline" size="sm" className="h-8 text-xs" onClick={handleDownloadZip} disabled={files.length === 0}>
             <Archive className="h-3.5 w-3.5" /> ZIP
           </Button>
@@ -712,6 +766,121 @@ function FilesWorkspace() {
               Drop files or folders anywhere on this page, or click here to upload.
             </p>
           </button>
+        ) : viewMode === "grid" ? (
+          <div className="grid grid-cols-2 gap-3.5 p-4 sm:grid-cols-3 lg:grid-cols-4">
+            {files.map((f, idx) => {
+              const selfId = selfNode?.node_id || "";
+              const reps = f.replicas && f.replicas.length > 0 ? f.replicas : f.origin_node_id ? [f.origin_node_id] : [];
+              const isLocal = !selfId || reps.includes(selfId);
+              const pushTargets = isLocal ? pairedPeers.filter((p) => !reps.includes(p.node_id)) : [];
+              const isSelected = selectedIds.has(f.id);
+              const kind = detectPreviewKind(f);
+              const canStream = (kind === "video" || kind === "audio") && (f.encryption_mode === "managed" || f.encryption_mode === "none");
+
+              return (
+                <div
+                  key={f.id}
+                  data-state={isSelected ? "selected" : undefined}
+                  className={cn(
+                    "group relative flex flex-col overflow-hidden rounded-xl border bg-background transition-colors duration-150",
+                    isSelected ? "border-foreground ring-1 ring-foreground/20" : "border-border/80 hover:border-foreground/35"
+                  )}
+                >
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => setQuickLookIndex(idx)}
+                      className="block w-full text-left"
+                      title="Quick Look preview"
+                    >
+                      <FileThumbnail file={f} isLocal={isLocal} />
+                    </button>
+                    <label className="absolute left-2 top-2 flex h-6 w-6 cursor-pointer items-center justify-center rounded-md bg-background/85 shadow-sm backdrop-blur-sm">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${f.name}`}
+                        checked={isSelected}
+                        onChange={() => toggleSelect(f.id)}
+                        className="h-3.5 w-3.5 rounded border-input accent-foreground"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex items-start justify-between gap-2 p-2.5">
+                    <div className="min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => setQuickLookIndex(idx)}
+                        className="block max-w-full truncate text-left text-xs font-medium text-foreground hover:underline underline-offset-4"
+                      >
+                        {f.name}
+                      </button>
+                      <p className="mt-0.5 flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+                        <span>{formatBytes(f.size)}</span>
+                        <span className={cn("h-1.5 w-1.5 rounded-full", isLocal ? "bg-emerald-500" : "bg-muted-foreground/50")} />
+                      </p>
+                    </div>
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button variant="ghost" size="icon" className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground" aria-label="More actions">
+                          <MoreHorizontal className="h-3.5 w-3.5" />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end">
+                        <DropdownMenuItem onClick={() => setQuickLookIndex(idx)}>
+                          <Eye className="h-4 w-4 text-muted-foreground" /> Quick Look
+                        </DropdownMenuItem>
+                        {canStream && (
+                          <DropdownMenuItem onClick={() => handleCopyStreamURL(f)}>
+                            <Play className="h-4 w-4 text-muted-foreground" /> Copy Stream URL (VLC)
+                          </DropdownMenuItem>
+                        )}
+                        <DropdownMenuItem onClick={() => handleDownload(f)}>
+                          <Download className="h-4 w-4 text-muted-foreground" /> Download
+                        </DropdownMenuItem>
+                        <DropdownMenuItem onClick={() => setShareFile(f)}>
+                          <Share2 className="h-4 w-4 text-muted-foreground" /> Share &amp; QR
+                        </DropdownMenuItem>
+                        {pushTargets.length > 0 && (
+                          <>
+                            <DropdownMenuSeparator />
+                            <DropdownMenuLabel>Push to Peer</DropdownMenuLabel>
+                            <DropdownMenuItem onClick={() => handleBroadcast(f)}>
+                              <Radio className="h-3.5 w-3.5 text-foreground" />
+                              <span className="font-medium">
+                                Broadcast to All{pushTargets.length > 1 ? ` (${pushTargets.length})` : ""}
+                              </span>
+                            </DropdownMenuItem>
+                            {pushTargets.map((p) => (
+                              <DropdownMenuItem key={p.node_id} onClick={() => handlePush(f, p.node_id)}>
+                                <Send className="h-3.5 w-3.5 text-muted-foreground" />
+                                {p.name || p.hostname}
+                              </DropdownMenuItem>
+                            ))}
+                          </>
+                        )}
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem
+                          onClick={() => {
+                            setRenameFile(f);
+                            setRenameVal(f.name);
+                          }}
+                        >
+                          <Pencil className="h-3.5 w-3.5 text-muted-foreground" /> Rename
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          className="text-destructive focus:text-destructive"
+                          onClick={() => setDeleteTarget(f)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" /> Delete
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         ) : (
           <Table>
             <TableHeader>
@@ -847,6 +1016,12 @@ function FilesWorkspace() {
                             <DropdownMenuItem onClick={() => setQuickLookIndex(idx)}>
                               <Eye className="h-4 w-4 text-muted-foreground" /> Quick Look
                             </DropdownMenuItem>
+                            {(detectPreviewKind(f) === "video" || detectPreviewKind(f) === "audio") &&
+                              (f.encryption_mode === "managed" || f.encryption_mode === "none") && (
+                                <DropdownMenuItem onClick={() => handleCopyStreamURL(f)}>
+                                  <Play className="h-4 w-4 text-muted-foreground" /> Copy Stream URL (VLC)
+                                </DropdownMenuItem>
+                              )}
                             <DropdownMenuItem onClick={() => handleDownload(f)}>
                               <Download className="h-4 w-4 text-muted-foreground" /> Download
                             </DropdownMenuItem>
