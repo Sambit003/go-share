@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -91,11 +92,11 @@ func runTray(args []string, out, errOut io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	hostCmd, hostIn, hostOut, cleanupHost, err := startNativeTrayHost(ctx, runtime.GOOS)
+	host, err := startNativeTrayHost(ctx, runtime.GOOS)
 	if err != nil {
 		return err
 	}
-	defer cleanupHost()
+	defer host.cleanup()
 
 	deps := trayDeps{
 		exePath:      exePath,
@@ -122,14 +123,15 @@ func runTray(args []string, out, errOut io.Writer) error {
 		},
 	}
 
-	ctrl := newTrayController(deps, hostIn, out, errOut)
+	ctrl := newTrayController(deps, host.stdin, out, errOut)
 	fmt.Fprintf(out, "Go-Share System Tray active (%s).\n", targetURL)
-	runErr := ctrl.Run(ctx, hostOut)
-	_ = hostIn.Close()
-	if hostCmd != nil && hostCmd.Process != nil {
-		_ = hostCmd.Wait()
+	runErr := ctrl.Run(ctx, host.stdout)
+	_ = host.stdin.Close()
+	var waitErr error
+	if host.cmd != nil && host.cmd.Process != nil {
+		waitErr = host.cmd.Wait()
 	}
-	return runErr
+	return formatTrayHostExitError(ctx.Err(), runErr, waitErr, host.stderrString())
 }
 
 type trayController struct {
@@ -138,13 +140,14 @@ type trayController struct {
 	out    io.Writer
 	errOut io.Writer
 
-	mu            sync.Mutex
-	hostMu        sync.Mutex
-	running       bool
-	managedCmd    *exec.Cmd
-	managedCancel context.CancelFunc
-	lastLANURL    string
-	caPEM         []byte
+	mu             sync.Mutex
+	hostMu         sync.Mutex
+	running        bool
+	managedCmd     *exec.Cmd
+	managedCancel  context.CancelFunc
+	lastLANURL     string
+	lastStatusLine string
+	caPEM          []byte
 }
 
 func newTrayController(deps trayDeps, hostIn, out, errOut io.Writer) *trayController {
@@ -194,15 +197,24 @@ func (c *trayController) probeStatus(ctx context.Context) bool {
 		}
 	}
 
+	var statusLine string
+	if running {
+		statusLine = fmt.Sprintf("STATUS|running|Go-Share · Running (%s)|Stop Server", sanitizePipe(lanURL))
+	} else {
+		statusLine = "STATUS|stopped|Go-Share · Stopped|Start Server"
+	}
+
 	c.mu.Lock()
 	c.running = running
 	c.lastLANURL = lanURL
+	changed := statusLine != c.lastStatusLine
+	if changed {
+		c.lastStatusLine = statusLine
+	}
 	c.mu.Unlock()
 
-	if running {
-		c.sendHost(fmt.Sprintf("STATUS|running|Go-Share · Running (%s)|Stop Server", sanitizePipe(lanURL)))
-	} else {
-		c.sendHost("STATUS|stopped|Go-Share · Stopped|Start Server")
+	if changed {
+		c.sendHost(statusLine)
 	}
 	return running
 }
@@ -396,71 +408,247 @@ func sanitizePipe(s string) string {
 	return strings.TrimSpace(s)
 }
 
-func startNativeTrayHost(ctx context.Context, goos string) (*exec.Cmd, io.WriteCloser, io.ReadCloser, func(), error) {
+type cappedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rem := b.max - b.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = b.buf.Write(p[:rem])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *cappedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type nativeTrayHost struct {
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	stdout  io.ReadCloser
+	stderr  *cappedBuffer
+	cleanup func()
+}
+
+func (h *nativeTrayHost) stderrString() string {
+	if h == nil || h.stderr == nil {
+		return ""
+	}
+	return h.stderr.String()
+}
+
+func formatTrayHostExitError(ctxErr, runErr, waitErr error, stderr string) error {
+	if runErr != nil {
+		return runErr
+	}
+	if ctxErr != nil {
+		return nil
+	}
+	if waitErr != nil {
+		trimmed := strings.TrimSpace(stderr)
+		if trimmed != "" {
+			return fmt.Errorf("system tray host exited unexpectedly: %w\n%s", waitErr, trimmed)
+		}
+		return fmt.Errorf("system tray host exited unexpectedly: %w", waitErr)
+	}
+	return nil
+}
+
+type linuxPythonCaps struct {
+	hasGTK          bool
+	hasAppIndicator bool
+}
+
+func linuxTrayPythonCandidates() []string {
+	raw := []string{"/usr/bin/python3", "/usr/local/bin/python3"}
+	if p, err := exec.LookPath("python3"); err == nil {
+		raw = append(raw, p)
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		if p == "" {
+			continue
+		}
+		info, err := os.Stat(p)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		key := p
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			key = resolved
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, p)
+	}
+	return out
+}
+
+func probeLinuxPython(bin string) linuxPythonCaps {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	const probeScript = `import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+ind = False
+for mod in ("AyatanaAppIndicator3", "AppIndicator3"):
+    try:
+        gi.require_version(mod, "0.1")
+        __import__("gi.repository." + mod, fromlist=[mod])
+        ind = True
+        break
+    except Exception:
+        pass
+print("INDICATOR" if ind else "GTK")
+`
+	out, err := exec.CommandContext(ctx, bin, "-c", probeScript).Output()
+	if err != nil {
+		return linuxPythonCaps{}
+	}
+	switch strings.TrimSpace(string(out)) {
+	case "INDICATOR":
+		return linuxPythonCaps{hasGTK: true, hasAppIndicator: true}
+	case "GTK":
+		return linuxPythonCaps{hasGTK: true}
+	default:
+		return linuxPythonCaps{}
+	}
+}
+
+func resolveLinuxTrayPythonWith(candidates []string, probe func(string) linuxPythonCaps) (string, error) {
+	if len(candidates) == 0 {
+		return "", errors.New("python3 is required for the Linux system tray host (install python3-gi and gir1.2-ayatanaappindicator3-0.1 or gir1.2-appindicator3-0.1)")
+	}
+	var gtkOnly string
+	for _, bin := range candidates {
+		caps := probe(bin)
+		if caps.hasGTK && caps.hasAppIndicator {
+			return bin, nil
+		}
+		if caps.hasGTK && gtkOnly == "" {
+			gtkOnly = bin
+		}
+	}
+	if gtkOnly != "" {
+		return gtkOnly, nil
+	}
+	return "", fmt.Errorf("Linux system tray requires PyGObject (python3-gi + gir1.2-ayatanaappindicator3-0.1 or gir1.2-appindicator3-0.1); none of [%s] have gi/Gtk 3.0", strings.Join(candidates, ", "))
+}
+
+func resolveLinuxTrayPython() (string, error) {
+	return resolveLinuxTrayPythonWith(linuxTrayPythonCandidates(), probeLinuxPython)
+}
+
+func startNativeTrayHost(ctx context.Context, goos string) (*nativeTrayHost, error) {
 	switch goos {
 	case "windows":
 		tmp, err := os.CreateTemp("", "go-share-tray-*.ps1")
 		if err != nil {
-			return nil, nil, nil, func() {}, err
+			return nil, err
 		}
 		scriptPath := tmp.Name()
 		_, _ = tmp.WriteString(windowsTrayPS1)
 		_ = tmp.Close()
 
 		cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-STA", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", scriptPath)
+		stderrBuf := &cappedBuffer{max: 8192}
+		cmd.Stderr = stderrBuf
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			_ = os.Remove(scriptPath)
-			return nil, nil, nil, func() {}, err
+			return nil, err
 		}
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			_ = stdin.Close()
 			_ = os.Remove(scriptPath)
-			return nil, nil, nil, func() {}, err
+			return nil, err
 		}
 		if err := cmd.Start(); err != nil {
 			_ = stdin.Close()
 			_ = stdout.Close()
 			_ = os.Remove(scriptPath)
-			return nil, nil, nil, func() {}, fmt.Errorf("launch Windows tray host: %w", err)
+			return nil, fmt.Errorf("launch Windows tray host: %w", err)
 		}
-		return cmd, stdin, stdout, func() { _ = os.Remove(scriptPath) }, nil
+		return &nativeTrayHost{
+			cmd:     cmd,
+			stdin:   stdin,
+			stdout:  stdout,
+			stderr:  stderrBuf,
+			cleanup: func() { _ = os.Remove(scriptPath) },
+		}, nil
 
 	case "linux":
-		if !hasCommand("python3") {
-			return nil, nil, nil, func() {}, errors.New("python3 is required for the Linux system tray host (install python3-gi gir1.2-ayatanaappindicator3-0.1)")
+		pythonBin, err := resolveLinuxTrayPython()
+		if err != nil {
+			return nil, err
 		}
 		tmp, err := os.CreateTemp("", "go-share-tray-*.py")
 		if err != nil {
-			return nil, nil, nil, func() {}, err
+			return nil, err
 		}
 		scriptPath := tmp.Name()
 		_, _ = tmp.WriteString(linuxTrayPy)
 		_ = tmp.Close()
 
-		cmd := exec.CommandContext(ctx, "python3", "-u", scriptPath)
+		iconDir, err := os.MkdirTemp("", "go-share-tray-icons-")
+		if err != nil {
+			_ = os.Remove(scriptPath)
+			return nil, err
+		}
+
+		cmd := exec.CommandContext(ctx, pythonBin, "-u", scriptPath)
+		cmd.Env = append(os.Environ(), "GOSHARE_TRAY_ICON_DIR="+iconDir)
+		stderrBuf := &cappedBuffer{max: 8192}
+		cmd.Stderr = stderrBuf
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			_ = os.Remove(scriptPath)
-			return nil, nil, nil, func() {}, err
+			_ = os.RemoveAll(iconDir)
+			return nil, err
 		}
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			_ = stdin.Close()
 			_ = os.Remove(scriptPath)
-			return nil, nil, nil, func() {}, err
+			_ = os.RemoveAll(iconDir)
+			return nil, err
 		}
 		if err := cmd.Start(); err != nil {
 			_ = stdin.Close()
 			_ = stdout.Close()
 			_ = os.Remove(scriptPath)
-			return nil, nil, nil, func() {}, fmt.Errorf("launch Linux tray host: %w", err)
+			_ = os.RemoveAll(iconDir)
+			return nil, fmt.Errorf("launch Linux tray host (%s): %w", pythonBin, err)
 		}
-		return cmd, stdin, stdout, func() { _ = os.Remove(scriptPath) }, nil
+		return &nativeTrayHost{
+			cmd:    cmd,
+			stdin:  stdin,
+			stdout: stdout,
+			stderr: stderrBuf,
+			cleanup: func() {
+				_ = os.Remove(scriptPath)
+				_ = os.RemoveAll(iconDir)
+			},
+		}, nil
 
 	default:
-		return nil, nil, nil, func() {}, fmt.Errorf("native system tray is supported on Windows and Linux (current OS: %s); use `go-share open` on macOS", goos)
+		return nil, fmt.Errorf("native system tray is supported on Windows and Linux (current OS: %s); use `go-share open` on macOS", goos)
 	}
 }
 
@@ -547,7 +735,7 @@ func installTrayAutostart(goos, baseOverride, exePath, configPath string) (strin
 		if configPath != "" {
 			execLine += fmt.Sprintf(" --config %s", desktopQuote(configPath))
 		}
-		content = fmt.Sprintf("[Desktop Entry]\nType=Application\nName=Go-Share\nComment=Encrypted Local-Network File Mesh\nExec=%s\nTerminal=false\nX-GNOME-Autostart-enabled=true\n", execLine)
+		content = fmt.Sprintf("[Desktop Entry]\nType=Application\nName=Go-Share\nComment=Encrypted Local-Network File Mesh\nIcon=go-share\nExec=%s\nTerminal=false\nX-GNOME-Autostart-enabled=true\n", execLine)
 	}
 
 	if err := os.WriteFile(entryPath, []byte(content), 0o644); err != nil {
@@ -674,7 +862,7 @@ $notify.Dispose()
 `
 
 const linuxTrayPy = `
-import os, sys, tempfile, threading
+import os, shutil, signal, subprocess, sys, tempfile, threading
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib
@@ -688,14 +876,50 @@ for mod in ("AyatanaAppIndicator3", "AppIndicator3"):
     except Exception:
         pass
 
-ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#09090b"/><path d="M11 11H21V21" stroke="#fafafa" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M21 11L11 21" stroke="#fafafa" stroke-width="2.5" stroke-linecap="round"/></svg>"""
-icon_fd, icon_path = tempfile.mkstemp(prefix="go-share-tray-", suffix=".svg")
-with os.fdopen(icon_fd, "w") as f:
-    f.write(ICON_SVG)
+Notify = None
+try:
+    gi.require_version("Notify", "0.7")
+    from gi.repository import Notify as _Notify
+    if _Notify.init("Go-Share"):
+        Notify = _Notify
+except Exception:
+    pass
+
+def make_icon_svg(dot_color):
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">'
+        '<rect width="32" height="32" rx="8" fill="#09090b"/>'
+        '<path d="M10 22L22 10M13 10H22V19" stroke="#fafafa" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>'
+        f'<circle cx="24" cy="24" r="4" fill="{dot_color}"/>'
+        '</svg>'
+    )
+
+icon_dir = os.environ.get("GOSHARE_TRAY_ICON_DIR") or tempfile.mkdtemp(prefix="go-share-tray-icons-")
+os.makedirs(icon_dir, exist_ok=True)
+running_icon_path = os.path.join(icon_dir, "go-share-running.svg")
+stopped_icon_path = os.path.join(icon_dir, "go-share-stopped.svg")
+with open(running_icon_path, "w") as f:
+    f.write(make_icon_svg("#10b981"))
+with open(stopped_icon_path, "w") as f:
+    f.write(make_icon_svg("#71717a"))
 
 def emit(cmd):
     sys.stdout.write(cmd + "\n")
     sys.stdout.flush()
+
+def show_notification(title, body):
+    try:
+        if Notify is not None:
+            n = Notify.Notification.new(title, body, running_icon_path)
+            n.show()
+            return
+    except Exception:
+        pass
+    try:
+        if shutil.which("notify-send"):
+            subprocess.Popen(["notify-send", "-a", "Go-Share", title, body], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
 
 menu = Gtk.Menu()
 item_header = Gtk.MenuItem(label="Go-Share · Starting...")
@@ -722,15 +946,22 @@ item_quit.connect("activate", lambda _w: (emit("quit"), Gtk.main_quit()))
 menu.append(item_quit)
 menu.show_all()
 
+ind = None
+st = None
 if AppIndicator is not None:
-    ind = AppIndicator.Indicator.new("go-share", icon_path, AppIndicator.IndicatorCategory.APPLICATION_STATUS)
+    ind = AppIndicator.Indicator.new("go-share", "go-share-stopped", AppIndicator.IndicatorCategory.APPLICATION_STATUS)
+    ind.set_title("Go-Share")
+    ind.set_icon_theme_path(icon_dir)
+    ind.set_icon_full("go-share-stopped", "Go-Share")
     ind.set_status(AppIndicator.IndicatorStatus.ACTIVE)
     ind.set_menu(menu)
 else:
-    st = Gtk.StatusIcon.new_from_file(icon_path)
+    st = Gtk.StatusIcon.new_from_file(stopped_icon_path)
     st.set_tooltip_text("Go-Share")
     st.connect("activate", lambda _s: emit("open"))
     st.connect("popup-menu", lambda _s, btn, t: menu.popup(None, None, None, None, btn, t))
+
+last_state = {"header": None, "toggle": None, "icon": None}
 
 def apply_line(line):
     if line == "EXIT":
@@ -738,8 +969,23 @@ def apply_line(line):
         return False
     parts = line.split("|", 3)
     if parts[0] == "STATUS" and len(parts) >= 4:
-        item_header.set_label(parts[2])
-        item_toggle.set_label(parts[3])
+        is_run = (parts[1] == "running")
+        icon_name = "go-share-running" if is_run else "go-share-stopped"
+        if last_state["header"] != parts[2]:
+            item_header.set_label(parts[2])
+            last_state["header"] = parts[2]
+        if last_state["toggle"] != parts[3]:
+            item_toggle.set_label(parts[3])
+            last_state["toggle"] = parts[3]
+        if last_state["icon"] != icon_name:
+            if ind is not None:
+                ind.set_icon_full(icon_name, parts[2])
+            elif st is not None:
+                st.set_from_file(running_icon_path if is_run else stopped_icon_path)
+                st.set_tooltip_text(parts[2])
+            last_state["icon"] = icon_name
+    elif parts[0] == "NOTIFY" and len(parts) >= 3:
+        show_notification(parts[1], parts[2])
     return False
 
 def reader():
@@ -747,12 +993,15 @@ def reader():
         GLib.idle_add(apply_line, raw.strip())
     GLib.idle_add(Gtk.main_quit)
 
+for sig in (signal.SIGINT, signal.SIGTERM):
+    try:
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: (Gtk.main_quit(), False)[1])
+    except Exception:
+        pass
+
 threading.Thread(target=reader, daemon=True).start()
 try:
     Gtk.main()
 finally:
-    try:
-        os.remove(icon_path)
-    except OSError:
-        pass
+    shutil.rmtree(icon_dir, ignore_errors=True)
 `
