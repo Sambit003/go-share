@@ -67,6 +67,7 @@ type Dependencies struct {
 	EventBroker        *events.Broker
 	Clipboard          *clipboard.Store
 	ClipboardBridge    *clipbridge.Bridge
+	ClipboardTokens    *clipboard.ShortcutTokenStore
 	Rooms              *rooms.Manager
 	AuditLog           *audit.Logger
 	LogHub             *logging.Hub
@@ -240,12 +241,20 @@ func NewHandler(deps Dependencies) http.Handler {
 		tokens: deps.Tokens,
 		logger: deps.Logger,
 	}
+	clipTokens := deps.ClipboardTokens
+	if clipTokens == nil {
+		clipTokens = clipboard.NewShortcutTokenStore("")
+	}
 	clipH := &clipboardHandler{
-		store:    deps.Clipboard,
-		broker:   deps.EventBroker,
-		pairing:  deps.MeshPairing,
-		registry: deps.MeshRegistry,
-		logger:   deps.Logger,
+		store:          deps.Clipboard,
+		shortcutTokens: clipTokens,
+		tokens:         deps.Tokens,
+		broker:         deps.EventBroker,
+		pairing:        deps.MeshPairing,
+		registry:       deps.MeshRegistry,
+		auditLog:       deps.AuditLog,
+		trustedProxies: deps.TrustedProxies,
+		logger:         deps.Logger,
 	}
 	clipH.attachBridge(deps.ClipboardBridge)
 	meshH := &meshHandler{
@@ -372,17 +381,21 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodPost, "/api/v1/mesh/sync/clipboard", limitMW(meshH.requireSignedPeer(http.HandlerFunc(clipH.syncFromPeer))))
 
 	// Real-time SSE events & RAM-only encrypted LAN clipboard
+	requireClipAuth := clipH.requireClipboardAuth
 	rt.handle(http.MethodGet, "/api/v1/events", limitMW(http.HandlerFunc(eventsH.stream)))
-	rt.handle(http.MethodPost, "/api/v1/clipboard", limitMW(requireAuth(http.HandlerFunc(clipH.set))))
-	rt.handle(http.MethodPost, "/api/v1/clipboard/image", limitMW(requireAuth(http.HandlerFunc(clipH.setImage))))
-	rt.handle(http.MethodGet, "/api/v1/clipboard", limitMW(requireAuth(http.HandlerFunc(clipH.get))))
-	rt.handle(http.MethodGet, "/api/v1/clipboard/history", limitMW(requireAuth(http.HandlerFunc(clipH.history))))
-	rt.handle(http.MethodGet, "/api/v1/clipboard/items/{id}/content", limitMW(requireAuth(http.HandlerFunc(clipH.itemContent))))
+	rt.handle(http.MethodPost, "/api/v1/clipboard", limitMW(requireClipAuth(http.HandlerFunc(clipH.set))))
+	rt.handle(http.MethodPost, "/api/v1/clipboard/image", limitMW(requireClipAuth(http.HandlerFunc(clipH.setImage))))
+	rt.handle(http.MethodGet, "/api/v1/clipboard", limitMW(requireClipAuth(http.HandlerFunc(clipH.get))))
+	rt.handle(http.MethodGet, "/api/v1/clipboard/history", limitMW(requireClipAuth(http.HandlerFunc(clipH.history))))
+	rt.handle(http.MethodGet, "/api/v1/clipboard/items/{id}/content", limitMW(requireClipAuth(http.HandlerFunc(clipH.itemContent))))
 	rt.handle(http.MethodPost, "/api/v1/clipboard/items/{id}/pin", limitMW(requireAuth(http.HandlerFunc(clipH.pinItem))))
-	rt.handle(http.MethodDelete, "/api/v1/clipboard/items/{id}", limitMW(requireAuth(http.HandlerFunc(clipH.deleteItem))))
-	rt.handle(http.MethodDelete, "/api/v1/clipboard", limitMW(requireAuth(http.HandlerFunc(clipH.delete))))
+	rt.handle(http.MethodDelete, "/api/v1/clipboard/items/{id}", limitMW(requireClipAuth(http.HandlerFunc(clipH.deleteItem))))
+	rt.handle(http.MethodDelete, "/api/v1/clipboard", limitMW(requireClipAuth(http.HandlerFunc(clipH.delete))))
 	rt.handle(http.MethodGet, "/api/v1/clipboard/bridge", limitMW(requireAuth(http.HandlerFunc(clipH.bridgeStatus))))
 	rt.handle(http.MethodPost, "/api/v1/clipboard/bridge", limitMW(requireAuth(http.HandlerFunc(clipH.toggleBridge))))
+	rt.handle(http.MethodGet, "/api/v1/clipboard/shortcut-tokens", limitMW(requireAuth(http.HandlerFunc(clipH.listShortcutTokens))))
+	rt.handle(http.MethodPost, "/api/v1/clipboard/shortcut-tokens", limitMW(requireAuth(http.HandlerFunc(clipH.createShortcutToken))))
+	rt.handle(http.MethodDelete, "/api/v1/clipboard/shortcut-tokens/{id}", limitMW(requireAuth(http.HandlerFunc(clipH.revokeShortcutToken))))
 
 	// Ephemeral Live LAN Broadcast Rooms (/room/<code>)
 	rt.handle(http.MethodPost, "/api/v1/rooms", limitMW(requireAuth(http.HandlerFunc(roomH.createRoom))))

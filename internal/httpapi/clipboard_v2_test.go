@@ -143,3 +143,87 @@ func TestClipboardV2HistoryImagesPinAndDelete(t *testing.T) {
 		t.Fatalf("wipe status = %d, want 204", wipeResp.StatusCode)
 	}
 }
+
+func TestClipboardShortcutTokenScopeAndRevocation(t *testing.T) {
+	env := newTestEnv(t, 100, 100)
+	client := env.server.Client()
+
+	tok := registerAndGetAccessToken(t, env, "ios@lan.local", "shortcut-password-1")
+
+	// 1. Mint scoped clipboard shortcut token
+	createReq, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/clipboard/shortcut-tokens", bytes.NewReader([]byte(`{"label":"iPhone Back-Tap","ttl_days":30}`)))
+	createReq.Header.Set("Content-Type", "application/json")
+	createReq.Header.Set("Authorization", "Bearer "+tok)
+	createResp, err := client.Do(createReq)
+	if err != nil {
+		t.Fatalf("create shortcut token: %v", err)
+	}
+	defer createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create shortcut status = %d, want 201", createResp.StatusCode)
+	}
+	var created struct {
+		Item struct {
+			ID     string `json:"id"`
+			Label  string `json:"label"`
+			Prefix string `json:"prefix"`
+		} `json:"item"`
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
+		t.Fatalf("decode shortcut token: %v", err)
+	}
+	if created.Token == "" || created.Item.ID == "" {
+		t.Fatalf("unexpected shortcut token response: %+v", created)
+	}
+
+	// 2. Scoped token CAN push & read clipboard via X-Clipboard-Token
+	pushReq, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/clipboard", bytes.NewReader([]byte(`{"text":"pushed-from-iphone-shortcut"}`)))
+	pushReq.Header.Set("Content-Type", "application/json")
+	pushReq.Header.Set("X-Clipboard-Token", created.Token)
+	pushResp, err := client.Do(pushReq)
+	if err != nil {
+		t.Fatalf("push via shortcut token: %v", err)
+	}
+	pushResp.Body.Close()
+	if pushResp.StatusCode != http.StatusCreated {
+		t.Fatalf("shortcut push status = %d, want 201", pushResp.StatusCode)
+	}
+
+	// 3. Scoped token MUST be rejected on vault files, mesh peers, and shortcut management endpoints
+	for _, forbiddenPath := range []string{"/api/v1/files", "/api/v1/mesh/peers", "/api/v1/clipboard/shortcut-tokens"} {
+		fReq, _ := http.NewRequest(http.MethodGet, env.server.URL+forbiddenPath, nil)
+		fReq.Header.Set("Authorization", "Bearer "+created.Token)
+		fResp, err := client.Do(fReq)
+		if err != nil {
+			t.Fatalf("GET %s: %v", forbiddenPath, err)
+		}
+		fResp.Body.Close()
+		if fResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected 401 when using shortcut token on %s, got %d", forbiddenPath, fResp.StatusCode)
+		}
+	}
+
+	// 4. Revoke shortcut token -> immediately rejected on /api/v1/clipboard
+	revReq, _ := http.NewRequest(http.MethodDelete, env.server.URL+"/api/v1/clipboard/shortcut-tokens/"+created.Item.ID, nil)
+	revReq.Header.Set("Authorization", "Bearer "+tok)
+	revResp, err := client.Do(revReq)
+	if err != nil {
+		t.Fatalf("revoke shortcut token: %v", err)
+	}
+	revResp.Body.Close()
+	if revResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("revoke status = %d, want 204", revResp.StatusCode)
+	}
+
+	afterReq, _ := http.NewRequest(http.MethodGet, env.server.URL+"/api/v1/clipboard", nil)
+	afterReq.Header.Set("X-Clipboard-Token", created.Token)
+	afterResp, err := client.Do(afterReq)
+	if err != nil {
+		t.Fatalf("after revoke GET: %v", err)
+	}
+	afterResp.Body.Close()
+	if afterResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after revoking shortcut token, got %d", afterResp.StatusCode)
+	}
+}
