@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"go-share/internal/auth"
@@ -209,21 +210,48 @@ func (s *IdentitySyncService) buildRecord(ctx context.Context, u domain.User) Us
 	return rec
 }
 
+func isValidPHCPBKDF2Hash(h string) bool {
+	if len(h) > 256 || strings.Count(h, "$") != 4 {
+		return false
+	}
+	return strings.HasPrefix(h, "$pbkdf2-sha512$i=") || strings.HasPrefix(h, "$pbkdf2-sha256$i=")
+}
+
 func (s *IdentitySyncService) applyRecords(ctx context.Context, records []UserSyncRecord) error {
 	if s.users == nil {
 		return nil
 	}
+	now := time.Now().UTC()
+	if s.pairing != nil {
+		now = s.pairing.Now()
+	}
 	for _, rec := range records {
-		if rec.ID == "" || rec.Email == "" || rec.PasswordHash == "" {
+		if !domain.IsValidUUID(rec.ID) || domain.ValidateEmail(rec.Email) != nil {
 			continue
+		}
+		name := strings.TrimSpace(rec.Name)
+		if len(name) > 100 {
+			continue
+		}
+		if !isValidPHCPBKDF2Hash(rec.PasswordHash) {
+			continue
+		}
+		updatedAt := rec.UpdatedAt
+		if updatedAt.After(now.Add(5 * time.Minute)) {
+			updatedAt = now
+		}
+		email := domain.NormalizeEmail(rec.Email)
+		passwordHash := rec.PasswordHash
+		if existing, err := s.users.GetByEmail(ctx, email); err == nil && existing != nil && existing.PasswordHash != "" {
+			passwordHash = existing.PasswordHash
 		}
 		u := &domain.User{
 			ID:           rec.ID,
-			Email:        domain.NormalizeEmail(rec.Email),
-			Name:         rec.Name,
-			PasswordHash: rec.PasswordHash,
+			Email:        email,
+			Name:         name,
+			PasswordHash: passwordHash,
 			CreatedAt:    rec.CreatedAt,
-			UpdatedAt:    rec.UpdatedAt,
+			UpdatedAt:    updatedAt,
 		}
 		if err := s.users.UpsertSynced(ctx, u); err != nil {
 			return err

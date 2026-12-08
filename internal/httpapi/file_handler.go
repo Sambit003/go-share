@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/netip"
 	"path"
@@ -421,8 +422,12 @@ func (h *fileHandler) downloadFolderArchive(w http.ResponseWriter, r *http.Reque
 			zipName = base + ".zip"
 		}
 	}
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": zipName})
+	if disposition == "" {
+		disposition = "attachment"
+	}
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", zipName))
+	w.Header().Set("Content-Disposition", disposition)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 

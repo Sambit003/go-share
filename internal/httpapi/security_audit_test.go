@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"hash/crc32"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"go-share/internal/domain"
+	"go-share/internal/httpapi"
+	"go-share/internal/service"
 )
 
 func TestTrashedFileBlocksPublicLinkStreamTokenCollaboratorAndMetadataEdit(t *testing.T) {
@@ -156,5 +160,91 @@ func TestThumbnailRejectsDecompressionBombPNGHeader(t *testing.T) {
 	thumbResp.Body.Close()
 	if thumbResp.StatusCode != http.StatusNoContent {
 		t.Fatalf("expected 204 No Content for 30000x30000 PNG decompression bomb, got %d", thumbResp.StatusCode)
+	}
+}
+
+func TestRequestIDSanitizedAndSecurityHeadersHardened(t *testing.T) {
+	env := newTestEnv(t, 1000, 1000)
+
+	// Live HTTP stack check: spaces in X-Request-ID are rejected, valid IDs are preserved,
+	// and COOP + Permissions-Policy headers are set.
+	badResp := env.doJSON(t, http.MethodGet, "/healthz", "", nil, map[string]string{
+		"X-Request-ID": "bad id with spaces",
+	})
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusOK {
+		t.Fatalf("healthz status = %d", badResp.StatusCode)
+	}
+	gotID := badResp.Header.Get("X-Request-ID")
+	if gotID == "bad id with spaces" || !domain.IsValidUUID(gotID) {
+		t.Fatalf("expected server-generated UUID for invalid X-Request-ID, got %q", gotID)
+	}
+	if got := badResp.Header.Get("Cross-Origin-Opener-Policy"); got != "same-origin" {
+		t.Fatalf("Cross-Origin-Opener-Policy = %q, want %q", got, "same-origin")
+	}
+	if got := badResp.Header.Get("Permissions-Policy"); got != "camera=(self), microphone=(), geolocation=()" {
+		t.Fatalf("Permissions-Policy = %q, want %q", got, "camera=(self), microphone=(), geolocation=()")
+	}
+
+	validID := "req-123_abc.def:9"
+	goodResp := env.doJSON(t, http.MethodGet, "/healthz", "", nil, map[string]string{
+		"X-Request-ID": validID,
+	})
+	goodResp.Body.Close()
+	if got := goodResp.Header.Get("X-Request-ID"); got != validID {
+		t.Fatalf("expected valid X-Request-ID %q to be preserved, got %q", validID, got)
+	}
+
+	// Direct middleware check for raw ANSI escape sequences and newlines that net/http's client refuses to send.
+	handler := httpapi.RequestIDMiddleware(httpapi.SecurityHeadersMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+	for _, rawID := range []string{"\x1b[31minjected", "line1\nline2", "has space"} {
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.Header.Set("X-Request-ID", rawID)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		resID := rec.Header().Get("X-Request-ID")
+		if resID == rawID || !domain.IsValidUUID(resID) {
+			t.Fatalf("X-Request-ID %q was not replaced by a clean UUID, got %q", rawID, resID)
+		}
+		if got := rec.Header().Get("Cross-Origin-Opener-Policy"); got != "same-origin" {
+			t.Fatalf("Cross-Origin-Opener-Policy = %q, want %q", got, "same-origin")
+		}
+		if got := rec.Header().Get("Permissions-Policy"); got != "camera=(self), microphone=(), geolocation=()" {
+			t.Fatalf("Permissions-Policy = %q, want %q", got, "camera=(self), microphone=(), geolocation=()")
+		}
+	}
+}
+
+func TestUploadSessionQuotaBoundPerUser(t *testing.T) {
+	env := newTestEnv(t, 1000, 1000)
+	_, token, _ := env.registerUser(t, "quota-upload@example.com", "QuotaUser", "StrongPass#12345")
+
+	for i := 0; i < service.MaxUploadSessionsPerUser; i++ {
+		resp := env.doJSON(t, http.MethodPost, "/api/v1/uploads", token, service.CreateUploadRequest{
+			FileName:  fmt.Sprintf("empty-%02d.bin", i),
+			TotalSize: 0,
+		}, nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("session %d: status = %d, want 201", i+1, resp.StatusCode)
+		}
+	}
+
+	overflowResp := env.doJSON(t, http.MethodPost, "/api/v1/uploads", token, service.CreateUploadRequest{
+		FileName:  "overflow.bin",
+		TotalSize: 0,
+	}, nil)
+	var errBody httpapi.ErrorBody
+	_ = json.NewDecoder(overflowResp.Body).Decode(&errBody)
+	overflowResp.Body.Close()
+
+	if overflowResp.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("65th upload session status = %d, want 507", overflowResp.StatusCode)
+	}
+	if errBody.Code != "quota_exceeded" {
+		t.Fatalf("65th upload session error code = %q, want %q", errBody.Code, "quota_exceeded")
 	}
 }
