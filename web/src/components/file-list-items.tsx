@@ -66,6 +66,7 @@ interface FileItemProps extends FileItemCallbacks {
   selfId: string;
   pairedPeers: NodeInfo[];
   isSelected: boolean;
+  privacyMode?: boolean;
   peerDisplayName: (nodeId?: string) => string;
 }
 
@@ -180,6 +181,7 @@ export const FileGridCard = React.memo(function FileGridCard({
   selfId,
   pairedPeers,
   isSelected,
+  privacyMode,
   onQuickLook,
   onToggleSelect,
   onDownload,
@@ -216,7 +218,10 @@ export const FileGridCard = React.memo(function FileGridCard({
         <button
           type="button"
           onClick={() => onQuickLook(index)}
-          className="block w-full text-left transition-transform duration-150 ease-out-quint active:scale-[0.99]"
+          className={cn(
+            "block w-full text-left transition-transform duration-150 ease-out-quint active:scale-[0.99]",
+            privacyMode && "select-none blur-md"
+          )}
           title="Quick Look preview"
         >
           <FileThumbnail file={file} isLocal={isLocal} />
@@ -240,7 +245,10 @@ export const FileGridCard = React.memo(function FileGridCard({
           <button
             type="button"
             onClick={() => onQuickLook(index)}
-            className="block max-w-full truncate text-left text-xs font-medium text-foreground underline-offset-4 transition-transform duration-150 ease-out-quint hover:underline active:scale-[0.98]"
+            className={cn(
+              "block max-w-full truncate text-left text-xs font-medium text-foreground underline-offset-4 transition-transform duration-150 ease-out-quint hover:underline active:scale-[0.98]",
+              privacyMode && "select-none blur-[5px]"
+            )}
           >
             {file.name}
           </button>
@@ -279,6 +287,7 @@ export const FileTableRow = React.memo(function FileTableRow({
   selfId,
   pairedPeers,
   isSelected,
+  privacyMode,
   peerDisplayName,
   onQuickLook,
   onToggleSelect,
@@ -332,7 +341,7 @@ export const FileTableRow = React.memo(function FileTableRow({
               className="flex max-w-full items-center gap-1.5 text-left text-sm font-medium text-foreground underline-offset-4 transition-transform duration-150 ease-out-quint hover:underline active:scale-[0.98]"
               title="Quick Look preview"
             >
-              <span className="min-w-0 truncate">{file.name}</span>
+              <span className={cn("min-w-0 truncate", privacyMode && "select-none blur-[5px]")}>{file.name}</span>
               {(file.version || 1) > 1 && (
                 <span className="shrink-0 rounded border border-border bg-secondary/70 px-1 py-0 font-mono text-[10px] font-normal text-muted-foreground">
                   v{file.version}
@@ -344,7 +353,7 @@ export const FileTableRow = React.memo(function FileTableRow({
                 <button
                   type="button"
                   onClick={() => onSelectFolder(file.folder_path || "")}
-                  className="max-w-[120px] truncate hover:text-foreground hover:underline"
+                  className={cn("max-w-[120px] truncate hover:text-foreground hover:underline", privacyMode && "select-none blur-[4px]")}
                 >
                   /{file.folder_path}
                 </button>

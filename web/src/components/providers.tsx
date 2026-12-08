@@ -5,12 +5,14 @@ import { ThemeProvider, useTheme } from "next-themes";
 import { Toaster, toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { clearThumbnailCache } from "@/components/file-thumbnail";
+import { SudoConfirmDialog, SudoPromptState } from "@/components/security-dialogs";
 import {
   api,
   clearTokens,
   EncryptionMode,
   getAccessToken,
   NodeInfo,
+  refreshAccessToken,
   saveTokens,
   SyncPolicy,
   TokenPair,
@@ -21,6 +23,24 @@ import { SSEMessage, SSEStatus, useEventStream } from "@/lib/sse";
 import { QueuedUploadItem, runResumableUpload } from "@/lib/uploader";
 
 const MAX_FINISHED_UPLOADS = 20;
+const PRIVACY_MODE_KEY = "goshare_privacy_mode";
+const VAULT_LOCKED_KEY = "goshare_vault_locked";
+const IDLE_LOCK_MIN_KEY = "goshare_idle_lock_min";
+const VALID_IDLE_OPTIONS = [0, 5, 15, 30] as const;
+
+export interface SecurityUXContextValue {
+  privacyMode: boolean;
+  setPrivacyMode: (on: boolean) => void;
+  togglePrivacyMode: () => void;
+  vaultLocked: boolean;
+  lockVault: () => void;
+  unlockVaultWithPassword: (password: string) => Promise<void>;
+  idleMinutes: number;
+  setIdleMinutes: (minutes: number) => void;
+  sudoActive: boolean;
+  requestSudo: (opts: { title: string; description?: string; forcePrompt?: boolean }) => Promise<string | null>;
+  clearSudo: () => void;
+}
 
 export interface AuthContextValue {
   user: User | null;
@@ -67,6 +87,13 @@ const MeshContext = React.createContext<MeshContextValue | null>(null);
 const SSEContext = React.createContext<SSEContextValue | null>(null);
 const UploadActionsContext = React.createContext<UploadActionsValue | null>(null);
 const UploadContext = React.createContext<UploadContextValue | null>(null);
+const SecurityUXContext = React.createContext<SecurityUXContextValue | null>(null);
+
+export function useSecurityUX(): SecurityUXContextValue {
+  const ctx = React.useContext(SecurityUXContext);
+  if (!ctx) throw new Error("useSecurityUX must be used inside <Providers>");
+  return ctx;
+}
 
 export function useAuth(): AuthContextValue {
   const ctx = React.useContext(AuthContext);
@@ -133,11 +160,182 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   const [eventTick, setEventTick] = React.useState<Record<string, number>>({});
   const [uploads, setUploads] = React.useState<QueuedUploadItem[]>([]);
 
+  // Security UX state: Privacy/Screen-Share Mode, Vault Lock + Idle Timer, Sudo Step-Up
+  const [privacyMode, setPrivacyModeState] = React.useState<boolean>(false);
+  const [vaultLocked, setVaultLockedState] = React.useState<boolean>(false);
+  const [idleMinutes, setIdleMinutesState] = React.useState<number>(15);
+  const [sudoExpiresAt, setSudoExpiresAt] = React.useState<number>(0);
+  const [sudoPrompt, setSudoPrompt] = React.useState<SudoPromptState>({ open: false, title: "" });
+
+  const privacyModeRef = React.useRef(false);
+  privacyModeRef.current = privacyMode;
+  const vaultLockedRef = React.useRef(false);
+  vaultLockedRef.current = vaultLocked;
+  const sudoTokenRef = React.useRef<{ token: string; expiresAt: number } | null>(null);
+  const sudoResolverRef = React.useRef<((token: string | null) => void) | null>(null);
+  const lastActivityRef = React.useRef<number>(Date.now());
+
   const pausedRef = React.useRef<Set<string>>(new Set());
   const cancelledRef = React.useRef<Set<string>>(new Set());
   const controllersRef = React.useRef<Map<string, AbortController>>(new Map());
   const uploadsRef = React.useRef<QueuedUploadItem[]>([]);
   uploadsRef.current = uploads;
+
+  // Hydrate Privacy Mode, Vault Lock, and Idle Auto-Lock preference on client mount
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      if (sessionStorage.getItem(PRIVACY_MODE_KEY) === "1") {
+        setPrivacyModeState(true);
+      }
+      if (sessionStorage.getItem(VAULT_LOCKED_KEY) === "1") {
+        setVaultLockedState(true);
+      }
+      const savedIdle = Number(localStorage.getItem(IDLE_LOCK_MIN_KEY));
+      if (!Number.isNaN(savedIdle) && (VALID_IDLE_OPTIONS as readonly number[]).includes(savedIdle)) {
+        setIdleMinutesState(savedIdle);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const setPrivacyMode = React.useCallback((on: boolean) => {
+    setPrivacyModeState(on);
+    try {
+      if (on) sessionStorage.setItem(PRIVACY_MODE_KEY, "1");
+      else sessionStorage.removeItem(PRIVACY_MODE_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const togglePrivacyMode = React.useCallback(() => {
+    setPrivacyMode(!privacyModeRef.current);
+  }, [setPrivacyMode]);
+
+  const clearSudo = React.useCallback(() => {
+    sudoTokenRef.current = null;
+    setSudoExpiresAt(0);
+  }, []);
+
+  const lockVault = React.useCallback(() => {
+    clearSudo();
+    clearThumbnailCache();
+    setVaultLockedState(true);
+    try {
+      sessionStorage.setItem(VAULT_LOCKED_KEY, "1");
+    } catch {
+      // ignore
+    }
+  }, [clearSudo]);
+
+  const setIdleMinutes = React.useCallback((minutes: number) => {
+    const clean = (VALID_IDLE_OPTIONS as readonly number[]).includes(minutes) ? minutes : 15;
+    setIdleMinutesState(clean);
+    lastActivityRef.current = Date.now();
+    try {
+      localStorage.setItem(IDLE_LOCK_MIN_KEY, String(clean));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const unlockVaultWithPassword = React.useCallback(async (password: string) => {
+    const res = await api.verifyPassword(password);
+    const expMs = Date.parse(res.expires_at) || Date.now() + 3 * 60_000;
+    sudoTokenRef.current = { token: res.sudo_token, expiresAt: expMs };
+    setSudoExpiresAt(expMs);
+    lastActivityRef.current = Date.now();
+    setVaultLockedState(false);
+    try {
+      sessionStorage.removeItem(VAULT_LOCKED_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const requestSudo = React.useCallback(
+    (opts: { title: string; description?: string; forcePrompt?: boolean }): Promise<string | null> => {
+      const cached = sudoTokenRef.current;
+      if (!opts.forcePrompt && cached && cached.expiresAt - Date.now() > 10_000) {
+        return Promise.resolve(cached.token);
+      }
+      // Resolve any stale open prompt as cancelled before opening a new one.
+      if (sudoResolverRef.current) {
+        sudoResolverRef.current(null);
+        sudoResolverRef.current = null;
+      }
+      return new Promise<string | null>((resolve) => {
+        sudoResolverRef.current = resolve;
+        setSudoPrompt({
+          open: true,
+          title: opts.title,
+          description: opts.description,
+        });
+      });
+    },
+    []
+  );
+
+  const handleSudoVerify = React.useCallback(async (password: string) => {
+    const res = await api.verifyPassword(password);
+    const expMs = Date.parse(res.expires_at) || Date.now() + 3 * 60_000;
+    sudoTokenRef.current = { token: res.sudo_token, expiresAt: expMs };
+    setSudoExpiresAt(expMs);
+    setSudoPrompt({ open: false, title: "" });
+    const resolve = sudoResolverRef.current;
+    sudoResolverRef.current = null;
+    resolve?.(res.sudo_token);
+  }, []);
+
+  const handleSudoCancel = React.useCallback(() => {
+    setSudoPrompt({ open: false, title: "" });
+    const resolve = sudoResolverRef.current;
+    sudoResolverRef.current = null;
+    resolve?.(null);
+  }, []);
+
+  // Track user interaction for optional idle auto-lock (throttled to <=1 write/sec)
+  React.useEffect(() => {
+    if (!user || vaultLocked || idleMinutes <= 0 || typeof window === "undefined") return;
+    lastActivityRef.current = Date.now();
+    let lastTouch = 0;
+    const bump = () => {
+      const now = Date.now();
+      if (now - lastTouch > 1000) {
+        lastTouch = now;
+        lastActivityRef.current = now;
+      }
+    };
+    const events = ["pointerdown", "keydown", "touchstart", "mousemove", "scroll"] as const;
+    for (const ev of events) {
+      window.addEventListener(ev, bump, { passive: true });
+    }
+    const timer = window.setInterval(() => {
+      if (Date.now() - lastActivityRef.current >= idleMinutes * 60_000) {
+        lockVault();
+      }
+    }, 15_000);
+    return () => {
+      for (const ev of events) {
+        window.removeEventListener(ev, bump);
+      }
+      window.clearInterval(timer);
+    };
+  }, [user, vaultLocked, idleMinutes, lockVault]);
+
+  // Clear sudoActive indicator cleanly when the 3-minute window expires
+  React.useEffect(() => {
+    if (!sudoExpiresAt) return;
+    const remaining = sudoExpiresAt - Date.now();
+    if (remaining <= 0) {
+      clearSudo();
+      return;
+    }
+    const timer = window.setTimeout(clearSudo, remaining);
+    return () => window.clearTimeout(timer);
+  }, [sudoExpiresAt, clearSudo]);
 
   // Register air-gapped Service Worker
   React.useEffect(() => {
@@ -167,28 +365,61 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Hydrate auth on mount
+  // Hydrate auth on mount using HttpOnly refresh cookie (no tokens stored in localStorage)
   React.useEffect(() => {
-    const existing = getAccessToken();
-    if (!existing) {
-      setAuthLoading(false);
-      return;
-    }
-    setToken(existing);
-    api
-      .me()
-      .then((u) => {
+    let active = true;
+    (async () => {
+      let current = getAccessToken();
+      if (!current) {
+        current = await refreshAccessToken();
+      }
+      if (!active) return;
+      if (!current) {
+        setAuthLoading(false);
+        return;
+      }
+      setToken(current);
+      try {
+        const u = await api.me();
+        if (!active) return;
         setUser(u);
         setToken(getAccessToken());
-        refreshPeers();
-      })
-      .catch(() => {
-        clearTokens();
+        void refreshPeers();
+      } catch {
+        if (!active) return;
+        clearTokens(false);
         setToken("");
         setUser(null);
-      })
-      .finally(() => setAuthLoading(false));
+      } finally {
+        if (active) setAuthLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
   }, [refreshPeers]);
+
+  // Keep in-memory token React state aligned whenever silent cookie refresh rotates tokens
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onUpdated = () => setToken(getAccessToken());
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "goshare_logout_at") {
+        clearTokens(false);
+        clearSudo();
+        setVaultLockedState(false);
+        setToken("");
+        setUser(null);
+        setPeers([]);
+      }
+    };
+    window.addEventListener("goshare:tokens-updated", onUpdated);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("goshare:tokens-updated", onUpdated);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [clearSudo]);
 
   const bumpEvent = React.useCallback((type: string) => {
     setEventTick((prev) => ({ ...prev, [type]: (prev[type] || 0) + 1 }));
@@ -197,15 +428,23 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   const handleSSE = React.useCallback(
     (msg: SSEMessage) => {
       bumpEvent(msg.type);
+      // Never leak filenames, URLs, or notes in toast popups while the vault is locked.
+      if (vaultLockedRef.current) {
+        if (msg.type === "mesh.peer_online") {
+          void refreshPeers();
+        }
+        return;
+      }
+      const isPrivate = privacyModeRef.current;
       if (msg.type === "drop.received") {
         const name = typeof msg.data?.name === "string" ? msg.data.name : "a new file";
-        toast.success(`Quick-Drop received: ${name}`);
+        toast.success(isPrivate ? "Quick-Drop file received (hidden)" : `Quick-Drop received: ${name}`);
       } else if (msg.type === "mesh.peer_online") {
         const name = typeof msg.data?.name === "string" ? msg.data.name : "LAN peer";
         toast.info(`LAN peer online: ${name}`);
-        refreshPeers();
+        void refreshPeers();
       } else if (msg.type === "clipboard.updated") {
-        toast.info("LAN Clipboard updated");
+        toast.info("LAN Clipboard updated (masked until revealed)");
       } else if (msg.type === "mesh.beam") {
         const rawURL = typeof msg.data?.url === "string" ? msg.data.url : "";
         const safeURL = isSafeHTTPURL(rawURL) ? rawURL : "";
@@ -217,8 +456,12 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
             : "Paired node";
 
         if (safeURL) {
-          toast(`Beamed from ${from}`, {
-            description: title ? `${title} — ${safeURL}` : safeURL,
+          toast(`Link beamed from ${from}`, {
+            description: isPrivate
+              ? "URL hidden in Privacy Mode — click Open to visit"
+              : title
+              ? `${title} — ${safeURL}`
+              : safeURL,
             duration: 15000,
             action: {
               label: "Open",
@@ -228,8 +471,9 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
             },
           });
         } else if (note) {
-          toast(`Note from ${from}`, {
-            description: note.length > 140 ? `${note.slice(0, 140)}…` : note,
+          // Never flash raw beamed note contents (often tokens/passwords) on screen.
+          toast(`Note beamed from ${from}`, {
+            description: `Hidden (${note.length} chars) — click Copy without revealing`,
             duration: 12000,
             action: {
               label: "Copy",
@@ -269,7 +513,14 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
       saveTokens(tokens);
       setToken(tokens.access_token);
       setUser(u);
-      refreshPeers();
+      setVaultLockedState(false);
+      lastActivityRef.current = Date.now();
+      try {
+        sessionStorage.removeItem(VAULT_LOCKED_KEY);
+      } catch {
+        // ignore
+      }
+      void refreshPeers();
     },
     [refreshPeers]
   );
@@ -285,11 +536,19 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     setUploads([]);
     clearThumbnailCache();
 
-    clearTokens();
+    clearSudo();
+    setVaultLockedState(false);
+    try {
+      sessionStorage.removeItem(VAULT_LOCKED_KEY);
+    } catch {
+      // ignore
+    }
+    void api.logout();
+    clearTokens(true);
     setToken("");
     setUser(null);
     setPeers([]);
-  }, []);
+  }, [clearSudo]);
 
   const peerDisplayName = React.useCallback(
     (nodeId?: string): string => {
@@ -439,13 +698,54 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     [uploads, uploadActionsValue]
   );
 
+  const sudoActive = sudoExpiresAt > Date.now();
+
+  const securityUXValue = React.useMemo<SecurityUXContextValue>(
+    () => ({
+      privacyMode,
+      setPrivacyMode,
+      togglePrivacyMode,
+      vaultLocked,
+      lockVault,
+      unlockVaultWithPassword,
+      idleMinutes,
+      setIdleMinutes,
+      sudoActive,
+      requestSudo,
+      clearSudo,
+    }),
+    [
+      privacyMode,
+      setPrivacyMode,
+      togglePrivacyMode,
+      vaultLocked,
+      lockVault,
+      unlockVaultWithPassword,
+      idleMinutes,
+      setIdleMinutes,
+      sudoActive,
+      requestSudo,
+      clearSudo,
+    ]
+  );
+
   return (
     <AuthContext.Provider value={authValue}>
       <MeshContext.Provider value={meshValue}>
         <SSEContext.Provider value={sseValue}>
-          <UploadActionsContext.Provider value={uploadActionsValue}>
-            <UploadContext.Provider value={uploadValue}>{children}</UploadContext.Provider>
-          </UploadActionsContext.Provider>
+          <SecurityUXContext.Provider value={securityUXValue}>
+            <UploadActionsContext.Provider value={uploadActionsValue}>
+              <UploadContext.Provider value={uploadValue}>
+                {children}
+                <SudoConfirmDialog
+                  state={sudoPrompt}
+                  userEmail={user?.email}
+                  onVerify={handleSudoVerify}
+                  onCancel={handleSudoCancel}
+                />
+              </UploadContext.Provider>
+            </UploadActionsContext.Provider>
+          </SecurityUXContext.Provider>
         </SSEContext.Provider>
       </MeshContext.Provider>
     </AuthContext.Provider>

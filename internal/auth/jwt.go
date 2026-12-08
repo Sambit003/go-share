@@ -20,6 +20,7 @@ import (
 const (
 	TokenTypeAccess  = "access"
 	TokenTypeRefresh = "refresh"
+	TokenTypeSudo    = "sudo"
 
 	AlgHS256   = "HS256"
 	AlgHS384   = "HS384"
@@ -172,6 +173,24 @@ func (m *TokenManager) SetClock(fn func() time.Time) {
 	if fn != nil {
 		m.now = fn
 	}
+}
+
+// RefreshTTL returns the configured refresh token lifetime.
+func (m *TokenManager) RefreshTTL() time.Duration {
+	return m.refreshTTL
+}
+
+// IssueSudo creates a short-lived step-up verification token after password re-authentication.
+func (m *TokenManager) IssueSudo(userID, email string, ttl time.Duration) (string, time.Time, error) {
+	if ttl <= 0 {
+		ttl = 3 * time.Minute
+	}
+	expiresAt := m.now().UTC().Add(ttl)
+	tok, err := m.sign(userID, email, TokenTypeSudo, ttl)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return tok, expiresAt, nil
 }
 
 // IssuePair creates a fresh access and refresh token pair for a user.

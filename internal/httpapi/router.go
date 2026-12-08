@@ -253,6 +253,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		catalog:        deps.MeshCatalog,
 		queue:          deps.MeshTransfers,
 		fileSvc:        deps.FileService,
+		tokens:         deps.Tokens,
 		broker:         deps.EventBroker,
 		auditLog:       deps.AuditLog,
 		trustedProxies: deps.TrustedProxies,
@@ -342,6 +343,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/mesh/self", limitMW(http.HandlerFunc(meshH.self)))
 	rt.handle(http.MethodGet, "/api/v1/mesh/peers", limitMW(requireAuth(http.HandlerFunc(meshH.peers))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/pair/start", limitMW(requireAuth(http.HandlerFunc(meshH.startPairing))))
+	rt.handle(http.MethodDelete, "/api/v1/mesh/pair/start", limitMW(requireAuth(http.HandlerFunc(meshH.cancelPairing))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/pair/accept", limitMW(requireAuth(http.HandlerFunc(meshH.acceptPairing))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/pair/complete", limitMW(http.HandlerFunc(meshH.completePairing)))
 	rt.handle(http.MethodDelete, "/api/v1/mesh/peers/{nodeId}", limitMW(requireAuth(http.HandlerFunc(meshH.unpairPeer))))
@@ -388,6 +390,8 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodPost, "/api/v1/auth/register", limitMW(http.HandlerFunc(authH.register)))
 	rt.handle(http.MethodPost, "/api/v1/auth/login", limitMW(http.HandlerFunc(authH.login)))
 	rt.handle(http.MethodPost, "/api/v1/auth/refresh", limitMW(http.HandlerFunc(authH.refresh)))
+	rt.handle(http.MethodPost, "/api/v1/auth/logout", limitMW(http.HandlerFunc(authH.logout)))
+	rt.handle(http.MethodPost, "/api/v1/auth/verify-password", dropLimitMW(requireAuth(http.HandlerFunc(authH.verifyPassword))))
 	rt.handle(http.MethodGet, "/api/v1/auth/me", limitMW(requireAuth(http.HandlerFunc(authH.me))))
 	rt.handle(http.MethodPost, "/api/v1/auth/keys", limitMW(requireAuth(http.HandlerFunc(pqcH.registerKey))))
 	rt.handle(http.MethodGet, "/api/v1/auth/keys", limitMW(requireAuth(http.HandlerFunc(pqcH.getOwnKey))))

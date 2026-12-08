@@ -3,10 +3,10 @@
 import * as React from "react";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
-import { Camera, Check, CheckCircle2, Copy, KeyRound, Loader2, Trash2, UploadCloud } from "lucide-react";
+import { Camera, Check, CheckCircle2, Copy, Eye, EyeOff, KeyRound, Loader2, Trash2, UploadCloud } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
-import { useAuth, useSSE } from "@/components/providers";
+import { useAuth, useSecurityUX, useSSE } from "@/components/providers";
 import { Button } from "@/components/ui/button";
 import { HoldButton } from "@/components/ui/hold-button";
 import { Input } from "@/components/ui/input";
@@ -22,6 +22,7 @@ const QRScannerDialog = dynamic(
 function QuickDropWorkspace() {
   const { user } = useAuth();
   const { eventTick } = useSSE();
+  const { privacyMode } = useSecurityUX();
   const router = useRouter();
 
   const [guestPin, setGuestPin] = React.useState("");
@@ -34,6 +35,7 @@ function QuickDropWorkspace() {
   const [ttl, setTtl] = React.useState("600");
   const [maxFiles, setMaxFiles] = React.useState("10");
   const [createdSession, setCreatedSession] = React.useState<DropSession | null>(null);
+  const [pinRevealed, setPinRevealed] = React.useState(false);
   const [copiedPin, setCopiedPin] = React.useState(false);
   const [sessions, setSessions] = React.useState<DropSession[]>([]);
   const [hostBusy, setHostBusy] = React.useState(false);
@@ -111,6 +113,7 @@ function QuickDropWorkspace() {
   // Clear createdSession PIN automatically once it expires
   React.useEffect(() => {
     if (!createdSession?.expires_at) return;
+    setPinRevealed(false);
     const delay = Date.parse(createdSession.expires_at) - Date.now();
     if (!Number.isFinite(delay) || delay <= 0) {
       setCreatedSession(null);
@@ -119,6 +122,10 @@ function QuickDropWorkspace() {
     const timer = window.setTimeout(() => setCreatedSession(null), Math.min(delay, 2_147_483_647));
     return () => window.clearTimeout(timer);
   }, [createdSession?.expires_at]);
+
+  React.useEffect(() => {
+    if (privacyMode) setPinRevealed(false);
+  }, [privacyMode]);
 
   const createdQRSrc = React.useMemo(
     () => (createdSession?.qr_svg ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(createdSession.qr_svg)}` : ""),
@@ -290,24 +297,58 @@ function QuickDropWorkspace() {
               {createdSession?.pin && (
                 <div className="gs-bar-enter flex flex-col items-center gap-3 rounded-xl border border-border bg-card p-5 text-center">
                   {createdQRSrc && (
-                    /* eslint-disable-next-line @next/next/no-img-element */
-                    <img
-                      src={createdQRSrc}
-                      alt="Quick-Drop PIN QR code"
-                      className="h-32 w-32 rounded-lg border border-border bg-white p-2"
-                    />
+                    <div className="relative">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={createdQRSrc}
+                        alt="Quick-Drop PIN QR code"
+                        className={cn(
+                          "h-32 w-32 rounded-lg border border-border bg-white p-2 transition-[filter] duration-150",
+                          (!pinRevealed || privacyMode) && "select-none blur-md"
+                        )}
+                      />
+                      {(!pinRevealed || privacyMode) && (
+                        <button
+                          type="button"
+                          disabled={privacyMode}
+                          onClick={() => setPinRevealed(true)}
+                          className="absolute inset-0 flex flex-col items-center justify-center gap-1 rounded-lg bg-background/60 text-[11px] font-medium text-foreground backdrop-blur-[2px] disabled:cursor-not-allowed"
+                        >
+                          <Eye className="h-4 w-4" />
+                          <span>{privacyMode ? "Masked" : "Reveal QR"}</span>
+                        </button>
+                      )}
+                    </div>
                   )}
                   <div className="space-y-2">
                     <div className="flex items-center justify-center gap-2">
                       <p className="font-mono text-3xl font-semibold tracking-[0.25em] text-foreground tabular-nums">
-                        {createdSession.pin.slice(0, 3)} {createdSession.pin.slice(3)}
+                        {pinRevealed && !privacyMode
+                          ? `${createdSession.pin.slice(0, 3)} ${createdSession.pin.slice(3)}`
+                          : "••• •••"}
                       </p>
+                      {!privacyMode && (
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 shrink-0"
+                          onClick={() => setPinRevealed((v) => !v)}
+                          title={pinRevealed ? "Hide PIN & QR" : "Reveal PIN & QR"}
+                          aria-label={pinRevealed ? "Hide PIN & QR" : "Reveal PIN & QR"}
+                        >
+                          {pinRevealed ? (
+                            <EyeOff className="h-4 w-4 text-muted-foreground" />
+                          ) : (
+                            <Eye className="h-4 w-4 text-muted-foreground" />
+                          )}
+                        </Button>
+                      )}
                       <Button
                         variant="ghost"
                         size="icon"
                         className="h-8 w-8 shrink-0"
                         onClick={() => void handleCopyPin(createdSession.pin!)}
-                        title="Copy 6-digit PIN"
+                        title="Copy 6-digit PIN (without revealing)"
                         aria-label="Copy 6-digit PIN"
                       >
                         {copiedPin ? (

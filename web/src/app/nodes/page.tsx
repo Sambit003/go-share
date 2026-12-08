@@ -7,6 +7,8 @@ import {
   Check,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   KeyRound,
   Link2Off,
   RefreshCw,
@@ -15,7 +17,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
-import { useMesh, useSSE } from "@/components/providers";
+import { useMesh, useSecurityUX, useSSE } from "@/components/providers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -44,7 +46,11 @@ function directLANURL(urls?: string[]): string {
 function MeshNodesWorkspace() {
   const { selfNode, peers, refreshPeers, peerDisplayName } = useMesh();
   const { eventTick } = useSSE();
+  const { privacyMode, requestSudo } = useSecurityUX();
   const [offer, setOffer] = React.useState<PairingOffer | null>(null);
+  const [offerRevealed, setOfferRevealed] = React.useState(false);
+  const [offerSecsLeft, setOfferSecsLeft] = React.useState(0);
+  const [cancellingOffer, setCancellingOffer] = React.useState(false);
   const [peerURL, setPeerURL] = React.useState("");
   const [pairCode, setPairCode] = React.useState("");
   const [expectedFP, setExpectedFP] = React.useState("");
@@ -101,17 +107,34 @@ function MeshNodesWorkspace() {
     }
   }, [transferTick, loadTransfers]);
 
-  // Clear one-time pairing offer automatically once expired
+  // Clear one-time pairing offer automatically once expired + tick live countdown
   React.useEffect(() => {
-    if (!offer?.expires_at) return;
-    const delay = Date.parse(offer.expires_at) - Date.now();
-    if (!Number.isFinite(delay) || delay <= 0) {
+    if (!offer?.expires_at) {
+      setOfferSecsLeft(0);
+      setOfferRevealed(false);
+      return;
+    }
+    setOfferRevealed(false);
+    const expiresMs = Date.parse(offer.expires_at);
+    if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
       setOffer(null);
       return;
     }
-    const timer = window.setTimeout(() => setOffer(null), Math.min(delay, 2_147_483_647));
-    return () => window.clearTimeout(timer);
+    const updateLeft = () => {
+      const secs = Math.max(0, Math.ceil((expiresMs - Date.now()) / 1000));
+      setOfferSecsLeft(secs);
+      if (secs <= 0) {
+        setOffer(null);
+      }
+    };
+    updateLeft();
+    const interval = window.setInterval(updateLeft, 1000);
+    return () => window.clearInterval(interval);
   }, [offer?.expires_at]);
+
+  React.useEffect(() => {
+    if (privacyMode) setOfferRevealed(false);
+  }, [privacyMode]);
 
   const offerQRSrc = React.useMemo(
     () => (offer?.qr_svg ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(offer.qr_svg)}` : ""),
@@ -144,15 +167,36 @@ function MeshNodesWorkspace() {
   };
 
   const handleStartPairing = async () => {
+    const sudoToken = await requestSudo({
+      title: "Confirm Password to Host Pairing Code",
+      description:
+        "Anyone who scans this 6-digit pairing code can join your LAN mesh, enroll a Sub-CA, and sync vault accounts.",
+    });
+    if (!sudoToken) return;
     setBusy(true);
     try {
-      const res = await api.startPairing(300);
+      const res = await api.startPairing(300, sudoToken);
       setOffer(res);
-      toast.success("6-digit mutual ML-DSA-87 pairing window opened");
+      setOfferRevealed(false);
+      toast.success("6-digit pairing window opened (masked until revealed)");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to start pairing");
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleCancelPairing = async () => {
+    setCancellingOffer(true);
+    try {
+      await api.cancelPairing();
+      setOffer(null);
+      setOfferRevealed(false);
+      toast.success("Pairing offer revoked immediately");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to revoke pairing offer");
+    } finally {
+      setCancellingOffer(false);
     }
   };
 
@@ -211,8 +255,13 @@ function MeshNodesWorkspace() {
 
   const handleUnpair = React.useCallback(
     async (nodeId: string, name: string) => {
+      const sudoToken = await requestSudo({
+        title: `Confirm Password to Unpair ${name}`,
+        description: "Revoking this node removes its ML-DSA-87 peer trust and stops encrypted LAN sync.",
+      });
+      if (!sudoToken) return;
       try {
-        await api.unpairPeer(nodeId);
+        await api.unpairPeer(nodeId, sudoToken);
         toast.success(`Unpaired ${name}`);
         await refreshPeers();
         await loadTransfers();
@@ -220,7 +269,7 @@ function MeshNodesWorkspace() {
         toast.error(err instanceof Error ? err.message : "Unpair failed");
       }
     },
-    [refreshPeers, loadTransfers]
+    [refreshPeers, loadTransfers, requestSudo]
   );
 
   const handleCancelTransfer = async (id: string) => {
@@ -410,7 +459,10 @@ function MeshNodesWorkspace() {
                             href={lanURL}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="inline-flex max-w-full items-center gap-1 text-foreground/80 underline-offset-4 hover:text-foreground hover:underline"
+                            className={cn(
+                              "inline-flex max-w-full items-center gap-1 text-foreground/80 underline-offset-4 hover:text-foreground hover:underline",
+                              privacyMode && "select-none blur-[4px]"
+                            )}
                           >
                             <span className="min-w-0 truncate">{lanURL}</span>
                             <ExternalLink className="h-3 w-3 shrink-0 opacity-60" />
@@ -418,7 +470,11 @@ function MeshNodesWorkspace() {
                         ) : (
                           <span>No reachable URL</span>
                         )}
-                        {mdnsURL && mdnsURL !== lanURL && <span className="max-w-full truncate">{mdnsURL}</span>}
+                        {mdnsURL && mdnsURL !== lanURL && (
+                          <span className={cn("max-w-full truncate", privacyMode && "select-none blur-[4px]")}>
+                            {mdnsURL}
+                          </span>
+                        )}
                         <span className="shrink-0">
                           {p.os}/{p.arch}
                           {p.version ? ` · ${p.version}` : ""}
@@ -486,25 +542,59 @@ function MeshNodesWorkspace() {
           {offer && (
             <div className="gs-bar-enter flex flex-col items-center gap-3 rounded-xl border border-border bg-card p-5 text-center">
               {offerQRSrc && (
-                /* eslint-disable-next-line @next/next/no-img-element */
-                <img
-                  src={offerQRSrc}
-                  alt="Node pairing QR code"
-                  className="h-36 w-36 rounded-lg border border-border bg-white p-2"
-                />
+                <div className="relative">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={offerQRSrc}
+                    alt="Node pairing QR code"
+                    className={cn(
+                      "h-36 w-36 rounded-lg border border-border bg-white p-2 transition-[filter] duration-150",
+                      (!offerRevealed || privacyMode) && "select-none blur-md"
+                    )}
+                  />
+                  {(!offerRevealed || privacyMode) && (
+                    <button
+                      type="button"
+                      disabled={privacyMode}
+                      onClick={() => setOfferRevealed(true)}
+                      className="absolute inset-0 flex flex-col items-center justify-center gap-1 rounded-lg bg-background/60 text-xs font-medium text-foreground backdrop-blur-[2px] disabled:cursor-not-allowed"
+                    >
+                      <Eye className="h-4 w-4" />
+                      <span>{privacyMode ? "Masked" : "Reveal Code & QR"}</span>
+                    </button>
+                  )}
+                </div>
               )}
-              <div className="w-full space-y-1.5">
+              <div className="w-full space-y-2">
                 <div className="flex items-center justify-center gap-2">
                   <p className="font-mono text-3xl font-semibold tracking-[0.25em] text-foreground tabular-nums">
-                    {offer.code.slice(0, 3)} {offer.code.slice(3)}
+                    {offerRevealed && !privacyMode
+                      ? `${offer.code.slice(0, 3)} ${offer.code.slice(3)}`
+                      : "••• •••"}
                   </p>
+                  {!privacyMode && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-8 w-8 shrink-0"
+                      onClick={() => setOfferRevealed((v) => !v)}
+                      aria-label={offerRevealed ? "Hide pairing code & QR" : "Reveal pairing code & QR"}
+                      title={offerRevealed ? "Hide pairing code & QR" : "Reveal pairing code & QR"}
+                    >
+                      {offerRevealed ? (
+                        <EyeOff className="h-4 w-4 text-muted-foreground" />
+                      ) : (
+                        <Eye className="h-4 w-4 text-muted-foreground" />
+                      )}
+                    </Button>
+                  )}
                   <Button
                     variant="ghost"
                     size="icon"
                     className="h-8 w-8 shrink-0"
                     onClick={() => copyValue("offer-code", offer.code, "Pairing code")}
                     aria-label="Copy pairing code"
-                    title="Copy pairing code"
+                    title="Copy pairing code (without revealing)"
                   >
                     {copiedKey === "offer-code" ? (
                       <Check className="gs-check-pop h-4 w-4 text-emerald-500" />
@@ -513,15 +603,30 @@ function MeshNodesWorkspace() {
                     )}
                   </Button>
                 </div>
-                <p className="break-all font-mono text-xs text-muted-foreground">{offer.url || selfLANURL}</p>
+                <p className={cn("break-all font-mono text-xs text-muted-foreground", privacyMode && "select-none blur-[4px]")}>
+                  {offer.url || selfLANURL}
+                </p>
                 {offer.root_ca_fingerprint_short && (
                   <p className="font-mono text-[11px] text-muted-foreground">
                     Root CA: <span className="text-foreground">{offer.root_ca_fingerprint_short}</span>
                   </p>
                 )}
-                <p className="text-[11px] text-muted-foreground tabular-nums">
-                  Expires {formatDateTime(offer.expires_at)}
-                </p>
+                <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+                  <p className="text-[11px] text-muted-foreground tabular-nums">
+                    Expires in {Math.floor(offerSecsLeft / 60)}m {String(offerSecsLeft % 60).padStart(2, "0")}s
+                  </p>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 gap-1 px-2 text-xs text-destructive hover:text-destructive"
+                    disabled={cancellingOffer}
+                    onClick={() => void handleCancelPairing()}
+                  >
+                    <XCircle className="h-3.5 w-3.5" />
+                    {cancellingOffer ? "Revoking..." : "Cancel Offer"}
+                  </Button>
+                </div>
               </div>
             </div>
           )}

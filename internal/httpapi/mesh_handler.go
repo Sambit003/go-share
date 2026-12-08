@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"go-share/internal/audit"
+	"go-share/internal/auth"
 	"go-share/internal/domain"
 	"go-share/internal/events"
 	"go-share/internal/lan"
@@ -41,6 +42,7 @@ type meshHandler struct {
 	catalog        *mesh.CatalogService
 	queue          *mesh.TransferQueue
 	fileSvc        *service.FileService
+	tokens         *auth.TokenManager
 	broker         *events.Broker
 	auditLog       *audit.Logger
 	trustedProxies []netip.Prefix
@@ -87,6 +89,9 @@ func (h *meshHandler) startPairing(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh pairing service is not configured", "")
 		return
 	}
+	if !validateOptionalSudoHeader(w, r, h.tokens) {
+		return
+	}
 	var in struct {
 		TTLSeconds int64 `json:"ttl_seconds,omitempty"`
 	}
@@ -102,6 +107,22 @@ func (h *meshHandler) startPairing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, offer)
+}
+
+// cancelPairing serves DELETE /api/v1/mesh/pair/start (Bearer) immediately revoking any active pairing offer.
+func (h *meshHandler) cancelPairing(w http.ResponseWriter, r *http.Request) {
+	if h.pairing == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh pairing service is not configured", "")
+		return
+	}
+	if h.pairing.CancelPairing() && h.auditLog != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  UserIDFromContext(r.Context()),
+			Action:   "mesh.pair_cancel",
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+		})
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // acceptPairing serves POST /api/v1/mesh/pair/accept (Bearer) initiating outbound mutual pairing with a peer.
@@ -163,6 +184,9 @@ func (h *meshHandler) completePairing(w http.ResponseWriter, r *http.Request) {
 func (h *meshHandler) unpairPeer(w http.ResponseWriter, r *http.Request) {
 	if h.pairing == nil {
 		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh pairing service is not configured", "")
+		return
+	}
+	if !validateOptionalSudoHeader(w, r, h.tokens) {
 		return
 	}
 	nodeID := strings.TrimSpace(PathParam(r, "nodeId"))
@@ -918,6 +942,9 @@ func (h *meshHandler) pkiStandbyCrossCert(w http.ResponseWriter, r *http.Request
 func (h *meshHandler) pkiRotateRoot(w http.ResponseWriter, r *http.Request) {
 	if h.pki == nil {
 		writeError(w, r, http.StatusNotImplemented, "mesh_pki_unavailable", "mesh PKI service is not configured", "")
+		return
+	}
+	if !validateOptionalSudoHeader(w, r, h.tokens) {
 		return
 	}
 	res, err := h.pki.RotateRootCA(r.Context())

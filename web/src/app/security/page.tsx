@@ -1,12 +1,15 @@
 "use client";
 
 import * as React from "react";
-import { AlertTriangle, Check, Copy, Download, FileKey2, HardDrive, RefreshCw, RotateCw, ShieldCheck } from "lucide-react";
+import { AlertTriangle, Check, Copy, Download, EyeOff, FileKey2, HardDrive, Lock, RefreshCw, RotateCw, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
+import { useSecurityUX } from "@/components/providers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { HoldButton } from "@/components/ui/hold-button";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, AuditEntry, MeshPKIStatus } from "@/lib/api";
@@ -14,6 +17,7 @@ import { safeCopyText } from "@/lib/preview";
 import { cn, formatDateTime, truncateHash } from "@/lib/utils";
 
 function SecurityAuditWorkspace() {
+  const { privacyMode, setPrivacyMode, lockVault, idleMinutes, setIdleMinutes, sudoActive, requestSudo } = useSecurityUX();
   const [cryptoInfo, setCryptoInfo] = React.useState<Record<string, unknown> | null>(null);
   const [netInfo, setNetInfo] = React.useState<Record<string, unknown> | null>(null);
   const [pkiStatus, setPkiStatus] = React.useState<MeshPKIStatus | null>(null);
@@ -77,9 +81,15 @@ function SecurityAuditWorkspace() {
   };
 
   const handleRotateRoot = async () => {
+    const sudoToken = await requestSudo({
+      title: "Confirm Password to Rotate Root CA",
+      description:
+        "Rotating the Mesh Root CA generates a new 5-year CA₁ and 90-day transition CrossCert for zero-downtime rollover.",
+    });
+    if (!sudoToken) return;
     setRotatingRoot(true);
     try {
-      const res = await api.rotateRootCA();
+      const res = await api.rotateRootCA(sudoToken);
       if (res.has_transition_cross_cert) {
         toast.success(`Rotated Mesh Root CA (${res.new_fingerprint_short}) with 90-day zero-downtime transition CrossCert`);
       } else if (res.upgraded_from_v1) {
@@ -234,6 +244,75 @@ function SecurityAuditWorkspace() {
           </div>
         </div>
       )}
+
+      {/* Session & Privacy Controls */}
+      <section className="space-y-4 border-b border-border/60 pb-8">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Lock className="h-4 w-4 shrink-0 text-muted-foreground" />
+              <h2 className="text-sm font-semibold tracking-tight">Session, Privacy &amp; Vault Lock</h2>
+              <Badge variant="success">HttpOnly Cookie</Badge>
+              {sudoActive && <Badge variant="outline">Password Verified (3m)</Badge>}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Refresh tokens stay in an HttpOnly SameSite=Strict cookie (never in localStorage). Sensitive PKI &amp; pairing actions require password confirmation.
+            </p>
+          </div>
+          <Button variant="outline" size="sm" onClick={lockVault}>
+            <Lock className="h-3.5 w-3.5" /> Lock Vault Now
+          </Button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 rounded-xl border border-border/80 bg-card p-4 sm:grid-cols-2">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                <EyeOff className="h-3.5 w-3.5 text-muted-foreground" />
+                Privacy / Screen-Share Mode
+              </p>
+              <p className="mt-0.5 text-[11px] text-muted-foreground">
+                Blur filenames, clipboard, PINs, share URLs, IPs &amp; audit details (⇧⌘P)
+              </p>
+            </div>
+            <Switch
+              checked={privacyMode}
+              onCheckedChange={(on) => {
+                setPrivacyMode(on);
+                toast.info(on ? "Privacy Mode on — sensitive data masked" : "Privacy Mode off");
+              }}
+              aria-label="Toggle Privacy Mode"
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-3 border-t border-border/60 pt-3 sm:border-l sm:border-t-0 sm:pl-4 sm:pt-0">
+            <div className="min-w-0">
+              <p className="text-xs font-medium text-foreground">Idle Auto-Lock</p>
+              <p className="mt-0.5 text-[11px] text-muted-foreground">
+                Require password after inactivity (background uploads keep running)
+              </p>
+            </div>
+            <Select
+              value={String(idleMinutes)}
+              onValueChange={(v) => {
+                const mins = Number(v);
+                setIdleMinutes(mins);
+                toast.success(mins > 0 ? `Idle auto-lock set to ${mins} minutes` : "Idle auto-lock disabled");
+              }}
+            >
+              <SelectTrigger className="h-8 w-28 shrink-0 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="0">Off</SelectItem>
+                <SelectItem value="5">5 min</SelectItem>
+                <SelectItem value="15">15 min</SelectItem>
+                <SelectItem value="30">30 min</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+        </div>
+      </section>
 
       {/* Dual-CA & Per-Node Sub-CA Mesh PKI Panel */}
       {pkiStatus && isTLSAuto && (
@@ -551,10 +630,10 @@ function SecurityAuditWorkspace() {
                             {e.action}
                           </Badge>
                         </TableCell>
-                        <TableCell className="max-w-[140px] truncate text-xs text-foreground sm:max-w-xs">
+                        <TableCell className={cn("max-w-[140px] truncate text-xs text-foreground sm:max-w-xs", privacyMode && "select-none blur-[4px]")}>
                           {e.detail || (e.target_id ? truncateHash(e.target_id, 10, 6) : "—")}
                         </TableCell>
-                        <TableCell className="hidden font-mono text-xs text-muted-foreground tabular-nums md:table-cell">
+                        <TableCell className={cn("hidden font-mono text-xs text-muted-foreground tabular-nums md:table-cell", privacyMode && "select-none blur-[4px]")}>
                           {e.remote_ip || "—"}
                         </TableCell>
                         <TableCell className="hidden font-mono text-xs text-muted-foreground lg:table-cell">
@@ -573,7 +652,12 @@ function SecurityAuditWorkspace() {
 
           {netInfo && (
             <TabsContent value="network">
-              <pre className="max-h-72 overflow-auto overscroll-contain rounded-xl border border-border/80 bg-card p-4 font-mono text-xs text-muted-foreground">
+              <pre
+                className={cn(
+                  "max-h-72 overflow-auto overscroll-contain rounded-xl border border-border/80 bg-card p-4 font-mono text-xs text-muted-foreground",
+                  privacyMode && "select-none blur-[5px]"
+                )}
+              >
                 {networkJSON}
               </pre>
             </TabsContent>

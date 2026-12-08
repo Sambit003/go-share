@@ -262,27 +262,50 @@ export interface FileManifest {
   signature: string;
 }
 
-const ACCESS_TOKEN_KEY = "goshare_access_token";
-const REFRESH_TOKEN_KEY = "goshare_refresh_token";
+const LEGACY_ACCESS_TOKEN_KEY = "goshare_access_token";
+const LEGACY_REFRESH_TOKEN_KEY = "goshare_refresh_token";
+const LEGACY_SESSION_TOKEN_KEY = "goshare_token";
+const LOGOUT_SYNC_KEY = "goshare_logout_at";
 
-export function getAccessToken(): string {
-  if (typeof window === "undefined") return "";
-  return localStorage.getItem(ACCESS_TOKEN_KEY) || sessionStorage.getItem("goshare_token") || "";
+// Keep short-lived access tokens strictly in JS memory; long-lived refresh tokens
+// live exclusively in an HttpOnly, SameSite=Strict cookie set by /api/v1/auth/*.
+let memoryAccessToken = "";
+
+function purgeLegacyTokenStorage(): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.removeItem(LEGACY_ACCESS_TOKEN_KEY);
+    localStorage.removeItem(LEGACY_REFRESH_TOKEN_KEY);
+    sessionStorage.removeItem(LEGACY_SESSION_TOKEN_KEY);
+  } catch {
+    // ignore storage quota/privacy mode errors
+  }
 }
 
-export function getRefreshToken(): string {
+function consumeLegacyRefreshToken(): string {
   if (typeof window === "undefined") return "";
-  return localStorage.getItem(REFRESH_TOKEN_KEY) || "";
+  try {
+    const legacy = localStorage.getItem(LEGACY_REFRESH_TOKEN_KEY) || "";
+    if (legacy) {
+      purgeLegacyTokenStorage();
+    }
+    return legacy;
+  } catch {
+    return "";
+  }
+}
+
+export function getAccessToken(): string {
+  return memoryAccessToken;
 }
 
 export function saveTokens(tokens: TokenPair): void {
-  if (typeof window === "undefined") return;
-  localStorage.setItem(ACCESS_TOKEN_KEY, tokens.access_token);
-  if (tokens.refresh_token) {
-    localStorage.setItem(REFRESH_TOKEN_KEY, tokens.refresh_token);
+  memoryAccessToken = tokens.access_token || "";
+  purgeLegacyTokenStorage();
+  if (typeof window !== "undefined") {
+    // Never broadcast raw JWTs on window CustomEvent.detail.
+    window.dispatchEvent(new Event("goshare:tokens-updated"));
   }
-  // Never broadcast raw JWTs on window CustomEvent.detail; listeners read storage directly.
-  window.dispatchEvent(new Event("goshare:tokens-updated"));
 }
 
 export function isAccessTokenExpiringSoon(token: string, leewaySeconds = 30): boolean {
@@ -300,12 +323,19 @@ export function isAccessTokenExpiringSoon(token: string, leewaySeconds = 30): bo
   }
 }
 
-export function clearTokens(): void {
-  if (typeof window === "undefined") return;
-  localStorage.removeItem(ACCESS_TOKEN_KEY);
-  localStorage.removeItem(REFRESH_TOKEN_KEY);
-  sessionStorage.removeItem("goshare_token");
-  window.dispatchEvent(new Event("goshare:tokens-cleared"));
+export function clearTokens(broadcastLogout = false): void {
+  memoryAccessToken = "";
+  purgeLegacyTokenStorage();
+  if (typeof window !== "undefined") {
+    if (broadcastLogout) {
+      try {
+        localStorage.setItem(LOGOUT_SYNC_KEY, String(Date.now()));
+      } catch {
+        // ignore
+      }
+    }
+    window.dispatchEvent(new Event("goshare:tokens-cleared"));
+  }
 }
 
 export class APIError extends Error {
@@ -324,18 +354,21 @@ let refreshPromise: Promise<boolean> | null = null;
 
 async function tryRefreshTokens(): Promise<boolean> {
   if (refreshPromise) return refreshPromise;
-  const rt = getRefreshToken();
-  if (!rt) return false;
+  const legacyRT = consumeLegacyRefreshToken();
   refreshPromise = (async () => {
     try {
       const resp = await fetch("/api/v1/auth/refresh", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refresh_token: rt }),
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          "X-GoShare-Client": "web",
+        },
+        body: legacyRT ? JSON.stringify({ refresh_token: legacyRT }) : "{}",
       });
       if (!resp.ok) {
         if (resp.status === 401 || resp.status === 403) {
-          clearTokens();
+          clearTokens(false);
         }
         return false;
       }
@@ -373,26 +406,37 @@ function formatNetworkUnreachableMessage(): string {
 
 export async function apiFetch(path: string, init: RequestInit = {}, retryAuth = true): Promise<Response> {
   const headers = new Headers(init.headers);
+  if (!headers.has("X-GoShare-Client")) {
+    headers.set("X-GoShare-Client", "web");
+  }
   const token = getAccessToken();
   if (token && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${token}`);
   }
+  const reqInit: RequestInit = { ...init, headers, credentials: "same-origin" };
   let resp: Response;
   try {
-    resp = await fetch(path, { ...init, headers });
+    resp = await fetch(path, reqInit);
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") {
       throw err;
     }
     throw new APIError(0, "network_unreachable", formatNetworkUnreachableMessage());
   }
-  if (resp.status === 401 && retryAuth && getRefreshToken()) {
+  // Do not auto-refresh on credential/refresh endpoints to avoid loops or masking bad passwords.
+  const skipAutoRefresh =
+    path === "/api/v1/auth/login" ||
+    path === "/api/v1/auth/register" ||
+    path === "/api/v1/auth/refresh" ||
+    path === "/api/v1/auth/logout" ||
+    path === "/api/v1/auth/verify-password";
+  if (resp.status === 401 && retryAuth && !skipAutoRefresh) {
     void resp.body?.cancel().catch(() => {});
     const ok = await tryRefreshTokens();
     if (ok) {
       headers.set("Authorization", `Bearer ${getAccessToken()}`);
       try {
-        return await fetch(path, { ...init, headers });
+        return await fetch(path, { ...init, headers, credentials: "same-origin" });
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") {
           throw err;
@@ -436,6 +480,27 @@ export const api = {
   me: async (): Promise<User> => {
     const res = await apiJSON<{ user: User } | User>("/api/v1/auth/me");
     return "user" in res ? res.user : res;
+  },
+  logout: async (): Promise<void> => {
+    try {
+      await fetch("/api/v1/auth/logout", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "X-GoShare-Client": "web" },
+      });
+    } catch {
+      // ignore network failure on logout
+    }
+  },
+  verifyPassword: async (password: string) => {
+    if (isAccessTokenExpiringSoon(getAccessToken(), 15)) {
+      await tryRefreshTokens();
+    }
+    return apiJSON<{ verified: boolean; sudo_token: string; expires_at: string }>("/api/v1/auth/verify-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password }),
+    });
   },
 
   // Files & Folders
@@ -535,11 +600,18 @@ export const api = {
 
   // LAN Mesh
   listPeers: () => apiJSON<{ self: NodeInfo; peers: NodeInfo[] }>("/api/v1/mesh/peers"),
-  startPairing: (ttlSeconds = 300) =>
-    apiJSON<PairingOffer>("/api/v1/mesh/pair/start", {
+  startPairing: (ttlSeconds = 300, sudoToken?: string) => {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (sudoToken) headers["X-GoShare-Sudo"] = sudoToken;
+    return apiJSON<PairingOffer>("/api/v1/mesh/pair/start", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ ttl_seconds: ttlSeconds }),
+    });
+  },
+  cancelPairing: () =>
+    apiJSON<void>("/api/v1/mesh/pair/start", {
+      method: "DELETE",
     }),
   acceptPairing: (
     peer_url: string,
@@ -558,12 +630,22 @@ export const api = {
       }),
     }),
   getPKIStatus: (signal?: AbortSignal) => apiJSON<MeshPKIStatus>("/api/v1/mesh/pki/status", { signal }),
-  rotateRootCA: () =>
-    apiJSON<RotateRootResult>("/api/v1/mesh/pki/rotate-root", {
+  rotateRootCA: (sudoToken?: string) => {
+    const headers: Record<string, string> = {};
+    if (sudoToken) headers["X-GoShare-Sudo"] = sudoToken;
+    return apiJSON<RotateRootResult>("/api/v1/mesh/pki/rotate-root", {
       method: "POST",
-    }),
-  unpairPeer: (nodeId: string) =>
-    apiJSON<void>(`/api/v1/mesh/peers/${encodeURIComponent(nodeId)}`, { method: "DELETE" }),
+      headers,
+    });
+  },
+  unpairPeer: (nodeId: string, sudoToken?: string) => {
+    const headers: Record<string, string> = {};
+    if (sudoToken) headers["X-GoShare-Sudo"] = sudoToken;
+    return apiJSON<void>(`/api/v1/mesh/peers/${encodeURIComponent(nodeId)}`, {
+      method: "DELETE",
+      headers,
+    });
+  },
   pushFile: async (
     file_id: string,
     target_node_id: string

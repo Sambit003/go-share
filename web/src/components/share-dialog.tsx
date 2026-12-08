@@ -1,8 +1,9 @@
 "use client";
 
 import * as React from "react";
-import { Check, Copy, Link2, QrCode, ShieldCheck, Trash2, UserPlus } from "lucide-react";
+import { AlertTriangle, Check, Copy, Eye, EyeOff, Link2, QrCode, ShieldCheck, Trash2, UserPlus } from "lucide-react";
 import { toast } from "sonner";
+import { useSecurityUX } from "@/components/providers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -12,7 +13,20 @@ import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, FileManifest, FileRecord, ShareLink } from "@/lib/api";
 import { downloadBlobSafely, safeCopyText } from "@/lib/preview";
-import { formatDateTime, truncateHash } from "@/lib/utils";
+import { cn, formatDateTime, truncateHash } from "@/lib/utils";
+
+function maskShareURL(rawURL: string): string {
+  if (!rawURL) return "";
+  try {
+    const u = new URL(rawURL);
+    if (u.pathname.startsWith("/s/")) {
+      return `${u.origin}/s/••••••••••••`;
+    }
+    return `${u.origin}/••••••••`;
+  } catch {
+    return "https://••••/s/••••••••••••";
+  }
+}
 
 export const ShareDialog = React.memo(function ShareDialog({
   file,
@@ -21,11 +35,14 @@ export const ShareDialog = React.memo(function ShareDialog({
   file: FileRecord | null;
   onClose: () => void;
 }) {
+  const { privacyMode } = useSecurityUX();
   const [ttl, setTtl] = React.useState("3600");
   const [maxDl, setMaxDl] = React.useState("");
   const [password, setPassword] = React.useState("");
   const [createdToken, setCreatedToken] = React.useState("");
   const [createdShareURL, setCreatedShareURL] = React.useState("");
+  const [createdHasPassword, setCreatedHasPassword] = React.useState(false);
+  const [linkRevealed, setLinkRevealed] = React.useState(false);
   const [links, setLinks] = React.useState<ShareLink[]>([]);
   const [manifest, setManifest] = React.useState<FileManifest | null>(null);
   const [shareEmail, setShareEmail] = React.useState("");
@@ -45,6 +62,8 @@ export const ShareDialog = React.memo(function ShareDialog({
     let active = true;
     setCreatedToken("");
     setCreatedShareURL("");
+    setCreatedHasPassword(false);
+    setLinkRevealed(false);
     setPassword("");
     setCopied(false);
     setLinks([]);
@@ -86,10 +105,13 @@ export const ShareDialog = React.memo(function ShareDialog({
       const maxNum = parseInt(maxDl, 10);
       if (ttlNum > 0) body.expires_in_seconds = ttlNum;
       if (maxNum > 0) body.max_downloads = maxNum;
-      if (password) body.password = password;
+      const hadPassword = password.length > 0;
+      if (hadPassword) body.password = password;
       const res = await api.createShareLink(file.id, body);
       setCreatedToken(res.token);
       setCreatedShareURL(res.share_url || "");
+      setCreatedHasPassword(hadPassword);
+      setLinkRevealed(false);
       setPassword("");
       toast.success("Public share link & QR created");
       const updated = await api.listShareLinks(file.id);
@@ -192,26 +214,62 @@ export const ShareDialog = React.memo(function ShareDialog({
 
             {shareURL && (
               <div className="gs-bar-enter flex flex-col items-center gap-3 rounded-xl border bg-muted/30 p-4">
+                {!createdHasPassword && (
+                  <div className="flex w-full items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>No password set — anyone on this LAN with the link can download.</span>
+                  </div>
+                )}
                 <div className="flex w-full min-w-0 items-center gap-2">
-                  <Input readOnly value={shareURL} className="min-w-0 flex-1 font-mono text-xs" />
+                  <Input
+                    readOnly
+                    value={linkRevealed && !privacyMode ? shareURL : maskShareURL(shareURL)}
+                    className="min-w-0 flex-1 font-mono text-xs"
+                  />
+                  {!privacyMode && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="shrink-0"
+                      onClick={() => setLinkRevealed((v) => !v)}
+                      aria-label={linkRevealed ? "Hide share link & QR" : "Reveal share link & QR"}
+                      title={linkRevealed ? "Hide share link & QR" : "Reveal share link & QR"}
+                    >
+                      {linkRevealed ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </Button>
+                  )}
                   <Button
                     variant="secondary"
                     size="icon"
                     className="shrink-0"
                     onClick={copyURL}
                     aria-label="Copy share link"
-                    title="Copy share link"
+                    title="Copy share link (without revealing)"
                   >
                     {copied ? <Check className="gs-check-pop h-4 w-4 text-emerald-500" /> : <Copy className="h-4 w-4" />}
                   </Button>
                 </div>
-                <div className="rounded-lg bg-white p-2.5 shadow-sm">
+                <div className="relative rounded-lg bg-white p-2.5 shadow-sm">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src={`/api/v1/s/${encodeURIComponent(createdToken)}/qr`}
                     alt="Share QR code"
-                    className="h-40 w-40"
+                    className={cn(
+                      "h-40 w-40 transition-[filter] duration-150",
+                      (!linkRevealed || privacyMode) && "select-none blur-md"
+                    )}
                   />
+                  {(!linkRevealed || privacyMode) && (
+                    <button
+                      type="button"
+                      disabled={privacyMode}
+                      onClick={() => setLinkRevealed(true)}
+                      className="absolute inset-0 flex flex-col items-center justify-center gap-1 rounded-lg bg-background/60 text-xs font-medium text-foreground backdrop-blur-[2px] disabled:cursor-not-allowed"
+                    >
+                      <Eye className="h-4 w-4" />
+                      <span>{privacyMode ? "Masked in Privacy Mode" : "Click to Reveal QR"}</span>
+                    </button>
+                  )}
                 </div>
                 <p className="text-center text-[11px] text-muted-foreground">
                   Scan from any phone on the same Wi-Fi network (uses direct LAN IP).
