@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha512"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -133,7 +134,49 @@ func isUnknownAuthorityError(err error) bool {
 		return false
 	}
 	var ua x509.UnknownAuthorityError
-	return errors.As(err, &ua)
+	if errors.As(err, &ua) {
+		return true
+	}
+
+	// On macOS (darwin), crypto/x509 delegates system-root verification to Security.framework's
+	// SecTrustEvaluateWithError. For multi-tier chains (Leaf -> Node Sub-CA -> untrusted Mesh
+	// Root CA), Security.framework returns an OSStatus other than errSecNotTrusted, which Go's
+	// root_darwin.go formats as a plain, potentially localized fmt.Errorf("x509: %s", err)
+	// wrapped in *tls.CertificateVerificationError instead of x509.UnknownAuthorityError.
+	//
+	// Re-checking the server's presented chain against an empty RootCAs pool runs Go's pure-Go
+	// verifier (locale- and OS-independent): if the leaf and intermediates are structurally valid
+	// and fail solely with x509.UnknownAuthorityError, the root cause is an untrusted Root CA.
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) && len(certErr.UnverifiedCertificates) > 0 {
+		var (
+			hostErr    x509.HostnameError
+			invalidErr x509.CertificateInvalidError
+			constrErr  x509.ConstraintViolationError
+			insecErr   x509.InsecureAlgorithmError
+			critErr    x509.UnhandledCriticalExtension
+		)
+		if errors.As(certErr.Err, &hostErr) ||
+			errors.As(certErr.Err, &invalidErr) ||
+			errors.As(certErr.Err, &constrErr) ||
+			errors.As(certErr.Err, &insecErr) ||
+			errors.As(certErr.Err, &critErr) {
+			return false
+		}
+
+		intermediates := x509.NewCertPool()
+		for _, ic := range certErr.UnverifiedCertificates[1:] {
+			intermediates.AddCert(ic)
+		}
+		_, vErr := certErr.UnverifiedCertificates[0].Verify(x509.VerifyOptions{
+			Roots:         x509.NewCertPool(),
+			Intermediates: intermediates,
+			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		})
+		var pureUA x509.UnknownAuthorityError
+		return errors.As(vErr, &pureUA)
+	}
+	return false
 }
 
 // fetchBootstrapCA downloads a peer's public Root CA from its plain-HTTP /ca.crt onboarding endpoint.

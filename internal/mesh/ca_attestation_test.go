@@ -2,7 +2,15 @@ package mesh
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"errors"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -276,5 +284,130 @@ func TestPairedPeerRejectsSpoofedMITMCAAttestation(t *testing.T) {
 	persisted, _ := storeB.TrustedPeers().GetByNodeID(ctx, legitSignerA.KeyID())
 	if len(persisted.CACertPEM) != 0 {
 		t.Fatal("CRITICAL: rogue MITM Root CA MUST NOT be persisted when ML-DSA-87 attestation fails")
+	}
+}
+
+func TestIsUnknownAuthorityErrorHandlesMacOSSecTrustFallback(t *testing.T) {
+	mgr, err := tlsutil.NewManager(tlsutil.ManagerOptions{
+		CertsDir:   t.TempDir(),
+		Hostnames:  []string{"localhost"},
+		IPs:        []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		PQCProfile: crypto.ProfileHybrid,
+	})
+	if err != nil {
+		t.Fatalf("tlsutil.NewManager: %v", err)
+	}
+
+	tlsCert, err := mgr.TLSConfig().GetCertificate(&tls.ClientHelloInfo{ServerName: "localhost"})
+	if err != nil {
+		t.Fatalf("GetCertificate: %v", err)
+	}
+	chain := make([]*x509.Certificate, 0, len(tlsCert.Certificate))
+	for _, der := range tlsCert.Certificate {
+		c, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatalf("ParseCertificate: %v", err)
+		}
+		chain = append(chain, c)
+	}
+	if len(chain) < 2 {
+		t.Fatalf("expected 3-tier leaf+subCA chain from tlsutil.Manager, got %d cert(s)", len(chain))
+	}
+
+	// Mint an expired leaf certificate to verify expired certs are never misclassified as untrusted-root errors.
+	expKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	expTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "expired.local"},
+		NotBefore:    time.Now().Add(-48 * time.Hour),
+		NotAfter:     time.Now().Add(-24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"expired.local"},
+	}
+	expDER, err := x509.CreateCertificate(rand.Reader, expTmpl, expTmpl, &expKey.PublicKey, expKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate expired: %v", err)
+	}
+	expCert, err := x509.ParseCertificate(expDER)
+	if err != nil {
+		t.Fatalf("ParseCertificate expired: %v", err)
+	}
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "nil error",
+			err:  nil,
+			want: false,
+		},
+		{
+			name: "non-TLS network error",
+			err:  errors.New("dial tcp 192.168.0.129:8443: connect: connection refused"),
+			want: false,
+		},
+		{
+			name: "direct x509.UnknownAuthorityError",
+			err:  &url.Error{Op: "Post", URL: "https://192.168.0.129:8443", Err: x509.UnknownAuthorityError{Cert: chain[0]}},
+			want: true,
+		},
+		{
+			name: "macOS SecTrust untrusted 3-tier intermediate (English)",
+			err: &url.Error{
+				Op:  "Post",
+				URL: "https://192.168.0.129:8443/api/v1/mesh/pair/complete",
+				Err: &tls.CertificateVerificationError{
+					UnverifiedCertificates: chain,
+					Err:                    errors.New(`x509: “Go-Share Node Sub-CA (9e2cc9364cfa)” certificate is not trusted`),
+				},
+			},
+			want: true,
+		},
+		{
+			name: "macOS SecTrust untrusted 3-tier intermediate (localized non-English)",
+			err: &tls.CertificateVerificationError{
+				UnverifiedCertificates: chain,
+				Err:                    errors.New("x509: 証明書は信頼されていません"),
+			},
+			want: true,
+		},
+		{
+			name: "hostname mismatch is not unknown authority",
+			err: &tls.CertificateVerificationError{
+				UnverifiedCertificates: chain,
+				Err:                    x509.HostnameError{Certificate: chain[0], Host: "wrong.local"},
+			},
+			want: false,
+		},
+		{
+			name: "typed expired certificate error is not unknown authority",
+			err: &tls.CertificateVerificationError{
+				UnverifiedCertificates: chain,
+				Err:                    x509.CertificateInvalidError{Cert: chain[0], Reason: x509.Expired},
+			},
+			want: false,
+		},
+		{
+			name: "generic macOS error on actually expired certificate is not unknown authority",
+			err: &tls.CertificateVerificationError{
+				UnverifiedCertificates: []*x509.Certificate{expCert},
+				Err:                    errors.New("x509: certificate error"),
+			},
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isUnknownAuthorityError(tc.err); got != tc.want {
+				t.Fatalf("isUnknownAuthorityError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
 	}
 }
