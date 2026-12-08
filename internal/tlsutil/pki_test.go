@@ -25,7 +25,7 @@ func TestV2ThreeTierHierarchyAndWireChain(t *testing.T) {
 		CertsDir:  dir,
 		NodeID:    "node-alpha-01",
 		MeshID:    "mesh-alpha-99",
-		Hostnames: []string{"localhost", "goshare-alpha.local", "BARE_OS_HOST", "evil.example.com"},
+		Hostnames: []string{"localhost", "goshare-alpha.local", "BARE_OS_HOST", "sambit_avb_s14o.local", "evil.example.com"},
 		IPs: []netip.Addr{
 			netip.MustParseAddr("192.168.0.129"),
 			netip.MustParseAddr("100.64.0.42"), // CGNAT excluded by default
@@ -52,8 +52,8 @@ func TestV2ThreeTierHierarchyAndWireChain(t *testing.T) {
 
 	// Verify unsafe hostnames and public/CGNAT IPs were filtered out of leaf SANs so Name Constraints pass.
 	for _, h := range info.SANHostnames {
-		if h == "bare_os_host" || h == "evil.example.com" {
-			t.Fatalf("unpermitted hostname leaked into leaf SANs: %v", info.SANHostnames)
+		if h == "bare_os_host" || h == "sambit_avb_s14o.local" || h == "evil.example.com" {
+			t.Fatalf("unpermitted or non-LDH hostname leaked into leaf SANs: %v", info.SANHostnames)
 		}
 	}
 	for _, ip := range info.SANIPs {

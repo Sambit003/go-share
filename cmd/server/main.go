@@ -571,8 +571,10 @@ func runServe(args []string, out, errOut io.Writer) error {
 			}
 		}
 		hostnames := []string{"localhost", strings.TrimSuffix(cfg.MDNSHostname, ".local") + ".local"}
-		if osHost, err := os.Hostname(); err == nil && strings.TrimSpace(osHost) != "" {
-			hostnames = append(hostnames, osHost, osHost+".local")
+		if osHost, err := os.Hostname(); err == nil {
+			if cleanLabel := mesh.SanitizeDNSLabel(osHost); cleanLabel != "" {
+				hostnames = append(hostnames, cleanLabel+".local")
+			}
 		}
 		mgr, err := tlsutil.NewManager(tlsutil.ManagerOptions{
 			CertsDir:   cfg.TLSCertsDir,
