@@ -376,3 +376,28 @@ func TestCLIAuditVerifyAndTamperDetection(t *testing.T) {
 		t.Fatal("expected audit-verify to fail on tampered audit log")
 	}
 }
+
+func TestInsertMDNSReachableURLPrefersDirectLANIP(t *testing.T) {
+	base := []string{"https://192.168.0.129:8443", "https://127.0.0.1:8443"}
+	got := insertMDNSReachableURL(base, "https://goshare-laptop.local:8443")
+	want := []string{
+		"https://192.168.0.129:8443",
+		"https://goshare-laptop.local:8443",
+		"https://127.0.0.1:8443",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("insertMDNSReachableURL len=%d (%v), want %v", len(got), got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("insertMDNSReachableURL[%d]=%q, want %q (full=%v)", i, got[i], want[i], got)
+		}
+	}
+
+	// Loopback-only list places .local before 127.0.0.1
+	loopOnly := insertMDNSReachableURL([]string{"https://127.0.0.1:8443"}, "https://goshare.local:8443")
+	if len(loopOnly) != 2 || loopOnly[0] != "https://goshare.local:8443" || loopOnly[1] != "https://127.0.0.1:8443" {
+		t.Fatalf("unexpected loopback ordering: %v", loopOnly)
+	}
+}
+

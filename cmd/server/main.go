@@ -470,10 +470,12 @@ func runServe(args []string, errOut io.Writer) error {
 
 	// Configure transport security (TLS_MODE=off|auto|custom) with hybrid PQC TLS 1.3
 	var (
-		tlsConfig   *tls.Config
-		caCertPEM   []byte
-		tlsCertInfo *tlsutil.CertInfo
-		scheme      = "http"
+		tlsConfig    *tls.Config
+		tlsMgr       *tlsutil.Manager
+		tlsHostnames []string
+		caCertPEM    []byte
+		tlsCertInfo  *tlsutil.CertInfo
+		scheme       = "http"
 	)
 	switch cfg.TLSMode {
 	case tlsutil.ModeAuto:
@@ -496,6 +498,8 @@ func runServe(args []string, errOut io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("initialize local TLS manager: %w", err)
 		}
+		tlsMgr = mgr
+		tlsHostnames = append([]string(nil), hostnames...)
 		tlsConfig = mgr.TLSConfig()
 		caCertPEM = mgr.CACertPEM()
 		info := mgr.Info()
@@ -509,31 +513,6 @@ func runServe(args []string, errOut io.Writer) error {
 			"preferred_groups", info.PreferredGroups,
 			"ca_download_path", "/ca.crt",
 		)
-		// Periodically refresh LAN IP SANs so DHCP changes or Wi-Fi switches hot-reload seamlessly.
-		go func(m *tlsutil.Manager, hosts []string) {
-			ticker := time.NewTicker(60 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					eps, dErr := lan.DiscoverEndpoints()
-					if dErr != nil {
-						continue
-					}
-					var ips []netip.Addr
-					for _, ep := range eps {
-						if ep.Class == lan.ClassLAN || ep.Class == lan.ClassVPN || ep.Class == lan.ClassLoopback {
-							ips = append(ips, ep.Addr)
-						}
-					}
-					if rotated, rErr := m.RefreshSANs(hosts, ips); rErr == nil && rotated {
-						logger.Info("hot-reloaded LAN TLS leaf certificate after IP/SAN change", "san_ips", m.Info().SANIPs)
-					}
-				}
-			}
-		}(mgr, append([]string(nil), hostnames...))
 	case tlsutil.ModeCustom:
 		var err error
 		tlsConfig, err = tlsutil.NewCustomTLSConfig(cfg.TLSCertFile, cfg.TLSKeyFile, cfg.PQCProfile)
@@ -548,6 +527,10 @@ func runServe(args []string, errOut io.Writer) error {
 	localNode := mesh.BuildLocalNodeInfo(pqcSigner, cfg.NodeName, cfg.MDNSHostname, reachableURLs, tlsConfig != nil)
 
 	// Start mDNS / DNS-SD LAN advertisement (degrades gracefully if UDP 5353 is blocked)
+	var (
+		mdnsAdv mdns.Advertiser
+		mdnsURL string
+	)
 	if cfg.MDNSEnabled {
 		if port, ok := parsePortUint16(listenAddr); ok {
 			lanIPs := make([]netip.Addr, 0, len(endpoints))
@@ -583,13 +566,14 @@ func runServe(args []string, errOut io.Writer) error {
 			} else if err := adv.Start(ctx); err != nil {
 				logger.Warn("mDNS multicast unavailable; continuing without .local advertisement", "error", err)
 			} else {
+				mdnsAdv = adv
 				defer func() {
 					if err := adv.Close(); err != nil {
 						logger.Warn("mDNS shutdown error", "error", err)
 					}
 				}()
-				mdnsURL := fmt.Sprintf("%s://%s.local:%d", scheme, strings.TrimSuffix(cfg.MDNSHostname, ".local"), port)
-				reachableURLs = append([]string{mdnsURL}, reachableURLs...)
+				mdnsURL = fmt.Sprintf("%s://%s.local:%d", scheme, strings.TrimSuffix(cfg.MDNSHostname, ".local"), port)
+				reachableURLs = insertMDNSReachableURL(reachableURLs, mdnsURL)
 				localNode.URLs = append([]string(nil), reachableURLs...)
 				logger.Info("advertising go-share via mDNS/DNS-SD", "url", mdnsURL, "node_id", localNode.NodeID, "service", mdns.DefaultServiceType)
 			}
@@ -674,6 +658,49 @@ func runServe(args []string, errOut io.Writer) error {
 	)
 	meshRegistry.SetMDNSEnabled(cfg.MDNSEnabled)
 	meshRegistry.StartWatcher(ctx, mesh.DefaultBrowseInterval, mesh.DefaultBrowseTimeout, mesh.DefaultPeerTTL)
+
+	// Periodically refresh LAN endpoints after OS sleep/wake, Wi-Fi reconnects, or DHCP changes:
+	// hot-reloads TLS SANs, re-joins UDP 224.0.0.251:5353 multicast sockets, and updates local mesh URLs.
+	go func() {
+		ticker := time.NewTicker(45 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				eps, dErr := lan.DiscoverEndpoints()
+				if dErr != nil {
+					continue
+				}
+				if tlsMgr != nil {
+					var tlsIPs []netip.Addr
+					for _, ep := range eps {
+						if ep.Class == lan.ClassLAN || ep.Class == lan.ClassVPN || ep.Class == lan.ClassLoopback {
+							tlsIPs = append(tlsIPs, ep.Addr)
+						}
+					}
+					if rotated, rErr := tlsMgr.RefreshSANs(tlsHostnames, tlsIPs); rErr == nil && rotated {
+						logger.Info("hot-reloaded LAN TLS leaf certificate after IP/SAN change", "san_ips", tlsMgr.Info().SANIPs)
+					}
+				}
+				if mdnsAdv != nil {
+					var mdnsIPs []netip.Addr
+					for _, ep := range eps {
+						if ep.Class == lan.ClassLAN || ep.Class == lan.ClassVPN {
+							mdnsIPs = append(mdnsIPs, ep.Addr)
+						}
+					}
+					mdnsAdv.UpdateIPs(mdnsIPs)
+				}
+				updatedURLs := lan.ReachableURLs(scheme, listenAddr, eps, cfg.PublicBaseURL)
+				if mdnsURL != "" {
+					updatedURLs = insertMDNSReachableURL(updatedURLs, mdnsURL)
+				}
+				meshRegistry.SetSelfURLs(updatedURLs)
+			}
+		}
+	}()
 
 	// Sweep expired soft-deleted Trash files (>7 days) at startup and every 6 hours.
 	go func() {
@@ -884,6 +911,33 @@ func parsePortUint16(addr string) (uint16, bool) {
 		return 0, false
 	}
 	return uint16(p), true
+}
+
+// insertMDNSReachableURL places mdnsURL after direct LAN/VPN IP URLs and before loopback URLs
+// so the Startup QR code and primary portal URL use a universally resolvable LAN IP first.
+func insertMDNSReachableURL(urls []string, mdnsURL string) []string {
+	mdnsURL = strings.TrimRight(strings.TrimSpace(mdnsURL), "/")
+	if mdnsURL == "" {
+		return urls
+	}
+	for _, existing := range urls {
+		if strings.EqualFold(strings.TrimRight(existing, "/"), mdnsURL) {
+			return urls
+		}
+	}
+	insertIdx := len(urls)
+	for i, u := range urls {
+		lower := strings.ToLower(u)
+		if strings.Contains(lower, "://127.0.0.1") || strings.Contains(lower, "://localhost") || strings.Contains(lower, "://[::1]") {
+			insertIdx = i
+			break
+		}
+	}
+	out := make([]string, 0, len(urls)+1)
+	out = append(out, urls[:insertIdx]...)
+	out = append(out, mdnsURL)
+	out = append(out, urls[insertIdx:]...)
+	return out
 }
 
 func newLogger(levelStr, format string) *slog.Logger {
