@@ -2,15 +2,18 @@ package httpapi
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"go-share/internal/auth"
+	"go-share/internal/clipbridge"
 	"go-share/internal/clipboard"
 	"go-share/internal/domain"
 	"go-share/internal/events"
@@ -98,6 +101,7 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 
 type clipboardHandler struct {
 	store    *clipboard.Store
+	bridge   *clipbridge.Bridge
 	broker   *events.Broker
 	pairing  *mesh.PairingService
 	registry *mesh.PeerRegistry
@@ -105,10 +109,104 @@ type clipboardHandler struct {
 }
 
 type clipboardSyncPayload struct {
+	Action       string `json:"action,omitempty"` // "set" (default), "delete_item", "wipe_all"
 	OwnerID      string `json:"owner_id"`
-	Text         string `json:"text"`
+	ItemID       string `json:"item_id,omitempty"`
+	Kind         string `json:"kind,omitempty"` // "text" | "image"
+	MimeType     string `json:"mime_type,omitempty"`
+	Text         string `json:"text,omitempty"`
+	ImageB64     string `json:"image_b64,omitempty"`
+	SHA256       string `json:"sha256,omitempty"`
+	Sensitive    bool   `json:"sensitive,omitempty"`
 	TTLSeconds   int64  `json:"ttl_seconds,omitempty"`
+	Seq          uint64 `json:"seq,omitempty"`
+	UpdatedAtMs  int64  `json:"updated_at_ms,omitempty"`
+	WipedAtMs    int64  `json:"wiped_at_ms,omitempty"`
 	OriginNodeID string `json:"origin_node_id,omitempty"`
+}
+
+func (h *clipboardHandler) attachBridge(b *clipbridge.Bridge) {
+	if b == nil {
+		return
+	}
+	h.bridge = b
+	b.SetOnLocal(func(_ context.Context, p clipbridge.Payload) error {
+		ownerID := b.OwnerID()
+		if ownerID == "" || h.store == nil {
+			return nil
+		}
+		originID := h.selfNodeID()
+		snip, deduped, err := h.store.SetItem(ownerID, clipboard.SetInput{
+			Kind:         p.Kind,
+			MimeType:     p.MimeType,
+			Text:         p.Text,
+			Data:         p.Data,
+			OriginNodeID: originID,
+		})
+		if err != nil || snip == nil {
+			return err
+		}
+		h.publishUpdate(ownerID, snip)
+		if !deduped {
+			syncPayload := clipboardSyncPayload{
+				Action:       "set",
+				OwnerID:      ownerID,
+				ItemID:       snip.ID,
+				Kind:         snip.Kind,
+				MimeType:     snip.MimeType,
+				Text:         p.Text,
+				SHA256:       snip.SHA256,
+				Sensitive:    snip.Sensitive,
+				TTLSeconds:   int64(time.Until(snip.ExpiresAt).Seconds()),
+				Seq:          snip.Seq,
+				UpdatedAtMs:  snip.UpdatedAtMs,
+				OriginNodeID: originID,
+			}
+			if p.Kind == clipboard.KindImage && len(p.Data) > 0 {
+				syncPayload.ImageB64 = base64.StdEncoding.EncodeToString(p.Data)
+			}
+			go h.gossipToPeers(syncPayload, "")
+		}
+		return nil
+	})
+}
+
+func (h *clipboardHandler) selfNodeID() string {
+	if h.registry != nil {
+		return h.registry.Self().NodeID
+	}
+	return ""
+}
+
+func (h *clipboardHandler) publishUpdate(ownerID string, snip *clipboard.Snippet) {
+	if h.broker == nil || snip == nil {
+		return
+	}
+	h.broker.Publish(events.Event{
+		Type:   events.TypeClipboardUpdated,
+		UserID: ownerID,
+		Data: map[string]any{
+			"id":             snip.ID,
+			"kind":           snip.Kind,
+			"category":       snip.Category,
+			"sensitive":      snip.Sensitive,
+			"size":           snip.Size,
+			"sha256":         snip.SHA256,
+			"origin_node_id": snip.OriginNodeID,
+			"expires_at":     snip.ExpiresAt,
+		},
+	})
+}
+
+func (h *clipboardHandler) applyToLocalBridge(ownerID string, p clipbridge.Payload) {
+	if h.bridge == nil || ownerID == "" || h.bridge.OwnerID() != ownerID {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		_, _ = h.bridge.ApplyRemote(ctx, p)
+	}()
 }
 
 func (h *clipboardHandler) set(w http.ResponseWriter, r *http.Request) {
@@ -117,47 +215,159 @@ func (h *clipboardHandler) set(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Text       string `json:"text"`
-		TTLSeconds int64  `json:"ttl_seconds,omitempty"`
-		Gossip     *bool  `json:"gossip,omitempty"`
+		Text         string `json:"text"`
+		TTLSeconds   int64  `json:"ttl_seconds,omitempty"`
+		Gossip       *bool  `json:"gossip,omitempty"`
+		TargetNodeID string `json:"target_node_id,omitempty"`
+		Sensitive    bool   `json:"sensitive,omitempty"`
 	}
-	if err := decodeJSON(r, &in, 128<<10); err != nil {
+	if err := decodeJSON(r, &in, 256<<10); err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
 	ownerID := UserIDFromContext(r.Context())
 	ttl := time.Duration(in.TTLSeconds) * time.Second
-	originID := ""
-	if h.registry != nil {
-		originID = h.registry.Self().NodeID
-	}
+	originID := h.selfNodeID()
 
-	snip, err := h.store.Set(ownerID, in.Text, ttl, originID)
+	snip, _, err := h.store.SetItem(ownerID, clipboard.SetInput{
+		Kind:           clipboard.KindText,
+		Text:           in.Text,
+		TTL:            ttl,
+		OriginNodeID:   originID,
+		ForceSensitive: in.Sensitive,
+	})
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
-	if h.broker != nil {
-		h.broker.Publish(events.Event{
-			Type:   events.TypeClipboardUpdated,
-			UserID: ownerID,
-			Data: map[string]any{
-				"id":             snip.ID,
-				"size":           snip.Size,
-				"origin_node_id": snip.OriginNodeID,
-				"expires_at":     snip.ExpiresAt,
-			},
-		})
-	}
+	h.publishUpdate(ownerID, snip)
+	h.applyToLocalBridge(ownerID, clipbridge.Payload{
+		Kind:     clipboard.KindText,
+		MimeType: snip.MimeType,
+		Text:     in.Text,
+		SHA256:   snip.SHA256,
+	})
+
 	shouldGossip := in.Gossip == nil || *in.Gossip
 	if shouldGossip {
 		go h.gossipToPeers(clipboardSyncPayload{
+			Action:       "set",
 			OwnerID:      ownerID,
+			ItemID:       snip.ID,
+			Kind:         clipboard.KindText,
+			MimeType:     snip.MimeType,
 			Text:         in.Text,
+			SHA256:       snip.SHA256,
+			Sensitive:    snip.Sensitive,
 			TTLSeconds:   in.TTLSeconds,
+			Seq:          snip.Seq,
+			UpdatedAtMs:  snip.UpdatedAtMs,
 			OriginNodeID: originID,
-		})
+		}, strings.TrimSpace(in.TargetNodeID))
 	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusCreated, snip)
+}
+
+// setImage handles POST /api/v1/clipboard/image accepting multipart ("image") or raw image bytes (PNG/JPEG/WebP <= 8 MiB).
+func (h *clipboardHandler) setImage(w http.ResponseWriter, r *http.Request) {
+	if h.store == nil {
+		writeError(w, r, http.StatusNotImplemented, "clipboard_unavailable", "LAN clipboard is not configured", "")
+		return
+	}
+	ownerID := UserIDFromContext(r.Context())
+	r.Body = http.MaxBytesReader(w, r.Body, clipboard.MaxImageBytes+(128<<10))
+
+	var (
+		data         []byte
+		ttlSec       int64
+		gossip       = true
+		targetNodeID string
+	)
+
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(clipboard.MaxImageBytes); err != nil {
+			writeError(w, r, http.StatusBadRequest, "validation_error", "invalid multipart image upload (max 8 MiB)", "image")
+			return
+		}
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
+		f, _, err := r.FormFile("image")
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "validation_error", "image field is required", "image")
+			return
+		}
+		defer f.Close()
+		raw, err := io.ReadAll(io.LimitReader(f, clipboard.MaxImageBytes+1))
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "validation_error", "failed to read image", "image")
+			return
+		}
+		data = raw
+		if v := strings.TrimSpace(r.FormValue("ttl_seconds")); v != "" {
+			ttlSec, _ = strconv.ParseInt(v, 10, 64)
+		}
+		if v := strings.TrimSpace(r.FormValue("gossip")); v != "" {
+			gossip = !strings.EqualFold(v, "false") && v != "0"
+		}
+		targetNodeID = strings.TrimSpace(r.FormValue("target_node_id"))
+	} else {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, clipboard.MaxImageBytes+1))
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "validation_error", "failed to read image body", "image")
+			return
+		}
+		data = raw
+		if v := strings.TrimSpace(r.URL.Query().Get("ttl_seconds")); v != "" {
+			ttlSec, _ = strconv.ParseInt(v, 10, 64)
+		}
+		if v := strings.TrimSpace(r.URL.Query().Get("gossip")); v != "" {
+			gossip = !strings.EqualFold(v, "false") && v != "0"
+		}
+		targetNodeID = strings.TrimSpace(r.URL.Query().Get("target_node_id"))
+	}
+
+	originID := h.selfNodeID()
+	snip, _, err := h.store.SetItem(ownerID, clipboard.SetInput{
+		Kind:         clipboard.KindImage,
+		Data:         data,
+		TTL:          time.Duration(ttlSec) * time.Second,
+		OriginNodeID: originID,
+	})
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+
+	h.publishUpdate(ownerID, snip)
+	h.applyToLocalBridge(ownerID, clipbridge.Payload{
+		Kind:     clipboard.KindImage,
+		MimeType: snip.MimeType,
+		Data:     append([]byte(nil), data...),
+		SHA256:   snip.SHA256,
+	})
+
+	if gossip {
+		imgB64 := base64.StdEncoding.EncodeToString(data)
+		go h.gossipToPeers(clipboardSyncPayload{
+			Action:       "set",
+			OwnerID:      ownerID,
+			ItemID:       snip.ID,
+			Kind:         clipboard.KindImage,
+			MimeType:     snip.MimeType,
+			ImageB64:     imgB64,
+			SHA256:       snip.SHA256,
+			TTLSeconds:   ttlSec,
+			Seq:          snip.Seq,
+			UpdatedAtMs:  snip.UpdatedAtMs,
+			OriginNodeID: originID,
+		}, targetNodeID)
+	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusCreated, snip)
 }
 
@@ -175,21 +385,162 @@ func (h *clipboardHandler) get(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, snip)
 }
 
+func (h *clipboardHandler) history(w http.ResponseWriter, r *http.Request) {
+	if h.store == nil {
+		writeError(w, r, http.StatusNotImplemented, "clipboard_unavailable", "LAN clipboard is not configured", "")
+		return
+	}
+	items, err := h.store.List(UserIDFromContext(r.Context()))
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":         items,
+		"max_items":     clipboard.MaxHistoryItems,
+		"max_ram_bytes": clipboard.MaxUserRAMBytes,
+	})
+}
+
+func (h *clipboardHandler) itemContent(w http.ResponseWriter, r *http.Request) {
+	if h.store == nil {
+		writeError(w, r, http.StatusNotImplemented, "clipboard_unavailable", "LAN clipboard is not configured", "")
+		return
+	}
+	itemID := strings.TrimSpace(PathParam(r, "id"))
+	snip, err := h.store.GetItemContent(UserIDFromContext(r.Context()), itemID)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Type", snip.MimeType)
+	w.Header().Set("Content-Disposition", "inline")
+	w.WriteHeader(http.StatusOK)
+	if snip.Kind == clipboard.KindImage {
+		_, _ = w.Write(snip.Data)
+		for i := range snip.Data {
+			snip.Data[i] = 0
+		}
+		return
+	}
+	_, _ = io.WriteString(w, snip.Text)
+}
+
+func (h *clipboardHandler) pinItem(w http.ResponseWriter, r *http.Request) {
+	if h.store == nil {
+		writeError(w, r, http.StatusNotImplemented, "clipboard_unavailable", "LAN clipboard is not configured", "")
+		return
+	}
+	var in struct {
+		Pinned bool `json:"pinned"`
+	}
+	if err := decodeJSON(r, &in, 8<<10); err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	itemID := strings.TrimSpace(PathParam(r, "id"))
+	ownerID := UserIDFromContext(r.Context())
+	snip, err := h.store.SetPinned(ownerID, itemID, in.Pinned)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	h.publishUpdate(ownerID, snip)
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, snip)
+}
+
+func (h *clipboardHandler) deleteItem(w http.ResponseWriter, r *http.Request) {
+	if h.store == nil {
+		writeError(w, r, http.StatusNotImplemented, "clipboard_unavailable", "LAN clipboard is not configured", "")
+		return
+	}
+	ownerID := UserIDFromContext(r.Context())
+	itemID := strings.TrimSpace(PathParam(r, "id"))
+	deletedHash := h.store.DeleteItem(ownerID, itemID)
+	if h.broker != nil {
+		h.broker.Publish(events.Event{
+			Type:   events.TypeClipboardUpdated,
+			UserID: ownerID,
+			Data:   map[string]any{"deleted_id": itemID},
+		})
+	}
+	if deletedHash != "" {
+		go h.gossipToPeers(clipboardSyncPayload{
+			Action:       "delete_item",
+			OwnerID:      ownerID,
+			ItemID:       itemID,
+			SHA256:       deletedHash,
+			OriginNodeID: h.selfNodeID(),
+		}, "")
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (h *clipboardHandler) delete(w http.ResponseWriter, r *http.Request) {
 	if h.store == nil {
 		writeError(w, r, http.StatusNotImplemented, "clipboard_unavailable", "LAN clipboard is not configured", "")
 		return
 	}
 	ownerID := UserIDFromContext(r.Context())
-	h.store.Delete(ownerID)
+	wipedAtMs := h.store.Delete(ownerID)
 	if h.broker != nil {
 		h.broker.Publish(events.Event{
 			Type:   events.TypeClipboardUpdated,
 			UserID: ownerID,
-			Data:   map[string]any{"cleared": true},
+			Data:   map[string]any{"cleared": true, "wiped_at_ms": wipedAtMs},
 		})
 	}
+	// Mesh-wide wipe tombstone: zero secrets from RAM on every paired LAN peer simultaneously.
+	go h.gossipToPeers(clipboardSyncPayload{
+		Action:       "wipe_all",
+		OwnerID:      ownerID,
+		WipedAtMs:    wipedAtMs,
+		OriginNodeID: h.selfNodeID(),
+	}, "")
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *clipboardHandler) bridgeStatus(w http.ResponseWriter, r *http.Request) {
+	if h.bridge == nil {
+		writeJSON(w, http.StatusOK, clipbridge.Status{Available: false})
+		return
+	}
+	st := h.bridge.Status()
+	ownerID := UserIDFromContext(r.Context())
+	// Do not leak another user's owner_id; show bound status relative to caller.
+	if st.OwnerID != "" && st.OwnerID != ownerID {
+		st.OwnerID = ""
+		st.Paused = true
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (h *clipboardHandler) toggleBridge(w http.ResponseWriter, r *http.Request) {
+	if h.bridge == nil {
+		writeError(w, r, http.StatusNotImplemented, "bridge_unavailable", "native OS clipboard bridge is not running on this node", "")
+		return
+	}
+	var in struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decodeJSON(r, &in, 8<<10); err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	ownerID := UserIDFromContext(r.Context())
+	if in.Enabled {
+		h.bridge.SetOwner(ownerID)
+		h.bridge.SetPaused(false)
+	} else {
+		if h.bridge.OwnerID() == ownerID || h.bridge.OwnerID() == "" {
+			h.bridge.SetPaused(true)
+		}
+	}
+	writeJSON(w, http.StatusOK, h.bridge.Status())
 }
 
 // syncFromPeer handles POST /api/v1/mesh/sync/clipboard authenticated via PeerAuthMiddleware.
@@ -199,7 +550,7 @@ func (h *clipboardHandler) syncFromPeer(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var payload clipboardSyncPayload
-	if err := decodeJSON(r, &payload, 128<<10); err != nil {
+	if err := decodeJSON(r, &payload, 12<<20); err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
@@ -207,31 +558,98 @@ func (h *clipboardHandler) syncFromPeer(w http.ResponseWriter, r *http.Request) 
 		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid owner_id", "owner_id")
 		return
 	}
-	snip, err := h.store.Set(payload.OwnerID, payload.Text, time.Duration(payload.TTLSeconds)*time.Second, payload.OriginNodeID)
-	if err != nil {
-		writeDomainError(w, r, h.logger, err)
+
+	action := strings.ToLower(strings.TrimSpace(payload.Action))
+	if action == "" {
+		action = "set"
+	}
+
+	switch action {
+	case "wipe_all":
+		removed := h.store.ApplyMeshWipe(payload.OwnerID, payload.WipedAtMs)
+		if h.broker != nil {
+			h.broker.Publish(events.Event{
+				Type:   events.TypeClipboardUpdated,
+				UserID: payload.OwnerID,
+				Data:   map[string]any{"cleared": true, "wiped_at_ms": payload.WipedAtMs},
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "wiped", "removed": removed})
 		return
+
+	case "delete_item":
+		key := strings.TrimSpace(payload.SHA256)
+		if key == "" {
+			key = strings.TrimSpace(payload.ItemID)
+		}
+		h.store.DeleteItem(payload.OwnerID, key)
+		if h.broker != nil {
+			h.broker.Publish(events.Event{
+				Type:   events.TypeClipboardUpdated,
+				UserID: payload.OwnerID,
+				Data:   map[string]any{"deleted_id": payload.ItemID},
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+		return
+
+	case "set":
+		kind := strings.ToLower(strings.TrimSpace(payload.Kind))
+		if kind == "" {
+			kind = clipboard.KindText
+		}
+		in := clipboard.SetInput{
+			ID:             payload.ItemID,
+			Kind:           kind,
+			MimeType:       payload.MimeType,
+			Text:           payload.Text,
+			TTL:            time.Duration(payload.TTLSeconds) * time.Second,
+			OriginNodeID:   payload.OriginNodeID,
+			UpdatedAtMs:    payload.UpdatedAtMs,
+			Seq:            payload.Seq,
+			ForceSensitive: payload.Sensitive,
+		}
+		if kind == clipboard.KindImage {
+			raw, err := base64.StdEncoding.DecodeString(payload.ImageB64)
+			if err != nil || len(raw) == 0 {
+				writeError(w, r, http.StatusBadRequest, "validation_error", "invalid base64 image payload", "image_b64")
+				return
+			}
+			in.Data = raw
+		}
+
+		snip, ignored, err := h.store.SetItem(payload.OwnerID, in)
+		if err != nil {
+			writeDomainError(w, r, h.logger, err)
+			return
+		}
+		if snip == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "ignored_stale"})
+			return
+		}
+		h.publishUpdate(payload.OwnerID, snip)
+		if !ignored {
+			h.applyToLocalBridge(payload.OwnerID, clipbridge.Payload{
+				Kind:     snip.Kind,
+				MimeType: snip.MimeType,
+				Text:     payload.Text,
+				Data:     in.Data,
+				SHA256:   snip.SHA256,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "id": snip.ID})
+		return
+
+	default:
+		writeError(w, r, http.StatusBadRequest, "validation_error", "unsupported clipboard sync action", "action")
 	}
-	if h.broker != nil {
-		h.broker.Publish(events.Event{
-			Type:   events.TypeClipboardUpdated,
-			UserID: payload.OwnerID,
-			Data: map[string]any{
-				"id":             snip.ID,
-				"size":           snip.Size,
-				"origin_node_id": snip.OriginNodeID,
-				"expires_at":     snip.ExpiresAt,
-			},
-		})
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "id": snip.ID})
 }
 
-func (h *clipboardHandler) gossipToPeers(payload clipboardSyncPayload) {
+func (h *clipboardHandler) gossipToPeers(payload clipboardSyncPayload, targetNodeID string) {
 	if h.pairing == nil || h.pairing.Peers() == nil || h.pairing.Signer() == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	peers, err := h.pairing.Peers().List(ctx)
 	if err != nil || len(peers) == 0 {
@@ -242,6 +660,9 @@ func (h *clipboardHandler) gossipToPeers(payload clipboardSyncPayload) {
 		return
 	}
 	for _, peer := range peers {
+		if targetNodeID != "" && peer.NodeID != targetNodeID {
+			continue
+		}
 		resp, err := mesh.DoSignedPeerJSON(ctx, h.pairing.Signer(), peer, http.MethodPost, "/api/v1/mesh/sync/clipboard", body, h.pairing.Now())
 		if err != nil {
 			continue

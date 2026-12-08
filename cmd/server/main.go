@@ -23,6 +23,7 @@ import (
 	"go-share/internal/auth"
 	"go-share/internal/bootstrap"
 	"go-share/internal/buildinfo"
+	"go-share/internal/clipbridge"
 	"go-share/internal/clipboard"
 	"go-share/internal/config"
 	"go-share/internal/crypto"
@@ -291,6 +292,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		quiet           bool
 		noQR            bool
 		noBanner        bool
+		clipSync        bool
 		logFileOverride string
 	)
 	fs.StringVar(&configPath, "config", "", "Path to configuration file")
@@ -302,6 +304,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 	fs.BoolVar(&quiet, "quiet", false, "Suppress terminal log output while still writing to the rotating log file")
 	fs.BoolVar(&noQR, "no-qr", false, "Suppress startup terminal QR code")
 	fs.BoolVar(&noBanner, "no-banner", false, "Suppress startup ASCII brand banner")
+	fs.BoolVar(&clipSync, "clip-sync", strings.EqualFold(strings.TrimSpace(os.Getenv("CLIPBOARD_SYNC")), "true"), "Enable live native OS clipboard sync in-process (can also be toggled in Web UI)")
 	fs.StringVar(&logFileOverride, "log-file", "", "Override rotating JSONL log file path (use 'off' to disable)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -861,6 +864,21 @@ func runServe(args []string, out, errOut io.Writer) error {
 	if meshPKI != nil {
 		onCAExported = meshPKI.RecordCAExported
 	}
+	// Built-in native OS clipboard bridge (0% CPU while paused; toggleable live from Web UI or --clip-sync).
+	clipBridge := clipbridge.NewBridge(nil, 0, nil)
+	clipBridge.SetPaused(!clipSync)
+	if clipSync {
+		if users, err := userRepo.ListAll(ctx); err == nil && len(users) == 1 {
+			clipBridge.SetOwner(users[0].ID)
+			logger.Info("enabled built-in native OS clipboard bridge", "adapter", clipBridge.Status().Adapter, "owner", users[0].Email)
+		} else {
+			logger.Info("built-in native OS clipboard bridge ready (toggle in Web UI /clipboard to bind account)", "adapter", clipBridge.Status().Adapter)
+		}
+	}
+	go func() {
+		_ = clipBridge.Run(ctx)
+	}()
+
 	// Wire HTTP API
 	handler := httpapi.NewHandler(httpapi.Dependencies{
 		Logger:             logger,
@@ -901,6 +919,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		MeshTransfers:      meshTransfers,
 		EventBroker:        eventBroker,
 		Clipboard:          clipboardStore,
+		ClipboardBridge:    clipBridge,
 		Rooms:              roomManager,
 		AuditLog:           auditLog,
 		LogHub:             logHub,
