@@ -292,6 +292,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/system/network", limitMW(requireAuth(http.HandlerFunc(healthH.networkInfo))))
 	rt.handle(http.MethodGet, "/api/v1/system/crypto", limitMW(requireAuth(http.HandlerFunc(healthH.cryptoInfo))))
 	rt.handle(http.MethodGet, "/api/v1/system/audit", limitMW(requireAuth(http.HandlerFunc(healthH.auditLogEntries))))
+	rt.handle(http.MethodGet, "/api/v1/system/storage", limitMW(requireAuth(http.HandlerFunc(fileH.storageSummary))))
 
 	// Multi-node LAN mesh discovery, pairing & ML-DSA-87 signed peer RPC
 	rt.handle(http.MethodGet, "/api/v1/mesh/self", limitMW(http.HandlerFunc(meshH.self)))
@@ -353,6 +354,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/thumbnail", limitMW(requireAuth(http.HandlerFunc(mediaH.thumbnail))))
 	rt.handle(http.MethodPost, "/api/v1/files/{id}/trash", limitMW(requireAuth(http.HandlerFunc(fileH.moveToTrash))))
 	rt.handle(http.MethodPost, "/api/v1/files/{id}/restore", limitMW(requireAuth(http.HandlerFunc(fileH.restoreFromTrash))))
+	rt.handle(http.MethodPost, "/api/v1/files/{id}/evict", limitMW(requireAuth(http.HandlerFunc(fileH.evictLocalCopy))))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/versions", limitMW(requireAuth(http.HandlerFunc(fileH.listVersions))))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/versions/{versionId}/download", limitMW(requireAuth(http.HandlerFunc(fileH.downloadVersion))))
 	rt.handle(http.MethodPost, "/api/v1/files/{id}/versions/{versionId}/restore", limitMW(requireAuth(http.HandlerFunc(fileH.restoreVersion))))

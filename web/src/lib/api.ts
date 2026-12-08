@@ -183,6 +183,21 @@ export interface AuditEntry {
   signature: string;
 }
 
+export interface StorageSummary {
+  user_used_bytes: number;
+  user_quota_bytes: number;
+  node_used_bytes: number;
+  node_quota_bytes: number;
+  local_files: number;
+  remote_only_files: number;
+  trash_files: number;
+  trash_bytes: number;
+  version_files: number;
+  version_bytes: number;
+  reclaimable_files: number;
+  reclaimable_bytes: number;
+}
+
 export interface FileManifest {
   version: number;
   file_id?: string;
@@ -367,6 +382,9 @@ export const api = {
     apiJSON<FileRecord>(`/api/v1/files/${encodeURIComponent(id)}/versions/${encodeURIComponent(versionId)}/restore`, {
       method: "POST",
     }),
+  evictLocalCopy: (id: string) =>
+    apiJSON<FileRecord>(`/api/v1/files/${encodeURIComponent(id)}/evict`, { method: "POST" }),
+  getStorageSummary: () => apiJSON<StorageSummary>("/api/v1/system/storage"),
   createStreamToken: (id: string, ttl_seconds = 14400) =>
     apiJSON<{ token: string; stream_path: string; stream_url: string; expires_at: string }>(
       `/api/v1/files/${encodeURIComponent(id)}/stream-token`,

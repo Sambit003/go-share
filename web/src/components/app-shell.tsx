@@ -8,6 +8,7 @@ import {
   Clipboard,
   FileText,
   FolderOpen,
+  HardDrive,
   Inbox,
   LogOut,
   Moon,
@@ -26,7 +27,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api, FileRecord } from "@/lib/api";
+import { api, FileRecord, StorageSummary } from "@/lib/api";
 import { cn, formatBytes } from "@/lib/utils";
 
 const NAV_ITEMS = [
@@ -175,7 +176,7 @@ export function AppShell({
   children: React.ReactNode;
   allowGuest?: boolean;
 }) {
-  const { user, authLoading, selfNode, peers, sseStatus, logout, refreshPeers } = useApp();
+  const { user, authLoading, selfNode, peers, sseStatus, eventTick, logout, refreshPeers } = useApp();
   const pathname = usePathname();
   const router = useRouter();
   const { resolvedTheme, setTheme } = useTheme();
@@ -183,6 +184,18 @@ export function AppShell({
   const [cmdQuery, setCmdQuery] = React.useState("");
   const [cmdIndex, setCmdIndex] = React.useState(0);
   const [recentFiles, setRecentFiles] = React.useState<FileRecord[]>([]);
+  const [storage, setStorage] = React.useState<StorageSummary | null>(null);
+
+  React.useEffect(() => {
+    if (!user) {
+      setStorage(null);
+      return;
+    }
+    api
+      .getStorageSummary()
+      .then((s) => setStorage(s))
+      .catch(() => {});
+  }, [user, eventTick["file.created"], eventTick["file.deleted"], eventTick["drop.received"]]);
 
   // Keep mobile status bar theme-color synced when user toggles theme manually
   React.useEffect(() => {
@@ -394,6 +407,35 @@ export function AppShell({
                 />
               </div>
               <p className="truncate font-mono text-[11px] text-muted-foreground">{selfNode.hostname}</p>
+            </div>
+          )}
+
+          {storage && (
+            <div className="space-y-1.5 border-t border-border/50 pt-2.5 text-[11px] text-muted-foreground">
+              <div className="flex items-center justify-between gap-2 tabular-nums">
+                <span className="inline-flex items-center gap-1.5">
+                  <HardDrive className="h-3 w-3" /> Local
+                </span>
+                <span className="font-mono text-foreground">
+                  {formatBytes(storage.user_used_bytes)}
+                  {storage.user_quota_bytes > 0 ? ` / ${formatBytes(storage.user_quota_bytes)}` : ""}
+                </span>
+              </div>
+              {storage.user_quota_bytes > 0 && (
+                <div className="h-1 w-full overflow-hidden rounded-full bg-secondary">
+                  <div
+                    className="h-full rounded-full bg-foreground transition-[width] duration-200"
+                    style={{
+                      width: `${Math.min(100, Math.round((storage.user_used_bytes / storage.user_quota_bytes) * 100))}%`,
+                    }}
+                  />
+                </div>
+              )}
+              {storage.reclaimable_bytes > 0 && (
+                <p className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                  {formatBytes(storage.reclaimable_bytes)} safely replicated
+                </p>
+              )}
             </div>
           )}
 

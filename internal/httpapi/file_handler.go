@@ -352,6 +352,43 @@ func (h *fileHandler) restoreVersion(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, restored)
 }
 
+func (h *fileHandler) storageSummary(w http.ResponseWriter, r *http.Request) {
+	summary, err := h.svc.StorageSummary(r.Context(), UserIDFromContext(r.Context()))
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
+func (h *fileHandler) evictLocalCopy(w http.ResponseWriter, r *http.Request) {
+	fileID := PathParam(r, "id")
+	if !domain.IsValidUUID(fileID) {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid file id", "id")
+		return
+	}
+	ownerID := UserIDFromContext(r.Context())
+	updated, err := h.svc.EvictLocalCopy(r.Context(), ownerID, fileID)
+	if err != nil {
+		if errors.Is(err, service.ErrCannotEvictOnlyCopy) {
+			writeError(w, r, http.StatusConflict, "cannot_evict_only_copy", err.Error(), "")
+			return
+		}
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if h.auditLog != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  ownerID,
+			Action:   "file.evict_local",
+			TargetID: fileID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			Detail:   updated.Name,
+		})
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
 // downloadFolderArchive serves GET /api/v1/folders/archive?prefix=<folder> by streaming
 // decrypted files directly into an on-the-fly archive/zip HTTP response in O(1) memory.
 func (h *fileHandler) downloadFolderArchive(w http.ResponseWriter, r *http.Request) {

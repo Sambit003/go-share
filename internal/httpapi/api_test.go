@@ -2801,3 +2801,84 @@ func TestTrashUndoAndAutoVersioning(t *testing.T) {
 		t.Fatalf("expected empty trash purged=1, got status=%d out=%+v", emptyResp.StatusCode, emptyOut)
 	}
 }
+
+func TestSmartStorageSummaryAndEvictLocalCopy(t *testing.T) {
+	nodeA := newTestEnvWithJWTAlg(t, 0, 0, auth.AlgMLDSA87)
+	nodeB := newTestEnvWithJWTAlg(t, 0, 0, auth.AlgMLDSA87)
+
+	_, aliceTokenA, _ := nodeA.registerUser(t, "alice-evict@lan.local", "Alice", "Password123!")
+	_, bobTokenB, _ := nodeB.registerUser(t, "bob-evict@lan.local", "Bob", "Password123!")
+
+	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nil)
+	var offer mesh.PairingOffer
+	_ = json.NewDecoder(startResp.Body).Decode(&offer)
+	_ = startResp.Body.Close()
+
+	accResp := nodeB.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/accept", bobTokenB, mesh.AcceptPairingInput{
+		PeerURL:             nodeA.server.URL,
+		Code:                offer.Code,
+		ExpectedFingerprint: offer.FingerprintSHA384,
+	}, nil)
+	_ = accResp.Body.Close()
+	if accResp.StatusCode != http.StatusCreated {
+		t.Fatalf("pair accept failed: %d", accResp.StatusCode)
+	}
+
+	payload := bytes.Repeat([]byte("replicated-movie-data-"), 50)
+	upResp, uploaded := nodeA.uploadFile(t, aliceTokenA, "archive.bin", payload, map[string]string{
+		"encryption_mode": "managed",
+	}, nil)
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload failed: %d", upResp.StatusCode)
+	}
+
+	// 1. Evicting the ONLY copy MUST be rejected with 409 Conflict
+	denyResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/files/"+uploaded.ID+"/evict", aliceTokenA, nil, nil)
+	_ = denyResp.Body.Close()
+	if denyResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when evicting only copy, got %d", denyResp.StatusCode)
+	}
+
+	// 2. Push replica to Node B -> /api/v1/system/storage reports reclaimable_files=1
+	pushResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/push", aliceTokenA, map[string]any{
+		"file_id":        uploaded.ID,
+		"target_node_id": nodeB.meshReg.Self().NodeID,
+	}, nil)
+	_ = pushResp.Body.Close()
+	if pushResp.StatusCode != http.StatusOK {
+		t.Fatalf("push to Node B failed: %d", pushResp.StatusCode)
+	}
+
+	sumResp := nodeA.doJSON(t, http.MethodGet, "/api/v1/system/storage", aliceTokenA, nil, nil)
+	var sum service.StorageSummary
+	_ = json.NewDecoder(sumResp.Body).Decode(&sum)
+	_ = sumResp.Body.Close()
+	if sumResp.StatusCode != http.StatusOK || sum.LocalFiles != 1 || sum.ReclaimableFiles != 1 || sum.ReclaimableBytes != int64(len(payload)) {
+		t.Fatalf("unexpected storage summary before eviction: status=%d sum=%+v", sumResp.StatusCode, sum)
+	}
+
+	// 3. Evict local copy on Node A -> local disk freed, transparent download via Node B still succeeds!
+	evictResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/files/"+uploaded.ID+"/evict", aliceTokenA, nil, nil)
+	var evicted domain.File
+	_ = json.NewDecoder(evictResp.Body).Decode(&evicted)
+	_ = evictResp.Body.Close()
+	if evictResp.StatusCode != http.StatusOK || len(evicted.Replicas) != 1 || evicted.Replicas[0] != nodeB.meshReg.Self().NodeID {
+		t.Fatalf("evict failed: status=%d file=%+v", evictResp.StatusCode, evicted)
+	}
+
+	sumAfterResp := nodeA.doJSON(t, http.MethodGet, "/api/v1/system/storage", aliceTokenA, nil, nil)
+	var sumAfter service.StorageSummary
+	_ = json.NewDecoder(sumAfterResp.Body).Decode(&sumAfter)
+	_ = sumAfterResp.Body.Close()
+	if sumAfter.LocalFiles != 0 || sumAfter.RemoteOnlyFiles != 1 || sumAfter.UserUsedBytes != 0 {
+		t.Fatalf("unexpected storage summary after eviction: %+v", sumAfter)
+	}
+
+	proxyDL := nodeA.doJSON(t, http.MethodGet, "/api/v1/files/"+uploaded.ID+"/download", aliceTokenA, nil, nil)
+	gotBytes, _ := io.ReadAll(proxyDL.Body)
+	_ = proxyDL.Body.Close()
+	if proxyDL.StatusCode != http.StatusOK || !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("transparent mesh proxy download after eviction failed: status=%d len=%d", proxyDL.StatusCode, len(gotBytes))
+	}
+}
