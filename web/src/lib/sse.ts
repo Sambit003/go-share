@@ -19,6 +19,7 @@ const KNOWN_EVENTS = [
   "drop.received",
   "mesh.peer_online",
   "mesh.transfer_progress",
+  "mesh.beam",
   "clipboard.updated",
 ] as const;
 

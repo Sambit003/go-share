@@ -15,8 +15,14 @@ import (
 	"go-share/internal/domain"
 )
 
-// DefaultUploadSessionTTL is the default lifetime of an incomplete resumable upload session.
-const DefaultUploadSessionTTL = 24 * time.Hour
+const (
+	// DefaultUploadSessionTTL is the default lifetime of an incomplete resumable upload session.
+	DefaultUploadSessionTTL = 24 * time.Hour
+	// MaxUploadSessionsPerUser caps active incomplete resumable upload sessions per user.
+	MaxUploadSessionsPerUser = 64
+	// MaxUploadSessionsGlobal caps active incomplete resumable upload sessions across all users.
+	MaxUploadSessionsGlobal = 512
+)
 
 // UploadSession tracks the state of a resumable chunked upload.
 type UploadSession struct {
@@ -235,6 +241,18 @@ func (m *UploadSessionManager) Create(ctx context.Context, ownerID string, req C
 	defer m.mu.Unlock()
 
 	now := m.now().UTC()
+	m.sweepExpiredLocked(now)
+
+	userActive := 0
+	for _, existing := range m.sessions {
+		if existing.OwnerID == ownerID {
+			userActive++
+		}
+	}
+	if userActive >= MaxUploadSessionsPerUser || len(m.sessions) >= MaxUploadSessionsGlobal {
+		return nil, domain.ErrQuotaExceeded
+	}
+
 	sess := &UploadSession{
 		ID:             id,
 		OwnerID:        ownerID,
@@ -408,7 +426,10 @@ func (m *UploadSessionManager) SweepExpired(ctx context.Context) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	now := m.now().UTC()
+	return m.sweepExpiredLocked(m.now().UTC()), nil
+}
+
+func (m *UploadSessionManager) sweepExpiredLocked(now time.Time) int {
 	swept := 0
 	for id, sess := range m.sessions {
 		if !now.Before(sess.ExpiresAt) {
@@ -417,7 +438,7 @@ func (m *UploadSessionManager) SweepExpired(ctx context.Context) (int, error) {
 			swept++
 		}
 	}
-	return swept, nil
+	return swept
 }
 
 func (m *UploadSessionManager) getAuthorizedLocked(ownerID, sessionID string) (*UploadSession, error) {

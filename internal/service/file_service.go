@@ -82,6 +82,13 @@ func NewFileService(
 	}
 }
 
+// SetClock overrides the time source (intended for deterministic tests).
+func (s *FileService) SetClock(fn func() time.Time) {
+	if fn != nil {
+		s.now = fn
+	}
+}
+
 // SetStreamSuite configures the GSHR encryption suite used for new uploads.
 func (s *FileService) SetStreamSuite(suite crypto.SuiteID) {
 	if suite != 0 {

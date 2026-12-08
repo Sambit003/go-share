@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,11 @@ import (
 	"go-share/internal/domain"
 	"go-share/internal/repository"
 	"go-share/internal/service"
+)
+
+const (
+	maxCatalogTombstones = 4096
+	tombstoneRetention   = 7 * 24 * time.Hour
 )
 
 // CatalogDeleteTombstone propagates file deletions across paired LAN nodes.
@@ -164,6 +170,7 @@ func (s *CatalogService) BroadcastDelete(ctx context.Context, fileID string) {
 	}
 	s.mu.Lock()
 	s.tombstones[fileID] = now
+	s.pruneTombstonesLocked(now)
 	s.mu.Unlock()
 
 	if s.pairing == nil || s.pairing.Peers() == nil {
@@ -321,6 +328,13 @@ func (s *CatalogService) ReceiveBlob(ctx context.Context, meta ReceiveBlobMeta, 
 	if !domain.IsValidUUID(f.ID) || !domain.IsValidUUID(f.OwnerID) {
 		return nil, domain.NewValidationError("file", "invalid file or owner UUID")
 	}
+	if f.Size < 0 {
+		return nil, domain.NewValidationError("size", "must be non-negative")
+	}
+	if f.Size > (1 << 40) {
+		return nil, domain.ErrTooLarge
+	}
+	maxCipherBytes := f.Size + (f.Size/1024+4)*64 + (1 << 20)
 	if f.Size > 0 {
 		if err := s.fileSvc.CheckQuota(ctx, f.OwnerID, f.Size); err != nil {
 			return nil, err
@@ -339,8 +353,12 @@ func (s *CatalogService) ReceiveBlob(ctx context.Context, meta ReceiveBlobMeta, 
 	}()
 
 	bodyHasher := sha512.New384()
-	if _, err := io.Copy(io.MultiWriter(tmp, bodyHasher), body); err != nil {
+	written, err := io.Copy(io.MultiWriter(tmp, bodyHasher), io.LimitReader(body, maxCipherBytes+1))
+	if err != nil {
 		return nil, fmt.Errorf("receive blob stream: %w", err)
+	}
+	if written > maxCipherBytes {
+		return nil, domain.ErrTooLarge
 	}
 	if !strings.EqualFold(hex.EncodeToString(bodyHasher.Sum(nil)), expectedBodySHA384) {
 		return nil, domain.ErrUnauthorized
@@ -535,19 +553,33 @@ func (s *CatalogService) exportLocalPayload(ctx context.Context) (CatalogSyncPay
 }
 
 func (s *CatalogService) applyPayload(ctx context.Context, payload CatalogSyncPayload) error {
+	now := time.Now().UTC()
+	if s.pairing != nil {
+		now = s.pairing.Now()
+	}
+
 	s.mu.Lock()
 	for _, t := range payload.Tombstones {
+		if !domain.IsValidUUID(t.FileID) || t.DeletedAt.IsZero() {
+			continue
+		}
 		if prev, ok := s.tombstones[t.FileID]; !ok || t.DeletedAt.After(prev) {
 			s.tombstones[t.FileID] = t.DeletedAt
 		}
 	}
+	s.pruneTombstonesLocked(now)
 	s.mu.Unlock()
 
 	for _, t := range payload.Tombstones {
+		if !domain.IsValidUUID(t.FileID) || t.DeletedAt.IsZero() {
+			continue
+		}
 		if f, err := s.files.GetByID(ctx, t.FileID); err == nil {
-			_ = s.files.Delete(ctx, f.ID)
-			if f.StorageKey != "" && s.fileSvc != nil {
-				_ = s.fileSvc.Storage().Delete(ctx, f.StorageKey)
+			if !f.UpdatedAt.After(t.DeletedAt) {
+				_ = s.files.Delete(ctx, f.ID)
+				if f.StorageKey != "" && s.fileSvc != nil {
+					_ = s.fileSvc.Storage().Delete(ctx, f.StorageKey)
+				}
 			}
 		}
 	}
@@ -570,4 +602,34 @@ func (s *CatalogService) applyPayload(ctx context.Context, payload CatalogSyncPa
 		}
 	}
 	return nil
+}
+
+func (s *CatalogService) pruneTombstonesLocked(now time.Time) {
+	cutoff := now.Add(-tombstoneRetention)
+	for id, ts := range s.tombstones {
+		if ts.Before(cutoff) {
+			delete(s.tombstones, id)
+		}
+	}
+	if len(s.tombstones) <= maxCatalogTombstones {
+		return
+	}
+	type tombstoneEntry struct {
+		id string
+		ts time.Time
+	}
+	entries := make([]tombstoneEntry, 0, len(s.tombstones))
+	for id, ts := range s.tombstones {
+		entries = append(entries, tombstoneEntry{id: id, ts: ts})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].ts.Equal(entries[j].ts) {
+			return entries[i].id < entries[j].id
+		}
+		return entries[i].ts.Before(entries[j].ts)
+	})
+	excess := len(s.tombstones) - maxCatalogTombstones
+	for i := 0; i < excess; i++ {
+		delete(s.tombstones, entries[i].id)
+	}
 }

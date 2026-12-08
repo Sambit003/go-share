@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -371,9 +372,13 @@ func (h *roomHandler) downloadItem(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": item.FileName})
+	if disposition == "" {
+		disposition = "attachment"
+	}
 	w.Header().Set("Content-Type", item.ContentType)
 	w.Header().Set("Content-Length", strconv.FormatInt(item.Size, 10))
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", item.FileName))
+	w.Header().Set("Content-Disposition", disposition)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)

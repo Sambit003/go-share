@@ -51,13 +51,31 @@ func BuildRPCSigningPayloadHash(method, pathWithQuery string, unixTS int64, body
 	))
 }
 
+func buildRPCSigningPayloadWithHeaders(method, pathWithQuery string, unixTS int64, bodySHA384Hex string, h http.Header) []byte {
+	base := BuildRPCSigningPayloadHash(method, pathWithQuery, unixTS, bodySHA384Hex)
+	var actorID, blobMeta string
+	if h != nil {
+		actorID = strings.TrimSpace(h.Get(HeaderActorID))
+		blobMeta = strings.TrimSpace(h.Get(HeaderBlobMeta))
+	}
+	if actorID == "" && blobMeta == "" {
+		return base
+	}
+	metaHash := ""
+	if blobMeta != "" {
+		sum := sha512.Sum384([]byte(blobMeta))
+		metaHash = hex.EncodeToString(sum[:])
+	}
+	return append(base, fmt.Sprintf("\nactor_id=%s\nblob_meta_sha384=%s", actorID, metaHash)...)
+}
+
 // SignPeerRequestHash signs an outbound streaming peer RPC using a precomputed SHA-384 digest of the body.
 func SignPeerRequestHash(signer crypto.Signer, req *http.Request, bodySHA384Hex string, now time.Time) error {
 	if signer == nil {
 		return errors.New("ML-DSA signer is required for peer RPC")
 	}
 	ts := now.UTC().Unix()
-	payload := BuildRPCSigningPayloadHash(req.Method, req.URL.RequestURI(), ts, bodySHA384Hex)
+	payload := buildRPCSigningPayloadWithHeaders(req.Method, req.URL.RequestURI(), ts, bodySHA384Hex, req.Header)
 	sig, err := signer.Sign(ContextMeshRPC, payload)
 	if err != nil {
 		return fmt.Errorf("sign peer RPC request: %w", err)
@@ -99,7 +117,7 @@ func VerifyPeerRequestHash(peer *domain.TrustedPeer, r *http.Request, bodySHA384
 	if err != nil {
 		return domain.ErrUnauthorized
 	}
-	payload := BuildRPCSigningPayloadHash(r.Method, r.URL.RequestURI(), ts, bodySHA384Hex)
+	payload := buildRPCSigningPayloadWithHeaders(r.Method, r.URL.RequestURI(), ts, bodySHA384Hex, r.Header)
 	if err := crypto.VerifyMLDSA(alg, peer.SigningPublicKey, ContextMeshRPC, payload, sig); err != nil {
 		return domain.ErrUnauthorized
 	}
@@ -112,7 +130,8 @@ func SignPeerRequest(signer crypto.Signer, req *http.Request, body []byte, now t
 		return errors.New("ML-DSA signer is required for peer RPC")
 	}
 	ts := now.UTC().Unix()
-	payload := BuildRPCSigningPayload(req.Method, req.URL.RequestURI(), ts, body)
+	sum := sha512.Sum384(body)
+	payload := buildRPCSigningPayloadWithHeaders(req.Method, req.URL.RequestURI(), ts, hex.EncodeToString(sum[:]), req.Header)
 	sig, err := signer.Sign(ContextMeshRPC, payload)
 	if err != nil {
 		return fmt.Errorf("sign peer RPC request: %w", err)
@@ -155,7 +174,8 @@ func VerifyPeerRequest(peer *domain.TrustedPeer, r *http.Request, body []byte, n
 	if err != nil {
 		return domain.ErrUnauthorized
 	}
-	payload := BuildRPCSigningPayload(r.Method, r.URL.RequestURI(), ts, body)
+	sum := sha512.Sum384(body)
+	payload := buildRPCSigningPayloadWithHeaders(r.Method, r.URL.RequestURI(), ts, hex.EncodeToString(sum[:]), r.Header)
 	if err := crypto.VerifyMLDSA(alg, peer.SigningPublicKey, ContextMeshRPC, payload, sig); err != nil {
 		return domain.ErrUnauthorized
 	}
