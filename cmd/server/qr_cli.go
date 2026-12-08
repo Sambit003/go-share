@@ -20,6 +20,7 @@ import (
 	"go-share/internal/config"
 	"go-share/internal/mesh"
 	"go-share/internal/qr"
+	"go-share/internal/tlsutil"
 )
 
 type nodeRuntimeDetails struct {
@@ -361,11 +362,7 @@ func buildConnectionInfoLines(title, qrURL string, d nodeRuntimeDetails, useColo
 		lines = append(lines, label("Security", tlsDesc))
 	}
 	if d.CASHA256 != "" {
-		shortFP := d.CASHA256
-		if len(shortFP) > 24 {
-			shortFP = shortFP[:24] + "..."
-		}
-		lines = append(lines, label("CA SHA256", shortFP))
+		lines = append(lines, label("CA SHA256", tlsutil.FormatShortFingerprint(d.CASHA256)))
 	}
 	if d.Info != nil && d.Info.Name != "" {
 		nodeVal := d.Info.Name

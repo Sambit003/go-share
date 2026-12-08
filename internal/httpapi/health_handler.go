@@ -25,6 +25,7 @@ type healthHandler struct {
 	reachableURLs []string
 	cryptoPosture crypto.CryptoPosture
 	tlsMode       tlsutil.Mode
+	tlsManager    *tlsutil.Manager
 	caCertPEM     []byte
 	tlsCertInfo   *tlsutil.CertInfo
 	nodeName      string
@@ -111,8 +112,8 @@ func (h *healthHandler) cryptoInfo(w http.ResponseWriter, r *http.Request) {
 		resp["signing_algorithm"] = string(h.pqcSigner.Algorithm())
 		resp["signing_key_id"] = h.pqcSigner.KeyID()
 	}
-	if h.tlsCertInfo != nil {
-		resp["tls_cert"] = h.tlsCertInfo
+	if _, info := h.activeTLSCA(); info != nil {
+		resp["tls_cert"] = info
 	}
 	if r.TLS != nil {
 		resp["connection_tls_curve"] = r.TLS.CurveID.String()
@@ -143,28 +144,39 @@ func (h *healthHandler) auditLogEntries(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+func (h *healthHandler) activeTLSCA() ([]byte, *tlsutil.CertInfo) {
+	if h.tlsManager != nil {
+		info := h.tlsManager.Info()
+		return h.tlsManager.CACertPEM(), &info
+	}
+	return h.caCertPEM, h.tlsCertInfo
+}
+
 func (h *healthHandler) caCert(w http.ResponseWriter, r *http.Request) {
-	if len(h.caCertPEM) == 0 {
+	caPEM, _ := h.activeTLSCA()
+	if len(caPEM) == 0 {
 		writeError(w, r, http.StatusNotFound, "not_found", "local Root CA certificate is not enabled", "")
 		return
 	}
-	tlsutil.WriteCACertResponse(w, h.caCertPEM)
+	tlsutil.WriteCACertResponse(w, caPEM)
 }
 
 func (h *healthHandler) caMobileConfig(w http.ResponseWriter, r *http.Request) {
-	if len(h.caCertPEM) == 0 {
+	caPEM, info := h.activeTLSCA()
+	if len(caPEM) == 0 {
 		writeError(w, r, http.StatusNotFound, "not_found", "local Root CA profile is not enabled", "")
 		return
 	}
-	tlsutil.WriteMobileConfigResponse(w, h.nodeName, h.caCertPEM, h.tlsCertInfo)
+	tlsutil.WriteMobileConfigResponse(w, h.nodeName, caPEM, info)
 }
 
 func (h *healthHandler) trustPage(w http.ResponseWriter, r *http.Request) {
-	if len(h.caCertPEM) == 0 {
+	caPEM, info := h.activeTLSCA()
+	if len(caPEM) == 0 {
 		writeError(w, r, http.StatusNotFound, "not_found", "local Root CA onboarding is only available in TLS_MODE=auto", "")
 		return
 	}
 	// On the HTTPS listener, link back to "/" on the current origin so the page never
 	// interpolates an untrusted Host header into HTML hrefs.
-	tlsutil.WriteTrustOnboardingResponse(w, h.nodeName, "/", h.tlsCertInfo)
+	tlsutil.WriteTrustOnboardingResponse(w, h.nodeName, "/", info)
 }

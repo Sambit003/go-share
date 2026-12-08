@@ -109,14 +109,21 @@ func VerifyCAAttestation(peer *domain.TrustedPeer, att *CAAttestation, expectedC
 	return nil
 }
 
-// isValidCertPEM checks that raw contains a valid PEM-encoded X.509 certificate.
+// isValidCertPEM checks that raw contains a single valid PEM-encoded X.509 CA certificate.
 func isValidCertPEM(raw []byte) bool {
-	block, _ := pem.Decode(bytes.TrimSpace(raw))
+	trimmed := bytes.TrimSpace(raw)
+	block, rest := pem.Decode(trimmed)
 	if block == nil || block.Type != "CERTIFICATE" {
 		return false
 	}
-	_, err := x509.ParseCertificate(block.Bytes)
-	return err == nil
+	if len(bytes.TrimSpace(rest)) != 0 {
+		return false
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return false
+	}
+	return cert.IsCA && cert.BasicConstraintsValid
 }
 
 // isUnknownAuthorityError returns true when an HTTP/TLS dial failed because the peer's

@@ -53,6 +53,7 @@ type Config struct {
 	TLSCertsDir      string
 	TLSCertFile      string
 	TLSKeyFile       string
+	TLSAllowCGNAT    bool
 	HTTPRedirectAddr string
 
 	JWTSecret      []byte
@@ -228,6 +229,9 @@ func Load(envFiles ...string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.StartupQR, err = getEnvBool("STARTUP_QR", true); err != nil {
+		return Config{}, err
+	}
+	if cfg.TLSAllowCGNAT, err = getEnvBool("TLS_ALLOW_CGNAT", false); err != nil {
 		return Config{}, err
 	}
 	if rawCIDRs := strings.TrimSpace(os.Getenv("LAN_ALLOWED_CIDRS")); rawCIDRs != "" {

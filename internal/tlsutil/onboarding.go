@@ -31,18 +31,25 @@ func RenderTrustOnboardingHTML(nodeName, httpsURL string, info *CertInfo) string
 	}
 
 	sha256FP := "auto-managed"
+	shortFP := ""
 	sha384FP := ""
 	if info != nil {
 		if info.CAFingerprintSHA256 != "" {
 			sha256FP = info.CAFingerprintSHA256
+			shortFP = FormatShortFingerprint(info.CAFingerprintSHA256)
 		}
 		sha384FP = info.CAFingerprintSHA384
 	}
 	escName := html.EscapeString(cleanName)
 	escHTTPS := html.EscapeString(httpsURL)
 	escSHA256 := html.EscapeString(sha256FP)
+	escShortFP := html.EscapeString(shortFP)
 	escSHA384 := html.EscapeString(sha384FP)
 
+	var verifyRow string
+	if escShortFP != "" {
+		verifyRow = fmt.Sprintf(`<div class="row"><span>Verify (OS)</span><code><strong>%s</strong></code></div>`, escShortFP)
+	}
 	var sha384Row string
 	if escSHA384 != "" {
 		sha384Row = fmt.Sprintf(`<div class="row"><span>CA SHA-384</span><code>%s…%s</code></div>`, escSHA384[:min(16, len(escSHA384))], escSHA384[max(0, len(escSHA384)-12):])
@@ -90,10 +97,12 @@ func RenderTrustOnboardingHTML(nodeName, httpsURL string, info *CertInfo) string
     <a class="btn secondary" href="/ca.mobileconfig">1b. Install Profile — iPhone / iPad (.mobileconfig)</a>
     <a class="btn outline" href="%s">2. Open HTTPS Portal &rarr;</a>
     <div class="meta">
+      %s
       <div class="row"><span>CA SHA-256</span><code>%s</code></div>
       %s
     </div>
     <ol>
+      <li><strong>Verify on shared Wi-Fi:</strong> Match the <em>Verify (OS)</em> prefix &amp; suffix above against the <strong>OS-computed SHA-256</strong> shown in iOS Settings &rarr; Profile &rarr; More Details or Android's cert prompt (and against <code>go-share qr</code> on your trusted computer).</li>
       <li><strong>iPhone / iPad (Safari):</strong> Tap <em>Install Profile (.mobileconfig)</em> &rarr; Allow &rarr; Settings &rarr; Profile Downloaded &rarr; Install &rarr; General &rarr; About &rarr; Certificate Trust Settings &rarr; enable full trust.</li>
       <li><strong>Android:</strong> Tap <em>Download Root CA (.crt)</em> &rarr; Settings &rarr; Security &rarr; Encryption &amp; credentials &rarr; Install a certificate &rarr; CA certificate.</li>
       <li><strong>Windows / Linux / macOS:</strong> Run <code>go-share trust-ca</code> in a terminal.</li>
@@ -101,7 +110,7 @@ func RenderTrustOnboardingHTML(nodeName, httpsURL string, info *CertInfo) string
   </div>
 </div>
 </body>
-</html>`, escName, escName, escHTTPS, escSHA256, sha384Row)
+</html>`, escName, escName, escHTTPS, verifyRow, escSHA256, sha384Row)
 }
 
 // BuildMobileConfig wraps a PEM-encoded local Root CA into a signed-safe Apple Configuration
@@ -118,8 +127,8 @@ func BuildMobileConfig(nodeName string, caCertPEM []byte, info *CertInfo) ([]byt
 	if err != nil {
 		return nil, fmt.Errorf("parse CA certificate: %w", err)
 	}
-	if !cert.IsCA {
-		return nil, errors.New("certificate is not a CA certificate")
+	if !IsSelfSignedCA(cert) {
+		return nil, errors.New("certificate must be a self-signed Root CA certificate")
 	}
 
 	cleanName := strings.TrimSpace(nodeName)
