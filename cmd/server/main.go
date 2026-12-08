@@ -663,10 +663,11 @@ func runServe(args []string, errOut io.Writer) error {
 			go meshCatalog.BroadcastFile(context.Background(), f)
 			go meshTransfers.EnqueueForReplicatePolicy(context.Background(), f)
 		},
-		func(fileID string) {
+		func(ownerID, fileID string) {
 			eventBroker.Publish(events.Event{
-				Type: events.TypeFileDeleted,
-				Data: map[string]any{"file_id": fileID},
+				Type:   events.TypeFileDeleted,
+				UserID: ownerID,
+				Data:   map[string]any{"file_id": fileID},
 			})
 			go meshCatalog.BroadcastDelete(context.Background(), fileID)
 		},
@@ -745,6 +746,9 @@ func runServe(args []string, errOut io.Writer) error {
 		redirectSrv = &http.Server{
 			Addr:              cfg.HTTPRedirectAddr,
 			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       10 * time.Second,
+			WriteTimeout:      10 * time.Second,
+			IdleTimeout:       30 * time.Second,
 			Handler:           newHTTPRedirectHandler(httpsPort, localNode.Name, caCertPEM, tlsCertInfo),
 		}
 		go func() {

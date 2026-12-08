@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"go-share/internal/crypto"
 	"go-share/internal/domain"
 	"go-share/internal/httpapi"
 	"go-share/internal/service"
@@ -246,5 +247,154 @@ func TestUploadSessionQuotaBoundPerUser(t *testing.T) {
 	}
 	if errBody.Code != "quota_exceeded" {
 		t.Fatalf("65th upload session error code = %q, want %q", errBody.Code, "quota_exceeded")
+	}
+}
+
+func TestTrashedPQCFileBlocksEnvelopeEndpointsAndKeySizeLimit(t *testing.T) {
+	env := newTestEnv(t, 1000, 1000)
+	aliceID, aliceToken, _ := env.registerUser(t, "alice-pqc-sec@example.com", "Alice", "StrongPass#12345")
+	bobID, bobToken, _ := env.registerUser(t, "bob-pqc-sec@example.com", "Bob", "StrongPass#12345")
+
+	aliceKP, err := crypto.GenerateRecipientKeyPair(crypto.KEM_MLKEM1024)
+	if err != nil {
+		t.Fatalf("GenerateRecipientKeyPair(alice): %v", err)
+	}
+	bobKP, err := crypto.GenerateRecipientKeyPair(crypto.KEM_MLKEM1024)
+	if err != nil {
+		t.Fatalf("GenerateRecipientKeyPair(bob): %v", err)
+	}
+
+	// Oversized encrypted_private_key (> 16 KiB) must be rejected with 400 Bad Request.
+	oversizedResp := env.doJSON(t, http.MethodPost, "/api/v1/auth/keys", aliceToken, service.RegisterPQCKeyInput{
+		Algorithm:           string(crypto.KEM_MLKEM1024),
+		PublicKey:           aliceKP.EncapsulationKey,
+		EncryptedPrivateKey: make([]byte, (16<<10)+1),
+	}, nil)
+	oversizedResp.Body.Close()
+	if oversizedResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("oversized encrypted_private_key status = %d, want 400", oversizedResp.StatusCode)
+	}
+
+	regAlice := env.doJSON(t, http.MethodPost, "/api/v1/auth/keys", aliceToken, service.RegisterPQCKeyInput{
+		Algorithm:           string(crypto.KEM_MLKEM1024),
+		PublicKey:           aliceKP.EncapsulationKey,
+		EncryptedPrivateKey: []byte("alice-encrypted-sk"),
+	}, nil)
+	regAlice.Body.Close()
+	if regAlice.StatusCode != http.StatusCreated {
+		t.Fatalf("register Alice key status = %d, want 201", regAlice.StatusCode)
+	}
+
+	regBob := env.doJSON(t, http.MethodPost, "/api/v1/auth/keys", bobToken, service.RegisterPQCKeyInput{
+		Algorithm:           string(crypto.KEM_MLKEM1024),
+		PublicKey:           bobKP.EncapsulationKey,
+		EncryptedPrivateKey: []byte("bob-encrypted-sk"),
+	}, nil)
+	var bobKey domain.UserPQCKey
+	_ = json.NewDecoder(regBob.Body).Decode(&bobKey)
+	regBob.Body.Close()
+	if regBob.StatusCode != http.StatusCreated {
+		t.Fatalf("register Bob key status = %d, want 201", regBob.StatusCode)
+	}
+
+	upResp, uploaded := env.uploadFile(t, aliceToken, "pqc-secret.bin", []byte("quantum-secret-payload"), map[string]string{
+		"encryption_mode": "pqc",
+	}, nil)
+	upResp.Body.Close()
+	if upResp.StatusCode != http.StatusCreated || uploaded == nil {
+		t.Fatalf("pqc upload failed: status=%d", upResp.StatusCode)
+	}
+
+	envResp := env.doJSON(t, http.MethodGet, "/api/v1/files/"+uploaded.ID+"/envelope", aliceToken, nil, nil)
+	var aliceEnv domain.FileKeyEnvelope
+	_ = json.NewDecoder(envResp.Body).Decode(&aliceEnv)
+	envResp.Body.Close()
+	if envResp.StatusCode != http.StatusOK {
+		t.Fatalf("get Alice envelope status = %d, want 200", envResp.StatusCode)
+	}
+
+	aliceAAD := crypto.BuildRecipientEnvelopeAAD(uploaded.ID, aliceID, crypto.KEMAlgorithm(aliceEnv.Algorithm))
+	dek, err := crypto.DecapsulateDEK(aliceKP.DecapsulationKey, &crypto.WrappedRecipientDEK{
+		Algorithm:  crypto.KEMAlgorithm(aliceEnv.Algorithm),
+		Encap:      aliceEnv.Encap,
+		Ciphertext: aliceEnv.WrappedDEK,
+	}, aliceAAD)
+	if err != nil {
+		t.Fatalf("DecapsulateDEK(alice): %v", err)
+	}
+
+	bobAAD := crypto.BuildRecipientEnvelopeAAD(uploaded.ID, bobID, crypto.KEMAlgorithm(bobKey.Algorithm))
+	bobWrapped, err := crypto.EncapsulateDEK(crypto.KEMAlgorithm(bobKey.Algorithm), bobKey.PublicKey, dek, bobAAD)
+	if err != nil {
+		t.Fatalf("EncapsulateDEK(bob): %v", err)
+	}
+
+	bobEnvelopeIn := service.RecipientEnvelopeInput{
+		KeyID:      bobKey.ID,
+		Algorithm:  string(bobWrapped.Algorithm),
+		Encap:      bobWrapped.Encap,
+		WrappedDEK: bobWrapped.Ciphertext,
+	}
+	shareResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+uploaded.ID+"/shares", aliceToken, service.ShareWithUserInput{
+		Email:           "bob-pqc-sec@example.com",
+		Role:            domain.ShareRoleViewer,
+		WrappedEnvelope: &bobEnvelopeIn,
+	}, nil)
+	shareResp.Body.Close()
+	if shareResp.StatusCode != http.StatusCreated {
+		t.Fatalf("share with Bob status = %d, want 201", shareResp.StatusCode)
+	}
+
+	preBobEnv := env.doJSON(t, http.MethodGet, "/api/v1/files/"+uploaded.ID+"/envelope", bobToken, nil, nil)
+	preBobEnv.Body.Close()
+	if preBobEnv.StatusCode != http.StatusOK {
+		t.Fatalf("pre-trash Bob envelope status = %d, want 200", preBobEnv.StatusCode)
+	}
+
+	trashResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+uploaded.ID+"/trash", aliceToken, nil, nil)
+	trashResp.Body.Close()
+	if trashResp.StatusCode != http.StatusOK {
+		t.Fatalf("trash file status = %d, want 200", trashResp.StatusCode)
+	}
+
+	postBobEnv := env.doJSON(t, http.MethodGet, "/api/v1/files/"+uploaded.ID+"/envelope", bobToken, nil, nil)
+	postBobEnv.Body.Close()
+	if postBobEnv.StatusCode != http.StatusNotFound {
+		t.Fatalf("trashed file Bob GET envelope status = %d, want 404", postBobEnv.StatusCode)
+	}
+
+	postPutEnv := env.doJSON(t, http.MethodPut, "/api/v1/files/"+uploaded.ID+"/envelopes/"+bobID, aliceToken, bobEnvelopeIn, nil)
+	postPutEnv.Body.Close()
+	if postPutEnv.StatusCode != http.StatusNotFound {
+		t.Fatalf("trashed file owner PUT envelope status = %d, want 404", postPutEnv.StatusCode)
+	}
+}
+
+func TestDropSessionQuotaBoundPerUser(t *testing.T) {
+	env := newTestEnv(t, 1000, 1000)
+	_, token, _ := env.registerUser(t, "quota-drop@example.com", "DropQuotaUser", "StrongPass#12345")
+
+	for i := 0; i < service.MaxDropSessionsPerUser; i++ {
+		resp := env.doJSON(t, http.MethodPost, "/api/v1/drop-sessions", token, service.CreateDropSessionInput{
+			Description: fmt.Sprintf("drop-%02d", i),
+		}, nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("drop session %d: status = %d, want 201", i+1, resp.StatusCode)
+		}
+	}
+
+	overflowResp := env.doJSON(t, http.MethodPost, "/api/v1/drop-sessions", token, service.CreateDropSessionInput{
+		Description: "drop-overflow",
+	}, nil)
+	var errBody httpapi.ErrorBody
+	_ = json.NewDecoder(overflowResp.Body).Decode(&errBody)
+	overflowResp.Body.Close()
+
+	if overflowResp.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("11th drop session status = %d, want 507", overflowResp.StatusCode)
+	}
+	if errBody.Code != "quota_exceeded" {
+		t.Fatalf("11th drop session error code = %q, want %q", errBody.Code, "quota_exceeded")
 	}
 }

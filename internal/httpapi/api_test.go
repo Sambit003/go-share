@@ -196,10 +196,11 @@ func newTestEnvWithJWTAlg(t *testing.T, rps float64, burst int, jwtAlg string) *
 			meshCatalog.BroadcastFile(t.Context(), f)
 			meshTransfers.EnqueueForReplicatePolicy(t.Context(), f)
 		},
-		func(fileID string) {
+		func(ownerID, fileID string) {
 			eventBroker.Publish(events.Event{
-				Type: events.TypeFileDeleted,
-				Data: map[string]any{"file_id": fileID},
+				Type:   events.TypeFileDeleted,
+				UserID: ownerID,
+				Data:   map[string]any{"file_id": fileID},
 			})
 			meshCatalog.BroadcastDelete(t.Context(), fileID)
 		},

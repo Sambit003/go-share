@@ -81,9 +81,10 @@ func decodeDNSName(msg []byte, offset int) (string, int, error) {
 	origNext := -1
 	cur := offset
 	jumps := 0
+	totalLen := 0
 
 	for {
-		if cur >= len(msg) {
+		if cur < 0 || cur >= len(msg) {
 			return "", 0, errors.New("truncated DNS name")
 		}
 		b := msg[cur]
@@ -116,6 +117,10 @@ func decodeDNSName(msg []byte, offset int) (string, int, error) {
 		cur++
 		if cur+length > len(msg) {
 			return "", 0, errors.New("truncated DNS label")
+		}
+		totalLen += length + 1
+		if totalLen > 255 {
+			return "", 0, errors.New("DNS name exceeds 255 bytes")
 		}
 		labels = append(labels, string(msg[cur:cur+length]))
 		cur += length
@@ -198,6 +203,11 @@ func decodeDNSMessage(raw []byte) (dnsMessage, error) {
 	nsCount := int(binary.BigEndian.Uint16(raw[8:10]))
 	arCount := int(binary.BigEndian.Uint16(raw[10:12]))
 
+	rem := len(raw) - dnsHeaderSize
+	if qdCount > rem/5 || anCount > rem/11 || nsCount > rem/11 || arCount > rem/11 {
+		return dnsMessage{}, errors.New("dns header record count exceeds packet size")
+	}
+
 	off := dnsHeaderSize
 	for i := 0; i < qdCount; i++ {
 		name, next, err := decodeDNSName(raw, off)
@@ -219,7 +229,7 @@ func decodeDNSMessage(raw []byte) (dnsMessage, error) {
 	}
 
 	readRecords := func(count int) ([]dnsRecord, error) {
-		out := make([]dnsRecord, 0, count)
+		out := make([]dnsRecord, 0, min(count, 64))
 		for i := 0; i < count; i++ {
 			name, next, err := decodeDNSName(raw, off)
 			if err != nil {

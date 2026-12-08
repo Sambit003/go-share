@@ -10,6 +10,12 @@ import (
 	"go-share/internal/repository"
 )
 
+const (
+	maxEncryptedPrivateKeyBytes = 16 << 10
+	maxEnvelopeEncapBytes       = 4096
+	maxEnvelopeWrappedDEKBytes  = 512
+)
+
 // RegisterPQCKeyInput registers or rotates a user's post-quantum encapsulation key.
 type RegisterPQCKeyInput struct {
 	Algorithm           string `json:"algorithm"`
@@ -62,6 +68,9 @@ func (s *PQCService) RegisterKey(ctx context.Context, userID string, in Register
 	if err := crypto.ValidateRecipientPublicKey(alg, in.PublicKey); err != nil {
 		return nil, domain.NewValidationError("public_key", err.Error())
 	}
+	if len(in.EncryptedPrivateKey) > maxEncryptedPrivateKeyBytes {
+		return nil, domain.NewValidationError("encrypted_private_key", "exceeds maximum size of 16384 bytes")
+	}
 
 	keyID, err := domain.NewUUID()
 	if err != nil {
@@ -106,6 +115,9 @@ func (s *PQCService) GetFileEnvelope(ctx context.Context, userID, fileID string)
 	if err != nil {
 		return nil, err
 	}
+	if !file.IsActive() {
+		return nil, domain.ErrNotFound
+	}
 	if file.OwnerID != userID {
 		if s.shares == nil {
 			return nil, domain.ErrForbidden
@@ -126,6 +138,9 @@ func (s *PQCService) PutRecipientEnvelope(ctx context.Context, ownerID, fileID, 
 	if err != nil {
 		return nil, err
 	}
+	if !file.IsActive() {
+		return nil, domain.ErrNotFound
+	}
 	if file.OwnerID != ownerID {
 		return nil, domain.ErrForbidden
 	}
@@ -143,8 +158,14 @@ func (s *PQCService) saveEnvelope(ctx context.Context, fileID, recipientID strin
 	if len(in.Encap) == 0 {
 		return nil, domain.NewValidationError("encap", "is required")
 	}
+	if len(in.Encap) > maxEnvelopeEncapBytes {
+		return nil, domain.NewValidationError("encap", "exceeds maximum size")
+	}
 	if len(in.WrappedDEK) == 0 {
 		return nil, domain.NewValidationError("wrapped_dek", "is required")
+	}
+	if len(in.WrappedDEK) > maxEnvelopeWrappedDEKBytes {
+		return nil, domain.NewValidationError("wrapped_dek", "exceeds maximum size")
 	}
 	keyID := in.KeyID
 	if keyID == "" {
