@@ -253,16 +253,26 @@ func renderConnectionCard(out io.Writer, title, qrURL string, details nodeRuntim
 
 	infoLines := buildConnectionInfoLines(title, qrURL, details, useColor)
 
+	// Prefix every rendered line with two unstyled spaces so column 0 always keeps
+	// the default terminal background. Otherwise terminals like Windows Terminal
+	// extend column-0 background colors into the left viewport padding on full rows
+	// but not on the trailing half-block row (creating an asymmetric notch).
+	const leftPad = "  "
+
 	// Side-by-side layout for compact/invert QR styles; stacked for wide large/ascii modes.
 	sideBySide := style == qr.TerminalCompact || style == qr.TerminalInvert
 	if !sideBySide {
 		fmt.Fprintln(out)
 		for _, line := range infoLines {
-			fmt.Fprintln(out, line)
+			if line == "" {
+				fmt.Fprintln(out)
+			} else {
+				fmt.Fprintf(out, "%s%s\n", leftPad, line)
+			}
 		}
 		fmt.Fprintln(out)
 		for _, ql := range qrLines {
-			fmt.Fprintln(out, ql)
+			fmt.Fprintf(out, "%s%s\n", leftPad, ql)
 		}
 		fmt.Fprintln(out)
 		return nil
@@ -287,9 +297,9 @@ func renderConnectionCard(out io.Writer, title, qrURL string, details nodeRuntim
 		}
 		infoIdx := row - infoOffset
 		if infoIdx >= 0 && infoIdx < len(infoLines) {
-			fmt.Fprintf(out, "%s%s%s\n", left, gutter, infoLines[infoIdx])
+			fmt.Fprintf(out, "%s%s%s%s\n", leftPad, left, gutter, infoLines[infoIdx])
 		} else {
-			fmt.Fprintln(out, left)
+			fmt.Fprintf(out, "%s%s\n", leftPad, left)
 		}
 	}
 	fmt.Fprintln(out)
