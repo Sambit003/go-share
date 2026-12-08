@@ -1,0 +1,407 @@
+# Go-Share Setup & Usage Guidebook
+
+> **Zero-cloud encrypted LAN file mesh** — built in pure Go (`CGO_ENABLED=0`, zero third-party core dependencies) with an embedded air-gapped Next.js Web UI, Dual-CA Post-Quantum TLS 1.3, Universal RAM Clipboard, WebDAV network drive, and Live Broadcast Rooms.
+>
+> **Prefer an offline / printable manual?** Download the branded **[Go-Share v0.3.0 PDF Guidebook](Go-Share-Guidebook-v0.3.0.pdf)** (13 pages, including architecture diagram, all 27 CLI commands & flags, REST API reference, and full troubleshooting playbook).
+
+---
+
+## Table of Contents
+
+1. [Installation & First-Run Setup](#1-installation--first-run-setup)
+2. [Padlock-Trusted LAN HTTPS & Mobile Onboarding](#2-padlock-trusted-lan-https--mobile-onboarding)
+3. [Multi-Node LAN Mesh & Dual-CA PKI](#3-multi-node-lan-mesh--dual-ca-pki)
+4. [File Vault, Camera Roll Backup, WebDAV & Desktop Integration](#4-file-vault-camera-roll-backup-webdav--desktop-integration)
+5. [Universal RAM Clipboard v2 & Mobile Shortcuts](#5-universal-ram-clipboard-v2--mobile-shortcuts)
+6. [Live Broadcast Rooms, Quick-Drop PINs, Share Links & Beam](#6-live-broadcast-rooms-quick-drop-pins-share-links--beam)
+7. [Security UX, Privacy Mode, Vault Lock & Verification](#7-security-ux-privacy-mode-vault-lock--verification)
+8. [Operations, Backups, OS Services & Troubleshooting](#8-operations-backups-os-services--troubleshooting)
+
+---
+
+## 1. Installation & First-Run Setup
+
+### Option A: Download Pre-Built Single Binary (Recommended)
+
+Download the latest archive for your OS/architecture (`windows/amd64`, `darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`) from [GitHub Releases](https://github.com/Sambit003/go-share/releases), extract `go-share`, and place it on your `PATH`.
+
+To upgrade an existing installation later with automatic SHA-384 verification:
+
+```bash
+go-share update --check
+go-share update
+```
+
+### Option B: Build From Source (Go 1.27+ & Node 20+)
+
+```bash
+git clone https://github.com/Sambit003/go-share.git
+cd go-share
+
+# 1. Build and embed the air-gapped Next.js Web UI into internal/webui/dist
+cd web && npm ci && npm run build:embed && cd ..
+
+# 2. Build the zero-dependency static Go binary
+CGO_ENABLED=0 go build -ldflags "-s -w" -o go-share ./cmd/server
+```
+
+> **Optional PostgreSQL build:** To compile with the native `pgx/v5` PostgreSQL driver instead of the default embedded WAL database (`DB_DRIVER=local`), run `go build -tags postgres -o go-share ./cmd/server`.
+
+### Option C: Docker & Docker Compose
+
+```bash
+# Single-node LAN appliance (host networking for mDNS + embedded localdb)
+docker compose -f docker-compose.lan.yml up -d
+
+# Full cluster stack (Go-Share + PostgreSQL 16 + MinIO S3)
+docker compose up -d --build
+```
+
+### First-Run Bootstrap
+
+Go-Share needs **zero manual config**. On first launch it generates 256-bit `JWT_SECRET` and `STORAGE_MASTER_KEY` secrets (`0600` permissions), mints an **ML-DSA-87** (FIPS 204) node identity key, provisions a **3-tier Name-Constrained LAN PKI Root CA**, and prints a terminal QR code:
+
+```bash
+# Interactive setup (or pass --non-interactive)
+go-share init
+
+# Audit config permissions, key strength, and directories
+go-share doctor
+
+# Start foreground server (prints LAN URLs, Root CA SHA-256, and terminal QR)
+go-share serve
+```
+
+Or initialize and start in one command:
+
+```bash
+go-share serve --auto-init
+```
+
+### Background Daemon & Everyday CLI Lifecycle
+
+```bash
+go-share start            # Start detached in background with rotating JSONL logs
+go-share status           # Check health, node ID, reachable URLs, and peers
+go-share status --qr      # Reprint the connection QR card
+go-share open             # Open the Go-Share Web Portal in your default browser
+go-share logs -f          # Live-tail structured server logs
+go-share restart          # Gracefully drain & restart
+go-share stop             # Graceful shutdown (drains SSE, mDNS, and localdb WAL)
+```
+
+### Default OS Data & Config Locations
+
+| OS | Config File (`go-share.env`) | Data Directory (`state`, `uploads`, `certs`, `logs`) |
+| :--- | :--- | :--- |
+| **Windows** | `%APPDATA%\go-share\go-share.env` | `%LOCALAPPDATA%\go-share\data\` |
+| **macOS** | `~/Library/Application Support/go-share/go-share.env` | `~/Library/Application Support/go-share/data/` |
+| **Linux** | `~/.config/go-share/go-share.env` | `~/.local/share/go-share/data/` |
+
+---
+
+## 2. Padlock-Trusted LAN HTTPS & Mobile Onboarding
+
+Go-Share runs **HTTPS-first** on `:8443` with **Hybrid Post-Quantum TLS 1.3** (`X25519MLKEM768` / `SecP384r1MLKEM1024`) and listens on `:8080` for automatic HTTP→HTTPS redirects and `/trust` phone onboarding.
+
+Because Go-Share uses a **Mesh-Wide 3-Tier PKI (`CA₁` → Per-Node `Sub-CA` → 30-day `Leaf`)** with **Critical RFC 5280 LAN Name Constraints**, your Root CA can *only* sign private LAN IPs and `.local` hostnames (never public websites like `google.com` or your bank) — and **you only trust the Root CA once per device**, even if you add more laptops/servers to your mesh later!
+
+### Step 1: Trust on Desktop (1 Command)
+
+```bash
+go-share trust-ca
+```
+
+This installs the local Root CA into your OS trust store (Windows User Root store, macOS System Keychain, or Linux `ca-certificates`).
+
+### Step 2: Trust Once on iPhone / Android
+
+1. Print the onboarding QR code in your terminal (or open **Security → Local HTTPS Root CA** in the Web UI):
+   ```bash
+   go-share qr --trust
+   ```
+2. Scan the QR code with your phone camera to open `http://<your-lan-ip>:8080/trust`.
+3. **Verify the Root CA SHA-256 fingerprint** displayed on `/trust` matches the `CA SHA256: XXXX XXXX … XXXX XXXX` shown in your server terminal or `/security` page (anti-MITM check).
+4. Install the certificate:
+   * **iOS / iPadOS:** Tap **Download iOS Profile (`.mobileconfig`)** → **Settings → Profile Downloaded → Install** → **Settings → General → About → Certificate Trust Settings** → enable full trust for **Go-Share Local Root CA**.
+   * **Android:** Tap **Download Root CA (`.crt`)** → **Settings → Security → Encryption & credentials → Install a certificate → CA certificate** → select `go-share-ca.crt`.
+
+> **Upgrading an older HTTP-only setup:** Run `go-share tls enable && go-share trust-ca`.
+
+---
+
+## 3. Multi-Node LAN Mesh & Dual-CA PKI
+
+Pair multiple machines (Windows PC, MacBook, Linux workstation, Raspberry Pi) on your LAN so your accounts, file catalog, encrypted file replicas, and RAM clipboard sync seamlessly — **zero cloud servers involved**.
+
+### Discovering LAN Nodes
+
+```bash
+go-share discover
+```
+
+Go-Share automatically broadcasts and discovers `_goshare._tcp.local.` over RFC 6762/6763 mDNS/DNS-SD and dynamically refreshes TLS SANs if your Wi-Fi IP changes after sleep/wake.
+
+### Pairing Two Nodes (Web UI — Recommended)
+
+1. On **Node A** (your first/Founder node), open **LAN Mesh (`/nodes`)** → click **Generate 6-Digit Code**.
+2. Confirm your password in the **Step-Up Verification** prompt.
+3. Click **Reveal Code & QR** to display the 5-minute one-time code and pinned QR (carries both ML-DSA-87 `pqc_fp` and `root_ca_fp` pins).
+   * *Opened by mistake?* Click **Cancel Offer** to revoke it immediately.
+4. On **Node B**, open **LAN Mesh (`/nodes`)** → click **Scan QR** (or paste Node A's URL + 6-digit code) → click **Pair Node**.
+
+### Pairing Headlessly via CLI
+
+```bash
+# Inspect live Dual-CA PKI role, epoch, Sub-CA expiry, and clock offset
+go-share mesh status
+
+# List discovered & paired peers
+go-share mesh peers
+
+# Pair interactively or with an explicit peer URL & code
+go-share mesh pair --peer https://192.168.0.129:8443 --code 482910
+
+# Unpair a node
+go-share mesh unpair <NODE_ID>
+```
+
+### How Dual-CA Active-Standby + Sub-CA Enrollment Works
+
+```text
+  CA₁ (Founder Root CA · 5y · MaxPathLen=2)
+   ├── CrossCert (90d rolling · MaxPathLen=1) ──▶ CA₂ (Standby Root CA)
+   │                                               └── Signs Member Sub-CAs if CA₁ is offline!
+   ├── Sub-CA (Node A · 45d · MaxPathLen=0 · Critical LAN Name Constraints) ──▶ 30d Leaf
+   └── Sub-CA (Node B · 45d · MaxPathLen=0 · Critical LAN Name Constraints) ──▶ 30d Leaf
+```
+
+* **Trust Once on Mobile:** Your phone trusts `CA₁` once. Every newly paired node automatically completes a **TLS 1.3 channel-bound CSR enrollment** (`ExportKeyingMaterial`) and receives its own 45-day Sub-CA signed by `CA₁`. Your phone immediately trusts Node B, Node C, etc. with a green padlock — **no second CA download needed**.
+* **Founder Offline Resilience:** The first enrolled peer is automatically elected **Standby `CA₂`** and holds a rolling 90-day Name-Constrained Cross-Certificate signed by `CA₁`. Even if your Founder laptop is powered off, `CA₂` keeps signing renewals and onboarding new peers.
+* **Zero-Downtime Root CA Rotation:** From **Security (`/security`)** (requires password step-up) or via `go-share mesh rotate-root` / `go-share tls rotate-root`, Go-Share rotates to a new Root CA with a 90-day transition Cross-Certificate so existing phones don't break mid-rotation.
+* **Cloned VM / Duplicate NodeID Protection:** Ephemeral per-boot nonces detect copied signing keys on the LAN and display a red alert banner in `/security`.
+
+---
+
+## 4. File Vault, Camera Roll Backup, WebDAV & Desktop Integration
+
+### Encrypted File Vault (`/`)
+
+* **Drag & Drop Anywhere:** Drop individual files or entire nested folders onto the Web UI. Uploads stream in **256 KiB resumable chunks** with pause/resume/cancel and real-time throughput in the Upload Dock.
+* **Three Encryption Modes:**
+  * **Managed (Default):** Streaming `GSHR` v2 chunked `AES-256-GCM + HKDF-SHA384` with random 256-bit DEK wrapped by `STORAGE_MASTER_KEY`.
+  * **Zero-Knowledge Passphrase:** DEK wrapped with your per-file passphrase (never stored on the server); prompts with a masked decrypt dialog on download.
+  * **Unencrypted:** Plaintext storage for non-sensitive media if desired.
+* **Quick Look & `O(1)` Streaming Media:** Preview images, PDFs, code, audio, and seekable encrypted video directly in the browser, or click **Copy Stream URL (VLC)** to play directly in VLC/mpv.
+* **Multi-Select Batch ZIP:** Select multiple files → click **Download ZIP** to stream a single on-the-fly ZIP archive in `O(1)` RAM.
+* **Versions, Trash & Local Eviction:** Overwriting a filename preserves previous versions; deleting moves files to a **7-day Trash**; if a file is replicated on a paired peer, you can **Evict Local Copy** to free disk space while keeping it downloadable on demand.
+
+### Camera Roll LAN Photo Backup
+
+Click **Photos** on the Files page (mobile or desktop) to select photos/videos from your camera roll. Go-Share hashes each file locally with **SHA-384** (`POST /api/v1/files/dedup-check`), automatically skips photos already backed up to your vault, and streams only new photos into `/Photos/YYYY-MM`.
+
+### Native OS Network Drive (WebDAV `/dav/`)
+
+Mount your Go-Share vault directly in your OS file manager using your Go-Share email & password (requires HTTPS when TLS is enabled):
+
+* **Windows Explorer:**
+  ```powershell
+  net use Z: "https://<your-lan-ip>:8443/dav/" /user:you@lan.local *
+  ```
+  *(Or File Explorer → Map Network Drive → paste `https://<your-lan-ip>:8443/dav/`.)*
+* **macOS Finder:** Press `⌘K` (Go → Connect to Server) → enter `https://<your-lan-ip>:8443/dav/`.
+* **iOS / iPadOS Files App:** Tap `•••` → **Connect to Server** → enter `https://<your-lan-ip>:8443/dav/`.
+* **Linux Files (GNOME/Nautilus):**
+  ```bash
+  gio mount davs://<your-lan-ip>:8443/dav/
+  ```
+
+### Desktop Right-Click Context Menu (With Native Go-Share Icon)
+
+Send any file or folder straight to your LAN mesh from your OS file manager:
+
+```bash
+# Install right-click "Send with Go-Share" (Windows HKCU, Linux .desktop/Dolphin, macOS script)
+go-share context-menu install
+
+# Or always target one specific node
+go-share context-menu install --to macbook
+
+# Inspect or remove
+go-share context-menu status
+go-share context-menu uninstall
+```
+
+On Windows, this installs a multi-resolution `go-share.ico` into `%LOCALAPPDATA%\go-share\go-share.ico` (no admin required). On Linux, it installs scalable SVG + 256px PNG hicolor icons (`Icon=go-share`).
+
+### System Tray & CLI Folder Sync
+
+```bash
+# Native Windows/Linux system tray app (with optional OS login autostart)
+go-share tray
+go-share tray --install-autostart
+
+# One-shot verified upload (file or directory) to a peer or --all paired nodes
+go-share send ./report.pdf --all
+go-share send ./assets --to macbook
+
+# Watch a directory (one-way auto-upload)
+go-share watch ./exports --all --interval 2s
+
+# Bidirectional folder sync (respects .goshareignore, creates safe conflict copies)
+go-share sync ./notes --folder notes --all
+```
+
+### Mobile PWA Share Sheet
+
+Install Go-Share to your phone's Home Screen (Chrome/Edge/Safari PWA). Whenever you tap **Share → Go-Share** from Photos, Files, or your browser, Go-Share opens `/share-target` where you can **Upload to Vault**, **Beam to Paired Nodes**, or **Send directly to LAN Clipboard** (including screenshots!).
+
+---
+
+## 5. Universal RAM Clipboard v2 & Mobile Shortcuts
+
+Go-Share's clipboard is **100% volatile RAM-only** — encrypted with a fresh per-boot `AES-256-GCM` key, never written to disk or WAL, and explicitly zeroed on expiry, eviction, or wipe.
+
+### Capabilities
+
+* **Encrypted RAM History Ring:** Holds up to **20 items** (16 MiB cap per user) supporting both **UTF-8 text (up to 128 KiB)** and **PNG/JPEG/WebP screenshots (up to 8 MiB)**.
+* **Smart Auto-Classification:** Automatically tags items as `Secret` (AWS keys, JWTs, PEM keys, `ghp_`/`sk-` tokens → shorter 60s default TTL & auto-masked), `Image`, `Link`, `Code`, `Color` (with live swatch), or `Text`.
+* **Masked by Default + Copy Without Revealing:** Every history card starts masked so shoulder-surfers cannot read tokens or screenshots; clicking **Copy** copies straight to your OS clipboard without unmasking it on screen.
+* **Pin in RAM & Save to Vault:** Pin an important snippet until server restart, or click **Save to Vault** to permanently archive a screenshot or note into `/clipboard`.
+* **Mesh-Wide Wipe Tombstones:** Holding **Hold to Wipe All** (or deleting a single card) gossips a signed tombstone so paired LAN nodes zero the secret from RAM simultaneously.
+
+### Native Zero-Subprocess OS Clipboard Auto-Sync
+
+Go-Share includes a native OS bridge (`Windows user32.dll`, `macOS Pasteboard`, `Linux Wayland/X11`) that syncs `Ctrl+C` and `Win+Shift+S` screenshots automatically with **0% idle CPU** and **zero PowerShell spawning**.
+
+**Password-Manager Safe:** Automatically detects and skips concealed secrets from 1Password, Bitwarden, KeePassXC, Apple Passwords, and Windows Cloud Clipboard (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory=0`, `org.nspasteboard.ConcealedType`, `x-kde-passwordManagerHint=secret`).
+
+Enable it in any of three ways:
+
+1. **Web UI Toggle (Easiest):** Open **Universal Clipboard (`/clipboard`)** and flip **OS Auto-Sync** on/off anytime without restarting the server.
+2. **Server Flag / Env:** Start with `go-share serve --clip-sync` (or set `CLIPBOARD_SYNC=true` in `go-share.env`).
+3. **Standalone CLI Bridge** (auto-refreshes JWT indefinitely):
+   ```bash
+   go-share clip sync --email you@lan.local --password "your-password"
+   go-share clip set "hello mesh"
+   go-share clip get
+   ```
+
+### Mobile Shortcuts (iPhone Back-Tap & Android Quick Tile)
+
+Because mobile OSes sandbox background clipboard daemons, Go-Share supports **scoped, revocable clipboard-only tokens (`gsc_...`)**:
+
+1. Open **Universal Clipboard (`/clipboard`)** → click **Mobile Shortcuts**.
+2. Confirm your password (Step-Up Verification) and mint a named token (e.g., `iPhone Back-Tap`, 30-day TTL).
+3. Copy the token into **Apple Shortcuts** (`Get Clipboard` → `POST https://<lan-ip>:8443/api/v1/clipboard` with header `X-Clipboard-Token: gsc_...`) or **Android HTTP Shortcuts**.
+4. Bind the shortcut to **iPhone Back-Tap** or the **Action Button** to push your phone clipboard directly to your PC's `Ctrl+V`.
+
+> **Strict least privilege:** `gsc_...` tokens are hashed with SHA-256 on disk, restricted exclusively to clipboard endpoints, and strictly return `401 Unauthorized` on `/api/v1/files`, `/api/v1/mesh/*`, WebDAV, and PKI routes. Revoke a lost phone's token in 1 click.
+
+---
+
+## 6. Live Broadcast Rooms, Quick-Drop PINs, Share Links & Beam
+
+### Live Broadcast Rooms (`/room`)
+
+Create ephemeral real-time LAN rooms (15m to 24h TTL) for classrooms, team standups, or quick multi-device collaboration:
+
+* **Optional Room Passphrase:** Protected via salted constant-time SHA-256 + 10-attempt lockout (`POST /api/v1/rooms/{code}/unlock` issues an opaque `X-Room-Token` so passphrases never appear in URLs).
+* **Live Feed:** Drop files, paste links, or post multi-line fenced code blocks (```` ```go ... ``` ````) with 1-click Copy — streams live to all participants via SSE and auto-wipes when closed.
+
+### Guest Quick-Drop (`/drop`)
+
+Need someone on your Wi-Fi to send you files without creating an account?
+
+1. Open **Quick-Drop (`/drop`)** → set TTL & max files → click **Generate 6-Digit PIN** (masked by default with Eye toggle).
+2. Let your guest scan the QR code or enter the 6-digit PIN at `https://<lan-ip>:8443/drop`. Files land encrypted in your vault immediately.
+
+### Public Share Links (`/s/<token>`)
+
+Click **Share & QR** on any file to create a link with optional **expiration TTL**, **max downloads (burn-after-reading)**, and **link password**. Newly generated links are masked by default with an amber reminder if no password was set. Every file also exposes a downloadable **ML-DSA-87 signed provenance manifest**.
+
+### Beam (`go-share beam`)
+
+Send a URL or private note straight to another paired device's browser (notes stay hidden behind a **Copy** action in the toast so secrets never flash on screen):
+
+```bash
+go-share beam https://example.com/docs --all --title "API Docs"
+go-share beam "deploy token note" --to macbook
+```
+
+---
+
+## 7. Security UX, Privacy Mode, Vault Lock & Verification
+
+### Built-In Shoulder-Surfing & Session Protection
+
+| Feature | Shortcut / Location | What It Protects |
+| :--- | :--- | :--- |
+| **Privacy / Screen-Share Mode** | `Ctrl/⌘ + Shift + P` or Header Eye icon | Globally blurs filenames, thumbnails, folders, clipboard, PINs, share URLs, peer IPs, sidebar email, Audit details/IPs, and Network JSON while keeping public Root CA SHA-256 visible |
+| **Vault Lock + Idle Auto-Lock** | `Ctrl/⌘ + Shift + L` or Header Lock icon | Unmounts all sensitive page trees behind a password-protected lock screen while background uploads keep running. Configure `Off / 5m / 15m / 30m` idle timeout in **Security (`/security`)** |
+| **Password Step-Up ("Sudo Mode")** | Automatic 3-min grace window | Requires password confirmation (`POST /api/v1/auth/verify-password`, 5-attempt lockout) before **Rotate Root CA**, **Generate Pairing Code**, **Unpair Node**, **Empty Trash**, and **Mint Shortcut Token** |
+| **HttpOnly Refresh Cookies** | Automatic on Web UI | 7-day refresh tokens live strictly in `HttpOnly; SameSite=Strict; Path=/api/v1/auth` cookies (`Secure` over HTTPS); short-lived access tokens stay in JS memory only (**zero tokens in `localStorage`**) |
+
+### Offline Post-Quantum Verification (FIPS 204 ML-DSA-87)
+
+```bash
+# Verify a downloaded file against its signed provenance manifest offline
+go-share verify \
+  --file ./archive.zip \
+  --manifest ./archive.zip.manifest.json \
+  --pubkey https://<your-lan-ip>:8443/.well-known/pqc-keys.json
+
+# Verify the SHA-384 hash-chained, ML-DSA-87 signed audit log for tampering
+go-share audit-verify \
+  --log ./data/audit/audit.jsonl \
+  --pubkey https://<your-lan-ip>:8443/.well-known/pqc-keys.json
+
+# Sign any arbitrary local file or release checksum list with your ML-DSA-87 key
+go-share sign-file --file ./SHA256SUMS.txt
+```
+
+---
+
+## 8. Operations, Backups, OS Services & Troubleshooting
+
+### Verified Encrypted Backups & Restore
+
+```bash
+# Create a SHA-256 verified backup archive (config + embedded DB + certs + encrypted blobs)
+go-share backup --output ./go-share-backup.tar.gz
+
+# Restore and verify checksums cleanly into a target directory
+go-share restore --input ./go-share-backup.tar.gz --target-dir ./restored-node
+```
+
+### Hardened OS Service Templates
+
+Production service definitions are bundled in [`deploy/`](../deploy):
+* **Linux (`systemd`):** [`deploy/systemd/go-share.service`](../deploy/systemd/go-share.service)
+* **macOS (`launchd`):** [`deploy/launchd/com.goshare.server.plist`](../deploy/launchd/com.goshare.server.plist)
+* **Windows Service:** [`deploy/windows/install-service.ps1`](../deploy/windows/install-service.ps1)
+
+### Key Environment Variables
+
+See [`.env.example`](../.env.example) for the complete reference. Environment variables always override `go-share.env`.
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `HTTP_ADDR` | `:8443` *(TLS)* / `:8080` | Primary server bind port |
+| `HTTP_REDIRECT_ADDR` | `:8080` | Plain HTTP → HTTPS redirect & `/trust` phone onboarding port |
+| `BIND_MODE` | `lan` | `lan`, `loopback`, `all`, or `interface:<name>` |
+| `LAN_ONLY` | `true` | Enforce private LAN / VPN / loopback CIDR allowlist |
+| `TLS_MODE` | `auto` | `auto` (Dual-CA PQC LAN PKI), `custom`, or `off` |
+| `TLS_ALLOW_CGNAT` | `false` | Opt-in to include `100.64.0.0/10` (Tailscale/CGNAT) in Sub-CA Name Constraints |
+| `PQC_PROFILE` | `hybrid` | `hybrid` (`X25519MLKEM768` / `SecP384r1MLKEM1024`) or `cnsa2` (strict) |
+| `CLIPBOARD_SYNC` | `false` | Start built-in native OS clipboard bridge active on boot (`--clip-sync`) |
+| `DB_DRIVER` | `local` | `local` (embedded CRC32C WAL), `postgres` (`-tags postgres`), or `memory` |
+| `STORAGE_DRIVER` | `local` | `local` filesystem or `s3` (AWS S3 / MinIO / Cloudflare R2) |
+
+### Troubleshooting
+
+* **`tls: unknown certificate` in server logs when opening from phone/browser:** Your device hasn't trusted the local Root CA yet. Run `go-share trust-ca` on desktop or open `http://<lan-ip>:8080/trust` on your phone (and on iOS, remember **Settings → General → About → Certificate Trust Settings**).
+* **`.local` mDNS URL doesn't resolve on Windows/Android:** Use the direct LAN IP printed in the startup banner (`https://192.168.x.x:8443`) or `https://127.0.0.1:8443` locally.
+* **Windows Firewall blocking phone access:** Allow inbound TCP `8443` and `8080` (and UDP `5353` for mDNS) on Private networks for `go-share.exe`.
+* **Using Tailscale / ZeroTier across subnets:** Set `TLS_ALLOW_CGNAT=true` in `go-share.env`, restart, and rotate Sub-CA/Root CA so `100.64.0.0/10` is permitted by Name Constraints.
+* **Windows 11 right-click menu:** Classic HKCU Explorer verbs appear under **Show more options** (or `Shift + Right-Click`).
