@@ -36,6 +36,7 @@ func MeshPeerFromContext(ctx context.Context) *domain.TrustedPeer {
 type meshHandler struct {
 	registry       *mesh.PeerRegistry
 	pairing        *mesh.PairingService
+	pki            *mesh.PKIService
 	identitySync   *mesh.IdentitySyncService
 	catalog        *mesh.CatalogService
 	queue          *mesh.TransferQueue
@@ -807,4 +808,75 @@ func (h *meshHandler) requireSignedPeer(next http.Handler) http.Handler {
 		ctx := context.WithValue(r.Context(), meshPeerCtxKey{}, peer)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// pkiStatus serves GET /api/v1/mesh/pki/status (Bearer) exposing local Mesh PKI hierarchy & renewal posture.
+func (h *meshHandler) pkiStatus(w http.ResponseWriter, r *http.Request) {
+	if h.pki == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_pki_unavailable", "mesh PKI service is not configured", "")
+		return
+	}
+	writeJSON(w, http.StatusOK, h.pki.Status())
+}
+
+// pkiChallenge serves POST /api/v1/mesh/pki/challenge enforcing TLS 1.3 channel binding.
+func (h *meshHandler) pkiChallenge(w http.ResponseWriter, r *http.Request) {
+	if h.pki == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_pki_unavailable", "mesh PKI service is not configured", "")
+		return
+	}
+	var req mesh.PKIChallengeRequest
+	if err := decodeJSON(r, &req, 16<<10); err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	resp, err := h.pki.IssueChallenge(r.Context(), r.TLS, req)
+	if err != nil {
+		if errors.Is(err, mesh.ErrTLS13Required) {
+			writeError(w, r, http.StatusUpgradeRequired, "tls13_required", err.Error(), "")
+			return
+		}
+		if errors.Is(err, mesh.ErrPKIRateLimited) {
+			writeError(w, r, http.StatusTooManyRequests, "rate_limited", err.Error(), "")
+			return
+		}
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// pkiEnroll serves POST /api/v1/mesh/pki/enroll and /api/v1/mesh/pki/renew enforcing TLS 1.3 channel binding
+// and ML-DSA-87 challenge-response authentication before zero-trust Sub-CA CSR signing.
+func (h *meshHandler) pkiEnroll(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if h.pki == nil {
+			writeError(w, r, http.StatusNotImplemented, "mesh_pki_unavailable", "mesh PKI service is not configured", "")
+			return
+		}
+		var req mesh.PKIEnrollRequest
+		if err := decodeJSON(r, &req, 128<<10); err != nil {
+			writeDomainError(w, r, h.logger, err)
+			return
+		}
+		resp, err := h.pki.HandleEnroll(r.Context(), r.TLS, req)
+		if err != nil {
+			if errors.Is(err, mesh.ErrTLS13Required) {
+				writeError(w, r, http.StatusUpgradeRequired, "tls13_required", err.Error(), "")
+				return
+			}
+			writeDomainError(w, r, h.logger, err)
+			return
+		}
+		if h.auditLog != nil {
+			_, _ = h.auditLog.Record(audit.RecordInput{
+				ActorID:  req.NodeID,
+				Action:   action,
+				TargetID: resp.MeshID,
+				RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+				Detail:   fmt.Sprintf("epoch=%d has_cross_cert=%t", resp.Epoch, len(resp.CrossCertPEM) > 0),
+			})
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}
 }

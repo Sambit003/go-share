@@ -23,6 +23,7 @@ import (
 	"go-share/internal/domain"
 	"go-share/internal/qr"
 	"go-share/internal/repository"
+	"go-share/internal/tlsutil"
 )
 
 const (
@@ -36,14 +37,16 @@ var ErrPairingLockedOut = errors.New("node pairing code locked after too many fa
 
 // PairingOffer is returned by Node A when initiating a time-boxed pairing window.
 type PairingOffer struct {
-	Code              string    `json:"code"`
-	NodeID            string    `json:"node_id"`
-	Name              string    `json:"name"`
-	URL               string    `json:"url"`
-	FingerprintSHA384 string    `json:"fingerprint_sha384"`
-	ExpiresAt         time.Time `json:"expires_at"`
-	QRPayload         string    `json:"qr_payload"`
-	QRSVG             string    `json:"qr_svg,omitempty"`
+	Code                  string    `json:"code"`
+	NodeID                string    `json:"node_id"`
+	Name                  string    `json:"name"`
+	URL                   string    `json:"url"`
+	FingerprintSHA384     string    `json:"fingerprint_sha384"`
+	RootCAFingerprint256  string    `json:"root_ca_fingerprint_sha256,omitempty"`
+	RootCAFingerprintShort string   `json:"root_ca_fingerprint_short,omitempty"`
+	ExpiresAt             time.Time `json:"expires_at"`
+	QRPayload             string    `json:"qr_payload"`
+	QRSVG                 string    `json:"qr_svg,omitempty"`
 }
 
 // AcceptPairingInput is sent by an authenticated user on Node B to pair with Node A.
@@ -51,6 +54,7 @@ type AcceptPairingInput struct {
 	PeerURL             string `json:"peer_url"`
 	Code                string `json:"code"`
 	ExpectedFingerprint string `json:"expected_fingerprint,omitempty"`
+	ExpectedRootCAFP    string `json:"expected_root_ca_fp,omitempty"`
 	PeerCACertPEM       []byte `json:"peer_ca_cert_pem,omitempty"`
 }
 
@@ -81,16 +85,18 @@ type activePairingOffer struct {
 
 // PairingService orchestrates zero-cloud mutual ML-DSA-87 node pairing and trusted peer management.
 type PairingService struct {
-	mu              sync.Mutex
-	registry        *PeerRegistry
-	peers           repository.TrustedPeerRepository
-	signer          crypto.Signer
-	caCertPEM       []byte
-	caBootstrapPort string
-	now             func() time.Time
-	offer           *activePairingOffer
-	onPairedHooks   []func(domain.TrustedPeer)
-	onUnpairedHooks []func(nodeID string)
+	mu                  sync.Mutex
+	registry            *PeerRegistry
+	peers               repository.TrustedPeerRepository
+	signer              crypto.Signer
+	caCertPEM           []byte
+	caCertProvider      func() []byte
+	caBootstrapPort     string
+	now                 func() time.Time
+	offer               *activePairingOffer
+	onPairedHooks       []func(domain.TrustedPeer)
+	onAcceptPairedHooks []func(domain.TrustedPeer)
+	onUnpairedHooks     []func(nodeID string)
 }
 
 // NewPairingService constructs a PairingService and hydrates the PeerRegistry with existing paired peers.
@@ -118,12 +124,29 @@ func NewPairingService(
 	return ps, nil
 }
 
-// CACertPEM returns a copy of this node's local HTTPS Root CA certificate PEM (if enabled).
+// SetCACertProvider registers a dynamic callback returning the live active Mesh Root CA PEM
+// so hot-swapping credentials (CSR enrollment / root rotation) immediately propagates to pairing & attestations.
+func (s *PairingService) SetCACertProvider(fn func() []byte) {
+	s.mu.Lock()
+	s.caCertProvider = fn
+	s.mu.Unlock()
+}
+
+// CACertPEM returns a copy of this node's active HTTPS Mesh Root CA certificate PEM (if enabled).
 func (s *PairingService) CACertPEM() []byte {
-	if len(s.caCertPEM) == 0 {
+	s.mu.Lock()
+	provider := s.caCertProvider
+	fallback := s.caCertPEM
+	s.mu.Unlock()
+	if provider != nil {
+		if live := provider(); len(live) > 0 {
+			return append([]byte(nil), live...)
+		}
+	}
+	if len(fallback) == 0 {
 		return nil
 	}
-	return append([]byte(nil), s.caCertPEM...)
+	return append([]byte(nil), fallback...)
 }
 
 // SetCABootstrapPort overrides the plain-HTTP /ca.crt bootstrap port used during HTTPS peer pairing (intended for tests).
@@ -154,7 +177,16 @@ func (s *PairingService) SetHooks(onPaired func(domain.TrustedPeer), onUnpaired 
 	s.mu.Unlock()
 }
 
-// Signer returns the local node's ML-DSA-87 signer.
+// SetOnAcceptPaired appends a callback invoked specifically when this node initiates and
+// completes AcceptPairing against a remote host (used to auto-enroll a per-node Sub-CA).
+func (s *PairingService) SetOnAcceptPaired(fn func(domain.TrustedPeer)) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	s.onAcceptPairedHooks = append(s.onAcceptPairedHooks, fn)
+	s.mu.Unlock()
+}
 func (s *PairingService) Signer() crypto.Signer { return s.signer }
 
 // Peers returns the backing TrustedPeerRepository.
@@ -213,12 +245,21 @@ func (s *PairingService) StartPairing(ctx context.Context, ttlSeconds int64) (*P
 	} else if len(self.URLs) > 0 {
 		primaryURL = self.URLs[0]
 	}
-	qrBytes, _ := json.Marshal(map[string]string{
+	rootCAFP := certPEMSHA256Hex(s.CACertPEM())
+	rootCAShort := ""
+	if rootCAFP != "" {
+		rootCAShort = tlsutil.FormatShortFingerprint(rootCAFP)
+	}
+	qrMap := map[string]string{
 		"node_id": self.NodeID,
 		"url":     primaryURL,
 		"code":    code,
 		"pqc_fp":  self.SigningKeyFP,
-	})
+	}
+	if rootCAFP != "" {
+		qrMap["root_ca_fp"] = rootCAFP
+	}
+	qrBytes, _ := json.Marshal(qrMap)
 
 	qrPayload := string(qrBytes)
 	qrSVG := ""
@@ -227,14 +268,16 @@ func (s *PairingService) StartPairing(ctx context.Context, ttlSeconds int64) (*P
 	}
 
 	return &PairingOffer{
-		Code:              code,
-		NodeID:            self.NodeID,
-		Name:              self.Name,
-		URL:               primaryURL,
-		FingerprintSHA384: self.SigningKeyFP,
-		ExpiresAt:         exp,
-		QRPayload:         qrPayload,
-		QRSVG:             qrSVG,
+		Code:                   code,
+		NodeID:                 self.NodeID,
+		Name:                   self.Name,
+		URL:                    primaryURL,
+		FingerprintSHA384:      self.SigningKeyFP,
+		RootCAFingerprint256:   rootCAFP,
+		RootCAFingerprintShort: rootCAShort,
+		ExpiresAt:              exp,
+		QRPayload:              qrPayload,
+		QRSVG:                  qrSVG,
 	}, nil
 }
 
@@ -295,7 +338,7 @@ func (s *PairingService) CompletePairing(ctx context.Context, req PairingComplet
 		Node:             self,
 		SigningAlgorithm: string(s.signer.Algorithm()),
 		SigningPublicKey: s.signer.PublicKeyBytes(),
-		CACertPEM:        append([]byte(nil), s.caCertPEM...),
+		CACertPEM:        s.CACertPEM(),
 	}, nil
 }
 
@@ -325,10 +368,17 @@ func (s *PairingService) AcceptPairing(ctx context.Context, in AcceptPairingInpu
 		Node:             self,
 		SigningAlgorithm: string(s.signer.Algorithm()),
 		SigningPublicKey: s.signer.PublicKeyBytes(),
-		CACertPEM:        append([]byte(nil), s.caCertPEM...),
+		CACertPEM:        s.CACertPEM(),
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	// If PeerCACertPEM and ExpectedRootCAFP are both supplied, verify pin before dialing!
+	if len(in.PeerCACertPEM) > 0 && strings.TrimSpace(in.ExpectedRootCAFP) != "" {
+		if err := VerifyExpectedRootCAFP(in.PeerCACertPEM, in.ExpectedRootCAFP); err != nil {
+			return nil, err
+		}
 	}
 
 	doPairRequest := func(caPEM []byte) (*http.Response, error) {
@@ -348,6 +398,12 @@ func (s *PairingService) AcceptPairing(ctx context.Context, in AcceptPairingInpu
 		bootstrapPort := s.caBootstrapPort
 		s.mu.Unlock()
 		if caPEM, caErr := fetchBootstrapCA(ctx, peerURL, bootstrapPort, 5*time.Second); caErr == nil {
+			// Pin check BEFORE sending the 6-digit pairing code over TLS: defeats 2-legged hostel Wi-Fi MITM!
+			if strings.TrimSpace(in.ExpectedRootCAFP) != "" {
+				if pinErr := VerifyExpectedRootCAFP(caPEM, in.ExpectedRootCAFP); pinErr != nil {
+					return nil, pinErr
+				}
+			}
 			bootstrappedCA = caPEM
 			resp, err = doPairRequest(bootstrappedCA)
 		}
@@ -387,6 +443,11 @@ func (s *PairingService) AcceptPairing(ctx context.Context, in AcceptPairingInpu
 	if len(bootstrappedCA) > 0 && len(pinnedCA) > 0 && !bytes.Equal(bytes.TrimSpace(pinnedCA), bytes.TrimSpace(bootstrappedCA)) {
 		return nil, errors.New("peer pairing Root CA mismatch between bootstrap and handshake response")
 	}
+	if strings.TrimSpace(in.ExpectedRootCAFP) != "" {
+		if err := VerifyExpectedRootCAFP(pinnedCA, in.ExpectedRootCAFP); err != nil {
+			return nil, err
+		}
+	}
 
 	now := s.Now()
 	peer, err := validateAndBuildTrustedPeer(
@@ -409,6 +470,7 @@ func (s *PairingService) AcceptPairing(ctx context.Context, in AcceptPairingInpu
 	}
 	s.registry.MarkTrustedPeer(*peer)
 	s.firePaired(*peer)
+	s.fireAcceptPaired(*peer)
 	return peer, nil
 }
 
@@ -472,6 +534,16 @@ func (s *PairingService) firePaired(peer domain.TrustedPeer) {
 	}
 }
 
+func (s *PairingService) fireAcceptPaired(peer domain.TrustedPeer) {
+	s.mu.Lock()
+	hooks := make([]func(domain.TrustedPeer), len(s.onAcceptPairedHooks))
+	copy(hooks, s.onAcceptPairedHooks)
+	s.mu.Unlock()
+	for _, fn := range hooks {
+		fn(peer.Clone())
+	}
+}
+
 func validateAndBuildTrustedPeer(
 	node NodeInfo,
 	algRaw string,
@@ -500,8 +572,8 @@ func validateAndBuildTrustedPeer(
 	sum := sha512.Sum384(pubKey)
 	fp := hex.EncodeToString(sum[:])
 	derivedNodeID := hex.EncodeToString(sum[:8])
-	if expectedFP != "" && !strings.EqualFold(fp, expectedFP) {
-		return nil, domain.NewValidationError("expected_fingerprint", "peer ML-DSA-87 fingerprint mismatch")
+	if err := VerifyExpectedPQCFP(fp, expectedFP); err != nil {
+		return nil, err
 	}
 	if node.NodeID != "" && !strings.EqualFold(node.NodeID, derivedNodeID) {
 		return nil, domain.NewValidationError("node_id", "node_id does not match ML-DSA public key")
