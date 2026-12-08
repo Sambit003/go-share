@@ -1,12 +1,17 @@
 package clipboard
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,25 +19,70 @@ import (
 )
 
 const (
-	MaxSnippetBytes = 64 << 10 // 64 KiB
-	DefaultTTL      = 5 * time.Minute
-	MaxTTL          = 30 * time.Minute
+	KindText  = "text"
+	KindImage = "image"
+
+	CategoryText   = "text"
+	CategoryLink   = "link"
+	CategoryCode   = "code"
+	CategoryColor  = "color"
+	CategorySecret = "secret"
+	CategoryImage  = "image"
+
+	MaxSnippetBytes  = 128 << 10 // 128 KiB text
+	MaxImageBytes    = 8 << 20   // 8 MiB PNG/JPEG/WebP screenshot in RAM
+	MaxHistoryItems  = 20        // Per-user RAM ring buffer size
+	MaxUserRAMBytes  = 16 << 20  // 16 MiB total encrypted RAM budget per user
+	DefaultTTL       = 5 * time.Minute
+	SecretDefaultTTL = 60 * time.Second
+	MaxTTL           = 1 * time.Hour
 )
 
 // Snippet represents a decrypted ephemeral LAN clipboard entry returned to the owner.
 type Snippet struct {
 	ID           string    `json:"id"`
-	Text         string    `json:"text"`
+	Kind         string    `json:"kind"`
+	MimeType     string    `json:"mime_type"`
+	Category     string    `json:"category"`
+	Sensitive    bool      `json:"sensitive"`
+	Pinned       bool      `json:"pinned"`
+	Text         string    `json:"text,omitempty"`
+	Data         []byte    `json:"-"`
 	Size         int       `json:"size"`
+	SHA256       string    `json:"sha256"`
 	OriginNodeID string    `json:"origin_node_id,omitempty"`
+	Seq          uint64    `json:"seq"`
+	UpdatedAtMs  int64     `json:"updated_at_ms"`
 	CreatedAt    time.Time `json:"created_at"`
 	ExpiresAt    time.Time `json:"expires_at"`
 }
 
+// SetInput configures creating or syncing a text or image clipboard entry.
+type SetInput struct {
+	ID             string
+	Kind           string
+	MimeType       string
+	Text           string
+	Data           []byte
+	TTL            time.Duration
+	OriginNodeID   string
+	UpdatedAtMs    int64
+	Seq            uint64
+	ForceSensitive bool
+}
+
 type encryptedEntry struct {
 	id           string
+	kind         string
+	mimeType     string
+	category     string
+	sensitive    bool
+	pinned       bool
 	originNodeID string
+	sha256       string
 	size         int
+	seq          uint64
+	updatedAtMs  int64
 	nonce        []byte
 	ciphertext   []byte
 	createdAt    time.Time
@@ -48,12 +98,19 @@ func (e *encryptedEntry) zero() {
 	}
 }
 
-// Store holds per-user clipboard snippets exclusively in RAM encrypted with an ephemeral
+type userBucket struct {
+	items      []*encryptedEntry // newest first
+	totalBytes int
+	seq        uint64
+	wipedAtMs  int64
+}
+
+// Store holds per-user clipboard history rings exclusively in RAM encrypted with an ephemeral
 // per-boot AES-256-GCM key. Nothing is ever persisted to disk or WAL.
 type Store struct {
 	mu      sync.RWMutex
 	aead    cipher.AEAD
-	entries map[string]*encryptedEntry // ownerID -> encrypted snippet
+	buckets map[string]*userBucket // ownerID -> ring buffer
 	now     func() time.Time
 }
 
@@ -76,7 +133,7 @@ func NewStore() (*Store, error) {
 	}
 	return &Store{
 		aead:    aead,
-		entries: make(map[string]*encryptedEntry),
+		buckets: make(map[string]*userBucket),
 		now:     time.Now,
 	}, nil
 }
@@ -90,127 +147,579 @@ func (s *Store) SetClock(fn func() time.Time) {
 	}
 }
 
-// Set encrypts and stores a snippet in RAM for ownerID, replacing any previous entry.
+// DetectImageMIME sniffs magic bytes for safe raster image formats (PNG, JPEG, WebP).
+// Explicitly rejects SVG, HTML, and unknown payloads.
+func DetectImageMIME(data []byte) (string, bool) {
+	if len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		return "image/png", true
+	}
+	if len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff {
+		return "image/jpeg", true
+	}
+	if len(data) >= 12 && bytes.Equal(data[0:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")) {
+		return "image/webp", true
+	}
+	return "", false
+}
+
+var (
+	reAWSKey      = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
+	reGitHubToken = regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|github_pat_[A-Za-z0-9_]{20,}`)
+	reAPIKey      = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{20,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{16,})\b`)
+	reJWT         = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
+	reHexColor    = regexp.MustCompile(`^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$`)
+	reRGBColor    = regexp.MustCompile(`^(?:rgba?|hsla?)\([^)]{3,48}\)$`)
+	reSecretKV    = regexp.MustCompile(`(?im)^\s*(?:export\s+)?[A-Z0-9_]*(?:SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_TOKEN|PRIVATE_KEY)[A-Z0-9_]*\s*[:=]\s*\S{6,}`)
+)
+
+// ClassifyText categorizes clipboard text and flags likely secrets/tokens for shorter TTL and masking.
+func ClassifyText(text string) (category string, sensitive bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return CategoryText, false
+	}
+	// Secret heuristics first
+	if strings.Contains(trimmed, "PRIVATE KEY-----") ||
+		reAWSKey.MatchString(trimmed) ||
+		reGitHubToken.MatchString(trimmed) ||
+		reAPIKey.MatchString(trimmed) ||
+		reJWT.MatchString(trimmed) ||
+		reSecretKV.MatchString(trimmed) {
+		return CategorySecret, true
+	}
+	// Single-line URL
+	if !strings.ContainsAny(trimmed, "\r\n \t") &&
+		(strings.HasPrefix(trimmed, "https://") || strings.HasPrefix(trimmed, "http://")) {
+		return CategoryLink, false
+	}
+	// Color swatch
+	if reHexColor.MatchString(trimmed) || reRGBColor.MatchString(trimmed) {
+		return CategoryColor, false
+	}
+	// Code heuristic
+	if strings.Contains(trimmed, "\n") {
+		codeHints := []string{"func ", "import ", "const ", "let ", "class ", "def ", "return ", "=>", "SELECT ", "package ", "#!/", "{\n"}
+		for _, hint := range codeHints {
+			if strings.Contains(trimmed, hint) {
+				return CategoryCode, false
+			}
+		}
+	}
+	return CategoryText, false
+}
+
+// Set encrypts and stores a text snippet in RAM for ownerID (backwards-compatible wrapper).
 func (s *Store) Set(ownerID, text string, ttl time.Duration, originNodeID string) (*Snippet, error) {
+	snip, _, err := s.SetItem(ownerID, SetInput{
+		Kind:         KindText,
+		Text:         text,
+		TTL:          ttl,
+		OriginNodeID: originNodeID,
+	})
+	return snip, err
+}
+
+// SetItem encrypts and inserts a text or image item into the user's RAM history ring.
+// Returns (snippet, ignoredOrDeduped, err).
+func (s *Store) SetItem(ownerID string, in SetInput) (*Snippet, bool, error) {
 	if ownerID == "" {
-		return nil, domain.NewValidationError("owner_id", "owner_id is required")
+		return nil, false, domain.NewValidationError("owner_id", "owner_id is required")
 	}
-	if len(text) == 0 {
-		return nil, domain.NewValidationError("text", "clipboard text must not be empty")
+
+	kind := strings.ToLower(strings.TrimSpace(in.Kind))
+	if kind == "" {
+		kind = KindText
 	}
-	if len(text) > MaxSnippetBytes {
-		return nil, domain.NewValidationError("text", fmt.Sprintf("clipboard text exceeds maximum size of %d bytes", MaxSnippetBytes))
+
+	var (
+		plain     []byte
+		mimeType  string
+		category  string
+		sensitive bool
+	)
+
+	switch kind {
+	case KindText:
+		if len(in.Text) == 0 {
+			return nil, false, domain.NewValidationError("text", "clipboard text must not be empty")
+		}
+		if len(in.Text) > MaxSnippetBytes {
+			return nil, false, domain.NewValidationError("text", fmt.Sprintf("clipboard text exceeds maximum size of %d bytes", MaxSnippetBytes))
+		}
+		plain = []byte(in.Text)
+		mimeType = "text/plain; charset=utf-8"
+		category, sensitive = ClassifyText(in.Text)
+	case KindImage:
+		if len(in.Data) == 0 {
+			return nil, false, domain.NewValidationError("image", "clipboard image must not be empty")
+		}
+		if len(in.Data) > MaxImageBytes {
+			return nil, false, domain.NewValidationError("image", fmt.Sprintf("clipboard image exceeds maximum size of %d bytes", MaxImageBytes))
+		}
+		detected, ok := DetectImageMIME(in.Data)
+		if !ok {
+			return nil, false, domain.NewValidationError("image", "only PNG, JPEG, and WebP images are allowed")
+		}
+		plain = in.Data
+		mimeType = detected
+		category = CategoryImage
+		sensitive = false
+	default:
+		return nil, false, domain.NewValidationError("kind", "kind must be text or image")
 	}
+	if in.ForceSensitive {
+		sensitive = true
+		if kind == KindText {
+			category = CategorySecret
+		}
+	}
+
+	ttl := in.TTL
 	if ttl <= 0 {
-		ttl = DefaultTTL
+		if sensitive {
+			ttl = SecretDefaultTTL
+		} else {
+			ttl = DefaultTTL
+		}
 	}
 	if ttl > MaxTTL {
 		ttl = MaxTTL
 	}
 
-	id, err := domain.NewUUID()
-	if err != nil {
-		return nil, err
+	sum := sha256.Sum256(plain)
+	hashHex := hex.EncodeToString(sum[:])
+
+	id := strings.TrimSpace(in.ID)
+	if id == "" {
+		var err error
+		id, err = domain.NewUUID()
+		if err != nil {
+			return nil, false, err
+		}
 	}
+
 	nonce := make([]byte, s.aead.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return nil, fmt.Errorf("generate clipboard nonce: %w", err)
+		return nil, false, fmt.Errorf("generate clipboard nonce: %w", err)
 	}
-	aad := []byte("go-share-clipboard-v1|" + ownerID + "|" + id)
-	ct := s.aead.Seal(nil, nonce, []byte(text), aad)
+	aad := []byte("go-share-clipboard-v2|" + ownerID + "|" + id + "|" + kind)
+	ct := s.aead.Seal(nil, nonce, plain, aad)
 
 	s.mu.Lock()
 	now := s.now().UTC()
-	if old, ok := s.entries[ownerID]; ok {
-		old.zero()
+	nowMs := now.UnixMilli()
+	updatedMs := in.UpdatedAtMs
+	if updatedMs <= 0 {
+		updatedMs = nowMs
 	}
+
+	bucket := s.buckets[ownerID]
+	if bucket == nil {
+		bucket = &userBucket{}
+		s.buckets[ownerID] = bucket
+	}
+	s.pruneBucketLocked(bucket, now)
+
+	// Reject stale in-flight peer gossip older than a mesh-wide wipe tombstone.
+	if in.UpdatedAtMs > 0 && bucket.wipedAtMs > 0 && in.UpdatedAtMs <= bucket.wipedAtMs {
+		for i := range nonce {
+			nonce[i] = 0
+		}
+		for i := range ct {
+			ct[i] = 0
+		}
+		s.mu.Unlock()
+		return nil, true, nil
+	}
+
+	// Dedup by content SHA-256: promote existing entry to front instead of duplicating.
+	for idx, existing := range bucket.items {
+		if existing.sha256 == hashHex && existing.kind == kind {
+			for i := range nonce {
+				nonce[i] = 0
+			}
+			for i := range ct {
+				ct[i] = 0
+			}
+			if updatedMs > existing.updatedAtMs {
+				existing.updatedAtMs = updatedMs
+			}
+			newExp := now.Add(ttl)
+			if newExp.After(existing.expiresAt) {
+				existing.expiresAt = newExp
+			}
+			if idx > 0 {
+				copy(bucket.items[1:idx+1], bucket.items[0:idx])
+				bucket.items[0] = existing
+			}
+			snip := s.entryToSnippet(existing, in.Text, nil)
+			s.mu.Unlock()
+			return snip, true, nil
+		}
+	}
+
+	// Advance Lamport sequence clock.
+	if in.Seq > bucket.seq {
+		bucket.seq = in.Seq + 1
+	} else {
+		bucket.seq++
+	}
+	seq := bucket.seq
 	exp := now.Add(ttl)
-	s.entries[ownerID] = &encryptedEntry{
+
+	entry := &encryptedEntry{
 		id:           id,
-		originNodeID: originNodeID,
-		size:         len(text),
+		kind:         kind,
+		mimeType:     mimeType,
+		category:     category,
+		sensitive:    sensitive,
+		pinned:       false,
+		originNodeID: in.OriginNodeID,
+		sha256:       hashHex,
+		size:         len(plain),
+		seq:          seq,
+		updatedAtMs:  updatedMs,
 		nonce:        nonce,
 		ciphertext:   ct,
 		createdAt:    now,
 		expiresAt:    exp,
 	}
-	s.mu.Unlock()
 
-	return &Snippet{
-		ID:           id,
-		Text:         text,
-		Size:         len(text),
-		OriginNodeID: originNodeID,
-		CreatedAt:    now,
-		ExpiresAt:    exp,
-	}, nil
+	bucket.items = append([]*encryptedEntry{entry}, bucket.items...)
+	bucket.totalBytes += len(ct)
+	s.enforceBudgetLocked(bucket)
+
+	snip := s.entryToSnippet(entry, in.Text, nil)
+	s.mu.Unlock()
+	return snip, false, nil
 }
 
-// Get decrypts and returns the active clipboard snippet for ownerID, or domain.ErrNotFound if absent/expired.
-func (s *Store) Get(ownerID string) (*Snippet, error) {
-	s.mu.Lock()
-	entry, ok := s.entries[ownerID]
-	if !ok {
-		s.mu.Unlock()
-		return nil, domain.ErrNotFound
+func (s *Store) entryToSnippet(e *encryptedEntry, text string, data []byte) *Snippet {
+	return &Snippet{
+		ID:           e.id,
+		Kind:         e.kind,
+		MimeType:     e.mimeType,
+		Category:     e.category,
+		Sensitive:    e.sensitive,
+		Pinned:       e.pinned,
+		Text:         text,
+		Data:         data,
+		Size:         e.size,
+		SHA256:       e.sha256,
+		OriginNodeID: e.originNodeID,
+		Seq:          e.seq,
+		UpdatedAtMs:  e.updatedAtMs,
+		CreatedAt:    e.createdAt,
+		ExpiresAt:    e.expiresAt,
 	}
-	now := s.now().UTC()
-	if !now.Before(entry.expiresAt) {
-		entry.zero()
-		delete(s.entries, ownerID)
-		s.mu.Unlock()
-		return nil, domain.ErrNotFound
-	}
-	// Copy fields before decrypting
-	id := entry.id
-	origin := entry.originNodeID
-	size := entry.size
-	created := entry.createdAt
-	expires := entry.expiresAt
-	nonce := append([]byte(nil), entry.nonce...)
-	ct := append([]byte(nil), entry.ciphertext...)
-	s.mu.Unlock()
+}
 
-	aad := []byte("go-share-clipboard-v1|" + ownerID + "|" + id)
-	plain, err := s.aead.Open(nil, nonce, ct, aad)
+func (s *Store) pruneBucketLocked(b *userBucket, now time.Time) int {
+	if b == nil || len(b.items) == 0 {
+		return 0
+	}
+	kept := b.items[:0]
+	swept := 0
+	total := 0
+	for _, e := range b.items {
+		if !e.pinned && !now.Before(e.expiresAt) {
+			e.zero()
+			swept++
+			continue
+		}
+		kept = append(kept, e)
+		total += len(e.ciphertext)
+	}
+	for i := len(kept); i < len(b.items); i++ {
+		b.items[i] = nil
+	}
+	b.items = kept
+	b.totalBytes = total
+	return swept
+}
+
+func (s *Store) enforceBudgetLocked(b *userBucket) {
+	evictOne := func() bool {
+		// Prefer evicting oldest unpinned item first (skipping index 0, the newly inserted item).
+		for i := len(b.items) - 1; i >= 1; i-- {
+			if !b.items[i].pinned {
+				b.totalBytes -= len(b.items[i].ciphertext)
+				b.items[i].zero()
+				b.items = append(b.items[:i], b.items[i+1:]...)
+				return true
+			}
+		}
+		// All older entries are pinned; evict oldest entry to guarantee RAM cap.
+		if len(b.items) > 1 {
+			last := len(b.items) - 1
+			b.totalBytes -= len(b.items[last].ciphertext)
+			b.items[last].zero()
+			b.items = b.items[:last]
+			return true
+		}
+		return false
+	}
+
+	for len(b.items) > MaxHistoryItems || (b.totalBytes > MaxUserRAMBytes && len(b.items) > 1) {
+		if !evictOne() {
+			break
+		}
+	}
+}
+
+func (s *Store) decryptEntry(ownerID string, e *encryptedEntry) ([]byte, error) {
+	aad := []byte("go-share-clipboard-v2|" + ownerID + "|" + e.id + "|" + e.kind)
+	plain, err := s.aead.Open(nil, e.nonce, e.ciphertext, aad)
 	if err != nil {
 		return nil, errors.New("clipboard decryption authentication failed")
 	}
-	text := string(plain)
-	for i := range plain {
-		plain[i] = 0
-	}
-	return &Snippet{
-		ID:           id,
-		Text:         text,
-		Size:         size,
-		OriginNodeID: origin,
-		CreatedAt:    created,
-		ExpiresAt:    expires,
-	}, nil
+	return plain, nil
 }
 
-// Delete immediately wipes and removes the owner's clipboard snippet from RAM.
-func (s *Store) Delete(ownerID string) {
+// Get decrypts and returns the newest active clipboard snippet for ownerID, or domain.ErrNotFound.
+func (s *Store) Get(ownerID string) (*Snippet, error) {
 	s.mu.Lock()
-	if entry, ok := s.entries[ownerID]; ok {
-		entry.zero()
-		delete(s.entries, ownerID)
+	bucket := s.buckets[ownerID]
+	if bucket == nil {
+		s.mu.Unlock()
+		return nil, domain.ErrNotFound
+	}
+	s.pruneBucketLocked(bucket, s.now().UTC())
+	if len(bucket.items) == 0 {
+		s.mu.Unlock()
+		return nil, domain.ErrNotFound
+	}
+	cp := *bucket.items[0]
+	cp.nonce = append([]byte(nil), bucket.items[0].nonce...)
+	cp.ciphertext = append([]byte(nil), bucket.items[0].ciphertext...)
+	s.mu.Unlock()
+
+	plain, err := s.decryptEntry(ownerID, &cp)
+	if err != nil {
+		return nil, err
+	}
+	if cp.kind == KindText {
+		text := string(plain)
+		for i := range plain {
+			plain[i] = 0
+		}
+		return s.entryToSnippet(&cp, text, nil), nil
+	}
+	return s.entryToSnippet(&cp, "", plain), nil
+}
+
+// List returns the user's non-expired clipboard history ring (newest first).
+// Text entries include decrypted text; image entries omit binary bytes (fetched via GetItemContent).
+func (s *Store) List(ownerID string) ([]*Snippet, error) {
+	s.mu.Lock()
+	bucket := s.buckets[ownerID]
+	if bucket == nil {
+		s.mu.Unlock()
+		return []*Snippet{}, nil
+	}
+	s.pruneBucketLocked(bucket, s.now().UTC())
+	snapshots := make([]encryptedEntry, len(bucket.items))
+	for i, e := range bucket.items {
+		cp := *e
+		if e.kind == KindText {
+			cp.nonce = append([]byte(nil), e.nonce...)
+			cp.ciphertext = append([]byte(nil), e.ciphertext...)
+		} else {
+			cp.nonce = nil
+			cp.ciphertext = nil
+		}
+		snapshots[i] = cp
 	}
 	s.mu.Unlock()
+
+	out := make([]*Snippet, 0, len(snapshots))
+	for i := range snapshots {
+		cp := &snapshots[i]
+		if cp.kind == KindText {
+			plain, err := s.decryptEntry(ownerID, cp)
+			if err != nil {
+				continue
+			}
+			text := string(plain)
+			for j := range plain {
+				plain[j] = 0
+			}
+			out = append(out, s.entryToSnippet(cp, text, nil))
+		} else {
+			out = append(out, s.entryToSnippet(cp, "", nil))
+		}
+	}
+	return out, nil
 }
 
-// SweepExpired wipes and removes all expired entries from RAM.
+// GetItemContent decrypts and returns a specific item (including raw image bytes for image items).
+func (s *Store) GetItemContent(ownerID, itemID string) (*Snippet, error) {
+	s.mu.Lock()
+	bucket := s.buckets[ownerID]
+	if bucket == nil {
+		s.mu.Unlock()
+		return nil, domain.ErrNotFound
+	}
+	s.pruneBucketLocked(bucket, s.now().UTC())
+	var match *encryptedEntry
+	for _, e := range bucket.items {
+		if e.id == itemID {
+			match = e
+			break
+		}
+	}
+	if match == nil {
+		s.mu.Unlock()
+		return nil, domain.ErrNotFound
+	}
+	cp := *match
+	cp.nonce = append([]byte(nil), match.nonce...)
+	cp.ciphertext = append([]byte(nil), match.ciphertext...)
+	s.mu.Unlock()
+
+	plain, err := s.decryptEntry(ownerID, &cp)
+	if err != nil {
+		return nil, err
+	}
+	if cp.kind == KindText {
+		text := string(plain)
+		for i := range plain {
+			plain[i] = 0
+		}
+		return s.entryToSnippet(&cp, text, nil), nil
+	}
+	return s.entryToSnippet(&cp, "", plain), nil
+}
+
+// SetPinned toggles whether an item stays pinned in RAM across TTL expiry (still wiped on server stop or Wipe All).
+func (s *Store) SetPinned(ownerID, itemID string, pinned bool) (*Snippet, error) {
+	s.mu.Lock()
+	bucket := s.buckets[ownerID]
+	if bucket == nil {
+		s.mu.Unlock()
+		return nil, domain.ErrNotFound
+	}
+	s.pruneBucketLocked(bucket, s.now().UTC())
+	var match *encryptedEntry
+	for _, e := range bucket.items {
+		if e.id == itemID {
+			match = e
+			break
+		}
+	}
+	if match == nil {
+		s.mu.Unlock()
+		return nil, domain.ErrNotFound
+	}
+	match.pinned = pinned
+	if !pinned && !s.now().UTC().Before(match.expiresAt) {
+		match.expiresAt = s.now().UTC().Add(DefaultTTL)
+	}
+	cp := *match
+	if match.kind == KindText {
+		cp.nonce = append([]byte(nil), match.nonce...)
+		cp.ciphertext = append([]byte(nil), match.ciphertext...)
+	}
+	s.mu.Unlock()
+
+	text := ""
+	if cp.kind == KindText {
+		if plain, err := s.decryptEntry(ownerID, &cp); err == nil {
+			text = string(plain)
+			for i := range plain {
+				plain[i] = 0
+			}
+		}
+	}
+	return s.entryToSnippet(&cp, text, nil), nil
+}
+
+// DeleteItem removes a single item by ID or content SHA-256 and returns its SHA-256 (empty if not found).
+func (s *Store) DeleteItem(ownerID, itemIDOrHash string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	bucket := s.buckets[ownerID]
+	if bucket == nil {
+		return ""
+	}
+	for i, e := range bucket.items {
+		if e.id == itemIDOrHash || (itemIDOrHash != "" && e.sha256 == itemIDOrHash) {
+			hash := e.sha256
+			bucket.totalBytes -= len(e.ciphertext)
+			e.zero()
+			bucket.items = append(bucket.items[:i], bucket.items[i+1:]...)
+			return hash
+		}
+	}
+	return ""
+}
+
+// Delete immediately wipes and removes ALL clipboard items for ownerID from RAM, recording a wipe tombstone.
+func (s *Store) Delete(ownerID string) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nowMs := s.now().UTC().UnixMilli()
+	bucket := s.buckets[ownerID]
+	if bucket == nil {
+		s.buckets[ownerID] = &userBucket{wipedAtMs: nowMs}
+		return nowMs
+	}
+	for _, e := range bucket.items {
+		e.zero()
+	}
+	bucket.items = nil
+	bucket.totalBytes = 0
+	if nowMs > bucket.wipedAtMs {
+		bucket.wipedAtMs = nowMs
+	}
+	return bucket.wipedAtMs
+}
+
+// ApplyMeshWipe applies a remote peer's mesh-wide wipe tombstone, zeroing all items older than or equal to wipedAtMs.
+func (s *Store) ApplyMeshWipe(ownerID string, wipedAtMs int64) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if wipedAtMs <= 0 {
+		wipedAtMs = s.now().UTC().UnixMilli()
+	}
+	bucket := s.buckets[ownerID]
+	if bucket == nil {
+		s.buckets[ownerID] = &userBucket{wipedAtMs: wipedAtMs}
+		return 0
+	}
+	if wipedAtMs > bucket.wipedAtMs {
+		bucket.wipedAtMs = wipedAtMs
+	}
+	kept := bucket.items[:0]
+	removed := 0
+	total := 0
+	for _, e := range bucket.items {
+		if e.updatedAtMs <= wipedAtMs {
+			e.zero()
+			removed++
+			continue
+		}
+		kept = append(kept, e)
+		total += len(e.ciphertext)
+	}
+	for i := len(kept); i < len(bucket.items); i++ {
+		bucket.items[i] = nil
+	}
+	bucket.items = kept
+	bucket.totalBytes = total
+	return removed
+}
+
+// SweepExpired wipes and removes all expired unpinned entries from RAM across all users.
 func (s *Store) SweepExpired() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now().UTC()
 	swept := 0
-	for k, e := range s.entries {
-		if !now.Before(e.expiresAt) {
-			e.zero()
-			delete(s.entries, k)
-			swept++
+	for k, b := range s.buckets {
+		swept += s.pruneBucketLocked(b, now)
+		if len(b.items) == 0 && b.wipedAtMs > 0 && now.UnixMilli()-b.wipedAtMs > int64((2*time.Hour)/time.Millisecond) {
+			delete(s.buckets, k)
 		}
 	}
 	return swept

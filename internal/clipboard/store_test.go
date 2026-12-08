@@ -23,13 +23,13 @@ func TestClipboardEncryptDecryptExpiryAndSizeLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Set: %v", err)
 	}
-	if snip.Size != len(secretText) || snip.OriginNodeID != "node-win" {
+	if snip.Size != len(secretText) || snip.OriginNodeID != "node-win" || snip.Kind != KindText {
 		t.Fatalf("unexpected snippet: %+v", snip)
 	}
 
 	// Verify stored RAM buffer does NOT contain plaintext
 	st.mu.RLock()
-	rawCT := st.entries["user-1"].ciphertext
+	rawCT := st.buckets["user-1"].items[0].ciphertext
 	st.mu.RUnlock()
 	if bytes.Contains(rawCT, []byte("sambit@192.168.0.129")) {
 		t.Fatal("plaintext leaked into encrypted RAM clipboard buffer")
@@ -40,10 +40,10 @@ func TestClipboardEncryptDecryptExpiryAndSizeLimit(t *testing.T) {
 		t.Fatalf("Get failed: got=%+v err=%v", got, err)
 	}
 
-	// Exceeding 64 KiB rejected
+	// Exceeding 128 KiB rejected
 	tooBig := strings.Repeat("A", MaxSnippetBytes+1)
 	if _, err := st.Set("user-1", tooBig, time.Minute, "node-win"); err == nil {
-		t.Fatal("expected validation error for >64 KiB clipboard text")
+		t.Fatal("expected validation error for >128 KiB clipboard text")
 	}
 
 	// Advance clock past TTL -> automatically wiped and returns ErrNotFound
@@ -59,5 +59,80 @@ func TestClipboardEncryptDecryptExpiryAndSizeLimit(t *testing.T) {
 	st.Delete("user-1")
 	if _, err := st.Get("user-1"); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after Delete, got %v", err)
+	}
+}
+
+func TestClipboardHistoryImagesPinClassifyAndWipeTombstone(t *testing.T) {
+	st, err := NewStore()
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	st.SetClock(func() time.Time { return now })
+
+	// 1. Secret auto-detection gets shorter default TTL & CategorySecret
+	awsSnip, err := st.Set("u1", "AKIAIOSFODNN7EXAMPLE", 0, "node-a")
+	if err != nil {
+		t.Fatalf("Set secret: %v", err)
+	}
+	if !awsSnip.Sensitive || awsSnip.Category != CategorySecret {
+		t.Fatalf("expected AWS key classified as secret, got %+v", awsSnip)
+	}
+	if awsSnip.ExpiresAt.Sub(awsSnip.CreatedAt) != SecretDefaultTTL {
+		t.Fatalf("expected %v TTL for secret, got %v", SecretDefaultTTL, awsSnip.ExpiresAt.Sub(awsSnip.CreatedAt))
+	}
+
+	// 2. Link & color classification
+	linkSnip, _ := st.Set("u1", "https://192.168.0.129:8443/room/ABC", 5*time.Minute, "node-a")
+	if linkSnip.Category != CategoryLink {
+		t.Fatalf("expected link category, got %q", linkSnip.Category)
+	}
+	colorSnip, _ := st.Set("u1", "#0ea5e9", 5*time.Minute, "node-a")
+	if colorSnip.Category != CategoryColor {
+		t.Fatalf("expected color category, got %q", colorSnip.Category)
+	}
+
+	// 3. Dedup promotes existing item without duplicating
+	dup, deduped, err := st.SetItem("u1", SetInput{Kind: KindText, Text: "https://192.168.0.129:8443/room/ABC", TTL: 5 * time.Minute})
+	if err != nil || !deduped || dup.ID != linkSnip.ID {
+		t.Fatalf("expected dedup promotion, got deduped=%v id=%q want=%q err=%v", deduped, dup.ID, linkSnip.ID, err)
+	}
+
+	// 4. Image storage (PNG valid, SVG rejected)
+	if _, _, err := st.SetItem("u1", SetInput{Kind: KindImage, Data: []byte("<svg><script>alert(1)</script></svg>")}); err == nil {
+		t.Fatal("expected SVG rejected from clipboard image store")
+	}
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R'}
+	imgSnip, _, err := st.SetItem("u1", SetInput{Kind: KindImage, Data: pngBytes, TTL: 5 * time.Minute, OriginNodeID: "node-win"})
+	if err != nil {
+		t.Fatalf("SetItem image: %v", err)
+	}
+	if imgSnip.MimeType != "image/png" || imgSnip.Category != CategoryImage {
+		t.Fatalf("unexpected image snippet: %+v", imgSnip)
+	}
+	content, err := st.GetItemContent("u1", imgSnip.ID)
+	if err != nil || !bytes.Equal(content.Data, pngBytes) {
+		t.Fatalf("GetItemContent mismatch: err=%v len=%d", err, len(content.Data))
+	}
+
+	// 5. Pin survives TTL expiry
+	if _, err := st.SetPinned("u1", colorSnip.ID, true); err != nil {
+		t.Fatalf("SetPinned: %v", err)
+	}
+	now = now.Add(10 * time.Minute)
+	list, err := st.List("u1")
+	if err != nil || len(list) != 1 || list[0].ID != colorSnip.ID {
+		t.Fatalf("expected only pinned color item after expiry, got %+v (err=%v)", list, err)
+	}
+
+	// 6. Mesh wipe tombstone rejects stale in-flight gossip
+	wipedMs := st.Delete("u1")
+	staleSnip, ignored, err := st.SetItem("u1", SetInput{
+		Kind:        KindText,
+		Text:        "stale-inflight",
+		UpdatedAtMs: wipedMs - 1000,
+	})
+	if err != nil || !ignored || staleSnip != nil {
+		t.Fatalf("expected stale gossip dropped after wipe tombstone, got snip=%+v ignored=%v err=%v", staleSnip, ignored, err)
 	}
 }

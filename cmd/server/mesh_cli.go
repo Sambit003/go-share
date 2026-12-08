@@ -469,37 +469,42 @@ func resolveSendTarget(ctx context.Context, target string, timeout time.Duration
 }
 
 func resolveAuthToken(ctx context.Context, client *http.Client, baseURL string, opts meshCLIOptions) (string, error) {
+	access, _, err := resolveAuthTokenPair(ctx, client, baseURL, opts)
+	return access, err
+}
+
+func resolveAuthTokenPair(ctx context.Context, client *http.Client, baseURL string, opts meshCLIOptions) (string, string, error) {
 	if strings.TrimSpace(opts.token) != "" {
-		return strings.TrimSpace(opts.token), nil
+		return strings.TrimSpace(opts.token), "", nil
 	}
 	if strings.TrimSpace(opts.email) == "" || opts.password == "" {
-		return "", errors.New("authentication required: provide --token (GOSHARE_TOKEN) or --email and --password")
+		return "", "", errors.New("authentication required: provide --token (GOSHARE_TOKEN) or --email and --password")
 	}
 	body, err := json.Marshal(service.LoginInput{
 		Email:    strings.TrimSpace(opts.email),
 		Password: opts.password,
 	})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/api/v1/auth/login", bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("login to %s: %w", baseURL, err)
+		return "", "", fmt.Errorf("login to %s: %w", baseURL, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("login failed with HTTP %d", resp.StatusCode)
+		return "", "", fmt.Errorf("login failed with HTTP %d", resp.StatusCode)
 	}
 	var out service.AuthResult
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", fmt.Errorf("decode login response: %w", err)
+		return "", "", fmt.Errorf("decode login response: %w", err)
 	}
-	return out.Tokens.AccessToken, nil
+	return out.Tokens.AccessToken, out.Tokens.RefreshToken, nil
 }
 
 func joinRemoteFolder(parts ...string) string {

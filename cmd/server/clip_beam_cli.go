@@ -15,25 +15,103 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"runtime"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"go-share/internal/clipbridge"
+	"go-share/internal/clipboard"
 )
 
-const maxClipboardSyncBytes = 64 << 10
+const maxClipboardSyncBytes = clipboard.MaxSnippetBytes
 
 type osClipboardAdapter struct {
-	read  func(ctx context.Context) (string, error)
-	write func(ctx context.Context, text string) error
+	read         func(ctx context.Context) (string, error)
+	write        func(ctx context.Context, text string) error
+	readPayload  func(ctx context.Context) (*clipbridge.Payload, error)
+	writePayload func(ctx context.Context, p clipbridge.Payload) error
+	seqNum       func() (uint32, bool)
+	name         string
 }
 
 func defaultOSClipboard() osClipboardAdapter {
+	native := clipbridge.DefaultAdapter()
 	return osClipboardAdapter{
-		read:  readSystemClipboard,
-		write: writeSystemClipboard,
+		name:         native.Name(),
+		seqNum:       native.SequenceNumber,
+		readPayload:  native.Read,
+		writePayload: native.Write,
+		read: func(ctx context.Context) (string, error) {
+			p, err := native.Read(ctx)
+			if err != nil || p == nil {
+				return "", err
+			}
+			return p.Text, nil
+		},
+		write: func(ctx context.Context, text string) error {
+			return native.Write(ctx, clipbridge.Payload{Kind: clipboard.KindText, Text: text})
+		},
 	}
+}
+
+type cliTokenSession struct {
+	mu           sync.Mutex
+	accessToken  string
+	refreshToken string
+	client       *http.Client
+	baseURL      string
+}
+
+func (s *cliTokenSession) Token() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.accessToken
+}
+
+func (s *cliTokenSession) Refresh(ctx context.Context) (string, error) {
+	s.mu.Lock()
+	rt := s.refreshToken
+	s.mu.Unlock()
+	if rt == "" {
+		return "", errors.New("no refresh token available to renew expired CLI session")
+	}
+	body, err := json.Marshal(map[string]string{"refresh_token": rt})
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(s.baseURL, "/")+"/api/v1/auth/refresh", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("refresh failed (HTTP %d)", resp.StatusCode)
+	}
+	var out struct {
+		Tokens struct {
+			AccessToken  string `json:"access_token"`
+			RefreshToken string `json:"refresh_token"`
+		} `json:"tokens"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
+		return "", err
+	}
+	if out.Tokens.AccessToken == "" {
+		return "", errors.New("refresh response missing access_token")
+	}
+	s.mu.Lock()
+	s.accessToken = out.Tokens.AccessToken
+	if out.Tokens.RefreshToken != "" {
+		s.refreshToken = out.Tokens.RefreshToken
+	}
+	s.mu.Unlock()
+	return out.Tokens.AccessToken, nil
 }
 
 func runClip(args []string, in io.Reader, out, errOut io.Writer) error {
@@ -149,13 +227,13 @@ func runClipSync(args []string, out, errOut io.Writer) error {
 	fs.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN)")
 	fs.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token is not set")
 	fs.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token is not set")
-	fs.DurationVar(&interval, "interval", 1*time.Second, "Local OS clipboard poll interval")
+	fs.DurationVar(&interval, "interval", 200*time.Millisecond, "Local OS clipboard check interval")
 	fs.Int64Var(&ttlSeconds, "ttl", 1800, "Synced snippet TTL in seconds")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if interval < 250*time.Millisecond {
-		interval = 250 * time.Millisecond
+	if interval < 100*time.Millisecond {
+		interval = 100 * time.Millisecond
 	}
 
 	baseURL, _ := resolveLocalServerURL(opts.target, configPath)
@@ -163,13 +241,19 @@ func runClipSync(args []string, out, errOut io.Writer) error {
 	defer stop()
 
 	client := newLANHTTPClient(15 * time.Second)
-	token, err := resolveAuthToken(ctx, client, baseURL, opts)
+	accessTok, refreshTok, err := resolveAuthTokenPair(ctx, client, baseURL, opts)
 	if err != nil {
 		return err
 	}
+	sess := &cliTokenSession{
+		accessToken:  accessTok,
+		refreshToken: refreshTok,
+		client:       client,
+		baseURL:      baseURL,
+	}
 
 	adapter := defaultOSClipboard()
-	return runClipboardBridge(ctx, client, baseURL, token, interval, ttlSeconds, adapter, out, errOut)
+	return runClipboardBridgeWithSession(ctx, client, baseURL, sess, interval, ttlSeconds, adapter, out, errOut)
 }
 
 func runClipboardBridge(
@@ -181,10 +265,26 @@ func runClipboardBridge(
 	adapter osClipboardAdapter,
 	out, errOut io.Writer,
 ) error {
+	sess := &cliTokenSession{accessToken: token, client: client, baseURL: baseURL}
+	return runClipboardBridgeWithSession(ctx, client, baseURL, sess, interval, ttlSeconds, adapter, out, errOut)
+}
+
+func runClipboardBridgeWithSession(
+	ctx context.Context,
+	client *http.Client,
+	baseURL string,
+	sess *cliTokenSession,
+	interval time.Duration,
+	ttlSeconds int64,
+	adapter osClipboardAdapter,
+	out, errOut io.Writer,
+) error {
 	var (
-		mu       sync.Mutex
-		outMu    sync.Mutex
-		lastHash string
+		mu         sync.Mutex
+		outMu      sync.Mutex
+		lastHash   string
+		lastSeq    uint32
+		hasSeq     bool
 	)
 	logOut := func(format string, args ...any) {
 		outMu.Lock()
@@ -197,16 +297,47 @@ func runClipboardBridge(
 		outMu.Unlock()
 	}
 
-	if initial, err := adapter.read(ctx); err == nil && initial != "" {
-		lastHash = sha256Hex(initial)
+	readOS := func(c context.Context) (*clipbridge.Payload, error) {
+		if adapter.readPayload != nil {
+			return adapter.readPayload(c)
+		}
+		txt, err := adapter.read(c)
+		if err != nil {
+			return nil, err
+		}
+		if txt == "" {
+			return nil, clipbridge.ErrEmpty
+		}
+		p := &clipbridge.Payload{Kind: clipboard.KindText, MimeType: "text/plain; charset=utf-8", Text: txt}
+		p.ComputeHash()
+		return p, nil
+	}
+	writeOS := func(c context.Context, p clipbridge.Payload) error {
+		if adapter.writePayload != nil {
+			return adapter.writePayload(c, p)
+		}
+		if p.Kind != clipboard.KindText {
+			return nil
+		}
+		return adapter.write(c, p.Text)
+	}
+
+	if adapter.seqNum != nil {
+		if seq, ok := adapter.seqNum(); ok {
+			lastSeq = seq
+			hasSeq = true
+		}
+	}
+	if initial, err := readOS(ctx); err == nil && initial != nil {
+		lastHash = initial.ComputeHash()
 	}
 
 	applyRemote := func() {
-		text, found, err := fetchRemoteClipboard(ctx, client, baseURL, token)
-		if err != nil || !found || text == "" {
+		p, found, err := fetchRemoteClipboardPayloadWithSession(ctx, client, baseURL, sess)
+		if err != nil || !found || p == nil {
 			return
 		}
-		h := sha256Hex(text)
+		h := p.ComputeHash()
 		mu.Lock()
 		if h == lastHash {
 			mu.Unlock()
@@ -214,15 +345,27 @@ func runClipboardBridge(
 		}
 		lastHash = h
 		mu.Unlock()
-		if err := adapter.write(ctx, text); err != nil {
+		if err := writeOS(ctx, *p); err != nil {
 			logErr("clip sync write warning: %v\n", err)
 			return
 		}
-		logOut("  [<-] Pulled %d bytes from LAN clipboard\n", len(text))
+		if adapter.seqNum != nil {
+			if seq, ok := adapter.seqNum(); ok {
+				mu.Lock()
+				lastSeq = seq
+				hasSeq = true
+				mu.Unlock()
+			}
+		}
+		if p.Kind == clipboard.KindImage {
+			logOut("  [<-] Pulled %d-byte %s from LAN clipboard\n", len(p.Data), p.MimeType)
+		} else {
+			logOut("  [<-] Pulled %d bytes from LAN clipboard\n", len(p.Text))
+		}
 	}
 
-	// Background SSE listener for instant remote clipboard updates from paired peers.
-	sseClient := newLANHTTPClient(0) // No overall timeout on long-lived SSE stream.
+	// Background SSE listener with automatic JWT refresh on 401 so sync runs indefinitely.
+	sseClient := newLANHTTPClient(0)
 	sseDone := make(chan struct{})
 	go func() {
 		defer close(sseDone)
@@ -230,7 +373,12 @@ func runClipboardBridge(
 			if ctx.Err() != nil {
 				return
 			}
-			_ = listenClipboardSSE(ctx, sseClient, baseURL, token, applyRemote)
+			err := listenClipboardSSE(ctx, sseClient, baseURL, sess.Token(), applyRemote)
+			if err != nil && strings.Contains(err.Error(), "HTTP 401") {
+				if _, rErr := sess.Refresh(ctx); rErr != nil {
+					logErr("clip sync token refresh warning: %v\n", rErr)
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -239,7 +387,15 @@ func runClipboardBridge(
 		}
 	}()
 
-	logOut("Live OS clipboard bridge active (%s, interval=%s). Press Ctrl+C to stop.\n", baseURL, interval)
+	// Proactive background token renewal every 10 minutes when a refresh token is held.
+	refreshTicker := time.NewTicker(10 * time.Minute)
+	defer refreshTicker.Stop()
+
+	adapterName := adapter.name
+	if adapterName == "" {
+		adapterName = "OS clipboard"
+	}
+	logOut("Live OS clipboard bridge active (%s · %s, interval=%s). Press Ctrl+C to stop.\n", baseURL, adapterName, interval)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -249,12 +405,40 @@ func runClipboardBridge(
 			<-sseDone
 			logOut("Clipboard bridge stopped.\n")
 			return nil
+		case <-refreshTicker.C:
+			_, _ = sess.Refresh(ctx)
 		case <-ticker.C:
-			text, err := adapter.read(ctx)
-			if err != nil || text == "" || len(text) > maxClipboardSyncBytes {
+			if adapter.seqNum != nil {
+				if seq, ok := adapter.seqNum(); ok {
+					mu.Lock()
+					unchanged := hasSeq && seq == lastSeq
+					if !unchanged {
+						lastSeq = seq
+						hasSeq = true
+					}
+					mu.Unlock()
+					if unchanged {
+						continue
+					}
+				}
+			}
+			p, err := readOS(ctx)
+			if err != nil {
+				if errors.Is(err, clipbridge.ErrConcealed) {
+					logOut("  [skip] Ignored password-manager concealed clipboard entry\n")
+				}
 				continue
 			}
-			h := sha256Hex(text)
+			if p == nil {
+				continue
+			}
+			if p.Kind == clipboard.KindText && (p.Text == "" || len(p.Text) > maxClipboardSyncBytes) {
+				continue
+			}
+			if p.Kind == clipboard.KindImage && (len(p.Data) == 0 || len(p.Data) > clipboard.MaxImageBytes) {
+				continue
+			}
+			h := p.ComputeHash()
 			mu.Lock()
 			changed := h != lastHash
 			if changed {
@@ -264,11 +448,15 @@ func runClipboardBridge(
 			if !changed {
 				continue
 			}
-			if err := pushRemoteClipboard(ctx, client, baseURL, token, text, ttlSeconds, true); err != nil {
+			if err := pushRemoteClipboardPayloadWithSession(ctx, client, baseURL, sess, *p, ttlSeconds, true); err != nil {
 				logErr("clip sync push warning: %v\n", err)
 				continue
 			}
-			logOut("  [->] Broadcasted %d bytes to LAN clipboard\n", len(text))
+			if p.Kind == clipboard.KindImage {
+				logOut("  [->] Broadcasted %d-byte %s to LAN clipboard\n", len(p.Data), p.MimeType)
+			} else {
+				logOut("  [->] Broadcasted %d bytes to LAN clipboard\n", len(p.Text))
+			}
 		}
 	}
 }
@@ -303,6 +491,114 @@ func listenClipboardSSE(ctx context.Context, client *http.Client, baseURL, token
 		}
 	}
 	return scanner.Err()
+}
+
+func fetchRemoteClipboardPayloadWithSession(ctx context.Context, client *http.Client, baseURL string, sess *cliTokenSession) (*clipbridge.Payload, bool, error) {
+	p, found, status, err := fetchRemoteClipboardPayload(ctx, client, baseURL, sess.Token())
+	if status == http.StatusUnauthorized {
+		if _, rErr := sess.Refresh(ctx); rErr == nil {
+			p, found, _, err = fetchRemoteClipboardPayload(ctx, client, baseURL, sess.Token())
+		}
+	}
+	return p, found, err
+}
+
+func fetchRemoteClipboardPayload(ctx context.Context, client *http.Client, baseURL, token string) (*clipbridge.Payload, bool, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/v1/clipboard", nil)
+	if err != nil {
+		return nil, false, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, false, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, false, resp.StatusCode, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, resp.StatusCode, fmt.Errorf("get clipboard failed (HTTP %d)", resp.StatusCode)
+	}
+	var snip struct {
+		ID       string `json:"id"`
+		Kind     string `json:"kind"`
+		MimeType string `json:"mime_type"`
+		Text     string `json:"text"`
+		SHA256   string `json:"sha256"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&snip); err != nil {
+		return nil, false, resp.StatusCode, err
+	}
+	if snip.Kind == clipboard.KindImage && snip.ID != "" {
+		imgReq, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/v1/clipboard/items/"+snip.ID+"/content", nil)
+		if err != nil {
+			return nil, false, 0, err
+		}
+		imgReq.Header.Set("Authorization", "Bearer "+token)
+		imgResp, err := client.Do(imgReq)
+		if err != nil {
+			return nil, false, 0, err
+		}
+		defer imgResp.Body.Close()
+		if imgResp.StatusCode != http.StatusOK {
+			return nil, false, imgResp.StatusCode, fmt.Errorf("get clipboard image failed (HTTP %d)", imgResp.StatusCode)
+		}
+		data, err := io.ReadAll(io.LimitReader(imgResp.Body, clipboard.MaxImageBytes+1))
+		if err != nil || len(data) == 0 || len(data) > clipboard.MaxImageBytes {
+			return nil, false, imgResp.StatusCode, err
+		}
+		p := &clipbridge.Payload{Kind: clipboard.KindImage, MimeType: snip.MimeType, Data: data, SHA256: snip.SHA256}
+		p.ComputeHash()
+		return p, true, http.StatusOK, nil
+	}
+	if snip.Text == "" {
+		return nil, false, http.StatusOK, nil
+	}
+	p := &clipbridge.Payload{Kind: clipboard.KindText, MimeType: "text/plain; charset=utf-8", Text: snip.Text, SHA256: snip.SHA256}
+	p.ComputeHash()
+	return p, true, http.StatusOK, nil
+}
+
+func pushRemoteClipboardPayloadWithSession(ctx context.Context, client *http.Client, baseURL string, sess *cliTokenSession, p clipbridge.Payload, ttlSeconds int64, gossip bool) error {
+	status, err := pushRemoteClipboardPayload(ctx, client, baseURL, sess.Token(), p, ttlSeconds, gossip)
+	if status == http.StatusUnauthorized {
+		if _, rErr := sess.Refresh(ctx); rErr == nil {
+			_, err = pushRemoteClipboardPayload(ctx, client, baseURL, sess.Token(), p, ttlSeconds, gossip)
+		}
+	}
+	return err
+}
+
+func pushRemoteClipboardPayload(ctx context.Context, client *http.Client, baseURL, token string, p clipbridge.Payload, ttlSeconds int64, gossip bool) (int, error) {
+	if p.Kind == clipboard.KindImage && len(p.Data) > 0 {
+		u := fmt.Sprintf("%s/api/v1/clipboard/image?ttl_seconds=%d&gossip=%t", strings.TrimRight(baseURL, "/"), ttlSeconds, gossip)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(p.Data))
+		if err != nil {
+			return 0, err
+		}
+		mt := p.MimeType
+		if mt == "" {
+			mt = "image/png"
+		}
+		req.Header.Set("Content-Type", mt)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+			msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			return resp.StatusCode, fmt.Errorf("set clipboard image failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		}
+		return resp.StatusCode, nil
+	}
+	err := pushRemoteClipboard(ctx, client, baseURL, token, p.Text, ttlSeconds, gossip)
+	if err != nil && strings.Contains(err.Error(), "HTTP 401") {
+		return http.StatusUnauthorized, err
+	}
+	return http.StatusCreated, err
 }
 
 func fetchRemoteClipboard(ctx context.Context, client *http.Client, baseURL, token string) (string, bool, error) {
@@ -445,61 +741,6 @@ func runBeam(args []string, out, errOut io.Writer) error {
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
-}
-
-func readSystemClipboard(ctx context.Context) (string, error) {
-	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.CommandContext(cctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
-			"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard -Raw")
-	case "darwin":
-		cmd = exec.CommandContext(cctx, "pbpaste")
-	default:
-		switch {
-		case hasCommand("wl-paste"):
-			cmd = exec.CommandContext(cctx, "wl-paste", "--no-newline")
-		case hasCommand("xclip"):
-			cmd = exec.CommandContext(cctx, "xclip", "-o", "-selection", "clipboard")
-		case hasCommand("xsel"):
-			cmd = exec.CommandContext(cctx, "xsel", "-ob")
-		default:
-			return "", errors.New("no clipboard utility found (install wl-clipboard, xclip, or xsel)")
-		}
-	}
-	out, err := cmd.Output()
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimRight(string(out), "\r\n"), nil
-}
-
-func writeSystemClipboard(ctx context.Context, text string) error {
-	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.CommandContext(cctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
-			"[Console]::InputEncoding=[System.Text.Encoding]::UTF8; [Console]::In.ReadToEnd() | Set-Clipboard")
-	case "darwin":
-		cmd = exec.CommandContext(cctx, "pbcopy")
-	default:
-		switch {
-		case hasCommand("wl-copy"):
-			cmd = exec.CommandContext(cctx, "wl-copy")
-		case hasCommand("xclip"):
-			cmd = exec.CommandContext(cctx, "xclip", "-i", "-selection", "clipboard")
-		case hasCommand("xsel"):
-			cmd = exec.CommandContext(cctx, "xsel", "-ib")
-		default:
-			return errors.New("no clipboard utility found (install wl-clipboard, xclip, or xsel)")
-		}
-	}
-	cmd.Stdin = strings.NewReader(text)
-	return cmd.Run()
 }
 
 func hasCommand(name string) bool {
