@@ -1,6 +1,8 @@
 # Go-Share Setup & Usage Guidebook
 
 > **Zero-cloud encrypted LAN file mesh** — built in pure Go (`CGO_ENABLED=0`, zero third-party core dependencies) with an embedded air-gapped Next.js Web UI, Dual-CA Post-Quantum TLS 1.3, Universal RAM Clipboard, WebDAV network drive, and Live Broadcast Rooms.
+>
+> **Prefer an offline / printable manual?** Download the branded **[Go-Share v0.3.0 PDF Guidebook](Go-Share-Guidebook-v0.3.0.pdf)** (13 pages, including architecture diagram, all 27 CLI commands & flags, REST API reference, and full troubleshooting playbook).
 
 ---
 
