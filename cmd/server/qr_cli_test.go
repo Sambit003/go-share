@@ -142,3 +142,33 @@ func TestRunQRAndStatusWithQRFlag(t *testing.T) {
 		t.Fatalf("expected large TrueColor QR output")
 	}
 }
+
+func TestRenderBrandBanner(t *testing.T) {
+	colored := renderBrandBanner("v1.2.3", true)
+	if !strings.Contains(colored, "\x1b[38;2;255;255;255;48;2;0;0;0m") {
+		t.Fatalf("expected TrueColor monochrome tile cutout in colored banner, got:\n%s", colored)
+	}
+	if !strings.Contains(colored, "Zero-cloud encrypted LAN file mesh · v1.2.3") {
+		t.Fatalf("expected subtitle with version in colored banner, got:\n%s", colored)
+	}
+	for _, line := range strings.Split(colored, "\n") {
+		if strings.HasPrefix(line, "\x1b[") {
+			t.Fatalf("banner line must start with unstyled 2-space padding: %q", line)
+		}
+	}
+
+	plain := renderBrandBanner("v1.2.3", false)
+	if strings.Contains(plain, "\x1b[") {
+		t.Fatalf("expected zero ANSI escapes in plain ASCII banner, got:\n%s", plain)
+	}
+	if !strings.Contains(plain, "v1.2.3") || !strings.Contains(plain, ".------.") {
+		t.Fatalf("expected ASCII brand box and version, got:\n%s", plain)
+	}
+
+	// Non-TTY buffers must suppress the banner automatically for clean scripting.
+	var nonTTY bytes.Buffer
+	printBrandBanner(&nonTTY, false, false)
+	if nonTTY.Len() != 0 {
+		t.Fatalf("expected printBrandBanner to stay silent on non-TTY writer, got %q", nonTTY.String())
+	}
+}

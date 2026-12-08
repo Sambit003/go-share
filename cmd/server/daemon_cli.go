@@ -240,7 +240,7 @@ func resolveDaemonPaths(configPath string) (cfgFile string, cfg config.Config, h
 	return cfgFile, config.Config{}, false, filepath.Join(".", "data", "state", "go-share.pid"), filepath.Join(".", "data", "logs", "server.log")
 }
 
-func spawnDetachedServe(configPath, dataDir string, autoInit bool, logFileOverride string, noQR, quiet bool, out, errOut io.Writer) error {
+func spawnDetachedServe(configPath, dataDir string, autoInit bool, logFileOverride string, noQR, noBanner, quiet bool, out, errOut io.Writer) error {
 	cfgFile, _, err := prepareServeConfig(configPath, dataDir, autoInit)
 	if err != nil {
 		return err
@@ -341,7 +341,8 @@ func spawnDetachedServe(configPath, dataDir string, autoInit bool, logFileOverri
 					}
 				}
 				if title, qrURL, pErr := pickQRTargetURL(details, false, false); pErr == nil {
-					fmt.Fprintf(out, "Go-Share started in background (pid=%d) — logs: `go-share logs -f` | stop: `go-share stop`\n", st.PID)
+					printBrandBanner(out, noBanner, false)
+					fmt.Fprintf(out, "\n  Go-Share started in background (pid=%d) — logs: `go-share logs -f` | stop: `go-share stop`\n", st.PID)
 					style, _ := resolveQRStyle("", false, out)
 					useColor := shouldUseColor(out) && style != qr.TerminalASCII
 					_ = renderConnectionCard(out, title, qrURL, details, style, useColor)
@@ -349,6 +350,7 @@ func spawnDetachedServe(configPath, dataDir string, autoInit bool, logFileOverri
 				}
 			}
 
+			printBrandBanner(out, noBanner || quiet, false)
 			fmt.Fprintf(out, "Go-Share started in background:\n")
 			fmt.Fprintf(out, "  PID:      %d\n", st.PID)
 			if st.URL != "" {
@@ -469,6 +471,7 @@ func runRestart(args []string, out, errOut io.Writer) error {
 		foreground bool
 		force      bool
 		noQR       bool
+		noBanner   bool
 		timeout    time.Duration
 	)
 	fs.StringVar(&configPath, "config", "", "Path to go-share.env configuration file")
@@ -477,6 +480,7 @@ func runRestart(args []string, out, errOut io.Writer) error {
 	fs.BoolVar(&foreground, "foreground", false, "Run restarted server in foreground instead of detached")
 	fs.BoolVar(&force, "force", false, "Force-kill existing server if graceful stop times out")
 	fs.BoolVar(&noQR, "no-qr", false, "Suppress startup terminal QR code")
+	fs.BoolVar(&noBanner, "no-banner", false, "Suppress startup ASCII brand banner")
 	fs.DurationVar(&timeout, "timeout", 10*time.Second, "Graceful shutdown wait timeout")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -489,12 +493,15 @@ func runRestart(args []string, out, errOut io.Writer) error {
 		}
 	}
 
-	serveArgs := make([]string, 0, 10)
+	serveArgs := make([]string, 0, 12)
 	if !foreground {
 		serveArgs = append(serveArgs, "--detach")
 	}
 	if noQR {
 		serveArgs = append(serveArgs, "--no-qr")
+	}
+	if noBanner {
+		serveArgs = append(serveArgs, "--no-banner")
 	}
 	if configPath != "" {
 		serveArgs = append(serveArgs, "--config", configPath)
