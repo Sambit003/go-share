@@ -76,14 +76,17 @@ type responder struct {
 	hostFQDN     string // goshare.local
 	ips          []netip.Addr
 
-	conn      net.PacketConn   // optional injected conn for deterministic unit tests
-	conns     []net.PacketConn // active per-interface multicast sockets
-	target    net.Addr
-	started   bool
-	closed    bool
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	closeOnce sync.Once
+	conn       net.PacketConn   // optional injected conn for deterministic unit tests
+	conns      []net.PacketConn // active per-interface multicast sockets
+	target     net.Addr
+	started    bool
+	closed     bool
+	parentCtx  context.Context
+	cancel     context.CancelFunc
+	loopCancel context.CancelFunc
+	rebindMu   sync.Mutex
+	wg         sync.WaitGroup
+	closeOnce  sync.Once
 }
 
 // NewAdvertiser validates cfg and constructs an RFC 6762/6763 mDNS responder.
@@ -189,7 +192,10 @@ func (r *responder) Start(ctx context.Context) error {
 	}
 	r.conns = sockets
 	runCtx, cancel := context.WithCancel(ctx)
+	loopCtx, loopCancel := context.WithCancel(runCtx)
+	r.parentCtx = runCtx
 	r.cancel = cancel
+	r.loopCancel = loopCancel
 	r.started = true
 	r.mu.Unlock()
 
@@ -200,21 +206,80 @@ func (r *responder) Start(ctx context.Context) error {
 		r.wg.Add(1)
 		go func(conn net.PacketConn) {
 			defer r.wg.Done()
-			r.serveLoop(runCtx, conn)
+			r.serveLoop(loopCtx, conn)
 		}(c)
 	}
 	return nil
 }
 
+// UpdateIPs refreshes the advertised LAN addresses and—for real UDP multicast listeners—re-binds
+// per-interface 224.0.0.251:5353 multicast sockets so IGMP memberships dropped during OS sleep/wake
+// or Wi-Fi roaming heal automatically.
 func (r *responder) UpdateIPs(ips []netip.Addr) {
+	r.rebindMu.Lock()
+	defer r.rebindMu.Unlock()
+
+	cleanIPs := dedupeAddrs(ips)
 	r.mu.Lock()
-	r.ips = dedupeAddrs(ips)
+	r.ips = cleanIPs
 	started := r.started && !r.closed
+	injected := r.conn != nil
+	oldLoopCancel := r.loopCancel
+	var oldConns []net.PacketConn
+	if started && !injected {
+		oldConns = r.conns
+		r.conns = nil
+		r.loopCancel = nil
+	}
+	parentCtx := r.parentCtx
 	r.mu.Unlock()
 
-	if started {
-		_ = r.announce(r.cfg.TTL)
+	if !started {
+		return
 	}
+	if injected {
+		_ = r.announce(r.cfg.TTL)
+		return
+	}
+
+	if oldLoopCancel != nil {
+		oldLoopCancel()
+	}
+	for _, c := range oldConns {
+		_ = c.Close()
+	}
+
+	sockets := openMulticastSockets(cleanIPs)
+	if len(sockets) == 0 {
+		if c, err := net.ListenMulticastUDP("udp4", nil, mdnsIPv4Addr); err == nil {
+			sockets = []net.PacketConn{c}
+		}
+	}
+	if len(sockets) == 0 {
+		return
+	}
+
+	r.mu.Lock()
+	if r.closed || parentCtx == nil || parentCtx.Err() != nil {
+		r.mu.Unlock()
+		for _, c := range sockets {
+			_ = c.Close()
+		}
+		return
+	}
+	loopCtx, loopCancel := context.WithCancel(parentCtx)
+	r.conns = sockets
+	r.loopCancel = loopCancel
+	for _, c := range sockets {
+		r.wg.Add(1)
+		go func(conn net.PacketConn) {
+			defer r.wg.Done()
+			r.serveLoop(loopCtx, conn)
+		}(c)
+	}
+	r.mu.Unlock()
+
+	_ = r.announce(r.cfg.TTL)
 }
 
 func (r *responder) Close() error {
@@ -224,12 +289,16 @@ func (r *responder) Close() error {
 		r.closed = true
 		started := r.started
 		cancel := r.cancel
+		loopCancel := r.loopCancel
 		conns := append([]net.PacketConn(nil), r.conns...)
 		r.mu.Unlock()
 
 		// Emit RFC 6762 §10.1 goodbye packet (TTL=0) before closing sockets.
 		if started && len(conns) > 0 {
 			_ = r.announce(0)
+		}
+		if loopCancel != nil {
+			loopCancel()
 		}
 		if cancel != nil {
 			cancel()
@@ -251,7 +320,7 @@ func (r *responder) serveLoop(ctx context.Context, conn net.PacketConn) {
 		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 		n, src, err := conn.ReadFrom(buf)
 		if err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
 			var netErr net.Error

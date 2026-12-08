@@ -302,18 +302,39 @@ export async function refreshAccessToken(): Promise<string> {
   return ok ? getAccessToken() : "";
 }
 
+function formatNetworkUnreachableMessage(): string {
+  if (typeof window === "undefined") {
+    return "Cannot reach Go-Share server — verify 'go-share serve' is running.";
+  }
+  const { protocol, hostname, port, host } = window.location;
+  if (hostname.toLowerCase().endsWith(".local")) {
+    const localFallback = `${protocol}//localhost${port ? `:${port}` : ""}`;
+    return `Cannot reach ${host} (.local mDNS did not resolve). Open ${localFallback} on this PC or use the node's LAN IP.`;
+  }
+  return `Cannot reach Go-Share server at ${host} — verify 'go-share serve' is running.`;
+}
+
 export async function apiFetch(path: string, init: RequestInit = {}, retryAuth = true): Promise<Response> {
   const headers = new Headers(init.headers);
   const token = getAccessToken();
   if (token && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-  const resp = await fetch(path, { ...init, headers });
+  let resp: Response;
+  try {
+    resp = await fetch(path, { ...init, headers });
+  } catch {
+    throw new APIError(0, "network_unreachable", formatNetworkUnreachableMessage());
+  }
   if (resp.status === 401 && retryAuth && getRefreshToken()) {
     const ok = await tryRefreshTokens();
     if (ok) {
       headers.set("Authorization", `Bearer ${getAccessToken()}`);
-      return fetch(path, { ...init, headers });
+      try {
+        return await fetch(path, { ...init, headers });
+      } catch {
+        throw new APIError(0, "network_unreachable", formatNetworkUnreachableMessage());
+      }
     }
   }
   return resp;

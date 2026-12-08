@@ -51,6 +51,33 @@ function AuthGate() {
   const [name, setName] = React.useState("");
   const [password, setPassword] = React.useState("");
   const [busy, setBusy] = React.useState(false);
+  const [unreachable, setUnreachable] = React.useState(false);
+  const [localhostURL, setLocalhostURL] = React.useState("");
+  const [currentHost, setCurrentHost] = React.useState("");
+
+  const probeReachability = React.useCallback(async () => {
+    try {
+      const node = await api.getSelfNode();
+      setUnreachable(!node);
+    } catch {
+      setUnreachable(true);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (typeof window !== "undefined") {
+      setCurrentHost(window.location.host);
+      if (window.location.hostname.toLowerCase().endsWith(".local")) {
+        const portSuffix = window.location.port ? `:${window.location.port}` : "";
+        setLocalhostURL(`${window.location.protocol}//localhost${portSuffix}`);
+      }
+    }
+    if (selfNode) {
+      setUnreachable(false);
+      return;
+    }
+    void probeReachability();
+  }, [selfNode, probeReachability]);
 
   const handleSubmit = async (mode: "login" | "register") => {
     if (!email.trim() || !password) {
@@ -63,6 +90,7 @@ function AuthGate() {
         mode === "login"
           ? await api.login(email.trim(), password)
           : await api.register(email.trim(), name.trim(), password);
+      setUnreachable(false);
       loginWithTokens(res.user, res.tokens);
       toast.success(`Signed in as ${res.user.email}`);
     } catch (err) {
@@ -82,6 +110,33 @@ function AuthGate() {
             {selfNode ? `${selfNode.name} · ${selfNode.hostname}` : "Zero-cloud encrypted LAN file mesh"}
           </p>
         </div>
+
+        {unreachable && !selfNode && (
+          <div className="space-y-2.5 rounded-xl border border-border bg-muted/40 p-3.5 text-xs">
+            <p className="font-medium text-foreground">
+              Server unreachable at <span className="font-mono">{currentHost || "this address"}</span>
+            </p>
+            <p className="text-muted-foreground">
+              {localhostURL
+                ? "This cached page loaded offline, and the .local mDNS hostname is not resolving right now. Open Go-Share via localhost or your LAN IP, or restart 'go-share serve'."
+                : "This cached page loaded offline. Verify 'go-share serve' is running and reachable."}
+            </p>
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              {localhostURL && (
+                <a
+                  href={localhostURL}
+                  className="inline-flex h-7 items-center rounded-md bg-foreground px-2.5 text-xs font-medium text-background hover:opacity-90"
+                >
+                  Open localhost
+                </a>
+              )}
+              <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={() => void probeReachability()}>
+                <RefreshCw className="mr-1.5 h-3 w-3" />
+                Retry
+              </Button>
+            </div>
+          </div>
+        )}
 
         <Tabs defaultValue="login" className="w-full">
           <TabsList className="grid w-full grid-cols-2">
