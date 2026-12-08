@@ -108,7 +108,7 @@ func runTray(args []string, out, errOut io.Writer) error {
 		clipboard:    defaultOSClipboard(),
 		openURL:      openBrowser,
 		startServerFn: func(sctx context.Context) (*exec.Cmd, error) {
-			sArgs := []string{"serve"}
+			sArgs := []string{"serve", "--quiet"}
 			if resolvedCfg != "" {
 				sArgs = append(sArgs, "--config", resolvedCfg)
 			}
@@ -260,10 +260,23 @@ func (c *trayController) stopManagedServer(ctx context.Context) {
 	c.managedCancel = nil
 	c.mu.Unlock()
 
+	if cmd != nil && cmd.Process != nil {
+		_, _, _, pidFile, _ := resolveDaemonPaths(c.deps.configPath)
+		if st, err := readDaemonState(pidFile); err == nil && st.PID == cmd.Process.Pid {
+			_ = requestDaemonShutdown(*st, 2*time.Second)
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if !processAlive(st.PID) {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+	}
 	if cancel != nil {
 		cancel()
 	}
-	if cmd != nil && cmd.Process != nil {
+	if cmd != nil && cmd.Process != nil && processAlive(cmd.Process.Pid) {
 		_ = cmd.Process.Kill()
 	}
 	c.probeStatus(ctx)

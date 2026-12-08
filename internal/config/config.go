@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +25,9 @@ type Config struct {
 	HTTPAddr           string
 	LogLevel           string
 	LogFormat          string
+	LogFile            string
+	LogMaxSizeMB       int
+	LogMaxBackups      int
 	CORSAllowedOrigins []string
 	MaxUploadBytes        int64
 	DefaultUserQuotaBytes int64
@@ -93,6 +97,31 @@ func (c Config) PostgresDSN() string {
 	)
 }
 
+// ResolvedLogFile returns the effective rotating JSONL server log path, or "" if explicitly disabled ("off"/"none").
+func (c Config) ResolvedLogFile() string {
+	v := strings.TrimSpace(c.LogFile)
+	if strings.EqualFold(v, "off") || strings.EqualFold(v, "none") {
+		return ""
+	}
+	if v != "" {
+		return v
+	}
+	base := strings.TrimSpace(c.DBLocalDir)
+	if base == "" {
+		return filepath.Join(".", "data", "logs", "server.log")
+	}
+	return filepath.Join(filepath.Dir(filepath.Clean(base)), "logs", "server.log")
+}
+
+// ResolvedPIDFile returns the path used to persist detached server PID & loopback control metadata.
+func (c Config) ResolvedPIDFile() string {
+	base := strings.TrimSpace(c.DBLocalDir)
+	if base == "" {
+		base = filepath.Join(".", "data", "state")
+	}
+	return filepath.Join(base, "go-share.pid")
+}
+
 // Load reads optional .env files (without overriding existing OS environment variables)
 // and builds a validated Config.
 func Load(envFiles ...string) (Config, error) {
@@ -113,6 +142,7 @@ func Load(envFiles ...string) (Config, error) {
 		HTTPAddr:         getEnv("HTTP_ADDR", ":8080"),
 		LogLevel:         getEnv("LOG_LEVEL", "info"),
 		LogFormat:        getEnv("LOG_FORMAT", "text"),
+		LogFile:          getEnv("LOG_FILE", ""),
 		BindMode:         getEnv("BIND_MODE", "lan"),
 		PublicBaseURL:    getEnv("PUBLIC_BASE_URL", ""),
 		NodeName:         nodeName,
@@ -168,6 +198,12 @@ func Load(envFiles ...string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.RateLimitBurst, err = getEnvInt("RATE_LIMIT_BURST", 40); err != nil {
+		return Config{}, err
+	}
+	if cfg.LogMaxSizeMB, err = getEnvInt("LOG_MAX_SIZE_MB", 20); err != nil {
+		return Config{}, err
+	}
+	if cfg.LogMaxBackups, err = getEnvInt("LOG_MAX_BACKUPS", 5); err != nil {
 		return Config{}, err
 	}
 	if cfg.JWTAccessTTL, err = getEnvDuration("JWT_ACCESS_TTL", 15*time.Minute); err != nil {

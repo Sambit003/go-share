@@ -14,6 +14,7 @@ import (
 	"go-share/internal/crypto"
 	"go-share/internal/events"
 	"go-share/internal/lan"
+	"go-share/internal/logging"
 	"go-share/internal/mesh"
 	"go-share/internal/repository"
 	"go-share/internal/rooms"
@@ -61,6 +62,7 @@ type Dependencies struct {
 	Clipboard          *clipboard.Store
 	Rooms              *rooms.Manager
 	AuditLog           *audit.Logger
+	LogHub             *logging.Hub
 }
 
 type route struct {
@@ -247,6 +249,10 @@ func NewHandler(deps Dependencies) http.Handler {
 		logger:         deps.Logger,
 	}
 	mediaH := newMediaHandler(deps.FileService, deps.MeshCatalog, deps.ReachableURLs, deps.Logger)
+	logsH := &logsHandler{
+		hub:    deps.LogHub,
+		logger: deps.Logger,
+	}
 
 	requireAuth := AuthMiddleware(deps.Tokens)
 	limiter := NewRateLimiter(deps.RateLimitRPS, deps.RateLimitBurst)
@@ -293,6 +299,8 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/system/crypto", limitMW(requireAuth(http.HandlerFunc(healthH.cryptoInfo))))
 	rt.handle(http.MethodGet, "/api/v1/system/audit", limitMW(requireAuth(http.HandlerFunc(healthH.auditLogEntries))))
 	rt.handle(http.MethodGet, "/api/v1/system/storage", limitMW(requireAuth(http.HandlerFunc(fileH.storageSummary))))
+	rt.handle(http.MethodGet, "/api/v1/system/logs", limitMW(requireAuth(http.HandlerFunc(logsH.listLogs))))
+	rt.handle(http.MethodGet, "/api/v1/system/logs/stream", limitMW(requireAuth(http.HandlerFunc(logsH.streamLogs))))
 
 	// Multi-node LAN mesh discovery, pairing & ML-DSA-87 signed peer RPC
 	rt.handle(http.MethodGet, "/api/v1/mesh/self", limitMW(http.HandlerFunc(meshH.self)))

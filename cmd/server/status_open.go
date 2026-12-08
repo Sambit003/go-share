@@ -73,6 +73,15 @@ func runStatus(args []string, out, errOut io.Writer) error {
 	if cfgUsed != "" {
 		fmt.Fprintf(out, "Config:          %s\n", cfgUsed)
 	}
+	_, _, _, pidFile, cfgLogFile := resolveDaemonPaths(configPath)
+	if st, pErr := readDaemonState(pidFile); pErr == nil && processAlive(st.PID) {
+		fmt.Fprintf(out, "PID:             %d\n", st.PID)
+		if st.LogFile != "" {
+			fmt.Fprintf(out, "Log File:        %s\n", st.LogFile)
+		}
+	} else if cfgLogFile != "" {
+		fmt.Fprintf(out, "Log File:        %s\n", cfgLogFile)
+	}
 	return nil
 }
 
