@@ -2,8 +2,10 @@ package mdns
 
 import (
 	"context"
+	"encoding/binary"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 )
@@ -158,5 +160,75 @@ func TestAdvertiserQueryBrowseUpdateAndGoodbye(t *testing.T) {
 		if a.TTL != 0 {
 			t.Fatalf("expected TTL=0 in goodbye record %+v", a)
 		}
+	}
+}
+
+func TestDecodeDNSMessageRejectsSpoofedRecordCounts(t *testing.T) {
+	cases := []struct {
+		name      string
+		fieldOff  int
+		fieldVal  uint16
+	}{
+		{name: "QDCOUNT=65535", fieldOff: 4, fieldVal: 65535},
+		{name: "ANCOUNT=65535", fieldOff: 6, fieldVal: 65535},
+		{name: "NSCOUNT=65535", fieldOff: 8, fieldVal: 65535},
+		{name: "ARCOUNT=65535", fieldOff: 10, fieldVal: 65535},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pkt := make([]byte, dnsHeaderSize)
+			binary.BigEndian.PutUint16(pkt[tc.fieldOff:tc.fieldOff+2], tc.fieldVal)
+
+			_, err := decodeDNSMessage(pkt)
+			if err == nil {
+				t.Fatalf("expected error for 12-byte packet with %s, got nil", tc.name)
+			}
+			if !strings.Contains(err.Error(), "exceeds packet size") {
+				t.Fatalf("unexpected error for %s: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestDecodeDNSNameRejectsCompressedNameExceeding255Bytes(t *testing.T) {
+	// Build a backward-pointing acyclic compression chain (4 jumps <= 32 limit)
+	// whose 5 labels of 60 bytes each expand to 5 * (60 + 1) = 305 > 255 bytes.
+	var wire []byte
+	offsets := make([]int, 0, 5)
+	for i := 0; i < 5; i++ {
+		off := len(wire)
+		offsets = append(offsets, off)
+		wire = append(wire, 60)
+		wire = append(wire, make([]byte, 60)...)
+		for j := len(wire) - 60; j < len(wire); j++ {
+			wire[j] = byte('a' + i)
+		}
+		if i == 0 {
+			wire = append(wire, 0)
+		} else {
+			prev := offsets[i-1]
+			wire = append(wire, 0xC0|byte(prev>>8), byte(prev))
+		}
+	}
+
+	_, _, err := decodeDNSName(wire, offsets[4])
+	if err == nil {
+		t.Fatal("expected error for compressed DNS name exceeding 255 bytes, got nil")
+	}
+	if !strings.Contains(err.Error(), "exceeds 255 bytes") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// 4 labels of 60 bytes each = 4 * (60 + 1) = 244 <= 255 must still decode cleanly.
+	name, next, err := decodeDNSName(wire, offsets[3])
+	if err != nil {
+		t.Fatalf("expected valid 244-byte compressed name to decode, got err=%v", err)
+	}
+	if next != len(wire)-63 {
+		t.Fatalf("unexpected next offset: got %d want %d", next, len(wire)-63)
+	}
+	if len(strings.Split(name, ".")) != 4 {
+		t.Fatalf("expected 4 labels, got %q", name)
 	}
 }

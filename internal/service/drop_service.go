@@ -21,8 +21,10 @@ const (
 	MaxDropTTL              = 60 * time.Minute
 	DefaultDropMaxFiles     = 10
 	MaxDropMaxFiles         = 100
+	MaxDropSessionsPerUser  = 10
 	DropLockoutFailedLimit  = 10
 	DropLockoutDuration     = 15 * time.Minute
+	maxDropIPFailureEntries = 4096
 )
 
 // ErrDropLockedOut indicates too many consecutive failed PIN guesses triggered lockout.
@@ -157,6 +159,16 @@ func (s *DropService) Create(ctx context.Context, ownerID string, in CreateDropS
 
 	now := s.now().UTC()
 	s.pruneExpiredLocked(now)
+
+	activeCount := 0
+	for _, st := range s.sessions {
+		if st.meta.OwnerID == ownerID {
+			activeCount++
+		}
+	}
+	if activeCount >= MaxDropSessionsPerUser {
+		return nil, domain.ErrQuotaExceeded
+	}
 
 	meta := DropSession{
 		ID:          id,
@@ -342,6 +354,29 @@ func (s *DropService) pruneExpiredLocked(now time.Time) {
 	for id, st := range s.sessions {
 		if !now.Before(st.meta.ExpiresAt) {
 			delete(s.sessions, id)
+		}
+	}
+	for ip, st := range s.ipFailures {
+		if !st.lockedUntil.IsZero() && !now.Before(st.lockedUntil) {
+			delete(s.ipFailures, ip)
+		}
+	}
+	if len(s.ipFailures) > maxDropIPFailureEntries {
+		for ip, st := range s.ipFailures {
+			if st.lockedUntil.IsZero() {
+				delete(s.ipFailures, ip)
+				if len(s.ipFailures) <= maxDropIPFailureEntries {
+					break
+				}
+			}
+		}
+	}
+	if len(s.ipFailures) > maxDropIPFailureEntries {
+		for ip := range s.ipFailures {
+			delete(s.ipFailures, ip)
+			if len(s.ipFailures) <= maxDropIPFailureEntries {
+				break
+			}
 		}
 	}
 }

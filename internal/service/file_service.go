@@ -58,7 +58,7 @@ type FileService struct {
 	streamSuite    crypto.SuiteID
 	localNodeID    string
 	onFileChange   func(domain.File)
-	onFileDelete   func(fileID string)
+	onFileDelete   func(ownerID, fileID string)
 	quotaMu        sync.Mutex
 	userQuotaBytes int64
 	maxTotalBytes  int64
@@ -107,7 +107,7 @@ func (s *FileService) SetLocalNodeID(nodeID string) {
 }
 
 // SetMeshHooks registers callbacks invoked when files are created/updated or deleted.
-func (s *FileService) SetMeshHooks(onChange func(domain.File), onDelete func(fileID string)) {
+func (s *FileService) SetMeshHooks(onChange func(domain.File), onDelete func(ownerID, fileID string)) {
 	s.onFileChange = onChange
 	s.onFileDelete = onDelete
 }
@@ -507,7 +507,7 @@ func (s *FileService) Delete(ctx context.Context, userID, fileID string) error {
 		}
 	}
 	if s.onFileDelete != nil {
-		s.onFileDelete(file.ID)
+		s.onFileDelete(file.OwnerID, file.ID)
 	}
 	return nil
 }
