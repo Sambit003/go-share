@@ -23,6 +23,7 @@ import (
 
 	"go-share/internal/bootstrap"
 	"go-share/internal/config"
+	"go-share/internal/crypto"
 	"go-share/internal/tlsutil"
 )
 
@@ -156,16 +157,23 @@ func runTLSRotateRoot(args []string, out, errOut io.Writer) error {
 	resolved := resolveExistingConfigPath(configPath)
 	certsDir := "./data/certs"
 	allowCGNAT := false
+	nodeID := ""
 	if resolved != "" {
 		if cfg, err := config.Load(resolved); err == nil {
 			if cfg.TLSCertsDir != "" {
 				certsDir = cfg.TLSCertsDir
 			}
 			allowCGNAT = cfg.TLSAllowCGNAT
+			if cfg.SigningKeyPath != "" {
+				if signer, sErr := crypto.LoadOrCreateMLDSASigner(cfg.SigningKeyPath, crypto.SignMLDSA87); sErr == nil {
+					nodeID = signer.KeyID()
+				}
+			}
 		}
 	}
 	mgr, err := tlsutil.NewManager(tlsutil.ManagerOptions{
 		CertsDir:   certsDir,
+		NodeID:     nodeID,
 		AllowCGNAT: allowCGNAT,
 	})
 	if err != nil {
@@ -182,7 +190,12 @@ func runTLSRotateRoot(args []string, out, errOut io.Writer) error {
 	if res.HasTransitionCross {
 		fmt.Fprintln(out, "  Transition:     90-day CrossCert(CA_next by old_CA) active — existing phones remain trusted with zero downtime.")
 	} else if res.UpgradedFromV1 {
-		fmt.Fprintln(out, "  Upgrade:        Migrated legacy v1 Root CA to v2 3-tier Name-Constrained Mesh PKI (re-trust /ca.crt on clients).")
+		fmt.Fprintln(out, "  Upgrade:        Migrated legacy v1 Root CA to v2 3-tier Name-Constrained Mesh PKI.")
+		fmt.Fprintln(out, "\nNext steps:")
+		fmt.Fprintln(out, "  1. Trust the new v2 Root CA locally:  go-share trust-ca")
+		fmt.Fprintln(out, "  2. Restart your browser and server:   go-share restart")
+		fmt.Fprintln(out, "  3. Trust /ca.crt once on phones via:  http://<lan-ip>:8080/trust")
+		return nil
 	}
 	fmt.Fprintln(out, "\nNext step: restart Go-Share (`go-share restart`) if running in background, or call POST /api/v1/mesh/pki/rotate-root for live zero-downtime rotation.")
 	return nil

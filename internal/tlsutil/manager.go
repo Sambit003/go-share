@@ -1499,7 +1499,11 @@ func normalizeIPs(in []netip.Addr) []netip.Addr {
 func sanMatches(leaf *x509.Certificate, wantHosts []string, wantIPs []netip.Addr) bool {
 	gotHosts := make(map[string]struct{}, len(leaf.DNSNames))
 	for _, h := range leaf.DNSNames {
-		gotHosts[strings.ToLower(h)] = struct{}{}
+		lower := strings.ToLower(h)
+		if !isValidRFC1035DNSName(lower) {
+			return false
+		}
+		gotHosts[lower] = struct{}{}
 	}
 	for _, h := range wantHosts {
 		if _, ok := gotHosts[h]; !ok {

@@ -85,10 +85,12 @@ func LANPermittedIPRanges(allowCGNAT bool) []*net.IPNet {
 	return out
 }
 
-// IsPermittedLANDNS reports whether host satisfies the LAN DNS Name Constraints ("local", "*.local", "localhost", "*.localhost").
+// IsPermittedLANDNS reports whether host is a valid RFC 1035 LDH hostname satisfying the LAN
+// DNS Name Constraints ("local", "*.local", "localhost", "*.localhost"). Rejecting underscores
+// and non-LDH characters prevents BoringSSL/Chrome and Apple SecTrust from rejecting leaf SANs.
 func IsPermittedLANDNS(host string) bool {
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if h == "" {
+	if !isValidRFC1035DNSName(h) {
 		return false
 	}
 	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
@@ -98,6 +100,29 @@ func IsPermittedLANDNS(host string) bool {
 		return true
 	}
 	return false
+}
+
+// isValidRFC1035DNSName verifies each label obeys RFC 1035/1123 LDH rules ([a-z0-9-], no underscores).
+func isValidRFC1035DNSName(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // IsPermittedLANIP reports whether addr falls inside LANPermittedIPRanges(allowCGNAT).
@@ -115,14 +140,14 @@ func IsPermittedLANIP(addr netip.Addr, allowCGNAT bool) bool {
 	return false
 }
 
-// isHostPermittedByCA checks whether host satisfies ca's PermittedDNSDomains (if any are set).
+// isHostPermittedByCA checks whether host is a valid LDH DNS name satisfying ca's PermittedDNSDomains.
 func isHostPermittedByCA(ca *x509.Certificate, host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if !isValidRFC1035DNSName(h) {
+		return false
+	}
 	if ca == nil || len(ca.PermittedDNSDomains) == 0 {
 		return true
-	}
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if h == "" {
-		return false
 	}
 	for _, constraint := range ca.PermittedDNSDomains {
 		c := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(constraint), "."))
