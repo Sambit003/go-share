@@ -77,6 +77,8 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runSend(args[1:], out, errOut)
 	case "watch":
 		return runWatch(args[1:], out, errOut)
+	case "sync":
+		return runSync(args[1:], out, errOut)
 	case "clip":
 		return runClip(args[1:], in, out, errOut)
 	case "beam":
@@ -121,6 +123,7 @@ Usage:
   go-share discover  [--timeout 2s] [--service _goshare._tcp]
   go-share send      <file-or-dir> (--to <node-name-or-url> | --all) [--token JWT | --email E --password P]
   go-share watch     <dir> (--to <node-name-or-url> | --all) [--interval 2s] [--once]
+  go-share sync      <dir> [--to URL] [--folder PREFIX] [--interval 3s] [--all] [--once]
   go-share clip      <sync|get|set> [--interval 1s] [--url URL] [--token JWT | --email E --password P]
   go-share beam      <https://url-or-note> [--to NODE_ID | --all] [--title TITLE]
   go-share verify       --file PATH --manifest PATH --pubkey PATH_OR_URL
@@ -142,6 +145,7 @@ Commands:
   discover  Browse the local network for active go-share nodes via mDNS/DNS-SD
   send      Upload a file or directory to a LAN node via verified resumable chunks (or --all paired nodes)
   watch     Watch a local directory and automatically upload new/modified files to a LAN node
+  sync      Bidirectionally sync a local directory with Go-Share (.goshareignore + conflict copies)
   clip      Get, set, or live-sync your real OS clipboard across paired LAN devices
   beam      Beam a URL or note to a paired device (pops a 1-click Open/Copy toast)
   verify       Verify a local file against its ML-DSA-87 signed provenance manifest offline
