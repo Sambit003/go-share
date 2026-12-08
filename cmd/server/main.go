@@ -125,15 +125,19 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 }
 
 func printUsage(w io.Writer) {
+	printBrandBanner(w, false, false)
+	if isInteractiveTTY(w) {
+		fmt.Fprintln(w)
+	}
 	fmt.Fprint(w, `go-share — Encrypted local-network-first file-sharing server
 
 Usage:
-  go-share [serve] [--config PATH] [--auto-init] [-d|--detach] [--quiet] [--no-qr] [--log-file PATH]
-  go-share start    [--config PATH] [--auto-init] [--no-qr] [--log-file PATH]
+  go-share [serve] [--config PATH] [--auto-init] [-d|--detach] [--quiet] [--no-qr] [--no-banner] [--log-file PATH]
+  go-share start    [--config PATH] [--auto-init] [--no-qr] [--no-banner] [--log-file PATH]
   go-share stop     [--config PATH] [--timeout 10s] [--force]
-  go-share restart  [--config PATH] [--foreground] [--no-qr] [--force]
+  go-share restart  [--config PATH] [--foreground] [--no-qr] [--no-banner] [--force]
   go-share logs     [-f|--follow] [-n 100] [--level info] [--grep TEXT] [--since 15m] [--json] [--url URL]
-  go-share qr       [--trust] [--mdns] [--style compact|large|invert|ascii] [--url URL] [--config PATH]
+  go-share qr       [--trust] [--mdns] [--style compact|large|invert|ascii] [--no-banner] [--url URL] [--config PATH]
   go-share init     [--config PATH] [--data-dir PATH] [--http-addr ADDR] [--insecure-http] [--non-interactive] [--force]
   go-share doctor   [--config PATH]
   go-share status   [--qr] [--trust] [--style compact|large|invert|ascii] [--url URL] [--config PATH]
@@ -278,6 +282,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		detach          bool
 		quiet           bool
 		noQR            bool
+		noBanner        bool
 		logFileOverride string
 	)
 	fs.StringVar(&configPath, "config", "", "Path to configuration file")
@@ -288,13 +293,14 @@ func runServe(args []string, out, errOut io.Writer) error {
 	fs.BoolVar(&quiet, "q", false, "Suppress terminal log output while still writing to the rotating log file")
 	fs.BoolVar(&quiet, "quiet", false, "Suppress terminal log output while still writing to the rotating log file")
 	fs.BoolVar(&noQR, "no-qr", false, "Suppress startup terminal QR code")
+	fs.BoolVar(&noBanner, "no-banner", false, "Suppress startup ASCII brand banner")
 	fs.StringVar(&logFileOverride, "log-file", "", "Override rotating JSONL log file path (use 'off' to disable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
 	if detach && !isDetachedChild() {
-		return spawnDetachedServe(configPath, dataDir, autoInit, logFileOverride, noQR, quiet, out, errOut)
+		return spawnDetachedServe(configPath, dataDir, autoInit, logFileOverride, noQR, noBanner, quiet, out, errOut)
 	}
 
 	cfgFile, bootstrapCreated, err := prepareServeConfig(configPath, dataDir, autoInit)
@@ -313,6 +319,9 @@ func runServe(args []string, out, errOut io.Writer) error {
 	}
 
 	detached := isDetachedChild()
+	if !detached && !quiet {
+		printBrandBanner(errOut, noBanner, false)
+	}
 	effectiveLogFile := cfg.ResolvedLogFile()
 	if strings.TrimSpace(logFileOverride) != "" {
 		if strings.EqualFold(strings.TrimSpace(logFileOverride), "off") || strings.EqualFold(strings.TrimSpace(logFileOverride), "none") {

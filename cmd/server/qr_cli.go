@@ -49,6 +49,7 @@ func runQR(args []string, out, errOut io.Writer) error {
 		wantMDNS   bool
 		styleStr   string
 		noColor    bool
+		noBanner   bool
 		timeout    time.Duration
 	)
 	fs.StringVar(&baseURL, "url", "", "Target server base URL (auto-detected from config if omitted)")
@@ -57,6 +58,7 @@ func runQR(args []string, out, errOut io.Writer) error {
 	fs.BoolVar(&wantMDNS, "mdns", false, "Encode the .local mDNS URL instead of the direct LAN IP")
 	fs.StringVar(&styleStr, "style", "", "Terminal QR rendering style: compact, large, invert, or ascii (default: compact)")
 	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI colors (falls back to ASCII QR unless --style is set)")
+	fs.BoolVar(&noBanner, "no-banner", false, "Suppress the ASCII brand banner above the QR card")
 	fs.DurationVar(&timeout, "timeout", 3*time.Second, "HTTP probe timeout")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -78,6 +80,7 @@ func runQR(args []string, out, errOut io.Writer) error {
 	}
 
 	useColor := !noColor && shouldUseColor(out) && style != qr.TerminalASCII
+	printBrandBanner(out, noBanner, noColor)
 	return renderConnectionCard(out, title, qrURL, details, style, useColor)
 }
 
