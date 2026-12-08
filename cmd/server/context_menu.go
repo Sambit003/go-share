@@ -117,7 +117,7 @@ Type=Application
 Name=Send with Go-Share
 Comment=Send selected file or folder over encrypted LAN mesh
 Exec=%s
-Icon=document-send
+Icon=go-share
 Terminal=true
 NoDisplay=false
 MimeType=application/octet-stream;inode/directory;
@@ -138,7 +138,7 @@ X-KDE-Priority=TopLevel
 
 [Desktop Action GoShareSend]
 Name=Send with Go-Share
-Icon=document-send
+Icon=go-share
 Exec=%s
 `, execLine)
 }
