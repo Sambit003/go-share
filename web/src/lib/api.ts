@@ -481,6 +481,19 @@ export const api = {
       }
     ),
   getManifest: (id: string) => apiJSON<FileManifest>(`/api/v1/files/${encodeURIComponent(id)}/manifest`),
+  dedupCheck: (payload: { sha256?: string[]; sha384?: string[] }, signal?: AbortSignal) =>
+    apiJSON<{ existing_sha256: string[]; existing_sha384: string[] }>("/api/v1/files/dedup-check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    }),
+  downloadSelectedArchive: (file_ids: string[], archive_name?: string) =>
+    apiFetch("/api/v1/files/archive", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file_ids, archive_name }),
+    }),
 
   // Sharing
   createShareLink: (

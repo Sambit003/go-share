@@ -9,6 +9,7 @@ import {
   Folder,
   FolderUp,
   History,
+  ImageUp,
   LayoutGrid,
   List as ListIcon,
   Lock,
@@ -65,6 +66,10 @@ const ShareDialog = dynamic(
   () => import("@/components/share-dialog").then((m) => m.ShareDialog),
   { ssr: false }
 );
+const PhotoBackupDialog = dynamic(
+  () => import("@/components/photo-backup-dialog").then((m) => m.PhotoBackupDialog),
+  { ssr: false }
+);
 
 function FilesWorkspace() {
   const { selfNode, peers, peerDisplayName } = useMesh();
@@ -94,6 +99,8 @@ function FilesWorkspace() {
   const [quickLookIndex, setQuickLookIndex] = React.useState(-1);
 
   const [shareFile, setShareFile] = React.useState<FileRecord | null>(null);
+  const [photoBackupOpen, setPhotoBackupOpen] = React.useState(false);
+  const [downloadingBatchZip, setDownloadingBatchZip] = React.useState(false);
   const [renameFile, setRenameFile] = React.useState<FileRecord | null>(null);
   const [renameVal, setRenameVal] = React.useState("");
   const [deleteTarget, setDeleteTarget] = React.useState<FileRecord | null>(null);
@@ -799,6 +806,9 @@ function FilesWorkspace() {
             </PopoverContent>
           </Popover>
 
+          <Button variant="outline" size="sm" onClick={() => setPhotoBackupOpen(true)}>
+            <ImageUp className="h-4 w-4" /> Photos
+          </Button>
           <Button variant="outline" size="sm" onClick={() => folderInputRef.current?.click()}>
             <FolderUp className="h-4 w-4" /> Folder
           </Button>
@@ -946,6 +956,33 @@ function FilesWorkspace() {
             )}
           </span>
           <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 text-xs"
+              disabled={downloadingBatchZip}
+              onClick={async () => {
+                const ids = Array.from(selectedIds);
+                if (ids.length === 0) return;
+                setDownloadingBatchZip(true);
+                try {
+                  const resp = await api.downloadSelectedArchive(ids, `go-share-${ids.length}-files.zip`);
+                  if (!resp.ok) {
+                    const data = await resp.json().catch(() => ({}));
+                    throw new Error(data.error || `Archive failed (HTTP ${resp.status})`);
+                  }
+                  const blob = await resp.blob();
+                  downloadBlobSafely(blob, `go-share-${ids.length}-files.zip`);
+                  toast.success(`Downloaded ZIP (${ids.length} selected file${ids.length === 1 ? "" : "s"})`);
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : "Batch ZIP download failed");
+                } finally {
+                  setDownloadingBatchZip(false);
+                }
+              }}
+            >
+              <Archive className="h-3.5 w-3.5" /> {downloadingBatchZip ? "Zipping..." : "Download ZIP"}
+            </Button>
             {pairedPeers.length > 0 && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
@@ -1297,6 +1334,15 @@ function FilesWorkspace() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+      {photoBackupOpen && (
+        <PhotoBackupDialog
+          open={photoBackupOpen}
+          onOpenChange={setPhotoBackupOpen}
+          defaultFolder={folder || "Camera Roll"}
+          hasPairedPeers={pairedPeers.length > 0}
+          onQueueBackup={enqueueUploads}
+        />
+      )}
     </div>
   );
 }
