@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,13 +16,16 @@ import (
 )
 
 const (
-	refreshCookieName     = "goshare_refresh"
-	refreshCookiePath     = "/api/v1/auth"
-	headerWebClient       = "X-GoShare-Client"
-	headerSudoToken       = "X-GoShare-Sudo"
-	stepUpTTL             = 3 * time.Minute
-	stepUpMaxFailures     = 5
-	stepUpLockoutDuration = 2 * time.Minute
+	refreshCookieName      = "goshare_refresh"
+	refreshCookieChunkPref = "goshare_refresh."
+	refreshCookieChunkSize = 3000 // Stay well under RFC 6265 / browser 4096-byte cookie limit (ML-DSA-87 JWTs are ~6.5 KB)
+	refreshCookieMaxChunks = 8
+	refreshCookiePath      = "/api/v1/auth"
+	headerWebClient        = "X-GoShare-Client"
+	headerSudoToken        = "X-GoShare-Sudo"
+	stepUpTTL              = 3 * time.Minute
+	stepUpMaxFailures      = 5
+	stepUpLockoutDuration  = 2 * time.Minute
 )
 
 type stepUpAttempt struct {
@@ -51,28 +55,9 @@ func isWebClient(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get(headerWebClient)), "web")
 }
 
-func setRefreshCookie(w http.ResponseWriter, r *http.Request, refreshToken string, ttl time.Duration) {
-	if refreshToken == "" {
-		return
-	}
-	maxAge := int(ttl.Seconds())
-	if maxAge <= 0 {
-		maxAge = int((7 * 24 * time.Hour).Seconds())
-	}
+func writeClearedCookie(w http.ResponseWriter, r *http.Request, name string) {
 	http.SetCookie(w, &http.Cookie{
-		Name:     refreshCookieName,
-		Value:    refreshToken,
-		Path:     refreshCookiePath,
-		MaxAge:   maxAge,
-		HttpOnly: true,
-		Secure:   isRequestHTTPS(r),
-		SameSite: http.SameSiteStrictMode,
-	})
-}
-
-func clearRefreshCookie(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     refreshCookieName,
+		Name:     name,
 		Value:    "",
 		Path:     refreshCookiePath,
 		MaxAge:   -1,
@@ -81,6 +66,102 @@ func clearRefreshCookie(w http.ResponseWriter, r *http.Request) {
 		Secure:   isRequestHTTPS(r),
 		SameSite: http.SameSiteStrictMode,
 	})
+}
+
+func setRefreshCookie(w http.ResponseWriter, r *http.Request, refreshToken string, ttl time.Duration) {
+	if refreshToken == "" {
+		return
+	}
+	maxAge := int(ttl.Seconds())
+	if maxAge <= 0 {
+		maxAge = int((7 * 24 * time.Hour).Seconds())
+	}
+	secure := isRequestHTTPS(r)
+
+	if len(refreshToken) <= refreshCookieChunkSize {
+		http.SetCookie(w, &http.Cookie{
+			Name:     refreshCookieName,
+			Value:    refreshToken,
+			Path:     refreshCookiePath,
+			MaxAge:   maxAge,
+			HttpOnly: true,
+			Secure:   secure,
+			SameSite: http.SameSiteStrictMode,
+		})
+		for _, c := range r.Cookies() {
+			if strings.HasPrefix(c.Name, refreshCookieChunkPref) {
+				writeClearedCookie(w, r, c.Name)
+			}
+		}
+		return
+	}
+
+	// Split oversized PQC (e.g. ML-DSA-87) refresh JWTs across multiple HttpOnly cookies so every
+	// Set-Cookie header stays safely below the 4096-byte browser limit enforced by Chrome/Firefox/Safari.
+	if _, err := r.Cookie(refreshCookieName); err == nil {
+		writeClearedCookie(w, r, refreshCookieName)
+	}
+	numChunks := 0
+	for offset := 0; offset < len(refreshToken) && numChunks < refreshCookieMaxChunks; offset += refreshCookieChunkSize {
+		end := offset + refreshCookieChunkSize
+		if end > len(refreshToken) {
+			end = len(refreshToken)
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     refreshCookieChunkPref + strconv.Itoa(numChunks),
+			Value:    refreshToken[offset:end],
+			Path:     refreshCookiePath,
+			MaxAge:   maxAge,
+			HttpOnly: true,
+			Secure:   secure,
+			SameSite: http.SameSiteStrictMode,
+		})
+		numChunks++
+	}
+	for _, c := range r.Cookies() {
+		if strings.HasPrefix(c.Name, refreshCookieChunkPref) {
+			idxStr := strings.TrimPrefix(c.Name, refreshCookieChunkPref)
+			if idx, err := strconv.Atoi(idxStr); err != nil || idx >= numChunks {
+				writeClearedCookie(w, r, c.Name)
+			}
+		}
+	}
+}
+
+func readRefreshCookie(r *http.Request) (string, bool) {
+	if c0, err := r.Cookie(refreshCookieChunkPref + "0"); err == nil {
+		var b strings.Builder
+		b.WriteString(c0.Value)
+		for i := 1; i < refreshCookieMaxChunks; i++ {
+			c, err := r.Cookie(refreshCookieChunkPref + strconv.Itoa(i))
+			if err != nil {
+				break
+			}
+			b.WriteString(c.Value)
+		}
+		if tok := strings.TrimSpace(b.String()); tok != "" {
+			return tok, true
+		}
+	}
+	if c, err := r.Cookie(refreshCookieName); err == nil {
+		if tok := strings.TrimSpace(c.Value); tok != "" {
+			return tok, true
+		}
+	}
+	return "", false
+}
+
+func clearRefreshCookie(w http.ResponseWriter, r *http.Request) {
+	writeClearedCookie(w, r, refreshCookieName)
+	seen := make(map[string]struct{})
+	for _, c := range r.Cookies() {
+		if strings.HasPrefix(c.Name, refreshCookieChunkPref) {
+			if _, ok := seen[c.Name]; !ok {
+				seen[c.Name] = struct{}{}
+				writeClearedCookie(w, r, c.Name)
+			}
+		}
+	}
 }
 
 // validateOptionalSudoHeader validates X-GoShare-Sudo when provided, ensuring forged,
@@ -172,8 +253,8 @@ func (h *authHandler) refresh(w http.ResponseWriter, r *http.Request) {
 	refreshTok := strings.TrimSpace(in.RefreshToken)
 	fromCookie := false
 	if refreshTok == "" {
-		if c, err := r.Cookie(refreshCookieName); err == nil {
-			refreshTok = strings.TrimSpace(c.Value)
+		if cookieTok, ok := readRefreshCookie(r); ok {
+			refreshTok = cookieTok
 			fromCookie = true
 		}
 	}

@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"go-share/internal/auth"
 )
 
 func findCookie(cookies []*http.Cookie, name string) *http.Cookie {
@@ -129,6 +131,110 @@ func TestHttpOnlyRefreshCookieAndLogout(t *testing.T) {
 	cleared := findCookie(outResp.Cookies(), "goshare_refresh")
 	if cleared == nil || cleared.MaxAge >= 0 {
 		t.Fatalf("expected goshare_refresh cookie cleared with MaxAge < 0, got %+v", cleared)
+	}
+}
+
+func TestMLDSA87RefreshCookieFitsUnderBrowser4KBLimit(t *testing.T) {
+	const browserMaxCookieBytes = 4096
+
+	env := newTestEnvWithJWTAlg(t, 100, 100, auth.AlgMLDSA87)
+	client := env.server.Client()
+
+	// 1. Register as web client under ML-DSA-87 (~6.5 KB JWT)
+	regBody, _ := json.Marshal(map[string]string{
+		"email":    "pqc@lan.local",
+		"name":     "PQC User",
+		"password": "super-secret-password",
+	})
+	req, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/auth/register", bytes.NewReader(regBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-GoShare-Client", "web")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register status = %d, want 201", resp.StatusCode)
+	}
+
+	// Simulate real browser 4096-byte Set-Cookie enforcement (RFC 6265)
+	for _, rawHeader := range resp.Header.Values("Set-Cookie") {
+		if len(rawHeader) >= browserMaxCookieBytes {
+			t.Fatalf("Set-Cookie header exceeds 4096-byte browser limit (%d bytes)", len(rawHeader))
+		}
+	}
+	var keptCookies []*http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.MaxAge >= 0 && c.Value != "" {
+			if !c.HttpOnly || c.SameSite != http.SameSiteStrictMode || c.Path != "/api/v1/auth" {
+				t.Fatalf("invalid chunk cookie attributes on %q: httponly=%v samesite=%v path=%q", c.Name, c.HttpOnly, c.SameSite, c.Path)
+			}
+			keptCookies = append(keptCookies, c)
+		}
+	}
+	if len(keptCookies) < 2 {
+		t.Fatalf("expected ML-DSA-87 refresh token split across >=2 cookies, got %d", len(keptCookies))
+	}
+
+	// 2. Reload/refresh using ONLY those browser-accepted HttpOnly cookies
+	refReq, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/auth/refresh", strings.NewReader("{}"))
+	refReq.Header.Set("Content-Type", "application/json")
+	refReq.Header.Set("X-GoShare-Client", "web")
+	for _, c := range keptCookies {
+		refReq.AddCookie(c)
+	}
+	refResp, err := client.Do(refReq)
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	defer refResp.Body.Close()
+	if refResp.StatusCode != http.StatusOK {
+		t.Fatalf("ML-DSA-87 cookie refresh status = %d, want 200", refResp.StatusCode)
+	}
+	for _, rawHeader := range refResp.Header.Values("Set-Cookie") {
+		if len(rawHeader) >= browserMaxCookieBytes {
+			t.Fatalf("rotated Set-Cookie header exceeds 4096-byte browser limit (%d bytes)", len(rawHeader))
+		}
+	}
+	var refOut struct {
+		Tokens struct {
+			AccessToken  string `json:"access_token"`
+			RefreshToken string `json:"refresh_token"`
+		} `json:"tokens"`
+	}
+	if err := json.NewDecoder(refResp.Body).Decode(&refOut); err != nil {
+		t.Fatalf("decode refresh: %v", err)
+	}
+	if refOut.Tokens.AccessToken == "" || refOut.Tokens.RefreshToken != "" {
+		t.Fatalf("unexpected web refresh payload: access=%v refresh=%v", refOut.Tokens.AccessToken != "", refOut.Tokens.RefreshToken != "")
+	}
+
+	var rotatedCookies []*http.Cookie
+	for _, c := range refResp.Cookies() {
+		if c.MaxAge >= 0 && c.Value != "" {
+			rotatedCookies = append(rotatedCookies, c)
+		}
+	}
+
+	// 3. Logout clears all chunk cookies
+	outReq, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/auth/logout", nil)
+	for _, c := range rotatedCookies {
+		outReq.AddCookie(c)
+	}
+	outResp, err := client.Do(outReq)
+	if err != nil {
+		t.Fatalf("logout: %v", err)
+	}
+	defer outResp.Body.Close()
+	if outResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("logout status = %d, want 204", outResp.StatusCode)
+	}
+	for _, rc := range rotatedCookies {
+		clearedChunk := findCookie(outResp.Cookies(), rc.Name)
+		if clearedChunk == nil || clearedChunk.MaxAge >= 0 {
+			t.Fatalf("expected logout to clear chunk cookie %q with MaxAge < 0, got %+v", rc.Name, clearedChunk)
+		}
 	}
 }
 
