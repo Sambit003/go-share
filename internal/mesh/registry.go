@@ -729,8 +729,39 @@ func cloneNodeInfo(n NodeInfo) NodeInfo {
 	return cp
 }
 
-// filterRemotePeerURLs trims, deduplicates, and drops loopback addresses (127.0.0.1, ::1, localhost)
-// whenever at least one non-loopback LAN URL is present. Preserves original relative order.
+// IsSafePeerBaseURL validates that raw is an http:// or https:// base URL without userinfo, query,
+// fragment, or non-root path, and rejects cloud-metadata / link-local (169.254.0.0/16, fe80::/10),
+// unspecified (0.0.0.0, ::), and multicast IP destinations to prevent mesh SSRF.
+func IsSafePeerBaseURL(raw string) bool {
+	u := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if u == "" {
+		return false
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return false
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return false
+	}
+	if parsed.Path != "" && parsed.Path != "/" {
+		return false
+	}
+	host := strings.TrimSuffix(parsed.Hostname(), ".")
+	if host == "" {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		if addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+			return false
+		}
+	}
+	return true
+}
+
+// filterRemotePeerURLs trims, deduplicates, rejects unsafe SSRF/non-base URLs, and drops loopback
+// addresses (127.0.0.1, ::1, localhost) whenever at least one non-loopback LAN URL is present.
 func filterRemotePeerURLs(urls []string) []string {
 	if len(urls) == 0 {
 		return nil
@@ -741,7 +772,7 @@ func filterRemotePeerURLs(urls []string) []string {
 
 	for _, raw := range urls {
 		u := strings.TrimRight(strings.TrimSpace(raw), "/")
-		if u == "" {
+		if !IsSafePeerBaseURL(u) {
 			continue
 		}
 		key := strings.ToLower(u)

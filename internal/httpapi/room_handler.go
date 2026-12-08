@@ -73,7 +73,7 @@ func (h *roomHandler) writeRoomError(w http.ResponseWriter, r *http.Request, err
 		writeError(w, r, http.StatusGone, "room_closed", err.Error(), "")
 	case errors.Is(err, rooms.ErrGuestPostDisabled):
 		writeError(w, r, http.StatusForbidden, "guest_post_disabled", err.Error(), "")
-	case errors.Is(err, rooms.ErrRoomLimitReached):
+	case errors.Is(err, rooms.ErrRoomLimitReached), errors.Is(err, rooms.ErrSubscriberLimitReached):
 		writeError(w, r, http.StatusTooManyRequests, "room_limit_reached", err.Error(), "")
 	default:
 		writeDomainError(w, r, h.logger, err)
@@ -295,6 +295,7 @@ func (h *roomHandler) postFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotImplemented, "rooms_unavailable", "broadcast rooms are not configured", "")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, rooms.MaxRoomFileBytes+(2<<20))
 	mr, err := r.MultipartReader()
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "validation_error", "expected multipart/form-data upload", "")

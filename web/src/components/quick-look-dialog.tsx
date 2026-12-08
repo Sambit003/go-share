@@ -117,7 +117,17 @@ export function QuickLookDialog({
         if (k === "text") {
           setTextContent(await blob.text());
         } else {
-          const url = URL.createObjectURL(blob);
+          let safeBlob = blob;
+          if (k === "pdf") {
+            const header = await blob.slice(0, 5).text();
+            if (!header.startsWith("%PDF-")) {
+              throw new Error("Invalid PDF signature — download to inspect locally.");
+            }
+            // Force application/pdf so an uploaded HTML/SVG file named *.pdf can never
+            // execute same-origin script inside the Quick Look <iframe>.
+            safeBlob = new Blob([blob], { type: "application/pdf" });
+          }
+          const url = URL.createObjectURL(safeBlob);
           setBlobURL((prev) => {
             if (prev) URL.revokeObjectURL(prev);
             return url;

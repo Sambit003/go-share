@@ -612,7 +612,7 @@ func (s *Store) ListSharedWithUser(ctx context.Context, recipientID string, limi
 			continue
 		}
 		f, ok := s.files[sh.FileID]
-		if !ok {
+		if !ok || !f.IsActive() {
 			continue
 		}
 		views = append(views, domain.SharedFileView{

@@ -186,6 +186,9 @@ func preferredShareBaseURL(r *http.Request, reachableURLs []string) string {
 		scheme = "https"
 	}
 	reqHost := strings.TrimSpace(r.Host)
+	if !isSafeRequestHost(reqHost) {
+		reqHost = ""
+	}
 	if reqHost != "" && !isMobileUnresolvableHost(reqHost) {
 		return scheme + "://" + reqHost
 	}
@@ -206,6 +209,21 @@ func preferredShareBaseURL(r *http.Request, reachableURLs []string) string {
 		return scheme + "://" + reqHost
 	}
 	return scheme + "://localhost"
+}
+
+// isSafeRequestHost rejects malformed Host headers containing URL delimiters, userinfo, paths, or control characters.
+func isSafeRequestHost(hostport string) bool {
+	if hostport == "" || len(hostport) > 255 {
+		return false
+	}
+	for i := 0; i < len(hostport); i++ {
+		c := hostport[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' || c == '"' || c == '\'' {
+			return false
+		}
+	}
+	parsed, err := url.Parse("http://" + hostport)
+	return err == nil && parsed.Host == hostport && parsed.User == nil && parsed.Path == ""
 }
 
 func isMobileUnresolvableHost(hostport string) bool {

@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -235,6 +237,44 @@ func expectedReleaseAssetName(tag, goos, goarch string) string {
 	return fmt.Sprintf("go-share_%s_%s_%s%s", tag, goos, goarch, ext)
 }
 
+func validateUpdateURL(rawURL string) error {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("invalid updater URL %q", rawURL)
+	}
+	if parsed.Scheme == "https" {
+		return nil
+	}
+	if parsed.Scheme == "http" {
+		host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+		if host == "localhost" {
+			return nil
+		}
+		if addr, aErr := netip.ParseAddr(host); aErr == nil && addr.IsLoopback() {
+			return nil
+		}
+	}
+	return fmt.Errorf("refusing insecure non-HTTPS updater URL %q", rawURL)
+}
+
+func secureUpdaterClient(base *http.Client) *http.Client {
+	cp := *base
+	prevCheck := base.CheckRedirect
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := validateUpdateURL(req.URL.String()); err != nil {
+			return err
+		}
+		if prevCheck != nil {
+			return prevCheck(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &cp
+}
+
 func fetchGitHubRelease(ctx context.Context, client *http.Client, apiBaseURL, repo, tag string) (*githubRelease, error) {
 	base := strings.TrimRight(apiBaseURL, "/")
 	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", base, repo)
@@ -245,6 +285,10 @@ func fetchGitHubRelease(ctx context.Context, client *http.Client, apiBaseURL, re
 		}
 		endpoint = fmt.Sprintf("%s/repos/%s/releases/tags/%s", base, repo, t)
 	}
+	if err := validateUpdateURL(endpoint); err != nil {
+		return nil, err
+	}
+	client = secureUpdaterClient(client)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -268,6 +312,10 @@ func fetchGitHubRelease(ctx context.Context, client *http.Client, apiBaseURL, re
 }
 
 func downloadBytes(ctx context.Context, client *http.Client, rawURL string, maxBytes int64) ([]byte, error) {
+	if err := validateUpdateURL(rawURL); err != nil {
+		return nil, err
+	}
+	client = secureUpdaterClient(client)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
@@ -285,6 +333,10 @@ func downloadBytes(ctx context.Context, client *http.Client, rawURL string, maxB
 }
 
 func downloadToFileSHA384(ctx context.Context, client *http.Client, rawURL string, dst io.Writer, maxBytes int64) (string, error) {
+	if err := validateUpdateURL(rawURL); err != nil {
+		return "", err
+	}
+	client = secureUpdaterClient(client)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", err

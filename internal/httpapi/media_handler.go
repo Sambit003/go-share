@@ -25,12 +25,15 @@ import (
 )
 
 const (
-	defaultStreamTTL      = 4 * time.Hour
-	maxStreamTTL          = 24 * time.Hour
-	maxStreamGrants       = 1024
-	maxThumbSourceBytes   = 32 << 20 // 32 MiB cap for in-memory image decoding
-	maxDirectWebPBytes    = 2 << 20  // 2 MiB cap for passthrough WebP thumbnails
-	maxCachedThumbEntries = 128
+	defaultStreamTTL       = 4 * time.Hour
+	maxStreamTTL           = 24 * time.Hour
+	maxStreamGrants        = 1024
+	maxStreamGrantsPerUser = 64
+	maxThumbSourceBytes    = 32 << 20   // 32 MiB cap for compressed image input
+	maxThumbDimension      = 8192       // Max single image dimension (8192 px)
+	maxThumbPixels         = 25_000_000 // 25 MP decompression-bomb pixel ceiling
+	maxDirectWebPBytes     = 2 << 20    // 2 MiB cap for passthrough WebP thumbnails
+	maxCachedThumbEntries  = 128
 )
 
 type streamGrant struct {
@@ -85,6 +88,10 @@ func (h *mediaHandler) issueStreamToken(w http.ResponseWriter, r *http.Request) 
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
+	if !file.IsActive() {
+		writeDomainError(w, r, h.logger, domain.ErrNotFound)
+		return
+	}
 	if file.EncryptionMode != domain.EncryptionManaged && file.EncryptionMode != domain.EncryptionNone {
 		writeError(w, r, http.StatusBadRequest, "stream_requires_passphrase", "direct stream URLs are only available for managed or unencrypted files", "")
 		return
@@ -117,14 +124,7 @@ func (h *mediaHandler) issueStreamToken(w http.ResponseWriter, r *http.Request) 
 
 	h.grantMu.Lock()
 	h.pruneGrantsLocked(time.Now().UTC())
-	if len(h.grants) >= maxStreamGrants {
-		for k := range h.grants {
-			delete(h.grants, k)
-			if len(h.grants) < maxStreamGrants {
-				break
-			}
-		}
-	}
+	h.enforceGrantLimitsLocked(userID)
 	h.grants[tok] = streamGrant{userID: userID, fileID: fileID, expiresAt: exp}
 	h.grantMu.Unlock()
 
@@ -161,6 +161,41 @@ func (h *mediaHandler) pruneGrantsLocked(now time.Time) {
 	}
 }
 
+func (h *mediaHandler) enforceGrantLimitsLocked(userID string) {
+	for {
+		userCount := 0
+		var oldestUserKey string
+		var oldestUserExp time.Time
+		for k, g := range h.grants {
+			if g.userID == userID {
+				userCount++
+				if oldestUserKey == "" || g.expiresAt.Before(oldestUserExp) {
+					oldestUserKey = k
+					oldestUserExp = g.expiresAt
+				}
+			}
+		}
+		if userCount < maxStreamGrantsPerUser || oldestUserKey == "" {
+			break
+		}
+		delete(h.grants, oldestUserKey)
+	}
+	for len(h.grants) >= maxStreamGrants {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, g := range h.grants {
+			if oldestKey == "" || g.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = g.expiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(h.grants, oldestKey)
+	}
+}
+
 // streamByToken serves GET/HEAD /api/v1/stream/{token} with inline Content-Disposition and full
 // O(1) HTTP Range (206 Partial Content) seeking across both local and mesh-proxied replicas.
 func (h *mediaHandler) streamByToken(w http.ResponseWriter, r *http.Request) {
@@ -178,6 +213,10 @@ func (h *mediaHandler) streamByToken(w http.ResponseWriter, r *http.Request) {
 	file, err := h.svc.GetMetadata(r.Context(), grant.userID, grant.fileID)
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if !file.IsActive() {
+		writeDomainError(w, r, h.logger, domain.ErrNotFound)
 		return
 	}
 	if file.StorageKey == "" {
@@ -210,6 +249,10 @@ func (h *mediaHandler) thumbnail(w http.ResponseWriter, r *http.Request) {
 	file, err := h.svc.GetMetadata(r.Context(), userID, fileID)
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if !file.IsActive() {
+		writeDomainError(w, r, h.logger, domain.ErrNotFound)
 		return
 	}
 	if file.StorageKey == "" || (file.EncryptionMode != domain.EncryptionManaged && file.EncryptionMode != domain.EncryptionNone) {
@@ -276,7 +319,19 @@ func (h *mediaHandler) thumbnail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	img, _, err := image.Decode(io.LimitReader(res.Reader, maxThumbSourceBytes))
+	raw, err := io.ReadAll(io.LimitReader(res.Reader, maxThumbSourceBytes+1))
+	if err != nil || int64(len(raw)) > maxThumbSourceBytes {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > maxThumbDimension || cfg.Height > maxThumbDimension ||
+		int64(cfg.Width)*int64(cfg.Height) > maxThumbPixels {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		w.WriteHeader(http.StatusNoContent)
 		return
