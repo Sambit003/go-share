@@ -261,15 +261,20 @@ func sendPath(ctx context.Context, client *http.Client, baseURL, token, srcPath 
 }
 
 func uploadFileResumable(ctx context.Context, client *http.Client, baseURL, token, localPath, folderPath string, opts meshCLIOptions, out io.Writer) error {
+	_, err := uploadFileResumableWithResult(ctx, client, baseURL, token, localPath, folderPath, opts, out)
+	return err
+}
+
+func uploadFileResumableWithResult(ctx context.Context, client *http.Client, baseURL, token, localPath, folderPath string, opts meshCLIOptions, out io.Writer) (*domain.File, error) {
 	f, err := os.Open(localPath)
 	if err != nil {
-		return fmt.Errorf("open %q: %w", localPath, err)
+		return nil, fmt.Errorf("open %q: %w", localPath, err)
 	}
 	defer f.Close()
 
 	fi, err := f.Stat()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	totalSize := fi.Size()
 	fileName := filepath.Base(localPath)
@@ -282,27 +287,27 @@ func uploadFileResumable(ctx context.Context, client *http.Client, baseURL, toke
 		TotalSize:      totalSize,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	createReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/api/v1/uploads", bytes.NewReader(createBody))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	createReq.Header.Set("Content-Type", "application/json")
 	createReq.Header.Set("Authorization", "Bearer "+token)
 
 	createResp, err := client.Do(createReq)
 	if err != nil {
-		return fmt.Errorf("start resumable upload: %w", err)
+		return nil, fmt.Errorf("start resumable upload: %w", err)
 	}
 	defer createResp.Body.Close()
 	if createResp.StatusCode != http.StatusCreated {
 		msg, _ := io.ReadAll(io.LimitReader(createResp.Body, 4096))
-		return fmt.Errorf("create upload session failed (HTTP %d): %s", createResp.StatusCode, strings.TrimSpace(string(msg)))
+		return nil, fmt.Errorf("create upload session failed (HTTP %d): %s", createResp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	var sess service.UploadSession
 	if err := json.NewDecoder(createResp.Body).Decode(&sess); err != nil {
-		return fmt.Errorf("decode upload session: %w", err)
+		return nil, fmt.Errorf("decode upload session: %w", err)
 	}
 
 	chunkSize := opts.chunkSize
@@ -323,19 +328,19 @@ func uploadFileResumable(ctx context.Context, client *http.Client, baseURL, toke
 			patchURL := strings.TrimRight(baseURL, "/") + "/api/v1/uploads/" + sess.ID
 			patchReq, err := http.NewRequestWithContext(ctx, http.MethodPatch, patchURL, bytes.NewReader(chunk))
 			if err != nil {
-				return err
+				return nil, err
 			}
 			patchReq.Header.Set("Authorization", "Bearer "+token)
 			patchReq.Header.Set("Content-Type", "application/offset+octet-stream")
 			patchReq.Header.Set("Upload-Offset", strconv.FormatInt(offset, 10))
 			patchResp, err := client.Do(patchReq)
 			if err != nil {
-				return fmt.Errorf("upload chunk at offset %d: %w", offset, err)
+				return nil, fmt.Errorf("upload chunk at offset %d: %w", offset, err)
 			}
 			_, _ = io.Copy(io.Discard, patchResp.Body)
 			_ = patchResp.Body.Close()
 			if patchResp.StatusCode != http.StatusOK {
-				return fmt.Errorf("patch upload chunk failed (HTTP %d)", patchResp.StatusCode)
+				return nil, fmt.Errorf("patch upload chunk failed (HTTP %d)", patchResp.StatusCode)
 			}
 			offset += int64(n)
 		}
@@ -343,33 +348,36 @@ func uploadFileResumable(ctx context.Context, client *http.Client, baseURL, toke
 			break
 		}
 		if readErr != nil {
-			return fmt.Errorf("read local file %q: %w", localPath, readErr)
+			return nil, fmt.Errorf("read local file %q: %w", localPath, readErr)
 		}
 	}
 
 	compURL := strings.TrimRight(baseURL, "/") + "/api/v1/uploads/" + sess.ID + "/complete"
 	compReq, err := http.NewRequestWithContext(ctx, http.MethodPost, compURL, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	compReq.Header.Set("Authorization", "Bearer "+token)
 	compResp, err := client.Do(compReq)
 	if err != nil {
-		return fmt.Errorf("complete upload: %w", err)
+		return nil, fmt.Errorf("complete upload: %w", err)
 	}
 	defer compResp.Body.Close()
 	if compResp.StatusCode != http.StatusCreated {
 		msg, _ := io.ReadAll(io.LimitReader(compResp.Body, 4096))
-		return fmt.Errorf("complete upload failed (HTTP %d): %s", compResp.StatusCode, strings.TrimSpace(string(msg)))
+		return nil, fmt.Errorf("complete upload failed (HTTP %d): %s", compResp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	var uploaded domain.File
 	if err := json.NewDecoder(compResp.Body).Decode(&uploaded); err != nil {
-		return fmt.Errorf("decode completed file: %w", err)
+		return nil, fmt.Errorf("decode completed file: %w", err)
 	}
 
 	localSHA384 := hex.EncodeToString(hasher384.Sum(nil))
 	if uploaded.SHA384 != "" && !strings.EqualFold(uploaded.SHA384, localSHA384) {
-		return fmt.Errorf("SHA-384 verification mismatch for %s (local=%s remote=%s)", fileName, localSHA384, uploaded.SHA384)
+		return nil, fmt.Errorf("SHA-384 verification mismatch for %s (local=%s remote=%s)", fileName, localSHA384, uploaded.SHA384)
+	}
+	if uploaded.SHA384 == "" {
+		uploaded.SHA384 = localSHA384
 	}
 
 	elapsed := time.Since(started).Seconds()
@@ -384,10 +392,10 @@ func uploadFileResumable(ctx context.Context, client *http.Client, baseURL, toke
 	fmt.Fprintf(out, "  [OK] %s (%d bytes, %.2f MiB/s, SHA-384 verified)\n", displayPath, totalSize, mbps)
 	if opts.broadcastAll && uploaded.ID != "" {
 		if err := broadcastUploadedFile(ctx, client, baseURL, token, uploaded.ID, out); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return &uploaded, nil
 }
 
 func broadcastUploadedFile(ctx context.Context, client *http.Client, baseURL, token, fileID string, out io.Writer) error {
