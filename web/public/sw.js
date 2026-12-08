@@ -1,5 +1,5 @@
 // Go-Share air-gapped Service Worker (zero external dependencies)
-const CACHE_NAME = "goshare-shell-v2";
+const CACHE_NAME = "goshare-shell-v3";
 const SHELL_ASSETS = [
   "/",
   "/nodes",
@@ -33,7 +33,13 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-  if (event.request.method !== "GET" || url.pathname.startsWith("/api/")) {
+  if (
+    event.request.method !== "GET" ||
+    url.pathname.startsWith("/api/") ||
+    url.pathname === "/trust" ||
+    url.pathname === "/ca.crt" ||
+    url.pathname === "/ca.mobileconfig"
+  ) {
     return;
   }
   event.respondWith(

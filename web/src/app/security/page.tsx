@@ -122,22 +122,36 @@ function SecurityAuditWorkspace() {
           </div>
           <div className="flex flex-wrap gap-2">
             {isTLSAuto && (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  navigator.clipboard.writeText(trustURL).catch(() => {});
-                  toast.success("Copied phone HTTPS onboarding URL (/trust)");
-                }}
-              >
-                <Copy className="h-3.5 w-3.5" /> Copy /trust URL
-              </Button>
+              <>
+                <a href="/trust">
+                  <Button variant="outline" size="sm">
+                    Open /trust Guide
+                  </Button>
+                </a>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    navigator.clipboard.writeText(trustURL).catch(() => {});
+                    toast.success("Copied phone HTTPS onboarding URL (/trust)");
+                  }}
+                >
+                  <Copy className="h-3.5 w-3.5" /> Copy /trust URL
+                </Button>
+              </>
             )}
             <a href="/ca.crt">
               <Button size="sm">
-                <Download className="h-3.5 w-3.5" /> Download Root CA
+                <Download className="h-3.5 w-3.5" /> Download Root CA (.crt)
               </Button>
             </a>
+            {isTLSAuto && (
+              <a href="/ca.mobileconfig">
+                <Button variant="outline" size="sm">
+                  <Download className="h-3.5 w-3.5" /> iOS Profile (.mobileconfig)
+                </Button>
+              </a>
+            )}
             <a href="/.well-known/pqc-keys.json" target="_blank" rel="noopener noreferrer">
               <Button variant="outline" size="sm">
                 <FileKey2 className="h-3.5 w-3.5" /> Public Keys

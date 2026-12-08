@@ -203,11 +203,21 @@ function AuthGate() {
           </TabsContent>
         </Tabs>
 
-        <div className="border-t border-border/60 pt-5 text-center text-xs text-muted-foreground">
-          Have a 6-digit drop PIN?{" "}
-          <Link href="/drop" className="font-medium text-foreground underline underline-offset-4">
-            Open Guest Quick-Drop
-          </Link>
+        <div className="space-y-2 border-t border-border/60 pt-5 text-center text-xs text-muted-foreground">
+          <div>
+            Have a 6-digit drop PIN?{" "}
+            <Link href="/drop" className="font-medium text-foreground underline underline-offset-4">
+              Open Guest Quick-Drop
+            </Link>
+          </div>
+          {selfNode?.tls && (
+            <div>
+              New device?{" "}
+              <a href="/trust" className="font-medium text-foreground underline underline-offset-4">
+                Trust this server (Install CA)
+              </a>
+            </div>
+          )}
         </div>
       </div>
     </div>

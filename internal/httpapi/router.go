@@ -52,6 +52,7 @@ type Dependencies struct {
 	TLSMode            tlsutil.Mode
 	CACertPEM          []byte
 	TLSCertInfo        *tlsutil.CertInfo
+	NodeName           string
 	PQCSigner          crypto.Signer
 	MeshRegistry       *mesh.PeerRegistry
 	MeshPairing        *mesh.PairingService
@@ -157,6 +158,10 @@ func NewHandler(deps Dependencies) http.Handler {
 	if deps.Tokens != nil {
 		jwtAlg = deps.Tokens.Algorithm()
 	}
+	nodeName := deps.NodeName
+	if nodeName == "" && deps.MeshRegistry != nil {
+		nodeName = deps.MeshRegistry.Self().Name
+	}
 	healthH := &healthHandler{
 		db:            deps.DBHealth,
 		storage:       deps.Storage,
@@ -170,6 +175,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		tlsMode:       deps.TLSMode,
 		caCertPEM:     deps.CACertPEM,
 		tlsCertInfo:   deps.TLSCertInfo,
+		nodeName:      nodeName,
 		jwtAlg:        jwtAlg,
 		pqcSigner:     deps.PQCSigner,
 	}
@@ -293,7 +299,9 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/healthz", http.HandlerFunc(healthH.liveness))
 	rt.handle(http.MethodGet, "/readyz", http.HandlerFunc(healthH.readiness))
 	rt.handle(http.MethodGet, "/openapi.yaml", http.HandlerFunc(healthH.openAPI))
-	rt.handle(http.MethodGet, "/ca.crt", http.HandlerFunc(healthH.caCert))
+	rt.handle(http.MethodGet, "/ca.crt", limitMW(http.HandlerFunc(healthH.caCert)))
+	rt.handle(http.MethodGet, "/ca.mobileconfig", limitMW(http.HandlerFunc(healthH.caMobileConfig)))
+	rt.handle(http.MethodGet, "/trust", limitMW(http.HandlerFunc(healthH.trustPage)))
 	rt.handle(http.MethodGet, "/.well-known/pqc-keys.json", http.HandlerFunc(manifestH.pqcKeys))
 	rt.handle(http.MethodGet, "/api/v1/system/network", limitMW(requireAuth(http.HandlerFunc(healthH.networkInfo))))
 	rt.handle(http.MethodGet, "/api/v1/system/crypto", limitMW(requireAuth(http.HandlerFunc(healthH.cryptoInfo))))

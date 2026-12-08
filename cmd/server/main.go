@@ -830,6 +830,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		TLSMode:            cfg.TLSMode,
 		CACertPEM:          caCertPEM,
 		TLSCertInfo:        tlsCertInfo,
+		NodeName:           cfg.NodeName,
 		PQCSigner:          pqcSigner,
 		MeshRegistry:       meshRegistry,
 		MeshPairing:        meshPairing,
@@ -856,13 +857,17 @@ func runServe(args []string, out, errOut io.Writer) error {
 	var redirectSrv *http.Server
 	if tlsConfig != nil && strings.TrimSpace(cfg.HTTPRedirectAddr) != "" {
 		_, httpsPort, _ := net.SplitHostPort(listenAddr)
+		redirectHandler := newHTTPRedirectHandler(httpsPort, localNode.Name, caCertPEM, tlsCertInfo)
+		if len(allowedCIDRs) > 0 {
+			redirectHandler = lan.AllowlistMiddleware(allowedCIDRs, cfg.TrustedProxies, logger)(redirectHandler)
+		}
 		redirectSrv = &http.Server{
 			Addr:              cfg.HTTPRedirectAddr,
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       10 * time.Second,
 			WriteTimeout:      10 * time.Second,
 			IdleTimeout:       30 * time.Second,
-			Handler:           newHTTPRedirectHandler(httpsPort, localNode.Name, caCertPEM, tlsCertInfo),
+			Handler:           redirectHandler,
 		}
 		go func() {
 			logger.Info("starting HTTP->HTTPS redirect & /trust CA onboarding listener",
