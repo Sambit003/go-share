@@ -377,6 +377,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/rooms", limitMW(requireAuth(http.HandlerFunc(roomH.listRooms))))
 	rt.handle(http.MethodDelete, "/api/v1/rooms/{code}", limitMW(requireAuth(http.HandlerFunc(roomH.closeRoom))))
 	rt.handle(http.MethodGet, "/api/v1/rooms/{code}", limitMW(http.HandlerFunc(roomH.getRoom)))
+	rt.handle(http.MethodPost, "/api/v1/rooms/{code}/unlock", dropLimitMW(http.HandlerFunc(roomH.unlockRoom)))
 	rt.handle(http.MethodGet, "/api/v1/rooms/{code}/qr", limitMW(http.HandlerFunc(roomH.roomQR)))
 	rt.handle(http.MethodGet, "/api/v1/rooms/{code}/events", limitMW(http.HandlerFunc(roomH.streamRoom)))
 	rt.handle(http.MethodPost, "/api/v1/rooms/{code}/messages", limitMW(http.HandlerFunc(roomH.postMessage)))
