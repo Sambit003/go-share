@@ -2702,3 +2702,102 @@ func TestDirectMediaStreamTokenRangeAndThumbnail(t *testing.T) {
 		t.Fatalf("expected 200x100 thumbnail, got %dx%d", decodedThumb.Bounds().Dx(), decodedThumb.Bounds().Dy())
 	}
 }
+
+func TestTrashUndoAndAutoVersioning(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+	_, token, _ := env.registerUser(t, "versions@lan.local", "Ver", "Password123!")
+
+	// 1. Upload report.txt v1, then re-upload report.txt -> automatically creates v2 and archives v1
+	r1, f1 := env.uploadFile(t, token, "report.txt", []byte("version-one-content"), map[string]string{"encryption_mode": "managed"}, nil)
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusCreated || f1.Version != 1 {
+		t.Fatalf("upload v1 failed: status=%d version=%d", r1.StatusCode, f1.Version)
+	}
+
+	r2, f2 := env.uploadFile(t, token, "report.txt", []byte("version-two-updated"), map[string]string{"encryption_mode": "managed"}, nil)
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusCreated || f2.Version != 2 {
+		t.Fatalf("expected auto-bumped v2 on same-name upload, got status=%d version=%d", r2.StatusCode, f2.Version)
+	}
+
+	// Active listing shows ONLY v2
+	listResp := env.doJSON(t, http.MethodGet, "/api/v1/files", token, nil, nil)
+	var listPage domain.Page[domain.File]
+	_ = json.NewDecoder(listResp.Body).Decode(&listPage)
+	_ = listResp.Body.Close()
+	if len(listPage.Items) != 1 || listPage.Items[0].ID != f2.ID || listPage.Items[0].Version != 2 {
+		t.Fatalf("expected only v2 in active list, got %+v", listPage.Items)
+	}
+
+	// GET /versions lists [v2, v1], and downloading v1 returns original encrypted bytes
+	verResp := env.doJSON(t, http.MethodGet, "/api/v1/files/"+f2.ID+"/versions", token, nil, nil)
+	var verOut struct {
+		Items []domain.File `json:"items"`
+	}
+	_ = json.NewDecoder(verResp.Body).Decode(&verOut)
+	_ = verResp.Body.Close()
+	if verResp.StatusCode != http.StatusOK || len(verOut.Items) != 2 || verOut.Items[1].ID != f1.ID {
+		t.Fatalf("unexpected versions list: status=%d items=%+v", verResp.StatusCode, verOut.Items)
+	}
+
+	dlV1 := env.doJSON(t, http.MethodGet, "/api/v1/files/"+f2.ID+"/versions/"+f1.ID+"/download", token, nil, nil)
+	v1Bytes, _ := io.ReadAll(dlV1.Body)
+	_ = dlV1.Body.Close()
+	if dlV1.StatusCode != http.StatusOK || string(v1Bytes) != "version-one-content" {
+		t.Fatalf("v1 download failed: status=%d body=%q", dlV1.StatusCode, v1Bytes)
+	}
+
+	// Restore v1 -> becomes active v3 with v1's content!
+	restVerResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+f2.ID+"/versions/"+f1.ID+"/restore", token, nil, nil)
+	var f3 domain.File
+	_ = json.NewDecoder(restVerResp.Body).Decode(&f3)
+	_ = restVerResp.Body.Close()
+	if restVerResp.StatusCode != http.StatusOK || f3.Version != 3 || f3.ID != f1.ID {
+		t.Fatalf("restore version failed: status=%d file=%+v", restVerResp.StatusCode, f3)
+	}
+
+	// 2. Soft-delete to Trash -> hidden from active list, visible in /trash, 1-click restore brings it back!
+	trashResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+f3.ID+"/trash", token, nil, nil)
+	_ = trashResp.Body.Close()
+	if trashResp.StatusCode != http.StatusOK {
+		t.Fatalf("moveToTrash failed: %d", trashResp.StatusCode)
+	}
+	getTrashed := env.doJSON(t, http.MethodGet, "/api/v1/files/"+f3.ID, token, nil, nil)
+	_ = getTrashed.Body.Close()
+	if getTrashed.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for trashed file metadata, got %d", getTrashed.StatusCode)
+	}
+	trashListResp := env.doJSON(t, http.MethodGet, "/api/v1/files/trash", token, nil, nil)
+	var trashList struct {
+		Items []domain.File `json:"items"`
+	}
+	_ = json.NewDecoder(trashListResp.Body).Decode(&trashList)
+	_ = trashListResp.Body.Close()
+	if len(trashList.Items) != 1 || trashList.Items[0].ID != f3.ID {
+		t.Fatalf("expected 1 file in trash, got %+v", trashList.Items)
+	}
+
+	// 1-click Undo restore
+	restoreResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+f3.ID+"/restore", token, nil, nil)
+	_ = restoreResp.Body.Close()
+	if restoreResp.StatusCode != http.StatusOK {
+		t.Fatalf("restoreFromTrash failed: %d", restoreResp.StatusCode)
+	}
+	getRestored := env.doJSON(t, http.MethodGet, "/api/v1/files/"+f3.ID, token, nil, nil)
+	_ = getRestored.Body.Close()
+	if getRestored.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 after restoreFromTrash, got %d", getRestored.StatusCode)
+	}
+
+	// Trash again and Empty Trash -> permanently gone
+	_ = env.doJSON(t, http.MethodPost, "/api/v1/files/"+f3.ID+"/trash", token, nil, nil).Body.Close()
+	emptyResp := env.doJSON(t, http.MethodDelete, "/api/v1/files/trash", token, nil, nil)
+	var emptyOut struct {
+		Purged int `json:"purged"`
+	}
+	_ = json.NewDecoder(emptyResp.Body).Decode(&emptyOut)
+	_ = emptyResp.Body.Close()
+	if emptyResp.StatusCode != http.StatusOK || emptyOut.Purged != 1 {
+		t.Fatalf("expected empty trash purged=1, got status=%d out=%+v", emptyResp.StatusCode, emptyOut)
+	}
+}

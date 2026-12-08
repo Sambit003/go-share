@@ -94,6 +94,9 @@ type storedFile struct {
 	OriginNodeID   string                `json:"origin_node_id,omitempty"`
 	Replicas       []string              `json:"replicas,omitempty"`
 	SyncPolicy     domain.SyncPolicy     `json:"sync_policy,omitempty"`
+	Version        int                   `json:"version,omitempty"`
+	ParentFileID   string                `json:"parent_file_id,omitempty"`
+	DeletedAt      *time.Time            `json:"deleted_at,omitempty"`
 	CreatedAt      time.Time             `json:"created_at"`
 	UpdatedAt      time.Time             `json:"updated_at"`
 }
@@ -106,6 +109,11 @@ func toStoredFile(f domain.File) storedFile {
 	var reps []string
 	if f.Replicas != nil {
 		reps = append([]string(nil), f.Replicas...)
+	}
+	var delAt *time.Time
+	if f.DeletedAt != nil {
+		t := *f.DeletedAt
+		delAt = &t
 	}
 	return storedFile{
 		ID:             f.ID,
@@ -123,6 +131,9 @@ func toStoredFile(f domain.File) storedFile {
 		OriginNodeID:   f.OriginNodeID,
 		Replicas:       reps,
 		SyncPolicy:     f.SyncPolicy,
+		Version:        f.Version,
+		ParentFileID:   f.ParentFileID,
+		DeletedAt:      delAt,
 		CreatedAt:      f.CreatedAt,
 		UpdatedAt:      f.UpdatedAt,
 	}
@@ -136,6 +147,11 @@ func (f storedFile) toDomain() domain.File {
 	var reps []string
 	if f.Replicas != nil {
 		reps = append([]string(nil), f.Replicas...)
+	}
+	var delAt *time.Time
+	if f.DeletedAt != nil {
+		t := *f.DeletedAt
+		delAt = &t
 	}
 	return domain.File{
 		ID:             f.ID,
@@ -153,6 +169,9 @@ func (f storedFile) toDomain() domain.File {
 		OriginNodeID:   f.OriginNodeID,
 		Replicas:       reps,
 		SyncPolicy:     f.SyncPolicy,
+		Version:        f.Version,
+		ParentFileID:   f.ParentFileID,
+		DeletedAt:      delAt,
 		CreatedAt:      f.CreatedAt,
 		UpdatedAt:      f.UpdatedAt,
 	}

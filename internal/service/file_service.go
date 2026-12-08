@@ -317,6 +317,7 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 		OriginNodeID:   s.localNodeID,
 		Replicas:       replicas,
 		SyncPolicy:     syncPolicy,
+		Version:        1,
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
@@ -349,6 +350,7 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 			return nil, err
 		}
 	}
+	s.archivePreviousVersions(ctx, file)
 	if s.onFileChange != nil {
 		s.onFileChange(*file)
 	}
@@ -394,7 +396,7 @@ func (s *FileService) ListFolderFiles(ctx context.Context, ownerID, prefix strin
 	}
 	out := make([]domain.File, 0)
 	for _, f := range all {
-		if f.OwnerID != ownerID || f.StorageKey == "" {
+		if f.OwnerID != ownerID || f.StorageKey == "" || !f.IsActive() {
 			continue
 		}
 		if domain.MatchesFolderPrefix(f.FolderPath, cleanPrefix) {
@@ -409,6 +411,9 @@ func (s *FileService) GetMetadata(ctx context.Context, userID, fileID string) (*
 	file, err := s.files.GetByID(ctx, fileID)
 	if err != nil {
 		return nil, err
+	}
+	if file.DeletedAt != nil {
+		return nil, domain.ErrNotFound
 	}
 	if err := s.authorizeRead(ctx, userID, file); err != nil {
 		return nil, err
@@ -463,13 +468,16 @@ func (s *FileService) Download(ctx context.Context, userID, fileID, secret strin
 	if err != nil {
 		return nil, err
 	}
+	if file.DeletedAt != nil {
+		return nil, domain.ErrNotFound
+	}
 	if err := s.authorizeRead(ctx, userID, file); err != nil {
 		return nil, err
 	}
 	return s.openFileStream(ctx, file, userID, secret)
 }
 
-// Delete removes the file metadata (cascading shares/links) and deletes the blob from storage.
+// Delete removes the file metadata (cascading shares/links), archived versions, and deletes blobs from storage.
 // Only the file owner may delete a file.
 func (s *FileService) Delete(ctx context.Context, userID, fileID string) error {
 	file, err := s.files.GetByID(ctx, fileID)
@@ -479,6 +487,7 @@ func (s *FileService) Delete(ctx context.Context, userID, fileID string) error {
 	if file.OwnerID != userID {
 		return domain.ErrForbidden
 	}
+	s.deleteArchivedVersions(ctx, userID, file.ID)
 	if err := s.files.Delete(ctx, file.ID); err != nil {
 		return err
 	}

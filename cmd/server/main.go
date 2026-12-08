@@ -662,6 +662,21 @@ func runServe(args []string, errOut io.Writer) error {
 	meshRegistry.SetMDNSEnabled(cfg.MDNSEnabled)
 	meshRegistry.StartWatcher(ctx, mesh.DefaultBrowseInterval, mesh.DefaultBrowseTimeout, mesh.DefaultPeerTTL)
 
+	// Sweep expired soft-deleted Trash files (>7 days) at startup and every 6 hours.
+	go func() {
+		fileSvc.PurgeExpiredTrash(ctx)
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				fileSvc.PurgeExpiredTrash(ctx)
+			}
+		}
+	}()
+
 	// Wire HTTP API
 	handler := httpapi.NewHandler(httpapi.Dependencies{
 		Logger:             logger,

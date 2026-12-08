@@ -13,6 +13,7 @@ import {
   FileVideo,
   Folder,
   FolderUp,
+  History,
   LayoutGrid,
   List as ListIcon,
   Lock,
@@ -21,6 +22,7 @@ import {
   Play,
   Radio,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   Settings2,
@@ -81,7 +83,11 @@ function FilesWorkspace() {
   const [loading, setLoading] = React.useState(true);
   const [query, setQuery] = React.useState("");
   const [folder, setFolder] = React.useState("");
-  const [scope, setScope] = React.useState<"mesh" | "local">("mesh");
+  const [scope, setScope] = React.useState<"mesh" | "local" | "trash">("mesh");
+  const [trashFiles, setTrashFiles] = React.useState<FileRecord[]>([]);
+  const [versionsFile, setVersionsFile] = React.useState<FileRecord | null>(null);
+  const [versionsList, setVersionsList] = React.useState<FileRecord[]>([]);
+  const [versionsLoading, setVersionsLoading] = React.useState(false);
   const [viewMode, setViewMode] = React.useState<"list" | "grid">("list");
 
   React.useEffect(() => {
@@ -122,10 +128,27 @@ function FilesWorkspace() {
     if (f) setFolder(f);
   }, []);
 
+  const loadTrash = React.useCallback(async () => {
+    try {
+      const res = await api.listTrash();
+      setTrashFiles(res.items || []);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const loadFiles = React.useCallback(async () => {
     setLoading(true);
     try {
-      const page = await api.listFiles({ q: query.trim(), folder, scope, limit: 100 });
+      if (scope === "trash") {
+        await loadTrash();
+        setSelectedIds(new Set());
+        return;
+      }
+      const [page] = await Promise.all([
+        api.listFiles({ q: query.trim(), folder, scope, limit: 100 }),
+        loadTrash(),
+      ]);
       setFiles(page.items || []);
       setSelectedIds(new Set());
     } catch (err) {
@@ -133,7 +156,7 @@ function FilesWorkspace() {
     } finally {
       setLoading(false);
     }
-  }, [folder, query, scope]);
+  }, [folder, query, scope, loadTrash]);
 
   React.useEffect(() => {
     loadFiles();
@@ -371,19 +394,108 @@ function FilesWorkspace() {
     loadFiles();
   };
 
+  const handleMoveToTrash = async (f: FileRecord) => {
+    try {
+      await api.moveToTrash(f.id);
+      toast(`Moved "${f.name}" to Trash`, {
+        description: "Kept for 7 days before permanent purge",
+        duration: 8000,
+        action: {
+          label: "Undo",
+          onClick: () => {
+            api
+              .restoreFromTrash(f.id)
+              .then(() => {
+                toast.success(`Restored "${f.name}"`);
+                void loadFiles();
+              })
+              .catch((err) => toast.error(err instanceof Error ? err.message : "Undo failed"));
+          },
+        },
+      });
+      loadFiles();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not move to Trash");
+    }
+  };
+
+  const handleRestoreFromTrash = async (f: FileRecord) => {
+    try {
+      await api.restoreFromTrash(f.id);
+      toast.success(`Restored "${f.name}"`);
+      loadFiles();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Restore failed");
+    }
+  };
+
+  const handleEmptyTrash = async () => {
+    try {
+      const res = await api.emptyTrash();
+      toast.success(`Permanently purged ${res.purged} file${res.purged === 1 ? "" : "s"}`);
+      loadFiles();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to empty Trash");
+    }
+  };
+
+  const openVersions = async (f: FileRecord) => {
+    setVersionsFile(f);
+    setVersionsList([]);
+    setVersionsLoading(true);
+    try {
+      const res = await api.listVersions(f.id);
+      setVersionsList(res.items || []);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to load version history");
+    } finally {
+      setVersionsLoading(false);
+    }
+  };
+
+  const handleDownloadVersion = async (parentFile: FileRecord, ver: FileRecord) => {
+    try {
+      const resp = await apiFetch(
+        `/api/v1/files/${encodeURIComponent(parentFile.id)}/versions/${encodeURIComponent(ver.id)}/download`
+      );
+      if (!resp.ok) throw new Error(`Download failed (HTTP ${resp.status})`);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = ver.name;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast.success(`Downloaded v${ver.version || 1} of "${ver.name}"`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Version download failed");
+    }
+  };
+
+  const handleRestoreVersion = async (parentFile: FileRecord, ver: FileRecord) => {
+    try {
+      const promoted = await api.restoreVersion(parentFile.id, ver.id);
+      toast.success(`Restored v${ver.version || 1} as v${promoted.version || 1}`);
+      setVersionsFile(null);
+      loadFiles();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Version restore failed");
+    }
+  };
+
   const handleBatchDelete = async () => {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
-    let deleted = 0;
+    let moved = 0;
     for (const id of ids) {
       try {
-        await api.deleteFile(id);
-        deleted++;
+        await api.moveToTrash(id);
+        moved++;
       } catch {
         // continue
       }
     }
-    toast.success(`Deleted ${deleted} file${deleted === 1 ? "" : "s"}`);
+    toast.success(`Moved ${moved} file${moved === 1 ? "" : "s"} to Trash (7-day recovery)`);
     setSelectedIds(new Set());
     loadFiles();
   };
@@ -616,6 +728,20 @@ function FilesWorkspace() {
             >
               This Node
             </button>
+            <button
+              type="button"
+              onClick={() => setScope("trash")}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-[background-color,color] duration-150 ease-out-quint",
+                scope === "trash" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <Trash2 className="h-3 w-3" />
+              Trash
+              {trashFiles.length > 0 && (
+                <span className="font-mono text-[10px] tabular-nums opacity-75">{trashFiles.length}</span>
+              )}
+            </button>
           </div>
 
           {folderSegments.length > 0 && (
@@ -754,6 +880,61 @@ function FilesWorkspace() {
             <Skeleton className="h-9 w-full" />
             <Skeleton className="h-9 w-full" />
           </div>
+        ) : scope === "trash" ? (
+          trashFiles.length === 0 ? (
+            <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
+              <Trash2 className="h-8 w-8 text-muted-foreground/60" />
+              <p className="mt-3 text-sm font-medium text-foreground">Trash is empty</p>
+              <p className="mt-1 max-w-xs text-xs text-muted-foreground">
+                Deleted files are kept safely for 7 days with 1-click restore before permanent purge.
+              </p>
+            </div>
+          ) : (
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-secondary/30 px-4 py-2.5 text-xs text-muted-foreground">
+                <span>Items in Trash are automatically purged after 7 days.</span>
+                <HoldButton
+                  onConfirm={handleEmptyTrash}
+                  holdingLabel={
+                    <>
+                      <Trash2 className="h-3.5 w-3.5" /> Emptying...
+                    </>
+                  }
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> Hold to Empty Trash
+                </HoldButton>
+              </div>
+              <div className="divide-y divide-border/50">
+                {trashFiles.map((f) => (
+                  <div key={f.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <FileTypeIcon file={f} />
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-medium text-foreground">{f.name}</p>
+                        <p className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                          {formatBytes(f.size)}
+                          {f.deleted_at ? ` · Trashed ${formatDateTime(f.deleted_at)}` : ""}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button variant="outline" size="sm" onClick={() => handleRestoreFromTrash(f)}>
+                        <RotateCcw className="h-3.5 w-3.5" /> Restore
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="text-destructive hover:text-destructive"
+                        onClick={() => setDeleteTarget(f)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" /> Delete Forever
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )
         ) : files.length === 0 ? (
           <button
             type="button"
@@ -868,11 +1049,17 @@ function FilesWorkspace() {
                         >
                           <Pencil className="h-3.5 w-3.5 text-muted-foreground" /> Rename
                         </DropdownMenuItem>
+                        <DropdownMenuItem onClick={() => openVersions(f)}>
+                          <History className="h-3.5 w-3.5 text-muted-foreground" /> Version History
+                          {(f.version || 1) > 1 && (
+                            <span className="ml-auto font-mono text-[10px] text-muted-foreground">v{f.version}</span>
+                          )}
+                        </DropdownMenuItem>
                         <DropdownMenuItem
                           className="text-destructive focus:text-destructive"
-                          onClick={() => setDeleteTarget(f)}
+                          onClick={() => handleMoveToTrash(f)}
                         >
-                          <Trash2 className="h-3.5 w-3.5" /> Delete
+                          <Trash2 className="h-3.5 w-3.5" /> Move to Trash
                         </DropdownMenuItem>
                       </DropdownMenuContent>
                     </DropdownMenu>
@@ -935,7 +1122,12 @@ function FilesWorkspace() {
                             className="block max-w-full truncate text-left text-sm font-medium text-foreground hover:underline underline-offset-4"
                             title="Quick Look preview"
                           >
-                            {f.name}
+                            <span className="truncate">{f.name}</span>
+                            {(f.version || 1) > 1 && (
+                              <span className="ml-1.5 inline-block rounded border border-border bg-secondary/70 px-1 py-0 font-mono text-[10px] font-normal text-muted-foreground">
+                                v{f.version}
+                              </span>
+                            )}
                           </button>
                           <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted-foreground">
                             {f.folder_path && (
@@ -1055,11 +1247,17 @@ function FilesWorkspace() {
                             >
                               <Pencil className="h-3.5 w-3.5 text-muted-foreground" /> Rename
                             </DropdownMenuItem>
+                            <DropdownMenuItem onClick={() => openVersions(f)}>
+                              <History className="h-3.5 w-3.5 text-muted-foreground" /> Version History
+                              {(f.version || 1) > 1 && (
+                                <span className="ml-auto font-mono text-[10px] text-muted-foreground">v{f.version}</span>
+                              )}
+                            </DropdownMenuItem>
                             <DropdownMenuItem
                               className="text-destructive focus:text-destructive"
-                              onClick={() => setDeleteTarget(f)}
+                              onClick={() => handleMoveToTrash(f)}
                             >
-                              <Trash2 className="h-3.5 w-3.5" /> Delete
+                              <Trash2 className="h-3.5 w-3.5" /> Move to Trash
                             </DropdownMenuItem>
                           </DropdownMenuContent>
                         </DropdownMenu>
@@ -1099,6 +1297,67 @@ function FilesWorkspace() {
             </Button>
             <Button onClick={handleRename}>Save</Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!versionsFile} onOpenChange={(o) => !o && setVersionsFile(null)}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 truncate">
+              <History className="h-4 w-4 shrink-0" />
+              <span className="truncate">Versions · {versionsFile?.name}</span>
+            </DialogTitle>
+          </DialogHeader>
+          {versionsLoading ? (
+            <p className="py-8 text-center text-xs text-muted-foreground">Loading version history…</p>
+          ) : versionsList.length === 0 ? (
+            <p className="py-8 text-center text-xs text-muted-foreground">No previous versions stored yet.</p>
+          ) : (
+            <div className="max-h-80 divide-y divide-border/60 overflow-y-auto rounded-lg border border-border/80">
+              {versionsList.map((ver, i) => (
+                <div key={ver.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs font-semibold tabular-nums">v{ver.version || 1}</span>
+                      {i === 0 && (
+                        <span className="rounded bg-foreground px-1.5 py-0.5 text-[10px] font-medium text-background">
+                          Current
+                        </span>
+                      )}
+                      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                        {formatBytes(ver.size)}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
+                      {formatDateTime(ver.created_at)}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {versionsFile && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 text-xs"
+                        onClick={() => handleDownloadVersion(versionsFile, ver)}
+                      >
+                        <Download className="h-3 w-3" />
+                      </Button>
+                    )}
+                    {i > 0 && versionsFile && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 text-xs"
+                        onClick={() => handleRestoreVersion(versionsFile, ver)}
+                      >
+                        <RotateCcw className="h-3 w-3" /> Restore
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </DialogContent>
       </Dialog>
 
