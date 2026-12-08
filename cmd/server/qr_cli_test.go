@@ -94,6 +94,11 @@ func TestRunQRAndStatusWithQRFlag(t *testing.T) {
 	if !strings.Contains(got, "\x1b[38;2;0;0;0;48;2;255;255;255m") {
 		t.Fatalf("expected TrueColor ANSI QR in output, got:\n%s", got)
 	}
+	for _, line := range strings.Split(got, "\n") {
+		if strings.HasPrefix(line, "\x1b[") {
+			t.Fatalf("QR line must start with unstyled left padding to prevent terminal margin bleed: %q", line)
+		}
+	}
 	if !strings.Contains(got, "https://192.168.0.129:8443") || !strings.Contains(got, "https://goshare-sambit.local:8443") {
 		t.Fatalf("expected portal and mDNS URLs in connection card, got:\n%s", got)
 	}

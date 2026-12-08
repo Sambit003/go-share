@@ -323,18 +323,6 @@ func spawnDetachedServe(configPath, dataDir string, autoInit bool, logFileOverri
 		default:
 		}
 		if st, err := readDaemonState(pidFile); err == nil && st.PID == childPID && pingDaemonControl(*st, 500*time.Millisecond) {
-			fmt.Fprintf(out, "Go-Share started in background:\n")
-			fmt.Fprintf(out, "  PID:      %d\n", st.PID)
-			if st.URL != "" {
-				fmt.Fprintf(out, "  Portal:   %s\n", st.URL)
-			}
-			if st.LogFile != "" {
-				fmt.Fprintf(out, "  Log File: %s\n", st.LogFile)
-			}
-			fmt.Fprintf(out, "  Live Log: go-share logs -f\n")
-			fmt.Fprintf(out, "  QR Code:  go-share qr\n")
-			fmt.Fprintf(out, "  Stop:     go-share stop\n")
-
 			if cfg.StartupQR && !noQR && !quiet && isInteractiveTTY(out) {
 				details, qErr := inspectRunningNode("", cfgFile, 2*time.Second)
 				if qErr != nil {
@@ -353,11 +341,25 @@ func spawnDetachedServe(configPath, dataDir string, autoInit bool, logFileOverri
 					}
 				}
 				if title, qrURL, pErr := pickQRTargetURL(details, false, false); pErr == nil {
+					fmt.Fprintf(out, "Go-Share started in background (pid=%d) — logs: `go-share logs -f` | stop: `go-share stop`\n", st.PID)
 					style, _ := resolveQRStyle("", false, out)
 					useColor := shouldUseColor(out) && style != qr.TerminalASCII
 					_ = renderConnectionCard(out, title, qrURL, details, style, useColor)
+					return nil
 				}
 			}
+
+			fmt.Fprintf(out, "Go-Share started in background:\n")
+			fmt.Fprintf(out, "  PID:      %d\n", st.PID)
+			if st.URL != "" {
+				fmt.Fprintf(out, "  Portal:   %s\n", st.URL)
+			}
+			if st.LogFile != "" {
+				fmt.Fprintf(out, "  Log File: %s\n", st.LogFile)
+			}
+			fmt.Fprintf(out, "  Live Log: go-share logs -f\n")
+			fmt.Fprintf(out, "  QR Code:  go-share qr\n")
+			fmt.Fprintf(out, "  Stop:     go-share stop\n")
 			return nil
 		}
 		time.Sleep(150 * time.Millisecond)
