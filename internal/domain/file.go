@@ -38,6 +38,9 @@ func (p SyncPolicy) IsValid() bool {
 	return p == "" || p == SyncPolicyLocal || p == SyncPolicyReplicate
 }
 
+// TrashRetention is the soft-delete retention window before automatic permanent purge.
+const TrashRetention = 7 * 24 * time.Hour
+
 // File represents stored file metadata. Internal storage paths and wrapped keys are never serialized to JSON.
 type File struct {
 	ID             string         `json:"id"`
@@ -55,8 +58,16 @@ type File struct {
 	OriginNodeID   string         `json:"origin_node_id,omitempty"`
 	Replicas       []string       `json:"replicas,omitempty"`
 	SyncPolicy     SyncPolicy     `json:"sync_policy,omitempty"`
+	Version        int            `json:"version,omitempty"`
+	ParentFileID   string         `json:"parent_file_id,omitempty"`
+	DeletedAt      *time.Time     `json:"deleted_at,omitempty"`
 	CreatedAt      time.Time      `json:"created_at"`
 	UpdatedAt      time.Time      `json:"updated_at"`
+}
+
+// IsActive reports whether the file is neither soft-deleted in Trash nor an archived older version.
+func (f *File) IsActive() bool {
+	return f.DeletedAt == nil && f.ParentFileID == ""
 }
 
 // MergeReplicas returns the deduplicated union of two replica node-ID slices.

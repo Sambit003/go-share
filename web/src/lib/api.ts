@@ -37,6 +37,9 @@ export interface FileRecord {
   origin_node_id?: string;
   replicas?: string[];
   sync_policy?: SyncPolicy;
+  version?: number;
+  parent_file_id?: string;
+  deleted_at?: string;
   created_at: string;
   updated_at: string;
 }
@@ -352,6 +355,18 @@ export const api = {
       body: JSON.stringify(body),
     }),
   deleteFile: (id: string) => apiJSON<void>(`/api/v1/files/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  moveToTrash: (id: string) =>
+    apiJSON<FileRecord>(`/api/v1/files/${encodeURIComponent(id)}/trash`, { method: "POST" }),
+  restoreFromTrash: (id: string) =>
+    apiJSON<FileRecord>(`/api/v1/files/${encodeURIComponent(id)}/restore`, { method: "POST" }),
+  listTrash: () => apiJSON<{ items: FileRecord[]; total: number; retention_days: number }>("/api/v1/files/trash"),
+  emptyTrash: () => apiJSON<{ purged: number }>("/api/v1/files/trash", { method: "DELETE" }),
+  listVersions: (id: string) =>
+    apiJSON<{ items: FileRecord[]; total: number }>(`/api/v1/files/${encodeURIComponent(id)}/versions`),
+  restoreVersion: (id: string, versionId: string) =>
+    apiJSON<FileRecord>(`/api/v1/files/${encodeURIComponent(id)}/versions/${encodeURIComponent(versionId)}/restore`, {
+      method: "POST",
+    }),
   createStreamToken: (id: string, ttl_seconds = 14400) =>
     apiJSON<{ token: string; stream_path: string; stream_url: string; expires_at: string }>(
       `/api/v1/files/${encodeURIComponent(id)}/stream-token`,

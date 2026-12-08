@@ -167,19 +167,52 @@ func (r *FileRepo) Create(ctx context.Context, file *domain.File) error {
 	if sp == "" {
 		sp = string(domain.SyncPolicyLocal)
 	}
+	ver := file.Version
+	if ver <= 0 {
+		ver = 1
+	}
 	const q = `
-		INSERT INTO files (id, owner_id, name, folder_path, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`
+		INSERT INTO files (id, owner_id, name, folder_path, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, version, parent_file_id, deleted_at, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`
 	_, err := r.db.ExecContext(ctx, q,
 		file.ID, file.OwnerID, file.Name, file.FolderPath, file.ContentType, file.Size,
 		file.SHA256, file.SHA384, file.Description, file.StorageKey, string(file.EncryptionMode),
-		file.WrappedDEK, file.OriginNodeID, string(repsJSON), sp, file.CreatedAt.UTC(), file.UpdatedAt.UTC(),
+		file.WrappedDEK, file.OriginNodeID, string(repsJSON), sp, ver, file.ParentFileID, file.DeletedAt, file.CreatedAt.UTC(), file.UpdatedAt.UTC(),
 	)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return domain.ErrConflict
 		}
 		return fmt.Errorf("insert file: %w", err)
+	}
+	return nil
+}
+
+func (r *FileRepo) Save(ctx context.Context, file *domain.File) error {
+	repsJSON, _ := json.Marshal(file.Replicas)
+	sp := string(file.SyncPolicy)
+	if sp == "" {
+		sp = string(domain.SyncPolicyLocal)
+	}
+	ver := file.Version
+	if ver <= 0 {
+		ver = 1
+	}
+	const q = `
+		UPDATE files
+		SET name = $2, folder_path = $3, description = $4, storage_key = $5, wrapped_dek = $6,
+		    origin_node_id = $7, replicas_json = $8, sync_policy = $9,
+		    version = $10, parent_file_id = $11, deleted_at = $12, updated_at = $13
+		WHERE id = $1`
+	res, err := r.db.ExecContext(ctx, q,
+		file.ID, file.Name, file.FolderPath, file.Description, file.StorageKey, file.WrappedDEK,
+		file.OriginNodeID, string(repsJSON), sp, ver, file.ParentFileID, file.DeletedAt, file.UpdatedAt.UTC(),
+	)
+	if err != nil {
+		return fmt.Errorf("save file: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return domain.ErrNotFound
 	}
 	return nil
 }
@@ -218,17 +251,23 @@ func (r *FileRepo) UpsertMeshMetadata(ctx context.Context, file *domain.File) er
 	if sp == "" {
 		sp = string(domain.SyncPolicyLocal)
 	}
+	ver := merged.Version
+	if ver <= 0 {
+		ver = 1
+	}
 	const q = `
-		INSERT INTO files (id, owner_id, name, folder_path, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+		INSERT INTO files (id, owner_id, name, folder_path, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, version, parent_file_id, deleted_at, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
 		ON CONFLICT (id) DO UPDATE SET
 			name = EXCLUDED.name, folder_path = EXCLUDED.folder_path, description = EXCLUDED.description, storage_key = EXCLUDED.storage_key,
 			wrapped_dek = EXCLUDED.wrapped_dek, origin_node_id = EXCLUDED.origin_node_id,
-			replicas_json = EXCLUDED.replicas_json, sync_policy = EXCLUDED.sync_policy, updated_at = EXCLUDED.updated_at`
+			replicas_json = EXCLUDED.replicas_json, sync_policy = EXCLUDED.sync_policy,
+			version = EXCLUDED.version, parent_file_id = EXCLUDED.parent_file_id, deleted_at = EXCLUDED.deleted_at,
+			updated_at = EXCLUDED.updated_at`
 	_, err = r.db.ExecContext(ctx, q,
 		merged.ID, merged.OwnerID, merged.Name, merged.FolderPath, merged.ContentType, merged.Size,
 		merged.SHA256, merged.SHA384, merged.Description, merged.StorageKey, string(merged.EncryptionMode),
-		merged.WrappedDEK, merged.OriginNodeID, string(repsJSON), sp, merged.CreatedAt.UTC(), merged.UpdatedAt.UTC(),
+		merged.WrappedDEK, merged.OriginNodeID, string(repsJSON), sp, ver, merged.ParentFileID, merged.DeletedAt, merged.CreatedAt.UTC(), merged.UpdatedAt.UTC(),
 	)
 	if err != nil {
 		return fmt.Errorf("upsert mesh file metadata: %w", err)
@@ -238,7 +277,7 @@ func (r *FileRepo) UpsertMeshMetadata(ctx context.Context, file *domain.File) er
 
 func (r *FileRepo) ListAll(ctx context.Context) ([]domain.File, error) {
 	const q = `
-		SELECT id, owner_id, name, folder_path, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at
+		SELECT id, owner_id, name, folder_path, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, version, parent_file_id, deleted_at, created_at, updated_at
 		FROM files ORDER BY created_at ASC`
 	rows, err := r.db.QueryContext(ctx, q)
 	if err != nil {
@@ -249,12 +288,17 @@ func (r *FileRepo) ListAll(ctx context.Context) ([]domain.File, error) {
 	for rows.Next() {
 		var f domain.File
 		var encMode, repsJSON, syncPol string
+		var deletedAt sql.NullTime
 		if err := rows.Scan(
 			&f.ID, &f.OwnerID, &f.Name, &f.FolderPath, &f.ContentType, &f.Size,
 			&f.SHA256, &f.SHA384, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
-			&f.OriginNodeID, &repsJSON, &syncPol, &f.CreatedAt, &f.UpdatedAt,
+			&f.OriginNodeID, &repsJSON, &syncPol, &f.Version, &f.ParentFileID, &deletedAt, &f.CreatedAt, &f.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan file: %w", err)
+		}
+		if deletedAt.Valid {
+			t := deletedAt.Time
+			f.DeletedAt = &t
 		}
 		f.EncryptionMode = domain.EncryptionMode(encMode)
 		f.SyncPolicy = domain.SyncPolicy(syncPol)
@@ -266,20 +310,25 @@ func (r *FileRepo) ListAll(ctx context.Context) ([]domain.File, error) {
 
 func (r *FileRepo) GetByID(ctx context.Context, id string) (*domain.File, error) {
 	const q = `
-		SELECT id, owner_id, name, folder_path, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at
+		SELECT id, owner_id, name, folder_path, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, version, parent_file_id, deleted_at, created_at, updated_at
 		FROM files WHERE id = $1`
 	var f domain.File
 	var encMode, repsJSON, syncPol string
+	var deletedAt sql.NullTime
 	err := r.db.QueryRowContext(ctx, q, id).Scan(
 		&f.ID, &f.OwnerID, &f.Name, &f.FolderPath, &f.ContentType, &f.Size,
 		&f.SHA256, &f.SHA384, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
-		&f.OriginNodeID, &repsJSON, &syncPol, &f.CreatedAt, &f.UpdatedAt,
+		&f.OriginNodeID, &repsJSON, &syncPol, &f.Version, &f.ParentFileID, &deletedAt, &f.CreatedAt, &f.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, domain.ErrNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get file by id: %w", err)
+	}
+	if deletedAt.Valid {
+		t := deletedAt.Time
+		f.DeletedAt = &t
 	}
 	f.EncryptionMode = domain.EncryptionMode(encMode)
 	f.SyncPolicy = domain.SyncPolicy(syncPol)
@@ -306,7 +355,7 @@ func (r *FileRepo) List(ctx context.Context, filter domain.ListFilesFilter) (dom
 	var rows *sql.Rows
 	var err error
 
-	where := "WHERE owner_id = $1"
+	where := "WHERE owner_id = $1 AND deleted_at IS NULL AND parent_file_id = ''"
 	args := []any{filter.OwnerID}
 	if filter.LocalOnly {
 		where += " AND storage_key <> ''"
@@ -325,7 +374,7 @@ func (r *FileRepo) List(ctx context.Context, filter domain.ListFilesFilter) (dom
 	}
 	qArgs := append(append([]any(nil), args...), filter.Limit, filter.Offset)
 	q := fmt.Sprintf(`
-		SELECT id, owner_id, name, folder_path, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, created_at, updated_at
+		SELECT id, owner_id, name, folder_path, content_type, size, sha256, sha384, description, storage_key, encryption_mode, wrapped_dek, origin_node_id, replicas_json, sync_policy, version, parent_file_id, deleted_at, created_at, updated_at
 		FROM files
 		%s
 		ORDER BY %s %s, id ASC
@@ -340,12 +389,17 @@ func (r *FileRepo) List(ctx context.Context, filter domain.ListFilesFilter) (dom
 	for rows.Next() {
 		var f domain.File
 		var encMode, repsJSON, syncPol string
+		var deletedAt sql.NullTime
 		if err := rows.Scan(
 			&f.ID, &f.OwnerID, &f.Name, &f.FolderPath, &f.ContentType, &f.Size,
 			&f.SHA256, &f.SHA384, &f.Description, &f.StorageKey, &encMode, &f.WrappedDEK,
-			&f.OriginNodeID, &repsJSON, &syncPol, &f.CreatedAt, &f.UpdatedAt,
+			&f.OriginNodeID, &repsJSON, &syncPol, &f.Version, &f.ParentFileID, &deletedAt, &f.CreatedAt, &f.UpdatedAt,
 		); err != nil {
 			return domain.Page[domain.File]{}, fmt.Errorf("scan file row: %w", err)
+		}
+		if deletedAt.Valid {
+			t := deletedAt.Time
+			f.DeletedAt = &t
 		}
 		f.EncryptionMode = domain.EncryptionMode(encMode)
 		f.SyncPolicy = domain.SyncPolicy(syncPol)

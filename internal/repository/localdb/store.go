@@ -558,6 +558,25 @@ func (r *fileRepo) Create(ctx context.Context, file *domain.File) error {
 	return r.s.maybeCompactLocked()
 }
 
+func (r *fileRepo) Save(ctx context.Context, file *domain.File) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	if _, exists := r.s.files[file.ID]; !exists {
+		return domain.ErrNotFound
+	}
+	cp := cloneFile(*file)
+	sf := toStoredFile(cp)
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opFileCreate, File: &sf}); err != nil {
+		return err
+	}
+	r.s.files[cp.ID] = cp
+	return r.s.maybeCompactLocked()
+}
+
 func (s *Store) applyFileMeshUpsertLocked(inc domain.File) {
 	if cur, ok := s.files[inc.ID]; ok {
 		merged := cur
@@ -647,7 +666,7 @@ func (r *fileRepo) List(ctx context.Context, filter domain.ListFilesFilter) (dom
 	q := strings.ToLower(filter.Query)
 	matched := make([]domain.File, 0)
 	for _, f := range r.s.files {
-		if f.OwnerID != filter.OwnerID {
+		if f.OwnerID != filter.OwnerID || !f.IsActive() {
 			continue
 		}
 		if filter.LocalOnly && f.StorageKey == "" {
@@ -1025,6 +1044,10 @@ func cloneFile(f domain.File) domain.File {
 	}
 	if f.Replicas != nil {
 		f.Replicas = append([]string(nil), f.Replicas...)
+	}
+	if f.DeletedAt != nil {
+		t := *f.DeletedAt
+		f.DeletedAt = &t
 	}
 	return f
 }

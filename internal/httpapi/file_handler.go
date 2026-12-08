@@ -215,6 +215,143 @@ func (h *fileHandler) delete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (h *fileHandler) moveToTrash(w http.ResponseWriter, r *http.Request) {
+	fileID := PathParam(r, "id")
+	if !domain.IsValidUUID(fileID) {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid file id", "id")
+		return
+	}
+	ownerID := UserIDFromContext(r.Context())
+	trashed, err := h.svc.MoveToTrash(r.Context(), ownerID, fileID)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if h.auditLog != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  ownerID,
+			Action:   "file.trash",
+			TargetID: fileID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			Detail:   trashed.Name,
+		})
+	}
+	writeJSON(w, http.StatusOK, trashed)
+}
+
+func (h *fileHandler) restoreFromTrash(w http.ResponseWriter, r *http.Request) {
+	fileID := PathParam(r, "id")
+	if !domain.IsValidUUID(fileID) {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid file id", "id")
+		return
+	}
+	ownerID := UserIDFromContext(r.Context())
+	restored, err := h.svc.RestoreFromTrash(r.Context(), ownerID, fileID)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if h.auditLog != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  ownerID,
+			Action:   "file.restore",
+			TargetID: fileID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			Detail:   restored.Name,
+		})
+	}
+	writeJSON(w, http.StatusOK, restored)
+}
+
+func (h *fileHandler) listTrash(w http.ResponseWriter, r *http.Request) {
+	items, err := h.svc.ListTrash(r.Context(), UserIDFromContext(r.Context()))
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":          items,
+		"total":          len(items),
+		"retention_days": int(domain.TrashRetention.Hours() / 24),
+	})
+}
+
+func (h *fileHandler) emptyTrash(w http.ResponseWriter, r *http.Request) {
+	ownerID := UserIDFromContext(r.Context())
+	removed, err := h.svc.EmptyTrash(r.Context(), ownerID)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if h.auditLog != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  ownerID,
+			Action:   "file.trash_empty",
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			Detail:   fmt.Sprintf("purged=%d", removed),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"purged": removed})
+}
+
+func (h *fileHandler) listVersions(w http.ResponseWriter, r *http.Request) {
+	fileID := PathParam(r, "id")
+	if !domain.IsValidUUID(fileID) {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid file id", "id")
+		return
+	}
+	versions, err := h.svc.ListVersions(r.Context(), UserIDFromContext(r.Context()), fileID)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": versions, "total": len(versions)})
+}
+
+func (h *fileHandler) downloadVersion(w http.ResponseWriter, r *http.Request) {
+	fileID := PathParam(r, "id")
+	versionID := PathParam(r, "versionId")
+	if !domain.IsValidUUID(fileID) || !domain.IsValidUUID(versionID) {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid file or version id", "")
+		return
+	}
+	secret := r.Header.Get("X-File-Passphrase")
+	if decapKey := strings.TrimSpace(r.Header.Get("X-PQC-Decap-Key")); decapKey != "" {
+		secret = decapKey
+	}
+	res, err := h.svc.DownloadVersion(r.Context(), UserIDFromContext(r.Context()), fileID, versionID, secret)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	streamDownload(w, r, h.logger, res)
+}
+
+func (h *fileHandler) restoreVersion(w http.ResponseWriter, r *http.Request) {
+	fileID := PathParam(r, "id")
+	versionID := PathParam(r, "versionId")
+	if !domain.IsValidUUID(fileID) || !domain.IsValidUUID(versionID) {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid file or version id", "")
+		return
+	}
+	ownerID := UserIDFromContext(r.Context())
+	restored, err := h.svc.RestoreVersion(r.Context(), ownerID, fileID, versionID)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if h.auditLog != nil {
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  ownerID,
+			Action:   "file.version_restore",
+			TargetID: restored.ID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			Detail:   fmt.Sprintf("%s -> v%d", restored.Name, restored.Version),
+		})
+	}
+	writeJSON(w, http.StatusOK, restored)
+}
+
 // downloadFolderArchive serves GET /api/v1/folders/archive?prefix=<folder> by streaming
 // decrypted files directly into an on-the-fly archive/zip HTTP response in O(1) memory.
 func (h *fileHandler) downloadFolderArchive(w http.ResponseWriter, r *http.Request) {

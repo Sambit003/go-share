@@ -172,6 +172,10 @@ func cloneFile(f domain.File) domain.File {
 	if f.Replicas != nil {
 		f.Replicas = append([]string(nil), f.Replicas...)
 	}
+	if f.DeletedAt != nil {
+		t := *f.DeletedAt
+		f.DeletedAt = &t
+	}
 	return f
 }
 
@@ -184,6 +188,20 @@ func (r *FileRepo) Create(ctx context.Context, file *domain.File) error {
 
 	if _, exists := r.s.files[file.ID]; exists {
 		return domain.ErrConflict
+	}
+	r.s.files[file.ID] = cloneFile(*file)
+	return nil
+}
+
+func (r *FileRepo) Save(ctx context.Context, file *domain.File) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	if _, exists := r.s.files[file.ID]; !exists {
+		return domain.ErrNotFound
 	}
 	r.s.files[file.ID] = cloneFile(*file)
 	return nil
@@ -270,7 +288,7 @@ func (r *FileRepo) List(ctx context.Context, filter domain.ListFilesFilter) (dom
 	q := strings.ToLower(filter.Query)
 	matched := make([]domain.File, 0)
 	for _, f := range r.s.files {
-		if f.OwnerID != filter.OwnerID {
+		if f.OwnerID != filter.OwnerID || !f.IsActive() {
 			continue
 		}
 		if filter.LocalOnly && f.StorageKey == "" {
