@@ -231,7 +231,8 @@ export function saveTokens(tokens: TokenPair): void {
   if (tokens.refresh_token) {
     localStorage.setItem(REFRESH_TOKEN_KEY, tokens.refresh_token);
   }
-  window.dispatchEvent(new CustomEvent("goshare:tokens-updated", { detail: tokens.access_token }));
+  // Never broadcast raw JWTs on window CustomEvent.detail; listeners read storage directly.
+  window.dispatchEvent(new Event("goshare:tokens-updated"));
 }
 
 export function isAccessTokenExpiringSoon(token: string, leewaySeconds = 30): boolean {
@@ -254,6 +255,7 @@ export function clearTokens(): void {
   localStorage.removeItem(ACCESS_TOKEN_KEY);
   localStorage.removeItem(REFRESH_TOKEN_KEY);
   sessionStorage.removeItem("goshare_token");
+  window.dispatchEvent(new Event("goshare:tokens-cleared"));
 }
 
 export class APIError extends Error {
@@ -281,7 +283,12 @@ async function tryRefreshTokens(): Promise<boolean> {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ refresh_token: rt }),
       });
-      if (!resp.ok) return false;
+      if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          clearTokens();
+        }
+        return false;
+      }
       const data = await resp.json();
       if (data?.tokens?.access_token) {
         saveTokens(data.tokens);
@@ -323,16 +330,23 @@ export async function apiFetch(path: string, init: RequestInit = {}, retryAuth =
   let resp: Response;
   try {
     resp = await fetch(path, { ...init, headers });
-  } catch {
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw err;
+    }
     throw new APIError(0, "network_unreachable", formatNetworkUnreachableMessage());
   }
   if (resp.status === 401 && retryAuth && getRefreshToken()) {
+    void resp.body?.cancel().catch(() => {});
     const ok = await tryRefreshTokens();
     if (ok) {
       headers.set("Authorization", `Bearer ${getAccessToken()}`);
       try {
         return await fetch(path, { ...init, headers });
-      } catch {
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          throw err;
+        }
         throw new APIError(0, "network_unreachable", formatNetworkUnreachableMessage());
       }
     }
@@ -375,14 +389,17 @@ export const api = {
   },
 
   // Files & Folders
-  listFiles: (params: { q?: string; folder?: string; scope?: "mesh" | "local"; limit?: number; offset?: number }) => {
+  listFiles: (
+    params: { q?: string; folder?: string; scope?: "mesh" | "local"; limit?: number; offset?: number },
+    signal?: AbortSignal
+  ) => {
     const qs = new URLSearchParams();
     qs.set("limit", String(params.limit ?? 100));
     if (params.offset) qs.set("offset", String(params.offset));
     if (params.q) qs.set("q", params.q);
     if (params.folder) qs.set("folder", params.folder);
     if (params.scope === "local") qs.set("scope", "local");
-    return apiJSON<Page<FileRecord>>(`/api/v1/files?${qs.toString()}`);
+    return apiJSON<Page<FileRecord>>(`/api/v1/files?${qs.toString()}`, { signal });
   },
   updateFile: (id: string, body: { name?: string; description?: string }) =>
     apiJSON<FileRecord>(`/api/v1/files/${encodeURIComponent(id)}`, {
@@ -395,7 +412,8 @@ export const api = {
     apiJSON<FileRecord>(`/api/v1/files/${encodeURIComponent(id)}/trash`, { method: "POST" }),
   restoreFromTrash: (id: string) =>
     apiJSON<FileRecord>(`/api/v1/files/${encodeURIComponent(id)}/restore`, { method: "POST" }),
-  listTrash: () => apiJSON<{ items: FileRecord[]; total: number; retention_days: number }>("/api/v1/files/trash"),
+  listTrash: (signal?: AbortSignal) =>
+    apiJSON<{ items: FileRecord[]; total: number; retention_days: number }>("/api/v1/files/trash", { signal }),
   emptyTrash: () => apiJSON<{ purged: number }>("/api/v1/files/trash", { method: "DELETE" }),
   listVersions: (id: string) =>
     apiJSON<{ items: FileRecord[]; total: number }>(`/api/v1/files/${encodeURIComponent(id)}/versions`),
@@ -439,14 +457,14 @@ export const api = {
     }),
 
   // Public share link
-  inspectPublicLink: async (token: string): Promise<PublicLinkPreview> => {
-    const resp = await fetch(`/api/v1/s/${encodeURIComponent(token)}`);
+  inspectPublicLink: async (token: string, signal?: AbortSignal): Promise<PublicLinkPreview> => {
+    const resp = await fetch(`/api/v1/s/${encodeURIComponent(token)}`, { signal });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new APIError(resp.status, data.code || "link_error", data.error || `HTTP ${resp.status}`);
     return data as PublicLinkPreview;
   },
-  getPublicManifest: async (token: string): Promise<FileManifest> => {
-    const resp = await fetch(`/api/v1/s/${encodeURIComponent(token)}/manifest`);
+  getPublicManifest: async (token: string, signal?: AbortSignal): Promise<FileManifest> => {
+    const resp = await fetch(`/api/v1/s/${encodeURIComponent(token)}/manifest`, { signal });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new APIError(resp.status, data.code || "manifest_error", data.error || `HTTP ${resp.status}`);
     return data as FileManifest;
@@ -526,8 +544,8 @@ export const api = {
     apiJSON<void>(`/api/v1/mesh/transfers/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   // RAM Clipboard
-  getClipboard: async (): Promise<ClipboardSnippet | null> => {
-    const resp = await apiFetch("/api/v1/clipboard");
+  getClipboard: async (signal?: AbortSignal): Promise<ClipboardSnippet | null> => {
+    const resp = await apiFetch("/api/v1/clipboard", { signal });
     if (resp.status === 404) return null;
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new APIError(resp.status, data.code || "clipboard_error", data.error || `HTTP ${resp.status}`);
@@ -548,7 +566,7 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ttl_seconds, max_files }),
     }),
-  listDropSessions: () => apiJSON<{ items: DropSession[] }>("/api/v1/drop-sessions"),
+  listDropSessions: (signal?: AbortSignal) => apiJSON<{ items: DropSession[] }>("/api/v1/drop-sessions", { signal }),
   closeDropSession: (id: string) =>
     apiJSON<void>(`/api/v1/drop-sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   guestDropUpload: async (pin: string, file: File): Promise<FileRecord> => {
@@ -570,39 +588,35 @@ export const api = {
   listRooms: () => apiJSON<{ items: BroadcastRoom[] }>("/api/v1/rooms"),
   closeRoom: (code: string) =>
     apiJSON<void>(`/api/v1/rooms/${encodeURIComponent(code)}`, { method: "DELETE" }),
-  getRoom: async (code: string): Promise<BroadcastRoom> => {
-    const token = getAccessToken();
-    const headers: Record<string, string> = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
-    const resp = await fetch(`/api/v1/rooms/${encodeURIComponent(code)}`, { headers });
+  getRoom: async (code: string, signal?: AbortSignal): Promise<BroadcastRoom> => {
+    const resp = await apiFetch(`/api/v1/rooms/${encodeURIComponent(code)}`, { signal });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new APIError(resp.status, data.code || "room_error", data.error || `HTTP ${resp.status}`);
     return data as BroadcastRoom;
   },
-  postRoomMessage: async (code: string, payload: { text?: string; url?: string; author?: string }): Promise<RoomItem> => {
-    const token = getAccessToken();
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (token) headers.Authorization = `Bearer ${token}`;
-    const resp = await fetch(`/api/v1/rooms/${encodeURIComponent(code)}/messages`, {
+  postRoomMessage: async (
+    code: string,
+    payload: { text?: string; url?: string; author?: string },
+    signal?: AbortSignal
+  ): Promise<RoomItem> => {
+    const resp = await apiFetch(`/api/v1/rooms/${encodeURIComponent(code)}/messages`, {
       method: "POST",
-      headers,
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+      signal,
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new APIError(resp.status, data.code || "room_error", data.error || `HTTP ${resp.status}`);
     return data as RoomItem;
   },
-  postRoomFile: async (code: string, file: File, author?: string): Promise<RoomItem> => {
-    const token = getAccessToken();
-    const headers: Record<string, string> = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
+  postRoomFile: async (code: string, file: File, author?: string, signal?: AbortSignal): Promise<RoomItem> => {
     const fd = new FormData();
     if (author) fd.append("author", author);
     fd.append("file", file, file.name);
-    const resp = await fetch(`/api/v1/rooms/${encodeURIComponent(code)}/files`, {
+    const resp = await apiFetch(`/api/v1/rooms/${encodeURIComponent(code)}/files`, {
       method: "POST",
-      headers,
       body: fd,
+      signal,
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new APIError(resp.status, data.code || "room_error", data.error || `HTTP ${resp.status}`);
@@ -610,8 +624,8 @@ export const api = {
   },
 
   // System & Audit
-  getNetworkInfo: () => apiJSON<Record<string, unknown>>("/api/v1/system/network"),
-  getCryptoInfo: () => apiJSON<Record<string, unknown>>("/api/v1/system/crypto"),
-  getAuditLog: (limit = 50, offset = 0) =>
-    apiJSON<Page<AuditEntry>>(`/api/v1/system/audit?limit=${limit}&offset=${offset}`),
+  getNetworkInfo: (signal?: AbortSignal) => apiJSON<Record<string, unknown>>("/api/v1/system/network", { signal }),
+  getCryptoInfo: (signal?: AbortSignal) => apiJSON<Record<string, unknown>>("/api/v1/system/crypto", { signal }),
+  getAuditLog: (limit = 50, offset = 0, signal?: AbortSignal) =>
+    apiJSON<Page<AuditEntry>>(`/api/v1/system/audit?limit=${limit}&offset=${offset}`, { signal }),
 };

@@ -291,13 +291,55 @@
   animation: gs-sheet-right-out 210ms var(--ease-drawer) forwards;
 }
 
+/* Compositor-only micro-interactions (transform + opacity only, under 220ms) */
+@keyframes gs-bar-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes gs-check-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.gs-bar-enter {
+  animation: gs-bar-enter 180ms var(--ease-out) both;
+}
+
+.gs-check-pop {
+  animation: gs-check-pop 160ms var(--ease-out) both;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 /* Reduced motion: keep gentle opacity cues, eliminate vestibular transform movement */
 @media (prefers-reduced-motion: reduce) {
   .gs-modal[data-state="open"],
   .gs-popover[data-state="open"],
   .gs-tooltip[data-state="delayed-open"],
   .gs-sheet-left[data-state="open"],
-  .gs-sheet-right[data-state="open"] {
+  .gs-sheet-right[data-state="open"],
+  .gs-bar-enter,
+  .gs-check-pop {
     animation: gs-fade-in 150ms ease forwards;
   }
 

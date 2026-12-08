@@ -1,8 +1,7 @@
 "use client";
 
 import * as React from "react";
-import jsQR from "jsqr";
-import { Camera, ImageUp, ShieldAlert } from "lucide-react";
+import { Camera, ImageUp, Loader2, ShieldAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -24,7 +23,22 @@ interface QRScannerDialogProps {
   onScan: (rawValue: string) => void;
 }
 
-export function QRScannerDialog({
+type JsQRDecodeFn = (
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  options?: { inversionAttempts?: "dontInvert" | "onlyInvert" | "attemptBoth" | "invertFirst" }
+) => { data: string } | null;
+
+let cachedJsQR: JsQRDecodeFn | null = null;
+async function loadJsQR(): Promise<JsQRDecodeFn> {
+  if (cachedJsQR) return cachedJsQR;
+  const mod = await import("jsqr");
+  cachedJsQR = (mod.default ?? mod) as unknown as JsQRDecodeFn;
+  return cachedJsQR;
+}
+
+export const QRScannerDialog = React.memo(function QRScannerDialog({
   open,
   onOpenChange,
   title = "Scan QR Code",
@@ -36,6 +50,8 @@ export function QRScannerDialog({
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const onScanRef = React.useRef(onScan);
   onScanRef.current = onScan;
+  const onOpenChangeRef = React.useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
 
   const [status, setStatus] = React.useState<"starting" | "scanning" | "insecure" | "error">("starting");
   const [errorMsg, setErrorMsg] = React.useState("");
@@ -59,6 +75,10 @@ export function QRScannerDialog({
       if (videoRef.current) {
         videoRef.current.srcObject = null;
       }
+      if (canvasRef.current) {
+        canvasRef.current.width = 0;
+        canvasRef.current.height = 0;
+      }
     };
 
     const startCamera = async () => {
@@ -66,7 +86,7 @@ export function QRScannerDialog({
       if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
         setStatus("insecure");
         setErrorMsg(
-          "Browsers require HTTPS to open the live camera. Enable HTTPS (`go-share tls enable`) or scan from a photo below."
+          "Browsers require HTTPS to open the live camera. Install the local Root CA (/trust) or scan from a photo below."
         );
         return;
       }
@@ -108,8 +128,23 @@ export function QRScannerDialog({
           }
         }
 
+        // Only download jsqr fallback if the browser lacks native BarcodeDetector.
+        let fallbackDecode: JsQRDecodeFn | null = null;
+        if (!detector) {
+          fallbackDecode = await loadJsQR();
+          if (cancelled) {
+            stopAll();
+            return;
+          }
+        }
+
         const scanFrame = async () => {
           if (cancelled) return;
+          // Pause frame decoding when tab is hidden to save battery & CPU.
+          if (typeof document !== "undefined" && document.hidden) {
+            timer = window.setTimeout(scanFrame, 500);
+            return;
+          }
           const v = videoRef.current;
           const c = canvasRef.current;
           if (v && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0) {
@@ -120,10 +155,10 @@ export function QRScannerDialog({
                 if (val) {
                   stopAll();
                   onScanRef.current(val);
-                  onOpenChange(false);
+                  onOpenChangeRef.current(false);
                   return;
                 }
-              } else if (c) {
+              } else if (c && fallbackDecode) {
                 const scale = Math.min(1, 640 / Math.max(v.videoWidth, v.videoHeight));
                 const w = Math.max(1, Math.round(v.videoWidth * scale));
                 const h = Math.max(1, Math.round(v.videoHeight * scale));
@@ -135,11 +170,11 @@ export function QRScannerDialog({
                 if (ctx) {
                   ctx.drawImage(v, 0, 0, w, h);
                   const img = ctx.getImageData(0, 0, w, h);
-                  const decoded = jsQR(img.data, w, h, { inversionAttempts: "dontInvert" });
+                  const decoded = fallbackDecode(img.data, w, h, { inversionAttempts: "dontInvert" });
                   if (decoded?.data) {
                     stopAll();
                     onScanRef.current(decoded.data.trim());
-                    onOpenChange(false);
+                    onOpenChangeRef.current(false);
                     return;
                   }
                 }
@@ -148,11 +183,12 @@ export function QRScannerDialog({
               // ignore transient frame read errors
             }
           }
-          timer = window.setTimeout(scanFrame, 120);
+          timer = window.setTimeout(scanFrame, 140);
         };
 
         timer = window.setTimeout(scanFrame, 150);
       } catch (err) {
+        stopAll();
         if (cancelled) return;
         setStatus("error");
         setErrorMsg(
@@ -169,11 +205,13 @@ export function QRScannerDialog({
       cancelled = true;
       stopAll();
     };
-  }, [open, onOpenChange]);
+  }, [open]);
 
   const handleImageFile = async (file: File) => {
+    let bitmap: ImageBitmap | null = null;
     try {
-      const bitmap = await createImageBitmap(file);
+      const [loadedBitmap, decode] = await Promise.all([createImageBitmap(file), loadJsQR()]);
+      bitmap = loadedBitmap;
       const canvas = document.createElement("canvas");
       const scale = Math.min(1, 1024 / Math.max(bitmap.width, bitmap.height));
       canvas.width = Math.max(1, Math.round(bitmap.width * scale));
@@ -182,28 +220,28 @@ export function QRScannerDialog({
       if (!ctx) return;
       ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
       const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const decoded = jsQR(imgData.data, canvas.width, canvas.height, { inversionAttempts: "attemptBoth" });
-      bitmap.close?.();
+      const decoded = decode(imgData.data, canvas.width, canvas.height, { inversionAttempts: "attemptBoth" });
+      canvas.width = 0;
+      canvas.height = 0;
       if (decoded?.data) {
         onScanRef.current(decoded.data.trim());
-        onOpenChange(false);
+        onOpenChangeRef.current(false);
       } else {
         setErrorMsg("No QR code found in that image. Try a clearer photo or frame it closer.");
       }
     } catch {
       setErrorMsg("Could not read that image file.");
+    } finally {
+      bitmap?.close?.();
     }
   };
-
-  const trustHref =
-    typeof window !== "undefined" ? `http://${window.location.hostname}:8080/trust` : "/security";
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <Camera className="h-4 w-4" /> {title}
+        <DialogHeader className="min-w-0 pr-6">
+          <DialogTitle className="flex items-center gap-2 truncate">
+            <Camera className="h-4 w-4 shrink-0" /> <span className="truncate">{title}</span>
           </DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
@@ -214,11 +252,9 @@ export function QRScannerDialog({
               <ShieldAlert className="mx-auto h-7 w-7 text-muted-foreground" />
               <p className="mt-2.5 text-xs leading-relaxed text-muted-foreground">{errorMsg}</p>
               {status === "insecure" && (
-                <a href={trustHref} className="mt-3 inline-block">
-                  <Button variant="outline" size="sm">
-                    Open HTTPS /trust Setup
-                  </Button>
-                </a>
+                <Button variant="outline" size="sm" className="mt-3" asChild>
+                  <a href="/trust">Open HTTPS /trust Setup</a>
+                </Button>
               )}
             </div>
           ) : (
@@ -230,15 +266,18 @@ export function QRScannerDialog({
                 autoPlay
                 className="aspect-[4/3] w-full object-cover"
               />
-              {/* Minimal viewfinder corner frame */}
-              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                <div className="h-44 w-44 rounded-2xl border-2 border-white/80 shadow-[0_0_0_9999px_rgba(0,0,0,0.42)]" />
+              {/* Responsive viewfinder corner frame without oversized shadow paint */}
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/25">
+                <div className="aspect-square h-[68%] max-h-44 max-w-44 rounded-2xl border-2 border-white/90 bg-transparent" />
               </div>
-              {status === "starting" && (
-                <div className="absolute inset-0 flex items-center justify-center bg-black/70 text-xs text-white/80">
-                  Starting camera…
-                </div>
-              )}
+              <div
+                className={`pointer-events-none absolute inset-0 flex items-center justify-center gap-2 bg-black/70 text-xs text-white/85 transition-opacity duration-200 ease-out-quint ${
+                  status === "starting" ? "opacity-100" : "opacity-0"
+                }`}
+              >
+                <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+                <span>Starting camera…</span>
+              </div>
             </div>
           )}
 
@@ -248,7 +287,7 @@ export function QRScannerDialog({
             <p className="text-center text-xs text-destructive">{errorMsg}</p>
           )}
 
-          <div className="flex items-center justify-between gap-2 pt-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <input
               ref={fileInputRef}
               type="file"
@@ -277,4 +316,4 @@ export function QRScannerDialog({
       </DialogContent>
     </Dialog>
   );
-}
+});

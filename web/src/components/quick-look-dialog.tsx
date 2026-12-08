@@ -8,6 +8,7 @@ import {
   Copy,
   Download,
   FileText,
+  Loader2,
   Lock,
   Play,
   Share2,
@@ -24,35 +25,12 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { api, apiFetch, FileRecord } from "@/lib/api";
+import { detectPreviewKind, isSafeHTTPURL, isSafeRelativePath, safeCopyText } from "@/lib/preview";
 import { formatBytes, formatDateTime } from "@/lib/utils";
 
-type PreviewKind = "image" | "video" | "audio" | "pdf" | "text" | "unsupported";
+export { detectPreviewKind } from "@/lib/preview";
 
-export function detectPreviewKind(file: FileRecord): PreviewKind {
-  const ct = (file.content_type || "").toLowerCase();
-  const ext = (file.name.split(".").pop() || "").toLowerCase();
-  if (ct.startsWith("image/") || ["png", "jpg", "jpeg", "gif", "webp", "svg", "avif"].includes(ext)) {
-    return "image";
-  }
-  if (ct.startsWith("video/") || ["mp4", "webm", "mov", "m4v"].includes(ext)) {
-    return "video";
-  }
-  if (ct.startsWith("audio/") || ["mp3", "wav", "ogg", "m4a", "flac"].includes(ext)) {
-    return "audio";
-  }
-  if (ct === "application/pdf" || ext === "pdf") {
-    return "pdf";
-  }
-  if (
-    ct.startsWith("text/") ||
-    ct === "application/json" ||
-    ct === "application/xml" ||
-    ["txt", "md", "json", "yaml", "yml", "go", "ts", "tsx", "js", "jsx", "py", "sh", "rs", "css", "html", "log", "env", "csv"].includes(ext)
-  ) {
-    return "text";
-  }
-  return "unsupported";
-}
+const MAX_INLINE_BLOB_BYTES = 32 * 1024 * 1024; // 32 MiB cap prevents mobile browser OOM
 
 interface QuickLookDialogProps {
   files: FileRecord[];
@@ -63,7 +41,7 @@ interface QuickLookDialogProps {
   onShare: (f: FileRecord) => void;
 }
 
-export function QuickLookDialog({
+export const QuickLookDialog = React.memo(function QuickLookDialog({
   files,
   index,
   onIndexChange,
@@ -81,9 +59,27 @@ export function QuickLookDialog({
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState("");
 
+  const abortRef = React.useRef<AbortController | null>(null);
+  const reqGenRef = React.useRef(0);
+  const copyTimerRef = React.useRef<number | null>(null);
+  const blobURLRef = React.useRef("");
+  blobURLRef.current = blobURL;
+
+  const navStateRef = React.useRef({ index, count: files.length, onIndexChange });
+  navStateRef.current = { index, count: files.length, onIndexChange };
+
   const kind = file ? detectPreviewKind(file) : "unsupported";
   const needsPassphrase = file?.encryption_mode === "passphrase";
-  const isStreamableMedia = (kind === "video" || kind === "audio") && (file?.encryption_mode === "managed" || file?.encryption_mode === "none");
+  const isStreamableMedia =
+    (kind === "video" || kind === "audio") &&
+    (file?.encryption_mode === "managed" || file?.encryption_mode === "none");
+
+  const revokeActiveBlob = React.useCallback(() => {
+    setBlobURL((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return "";
+    });
+  }, []);
 
   const loadPreview = React.useCallback(
     async (target: FileRecord, pass: string) => {
@@ -93,33 +89,63 @@ export function QuickLookDialog({
         setError("Text file is larger than 512 KiB — download to inspect locally.");
         return;
       }
+
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const myGen = ++reqGenRef.current;
+
       setLoading(true);
       setError("");
       setTextContent(null);
       setStreamPath("");
       setStreamShareURL("");
       try {
-        // Direct O(1) HTTP Range streaming for video/audio without downloading the full file into RAM!
-        if ((k === "video" || k === "audio") && !pass && (target.encryption_mode === "managed" || target.encryption_mode === "none")) {
+        // Direct O(1) HTTP Range streaming for video/audio without buffering the full file into RAM
+        if (
+          (k === "video" || k === "audio") &&
+          !pass &&
+          (target.encryption_mode === "managed" || target.encryption_mode === "none")
+        ) {
           const tok = await api.createStreamToken(target.id);
-          setStreamPath(tok.stream_path);
-          setStreamShareURL(tok.stream_url);
+          if (reqGenRef.current !== myGen || controller.signal.aborted) return;
+          if (isSafeRelativePath(tok.stream_path) || isSafeHTTPURL(tok.stream_path)) {
+            setStreamPath(tok.stream_path);
+          }
+          if (isSafeHTTPURL(tok.stream_url) || isSafeRelativePath(tok.stream_url)) {
+            setStreamShareURL(tok.stream_url);
+          }
           return;
         }
+
+        if (target.size > MAX_INLINE_BLOB_BYTES) {
+          setError("File exceeds 32 MiB inline preview limit — use Download below to stream directly.");
+          return;
+        }
+
         const headers: Record<string, string> = {};
         if (pass) headers["X-File-Passphrase"] = pass;
-        const resp = await apiFetch(`/api/v1/files/${encodeURIComponent(target.id)}/download`, { headers });
+        const resp = await apiFetch(`/api/v1/files/${encodeURIComponent(target.id)}/download`, {
+          headers,
+          signal: controller.signal,
+        });
+        if (reqGenRef.current !== myGen || controller.signal.aborted) return;
         if (!resp.ok) {
           const errBody = await resp.json().catch(() => ({}));
           throw new Error(errBody.error || `Preview unavailable (HTTP ${resp.status})`);
         }
         const blob = await resp.blob();
+        if (reqGenRef.current !== myGen || controller.signal.aborted) return;
+
         if (k === "text") {
-          setTextContent(await blob.text());
+          const txt = await blob.text();
+          if (reqGenRef.current !== myGen || controller.signal.aborted) return;
+          setTextContent(txt);
         } else {
           let safeBlob = blob;
           if (k === "pdf") {
             const header = await blob.slice(0, 5).text();
+            if (reqGenRef.current !== myGen || controller.signal.aborted) return;
             if (!header.startsWith("%PDF-")) {
               throw new Error("Invalid PDF signature — download to inspect locally.");
             }
@@ -128,103 +154,124 @@ export function QuickLookDialog({
             safeBlob = new Blob([blob], { type: "application/pdf" });
           }
           const url = URL.createObjectURL(safeBlob);
+          if (reqGenRef.current !== myGen || controller.signal.aborted) {
+            URL.revokeObjectURL(url);
+            return;
+          }
           setBlobURL((prev) => {
             if (prev) URL.revokeObjectURL(prev);
             return url;
           });
         }
       } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (reqGenRef.current !== myGen) return;
         setError(err instanceof Error ? err.message : "Preview failed");
       } finally {
-        setLoading(false);
+        if (reqGenRef.current === myGen) {
+          setLoading(false);
+        }
       }
     },
     []
   );
 
   React.useEffect(() => {
+    abortRef.current?.abort();
+    reqGenRef.current++;
     setPassphrase("");
     setError("");
     setTextContent(null);
     setStreamPath("");
     setStreamShareURL("");
     setCopiedStream(false);
-    setBlobURL((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return "";
-    });
+    revokeActiveBlob();
     if (!file || file.encryption_mode === "passphrase") return;
     void loadPreview(file, "");
-  }, [file, loadPreview]);
+  }, [file, loadPreview, revokeActiveBlob]);
 
   React.useEffect(() => {
     return () => {
-      if (blobURL) URL.revokeObjectURL(blobURL);
+      abortRef.current?.abort();
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (blobURLRef.current) URL.revokeObjectURL(blobURLRef.current);
     };
-  }, [blobURL]);
+  }, []);
 
-  // Keyboard arrow stepping (Left/Right) inside Quick Look
+  // Keyboard arrow stepping (Left/Right) inside Quick Look without listener churn
+  const isOpen = !!file;
   React.useEffect(() => {
-    if (!file) return;
+    if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      if (e.key === "ArrowLeft" && index > 0) {
+      const { index: cur, count, onIndexChange: change } = navStateRef.current;
+      if (e.key === "ArrowLeft" && cur > 0) {
         e.preventDefault();
-        onIndexChange(index - 1);
-      } else if (e.key === "ArrowRight" && index < files.length - 1) {
+        change(cur - 1);
+      } else if (e.key === "ArrowRight" && cur < count - 1) {
         e.preventDefault();
-        onIndexChange(index + 1);
+        change(cur + 1);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [file, index, files.length, onIndexChange]);
+  }, [isOpen]);
 
   if (!file) return null;
 
   return (
-    <Dialog open={!!file} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-3xl gap-4 p-5">
-        <DialogHeader className="pr-8">
-          <div className="flex items-center gap-2">
-            <DialogTitle className="truncate">{file.name}</DialogTitle>
+    <Dialog open={isOpen} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-w-3xl gap-4 p-4 sm:p-5">
+        <DialogHeader className="min-w-0 pr-8">
+          <div className="flex min-w-0 items-center gap-2">
+            <DialogTitle className="min-w-0 truncate">{file.name}</DialogTitle>
             <Badge variant={file.encryption_mode === "none" ? "secondary" : "default"} className="shrink-0">
               {file.encryption_mode !== "none" && <Lock className="h-3 w-3" />}
               {file.encryption_mode}
             </Badge>
           </div>
-          <DialogDescription className="tabular-nums">
+          <DialogDescription className="break-words tabular-nums">
             {formatBytes(file.size)} · {file.content_type || "application/octet-stream"} · Modified{" "}
             {formatDateTime(file.updated_at)}
           </DialogDescription>
         </DialogHeader>
 
-        <div className="flex min-h-[260px] max-h-[60dvh] items-center justify-center overflow-auto overscroll-contain rounded-xl border bg-muted/25 p-3">
+        <div className="flex min-h-[240px] max-h-[60dvh] items-center justify-center overflow-auto overscroll-contain rounded-xl border bg-muted/25 p-3">
           {needsPassphrase && !blobURL && textContent === null ? (
-            <div className="w-full max-w-sm space-y-3 py-6 text-center">
+            <form
+              className="w-full max-w-sm space-y-3 py-6 text-center"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (passphrase && !loading) void loadPreview(file, passphrase);
+              }}
+            >
               <Lock className="mx-auto h-6 w-6 text-muted-foreground" />
               <p className="text-sm font-medium">Zero-Knowledge Passphrase Required</p>
-              <div className="flex gap-2">
+              <div className="flex flex-col gap-2 sm:flex-row">
                 <Input
                   type="password"
-                  placeholder="Enter passphrase to decrypt preview"
+                  placeholder="Enter passphrase to decrypt"
+                  enterKeyHint="go"
+                  className="min-w-0 flex-1"
                   value={passphrase}
                   onChange={(e) => setPassphrase(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && passphrase && loadPreview(file, passphrase)}
                 />
-                <Button disabled={!passphrase || loading} onClick={() => loadPreview(file, passphrase)}>
-                  Unlock
+                <Button type="submit" disabled={!passphrase || loading} className="shrink-0">
+                  {loading ? <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : "Unlock"}
                 </Button>
               </div>
               {error && <p className="text-xs text-destructive">{error}</p>}
-            </div>
+            </form>
           ) : loading ? (
-            <p className="text-sm text-muted-foreground">Decrypting preview...</p>
+            <div className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
+              <span>Decrypting preview…</span>
+            </div>
           ) : error ? (
-            <p className="text-sm text-muted-foreground">{error}</p>
+            <p className="px-4 text-center text-sm text-muted-foreground">{error}</p>
           ) : kind === "image" && blobURL ? (
             // eslint-disable-next-line @next/next/no-img-element
-            <img src={blobURL} alt={file.name} className="max-h-[55dvh] rounded-lg object-contain" />
+            <img src={blobURL} alt={file.name} decoding="async" className="max-h-[55dvh] rounded-lg object-contain" />
           ) : kind === "video" && (streamPath || blobURL) ? (
             <video src={streamPath || blobURL} controls playsInline preload="metadata" className="max-h-[55dvh] w-full rounded-lg bg-black" />
           ) : kind === "audio" && (streamPath || blobURL) ? (
@@ -233,7 +280,11 @@ export function QuickLookDialog({
               <audio src={streamPath || blobURL} controls preload="metadata" className="w-full" />
             </div>
           ) : kind === "pdf" && blobURL ? (
-            <iframe src={blobURL} title={file.name} className="h-[55dvh] w-full rounded-lg border-0 bg-white" />
+            <iframe
+              src={blobURL}
+              title={file.name}
+              className="h-[55dvh] w-full rounded-lg border-0 bg-white"
+            />
           ) : kind === "text" && textContent !== null ? (
             <pre className="max-h-[55dvh] w-full overflow-auto whitespace-pre-wrap break-words rounded-lg bg-background p-3 font-mono text-xs leading-relaxed">
               {textContent}
@@ -256,6 +307,7 @@ export function QuickLookDialog({
               disabled={index <= 0}
               onClick={() => onIndexChange(index - 1)}
               title="Previous file (←)"
+              aria-label="Previous file"
             >
               <ChevronLeft className="h-4 w-4" />
             </Button>
@@ -269,6 +321,7 @@ export function QuickLookDialog({
               disabled={index >= files.length - 1}
               onClick={() => onIndexChange(index + 1)}
               title="Next file (→)"
+              aria-label="Next file"
             >
               <ChevronRight className="h-4 w-4" />
             </Button>
@@ -280,13 +333,23 @@ export function QuickLookDialog({
                 variant="outline"
                 size="sm"
                 onClick={() => {
-                  navigator.clipboard.writeText(streamShareURL).catch(() => {});
-                  setCopiedStream(true);
-                  setTimeout(() => setCopiedStream(false), 1800);
-                  toast.success("Copied direct stream URL (paste into VLC / MPV)");
+                  void safeCopyText(streamShareURL).then((ok) => {
+                    if (!ok) {
+                      toast.error("Clipboard unavailable on this origin");
+                      return;
+                    }
+                    setCopiedStream(true);
+                    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+                    copyTimerRef.current = window.setTimeout(() => setCopiedStream(false), 1800);
+                    toast.success("Copied direct stream URL (paste into VLC / MPV)");
+                  });
                 }}
               >
-                {copiedStream ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedStream ? (
+                  <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
                 Stream URL (VLC)
               </Button>
             )}
@@ -301,4 +364,4 @@ export function QuickLookDialog({
       </DialogContent>
     </Dialog>
   );
-}
+});

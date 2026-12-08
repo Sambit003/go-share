@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import dynamic from "next/dynamic";
 import {
   Camera,
   Check,
@@ -14,8 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
-import { useApp } from "@/components/providers";
-import { QRScannerDialog } from "@/components/qr-scanner-dialog";
+import { useMesh, useSSE } from "@/components/providers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -23,16 +23,27 @@ import { HoldButton } from "@/components/ui/hold-button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api, MeshTransferJob, PairingOffer } from "@/lib/api";
+import { isSafeHTTPURL, safeCopyText } from "@/lib/preview";
 import { cn, formatDateTime, truncateHash } from "@/lib/utils";
+
+const QRScannerDialog = dynamic(
+  () => import("@/components/qr-scanner-dialog").then((m) => m.QRScannerDialog),
+  { ssr: false }
+);
+
+const MAX_DISPLAY_TRANSFERS = 50;
 
 function directLANURL(urls?: string[]): string {
   if (!urls || urls.length === 0) return "";
-  const direct = urls.find((u) => !u.includes(".local") && !u.includes("127.0.0.1") && !u.includes("localhost"));
-  return direct || urls[0];
+  const safe = urls.filter((u) => isSafeHTTPURL(u));
+  if (safe.length === 0) return "";
+  const direct = safe.find((u) => !u.includes(".local") && !u.includes("127.0.0.1") && !u.includes("localhost"));
+  return direct || safe[0];
 }
 
 function MeshNodesWorkspace() {
-  const { selfNode, peers, refreshPeers, peerDisplayName, eventTick } = useApp();
+  const { selfNode, peers, refreshPeers, peerDisplayName } = useMesh();
+  const { eventTick } = useSSE();
   const [offer, setOffer] = React.useState<PairingOffer | null>(null);
   const [peerURL, setPeerURL] = React.useState("");
   const [pairCode, setPairCode] = React.useState("");
@@ -40,12 +51,20 @@ function MeshNodesWorkspace() {
   const [scannerOpen, setScannerOpen] = React.useState(false);
   const [transfers, setTransfers] = React.useState<MeshTransferJob[]>([]);
   const [busy, setBusy] = React.useState(false);
+  const [refreshing, setRefreshing] = React.useState(false);
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
   const [beamOpen, setBeamOpen] = React.useState(false);
   const [beamTargetId, setBeamTargetId] = React.useState<string>("*");
   const [beamURL, setBeamURL] = React.useState("");
   const [beamNote, setBeamNote] = React.useState("");
   const [beamBusy, setBeamBusy] = React.useState(false);
+  const copyTimerRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const loadTransfers = React.useCallback(async () => {
     try {
@@ -56,17 +75,60 @@ function MeshNodesWorkspace() {
     }
   }, []);
 
+  // Initial load on mount
   React.useEffect(() => {
-    refreshPeers();
-    loadTransfers();
-  }, [refreshPeers, loadTransfers, eventTick["mesh.peer_online"], eventTick["mesh.transfer_progress"]]);
+    void refreshPeers();
+    void loadTransfers();
+  }, [refreshPeers, loadTransfers]);
 
-  const copyValue = (key: string, val: string, label: string) => {
+  // Only refresh transfers on transfer_progress (providers.tsx already refreshes peers on mesh.peer_online)
+  const transferTick = eventTick["mesh.transfer_progress"] || 0;
+  React.useEffect(() => {
+    if (transferTick > 0) {
+      void loadTransfers();
+    }
+  }, [transferTick, loadTransfers]);
+
+  // Clear one-time pairing offer automatically once expired
+  React.useEffect(() => {
+    if (!offer?.expires_at) return;
+    const delay = Date.parse(offer.expires_at) - Date.now();
+    if (!Number.isFinite(delay) || delay <= 0) {
+      setOffer(null);
+      return;
+    }
+    const timer = window.setTimeout(() => setOffer(null), Math.min(delay, 2_147_483_647));
+    return () => window.clearTimeout(timer);
+  }, [offer?.expires_at]);
+
+  const offerQRSrc = React.useMemo(
+    () => (offer?.qr_svg ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(offer.qr_svg)}` : ""),
+    [offer?.qr_svg]
+  );
+
+  const copyValue = React.useCallback((key: string, val: string, label: string) => {
     if (!val) return;
-    navigator.clipboard.writeText(val).catch(() => {});
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
-    toast.success(`${label} copied`);
+    void safeCopyText(val).then((ok) => {
+      if (!ok) {
+        toast.error("Clipboard unavailable on this origin");
+        return;
+      }
+      setCopiedKey(key);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, 1500);
+      toast.success(`${label} copied`);
+    });
+  }, []);
+
+  const handleManualRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await Promise.all([refreshPeers(), loadTransfers()]);
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   const handleStartPairing = async () => {
@@ -82,12 +144,12 @@ function MeshNodesWorkspace() {
     }
   };
 
-  const handleAcceptPairing = async (overrideURL?: string, overrideCode?: string, overrideFP?: string) => {
-    const targetURL = (overrideURL ?? peerURL).trim();
-    const targetCode = (overrideCode ?? pairCode).trim();
-    const targetFP = (overrideFP ?? expectedFP).trim();
-    if (!targetURL || targetCode.length !== 6) {
-      toast.error("Enter a valid peer URL and 6-digit pairing code");
+  const handleAcceptPairing = async () => {
+    const targetURL = peerURL.trim();
+    const targetCode = pairCode.trim();
+    const targetFP = expectedFP.trim();
+    if (!isSafeHTTPURL(targetURL) || targetCode.length !== 6) {
+      toast.error("Enter a valid http(s) peer URL and 6-digit pairing code");
       return;
     }
     setBusy(true);
@@ -105,38 +167,41 @@ function MeshNodesWorkspace() {
     }
   };
 
-  const handleScannedPairingQR = (raw: string) => {
+  // Fill pairing fields from QR and let the user explicitly confirm with "Pair Node" (prevents silent pairing via malicious QR)
+  const handleScannedPairingQR = React.useCallback((raw: string) => {
     try {
       const parsed = JSON.parse(raw) as { url?: string; code?: string; pqc_fp?: string };
-      if (parsed.url && parsed.code && parsed.code.length === 6) {
+      if (isSafeHTTPURL(parsed.url) && parsed.code && /^\d{6}$/.test(parsed.code)) {
         setPeerURL(parsed.url);
         setPairCode(parsed.code);
-        setExpectedFP(parsed.pqc_fp || "");
-        toast.info(`Scanned pairing QR for ${parsed.url} — verifying ML-DSA-87 handshake…`);
-        void handleAcceptPairing(parsed.url, parsed.code, parsed.pqc_fp || "");
+        setExpectedFP(typeof parsed.pqc_fp === "string" ? parsed.pqc_fp : "");
+        toast.info(`Scanned pairing QR for ${parsed.url} — review and tap "Pair Node" to confirm`);
         return;
       }
     } catch {
       // Not JSON; check if it's a direct LAN URL
     }
-    if (/^https?:\/\//i.test(raw)) {
-      setPeerURL(raw);
+    if (isSafeHTTPURL(raw)) {
+      setPeerURL(raw.trim());
       toast.info("Filled peer URL from QR — enter its 6-digit code");
       return;
     }
     toast.error("Unrecognized pairing QR code");
-  };
+  }, []);
 
-  const handleUnpair = async (nodeId: string, name: string) => {
-    try {
-      await api.unpairPeer(nodeId);
-      toast.success(`Unpaired ${name}`);
-      await refreshPeers();
-      await loadTransfers();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Unpair failed");
-    }
-  };
+  const handleUnpair = React.useCallback(
+    async (nodeId: string, name: string) => {
+      try {
+        await api.unpairPeer(nodeId);
+        toast.success(`Unpaired ${name}`);
+        await refreshPeers();
+        await loadTransfers();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Unpair failed");
+      }
+    },
+    [refreshPeers, loadTransfers]
+  );
 
   const handleCancelTransfer = async (id: string) => {
     try {
@@ -159,6 +224,10 @@ function MeshNodesWorkspace() {
     const note = beamNote.trim();
     if (!raw && !note) {
       toast.error("Enter a URL (https://...) or note to beam");
+      return;
+    }
+    if (raw && !isSafeHTTPURL(raw)) {
+      toast.error("URL must start with http:// or https://");
       return;
     }
     setBeamBusy(true);
@@ -188,82 +257,88 @@ function MeshNodesWorkspace() {
 
   const pairedPeers = React.useMemo(() => peers.filter((p) => p.paired), [peers]);
   const selfLANURL = directLANURL(selfNode?.urls) || (typeof window !== "undefined" ? window.location.origin : "");
+  const visibleTransfers = React.useMemo(() => transfers.slice(0, MAX_DISPLAY_TRANSFERS), [transfers]);
 
   return (
     <div className="space-y-10">
       {/* Canvas Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-5">
-        <div>
+        <div className="min-w-0">
           <h1 className="text-2xl font-semibold tracking-[-0.03em]">LAN Mesh</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
+          <p className="mt-1 truncate text-sm text-muted-foreground">
             {selfNode?.name || "This Node"} · {selfNode?.os}/{selfNode?.arch} · {selfNode?.version || "dev"}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {pairedPeers.length > 0 && (
             <Button size="sm" onClick={() => openBeamModal("*")}>
               <Send className="h-3.5 w-3.5" /> Beam URL
             </Button>
           )}
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              refreshPeers();
-              loadTransfers();
-            }}
-          >
-            <RefreshCw className="h-3.5 w-3.5" /> Refresh
+          <Button variant="outline" size="sm" disabled={refreshing} onClick={() => void handleManualRefresh()}>
+            <RefreshCw className={cn("h-3.5 w-3.5", refreshing && "animate-spin motion-reduce:animate-none")} /> Refresh
           </Button>
         </div>
       </div>
 
-      {/* Borderless Hairline Identity Strip (zero nested cards) */}
+      {/* Borderless Hairline Identity Strip */}
       <dl className="grid grid-cols-1 gap-6 border-b border-border/60 pb-8 sm:grid-cols-3">
-        <div className="space-y-1">
+        <div className="min-w-0 space-y-1">
           <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Direct LAN</dt>
           <dd className="flex items-center gap-1.5">
-            <span className="truncate font-mono text-sm font-medium text-foreground">{selfLANURL || "—"}</span>
+            <span className="min-w-0 truncate font-mono text-sm font-medium text-foreground">{selfLANURL || "—"}</span>
             <Button
               variant="ghost"
               size="icon"
-              className="h-6 w-6 shrink-0 text-muted-foreground hover:text-foreground"
+              className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
+              aria-label="Copy Direct LAN URL"
+              title="Copy Direct LAN URL"
               onClick={() => copyValue("self-url", selfLANURL, "Direct LAN URL")}
             >
-              {copiedKey === "self-url" ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+              {copiedKey === "self-url" ? (
+                <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
             </Button>
           </dd>
           <p className="truncate font-mono text-xs text-muted-foreground">{selfNode?.hostname || "—"}</p>
         </div>
 
-        <div className="space-y-1">
+        <div className="min-w-0 space-y-1">
           <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Node ID</dt>
           <dd className="truncate font-mono text-sm font-medium text-foreground">{selfNode?.node_id || "—"}</dd>
           <p className="text-xs text-muted-foreground">mDNS + direct HTTP liveness</p>
         </div>
 
-        <div className="space-y-1">
+        <div className="min-w-0 space-y-1">
           <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">ML-DSA-87 Key</dt>
           <dd className="flex items-center gap-1.5">
-            <span className="truncate font-mono text-sm font-medium text-foreground">
+            <span className="min-w-0 truncate font-mono text-sm font-medium text-foreground">
               {truncateHash(selfNode?.signing_key_fp, 12, 8)}
             </span>
             <Button
               variant="ghost"
               size="icon"
-              className="h-6 w-6 shrink-0 text-muted-foreground hover:text-foreground"
+              className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
+              aria-label="Copy ML-DSA-87 Fingerprint"
+              title="Copy ML-DSA-87 Fingerprint"
               onClick={() => copyValue("self-fp", selfNode?.signing_key_fp || "", "Fingerprint")}
             >
-              {copiedKey === "self-fp" ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+              {copiedKey === "self-fp" ? (
+                <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
             </Button>
           </dd>
           <p className="text-xs text-muted-foreground">FIPS 204 verified identity</p>
         </div>
       </dl>
 
-      {/* Peers Section — single clean bordered list */}
+      {/* Peers Section */}
       <section className="space-y-3">
-        <div className="flex items-baseline justify-between">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h2 className="text-sm font-semibold tracking-tight text-foreground">
             Peers <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">{peers.length}</span>
           </h2>
@@ -279,51 +354,52 @@ function MeshNodesWorkspace() {
             <div className="divide-y divide-border/60">
               {peers.map((p) => {
                 const lanURL = directLANURL(p.urls);
-                const mdnsURL = p.urls?.find((u) => u.includes(".local"));
+                const mdnsURL = p.urls?.find((u) => isSafeHTTPURL(u) && u.includes(".local"));
                 return (
                   <div
                     key={p.node_id}
-                    className="flex flex-col justify-between gap-3 px-5 py-4 sm:flex-row sm:items-center"
+                    className="flex flex-col justify-between gap-3 px-4 py-4 sm:flex-row sm:items-center sm:px-5"
                   >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex items-center gap-2.5">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span
                           className={cn(
                             "h-2 w-2 shrink-0 rounded-full",
                             p.online ? "bg-emerald-500" : "bg-muted-foreground/35"
                           )}
                         />
-                        <span className="truncate text-sm font-medium text-foreground">
+                        <span className="min-w-0 truncate text-sm font-medium text-foreground">
                           {p.name || p.hostname || p.node_id}
                         </span>
-                        {p.paired && <Badge variant="default">Paired</Badge>}
-                        <span className="text-xs text-muted-foreground">
+                        {p.paired && <Badge variant="default" className="shrink-0">Paired</Badge>}
+                        <span className="shrink-0 text-xs text-muted-foreground">
                           {p.online ? "Online" : "Offline"}
                         </span>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 pl-4.5 font-mono text-xs text-muted-foreground">
+                      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 pl-4 font-mono text-xs text-muted-foreground">
                         {lanURL ? (
                           <a
                             href={lanURL}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-foreground/80 hover:text-foreground hover:underline underline-offset-4"
+                            className="inline-flex max-w-full items-center gap-1 text-foreground/80 underline-offset-4 hover:text-foreground hover:underline"
                           >
-                            {lanURL} <ExternalLink className="h-3 w-3 shrink-0 opacity-60" />
+                            <span className="min-w-0 truncate">{lanURL}</span>
+                            <ExternalLink className="h-3 w-3 shrink-0 opacity-60" />
                           </a>
                         ) : (
                           <span>No reachable URL</span>
                         )}
-                        {mdnsURL && mdnsURL !== lanURL && <span className="truncate">{mdnsURL}</span>}
-                        <span>
+                        {mdnsURL && mdnsURL !== lanURL && <span className="max-w-full truncate">{mdnsURL}</span>}
+                        <span className="shrink-0">
                           {p.os}/{p.arch}
                           {p.version ? ` · ${p.version}` : ""}
                         </span>
                       </div>
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-2">
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
                       {p.paired ? (
                         <>
                           <Button
@@ -368,9 +444,9 @@ function MeshNodesWorkspace() {
         </div>
       </section>
 
-      {/* Pairing Workspace — clean 2-column hairline layout directly on canvas */}
+      {/* Pairing Workspace */}
       <section className="grid grid-cols-1 gap-8 border-t border-border/60 pt-8 lg:grid-cols-2 lg:gap-12">
-        <div className="space-y-4">
+        <div className="min-w-0 space-y-4">
           <div>
             <h2 className="text-sm font-semibold tracking-tight">Host a Pairing Code</h2>
             <p className="mt-1 text-xs text-muted-foreground">
@@ -381,21 +457,37 @@ function MeshNodesWorkspace() {
             <KeyRound className="h-3.5 w-3.5" /> Generate 6-Digit Code
           </Button>
           {offer && (
-            <div className="flex flex-col items-center gap-3 rounded-xl border border-border bg-card p-5 text-center">
-              {offer.qr_svg && (
+            <div className="gs-bar-enter flex flex-col items-center gap-3 rounded-xl border border-border bg-card p-5 text-center">
+              {offerQRSrc && (
                 /* eslint-disable-next-line @next/next/no-img-element */
                 <img
-                  src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(offer.qr_svg)}`}
+                  src={offerQRSrc}
                   alt="Node pairing QR code"
                   className="h-36 w-36 rounded-lg border border-border bg-white p-2"
                 />
               )}
-              <div>
-                <p className="font-mono text-3xl font-semibold tracking-[0.3em] text-foreground tabular-nums">
-                  {offer.code.slice(0, 3)} {offer.code.slice(3)}
-                </p>
-                <p className="mt-2 font-mono text-xs text-muted-foreground">{offer.url || selfLANURL}</p>
-                <p className="mt-1 text-[11px] text-muted-foreground tabular-nums">
+              <div className="w-full space-y-1.5">
+                <div className="flex items-center justify-center gap-2">
+                  <p className="font-mono text-3xl font-semibold tracking-[0.25em] text-foreground tabular-nums">
+                    {offer.code.slice(0, 3)} {offer.code.slice(3)}
+                  </p>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-8 shrink-0"
+                    onClick={() => copyValue("offer-code", offer.code, "Pairing code")}
+                    aria-label="Copy pairing code"
+                    title="Copy pairing code"
+                  >
+                    {copiedKey === "offer-code" ? (
+                      <Check className="gs-check-pop h-4 w-4 text-emerald-500" />
+                    ) : (
+                      <Copy className="h-4 w-4 text-muted-foreground" />
+                    )}
+                  </Button>
+                </div>
+                <p className="break-all font-mono text-xs text-muted-foreground">{offer.url || selfLANURL}</p>
+                <p className="text-[11px] text-muted-foreground tabular-nums">
                   Expires {formatDateTime(offer.expires_at)}
                 </p>
               </div>
@@ -403,15 +495,15 @@ function MeshNodesWorkspace() {
           )}
         </div>
 
-        <div className="space-y-4">
-          <div className="flex items-start justify-between gap-2">
-            <div>
+        <div className="min-w-0 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0 flex-1">
               <h2 className="text-sm font-semibold tracking-tight">Pair With Another Node</h2>
               <p className="mt-1 text-xs text-muted-foreground">
                 Scan the other node&apos;s QR code or enter its LAN URL and 6-digit code.
               </p>
             </div>
-            <Button variant="outline" size="sm" onClick={() => setScannerOpen(true)}>
+            <Button variant="outline" size="sm" className="shrink-0" onClick={() => setScannerOpen(true)}>
               <Camera className="h-3.5 w-3.5" /> Scan QR
             </Button>
           </div>
@@ -432,12 +524,12 @@ function MeshNodesWorkspace() {
                 autoComplete="one-time-code"
                 enterKeyHint="go"
                 placeholder="6-digit code"
-                className="font-mono tracking-widest tabular-nums"
+                className="min-w-0 flex-1 font-mono tracking-widest tabular-nums"
                 value={pairCode}
                 onChange={(e) => setPairCode(e.target.value.replace(/\D/g, ""))}
                 onKeyDown={(e) => e.key === "Enter" && handleAcceptPairing()}
               />
-              <Button onClick={() => handleAcceptPairing()} disabled={busy}>
+              <Button onClick={() => handleAcceptPairing()} disabled={busy} className="shrink-0">
                 Pair Node
               </Button>
             </div>
@@ -447,7 +539,7 @@ function MeshNodesWorkspace() {
 
       {/* Transfer Queue */}
       <section className="space-y-3 border-t border-border/60 pt-8">
-        <div className="flex items-baseline justify-between">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h2 className="text-sm font-semibold tracking-tight">
             Transfer Queue{" "}
             <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">
@@ -458,7 +550,7 @@ function MeshNodesWorkspace() {
         </div>
 
         <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
-          {transfers.length === 0 ? (
+          {visibleTransfers.length === 0 ? (
             <p className="px-6 py-8 text-center text-xs text-muted-foreground">No pending or recent peer transfers.</p>
           ) : (
             <Table>
@@ -467,15 +559,19 @@ function MeshNodesWorkspace() {
                   <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">File</TableHead>
                   <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Target</TableHead>
                   <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Status</TableHead>
-                  <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Attempts</TableHead>
+                  <TableHead className="hidden text-[11px] font-medium uppercase tracking-wider text-muted-foreground sm:table-cell">Attempts</TableHead>
                   <TableHead className="text-right text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Action</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {transfers.map((j) => (
+                {visibleTransfers.map((j) => (
                   <TableRow key={j.id} className="border-border/50">
-                    <TableCell className="text-sm font-medium">{j.file_name || j.file_id.slice(0, 8)}</TableCell>
-                    <TableCell className="text-xs text-muted-foreground">{peerDisplayName(j.target_node_id)}</TableCell>
+                    <TableCell className="max-w-[140px] truncate text-sm font-medium sm:max-w-[220px]">
+                      {j.file_name || j.file_id.slice(0, 8)}
+                    </TableCell>
+                    <TableCell className="max-w-[110px] truncate text-xs text-muted-foreground sm:max-w-[160px]">
+                      {peerDisplayName(j.target_node_id)}
+                    </TableCell>
                     <TableCell>
                       <Badge
                         variant={
@@ -491,13 +587,15 @@ function MeshNodesWorkspace() {
                         {j.status}
                       </Badge>
                       {j.last_error && (
-                        <p className="mt-1 max-w-xs truncate text-[11px] text-muted-foreground" title={j.last_error}>
+                        <p className="mt-1 max-w-[160px] truncate text-[11px] text-muted-foreground sm:max-w-xs" title={j.last_error}>
                           {j.last_error}
                         </p>
                       )}
                     </TableCell>
-                    <TableCell className="font-mono text-xs text-muted-foreground tabular-nums">{j.attempts}</TableCell>
-                    <TableCell className="text-right">
+                    <TableCell className="hidden font-mono text-xs text-muted-foreground tabular-nums sm:table-cell">
+                      {j.attempts}
+                    </TableCell>
+                    <TableCell className="whitespace-nowrap text-right">
                       {(j.status === "pending" || j.status === "failed") && (
                         <Button
                           variant="ghost"
@@ -516,18 +614,21 @@ function MeshNodesWorkspace() {
           )}
         </div>
       </section>
-      <QRScannerDialog
-        open={scannerOpen}
-        onOpenChange={setScannerOpen}
-        title="Scan Node Pairing QR"
-        description="Point your camera at the 6-digit pairing QR shown on the other Go-Share node."
-        onScan={handleScannedPairingQR}
-      />
+
+      {scannerOpen && (
+        <QRScannerDialog
+          open={scannerOpen}
+          onOpenChange={setScannerOpen}
+          title="Scan Node Pairing QR"
+          description="Point your camera at the 6-digit pairing QR shown on the other Go-Share node."
+          onScan={handleScannedPairingQR}
+        />
+      )}
 
       <Dialog open={beamOpen} onOpenChange={setBeamOpen}>
         <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>
+          <DialogHeader className="min-w-0 pr-6">
+            <DialogTitle className="truncate">
               Beam to {beamTargetId === "*" ? `All Paired Nodes (${pairedPeers.length})` : peerDisplayName(beamTargetId)}
             </DialogTitle>
             <DialogDescription>
@@ -540,7 +641,6 @@ function MeshNodesWorkspace() {
               placeholder="https://example.com/article"
               value={beamURL}
               onChange={(e) => setBeamURL(e.target.value)}
-              autoFocus
             />
             <Input
               placeholder="Optional note or label"

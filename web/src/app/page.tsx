@@ -1,43 +1,31 @@
 "use client";
 
 import * as React from "react";
+import dynamic from "next/dynamic";
 import {
   Archive,
   ChevronRight,
   Download,
-  Eye,
-  File as FileIcon,
-  FileAudio,
-  FileCode,
-  FileImage,
-  FileVideo,
   Folder,
   FolderUp,
-  HardDrive,
   History,
   LayoutGrid,
   List as ListIcon,
   Lock,
-  MoreHorizontal,
-  Pencil,
-  Play,
   Radio,
   RefreshCw,
   RotateCcw,
   Search,
   Send,
   Settings2,
-  Share2,
   Trash2,
   UploadCloud,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
-import { FileThumbnail } from "@/components/file-thumbnail";
-import { useApp } from "@/components/providers";
-import { detectPreviewKind, QuickLookDialog } from "@/components/quick-look-dialog";
-import { ShareDialog } from "@/components/share-dialog";
+import { FileGridCard, FileTableRow, FileTypeIcon } from "@/components/file-list-items";
+import { useMesh, useSSE, useUploadActions } from "@/components/providers";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -49,7 +37,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -63,26 +51,30 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api, apiFetch, EncryptionMode, FileRecord, SyncPolicy } from "@/lib/api";
+import { downloadBlobSafely, safeCopyText } from "@/lib/preview";
 import { extractDroppedFiles } from "@/lib/uploader";
 import { cn, formatBytes, formatDateTime } from "@/lib/utils";
 
-function FileTypeIcon({ file }: { file: FileRecord }) {
-  const kind = detectPreviewKind(file);
-  const cls = "h-4 w-4 shrink-0 text-muted-foreground";
-  if (kind === "image") return <FileImage className={cls} />;
-  if (kind === "video") return <FileVideo className={cls} />;
-  if (kind === "audio") return <FileAudio className={cls} />;
-  if (kind === "text") return <FileCode className={cls} />;
-  return <FileIcon className={cls} />;
-}
+const QuickLookDialog = dynamic(
+  () => import("@/components/quick-look-dialog").then((m) => m.QuickLookDialog),
+  { ssr: false }
+);
+const ShareDialog = dynamic(
+  () => import("@/components/share-dialog").then((m) => m.ShareDialog),
+  { ssr: false }
+);
 
 function FilesWorkspace() {
-  const { selfNode, peers, eventTick, peerDisplayName, enqueueUploads } = useApp();
+  const { selfNode, peers, peerDisplayName } = useMesh();
+  const { eventTick } = useSSE();
+  const { enqueueUploads } = useUploadActions();
+
   const [files, setFiles] = React.useState<FileRecord[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [query, setQuery] = React.useState("");
+  const [debouncedQuery, setDebouncedQuery] = React.useState("");
   const [folder, setFolder] = React.useState("");
   const [scope, setScope] = React.useState<"mesh" | "local" | "trash">("mesh");
   const [trashFiles, setTrashFiles] = React.useState<FileRecord[]>([]);
@@ -90,19 +82,6 @@ function FilesWorkspace() {
   const [versionsList, setVersionsList] = React.useState<FileRecord[]>([]);
   const [versionsLoading, setVersionsLoading] = React.useState(false);
   const [viewMode, setViewMode] = React.useState<"list" | "grid">("list");
-
-  React.useEffect(() => {
-    if (typeof window === "undefined") return;
-    const saved = window.localStorage.getItem("goshare_view_mode");
-    if (saved === "grid" || saved === "list") setViewMode(saved);
-  }, []);
-
-  const changeViewMode = (mode: "list" | "grid") => {
-    setViewMode(mode);
-    if (typeof window !== "undefined") {
-      window.localStorage.setItem("goshare_view_mode", mode);
-    }
-  };
 
   const [encMode, setEncMode] = React.useState<EncryptionMode>("managed");
   const [passphrase, setPassphrase] = React.useState("");
@@ -118,50 +97,100 @@ function FilesWorkspace() {
   const [renameFile, setRenameFile] = React.useState<FileRecord | null>(null);
   const [renameVal, setRenameVal] = React.useState("");
   const [deleteTarget, setDeleteTarget] = React.useState<FileRecord | null>(null);
+  const [passphraseTarget, setPassphraseTarget] = React.useState<FileRecord | null>(null);
+  const [downloadPassphrase, setDownloadPassphrase] = React.useState("");
+  const [downloadingPassphrase, setDownloadingPassphrase] = React.useState(false);
 
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const folderInputRef = React.useRef<HTMLInputElement>(null);
   const dragDepthRef = React.useRef(0);
+  const filesAbortRef = React.useRef<AbortController | null>(null);
 
   React.useEffect(() => {
     if (typeof window === "undefined") return;
+    const saved = window.localStorage.getItem("goshare_view_mode");
+    if (saved === "grid" || saved === "list") setViewMode(saved);
     const f = new URLSearchParams(window.location.search).get("folder");
-    if (f) setFolder(f);
+    if (f) {
+      const normalized = f.replace(/^\/+|\/+$/g, "").replace(/\/{2,}/g, "/");
+      if (normalized && !normalized.split("/").includes("..")) {
+        setFolder(normalized);
+      }
+    }
   }, []);
 
-  const loadTrash = React.useCallback(async () => {
+  // Debounce search input to avoid firing API fetches on every keystroke.
+  React.useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedQuery(query.trim()), 200);
+    return () => window.clearTimeout(t);
+  }, [query]);
+
+  const changeViewMode = React.useCallback((mode: "list" | "grid") => {
+    setViewMode(mode);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("goshare_view_mode", mode);
+    }
+  }, []);
+
+  const loadTrash = React.useCallback(async (signal?: AbortSignal) => {
     try {
-      const res = await api.listTrash();
+      const res = await api.listTrash(signal);
       setTrashFiles(res.items || []);
-    } catch {
-      // ignore
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
     }
   }, []);
 
   const loadFiles = React.useCallback(async () => {
+    filesAbortRef.current?.abort();
+    const controller = new AbortController();
+    filesAbortRef.current = controller;
+
     setLoading(true);
     try {
       if (scope === "trash") {
-        await loadTrash();
+        await loadTrash(controller.signal);
+        if (controller.signal.aborted) return;
         setSelectedIds(new Set());
         return;
       }
-      const [page] = await Promise.all([
-        api.listFiles({ q: query.trim(), folder, scope, limit: 100 }),
-        loadTrash(),
-      ]);
+      const page = await api.listFiles(
+        { q: debouncedQuery, folder, scope, limit: 100 },
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
       setFiles(page.items || []);
       setSelectedIds(new Set());
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
       toast.error(err instanceof Error ? err.message : "Failed to load files");
     } finally {
-      setLoading(false);
+      if (filesAbortRef.current === controller) {
+        setLoading(false);
+      }
     }
-  }, [folder, query, scope, loadTrash]);
+  }, [folder, debouncedQuery, scope, loadTrash]);
+
+  const fileCreatedTick = eventTick["file.created"] || 0;
+  const fileDeletedTick = eventTick["file.deleted"] || 0;
+  const dropReceivedTick = eventTick["drop.received"] || 0;
 
   React.useEffect(() => {
-    loadFiles();
-  }, [loadFiles, eventTick["file.created"], eventTick["file.deleted"], eventTick["drop.received"]]);
+    void loadFiles();
+  }, [loadFiles, fileCreatedTick, fileDeletedTick, dropReceivedTick]);
+
+  // Refresh trash badge count only on mount / delete events, not per search keystroke.
+  React.useEffect(() => {
+    const controller = new AbortController();
+    void loadTrash(controller.signal);
+    return () => controller.abort();
+  }, [loadTrash, fileDeletedTick]);
+
+  React.useEffect(() => {
+    return () => {
+      filesAbortRef.current?.abort();
+    };
+  }, []);
 
   const pairedPeers = React.useMemo(() => peers.filter((p) => p.paired), [peers]);
 
@@ -186,7 +215,10 @@ function FilesWorkspace() {
     [encMode, passphrase, autoReplicate, folder, uploadDesc, enqueueUploads]
   );
 
-  // Window-wide drag-and-drop
+  const startUploadEntriesRef = React.useRef(startUploadEntries);
+  startUploadEntriesRef.current = startUploadEntries;
+
+  // Window-wide drag-and-drop (mounted once; reads latest upload config via ref)
   React.useEffect(() => {
     const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types || []).includes("Files");
 
@@ -212,7 +244,7 @@ function FilesWorkspace() {
       setWindowDragOver(false);
       if (e.dataTransfer) {
         const entries = await extractDroppedFiles(e.dataTransfer);
-        startUploadEntries(entries);
+        startUploadEntriesRef.current(entries);
       }
     };
 
@@ -226,17 +258,29 @@ function FilesWorkspace() {
       window.removeEventListener("dragleave", onDragLeave);
       window.removeEventListener("drop", onDrop);
     };
-  }, [startUploadEntries]);
+  }, []);
 
-  // Spacebar Finder-style Quick Look
+  const spaceStateRef = React.useRef({
+    selectedIds,
+    files,
+    blocked: quickLookIndex >= 0 || !!shareFile || !!renameFile || !!deleteTarget || !!passphraseTarget || !!versionsFile,
+  });
+  spaceStateRef.current = {
+    selectedIds,
+    files,
+    blocked: quickLookIndex >= 0 || !!shareFile || !!renameFile || !!deleteTarget || !!passphraseTarget || !!versionsFile,
+  };
+
+  // Spacebar Finder-style Quick Look (mounted once; reads state via ref)
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.code !== "Space" || quickLookIndex >= 0 || shareFile || renameFile || deleteTarget) return;
+      if (e.code !== "Space" || spaceStateRef.current.blocked) return;
       const target = e.target as HTMLElement | null;
       if (target && ["INPUT", "TEXTAREA", "SELECT", "BUTTON", "A"].includes(target.tagName)) return;
-      if (selectedIds.size === 1) {
-        const onlyId = Array.from(selectedIds)[0];
-        const idx = files.findIndex((f) => f.id === onlyId);
+      const sel = spaceStateRef.current.selectedIds;
+      if (sel.size === 1) {
+        const onlyId = Array.from(sel)[0];
+        const idx = spaceStateRef.current.files.findIndex((f) => f.id === onlyId);
         if (idx >= 0) {
           e.preventDefault();
           setQuickLookIndex(idx);
@@ -245,48 +289,75 @@ function FilesWorkspace() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selectedIds, files, quickLookIndex, shareFile, renameFile, deleteTarget]);
+  }, []);
 
-  const handleCopyStreamURL = async (f: FileRecord) => {
+  const handleCopyStreamURL = React.useCallback(async (f: FileRecord) => {
     try {
       const tok = await api.createStreamToken(f.id);
-      await navigator.clipboard.writeText(tok.stream_url).catch(() => {});
+      const ok = await safeCopyText(tok.stream_url);
+      if (!ok) {
+        toast.error("Clipboard unavailable on this origin");
+        return;
+      }
       toast.success(`Copied direct stream URL for "${f.name}" (paste into VLC / MPV)`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not generate stream URL");
     }
-  };
+  }, []);
 
-  const handleDownload = async (f: FileRecord) => {
-    const headers: Record<string, string> = {};
-    if (f.encryption_mode === "passphrase") {
-      const p = window.prompt(`Enter zero-knowledge passphrase to decrypt "${f.name}"`);
-      if (!p) return;
-      headers["X-File-Passphrase"] = p;
-    }
+  const performFileDownload = React.useCallback(
+    async (f: FileRecord, pass = "") => {
+      const headers: Record<string, string> = {};
+      if (pass) headers["X-File-Passphrase"] = pass;
+      try {
+        const resp = await apiFetch(`/api/v1/files/${encodeURIComponent(f.id)}/download`, { headers });
+        if (!resp.ok) {
+          const err = await resp.json().catch(() => ({}));
+          throw new Error(err.error || `Download failed (HTTP ${resp.status})`);
+        }
+        const servedBy = resp.headers.get("X-GoShare-Served-By");
+        const blob = await resp.blob();
+        downloadBlobSafely(blob, f.name);
+        if (servedBy) {
+          toast.success(`Downloaded "${f.name}" via ${peerDisplayName(servedBy)}`);
+        }
+        return true;
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Download failed");
+        return false;
+      }
+    },
+    [peerDisplayName]
+  );
+
+  const handleDownload = React.useCallback(
+    async (f: FileRecord) => {
+      if (f.encryption_mode === "passphrase") {
+        setDownloadPassphrase("");
+        setPassphraseTarget(f);
+        return;
+      }
+      await performFileDownload(f);
+    },
+    [performFileDownload]
+  );
+
+  const handlePassphraseDownloadSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!passphraseTarget || !downloadPassphrase) return;
+    setDownloadingPassphrase(true);
     try {
-      const resp = await apiFetch(`/api/v1/files/${encodeURIComponent(f.id)}/download`, { headers });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        throw new Error(err.error || `Download failed (HTTP ${resp.status})`);
+      const ok = await performFileDownload(passphraseTarget, downloadPassphrase);
+      if (ok) {
+        setDownloadPassphrase("");
+        setPassphraseTarget(null);
       }
-      const servedBy = resp.headers.get("X-GoShare-Served-By");
-      const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = f.name;
-      a.click();
-      URL.revokeObjectURL(url);
-      if (servedBy) {
-        toast.success(`Downloaded "${f.name}" via ${peerDisplayName(servedBy)}`);
-      }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Download failed");
+    } finally {
+      setDownloadingPassphrase(false);
     }
   };
 
-  const handleDownloadZip = async () => {
+  const handleDownloadZip = React.useCallback(async () => {
     try {
       const resp = await apiFetch(`/api/v1/folders/archive?prefix=${encodeURIComponent(folder)}`);
       if (!resp.ok) {
@@ -294,61 +365,62 @@ function FilesWorkspace() {
         throw new Error(err.error || `Archive download failed (HTTP ${resp.status})`);
       }
       const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${folder ? folder.split("/").pop() : "go-share-archive"}.zip`;
-      a.click();
-      URL.revokeObjectURL(url);
+      downloadBlobSafely(blob, `${folder ? folder.split("/").pop() : "go-share-archive"}.zip`);
       toast.success("Streaming decrypted ZIP archive downloaded");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "ZIP archive failed");
     }
-  };
+  }, [folder]);
 
-  const handlePush = async (f: FileRecord, targetNodeId: string) => {
-    try {
-      const res = await api.pushFile(f.id, targetNodeId);
-      if (res.queued) {
-        toast.info(`Peer offline — queued "${f.name}" for ${peerDisplayName(targetNodeId)}`);
-      } else {
-        toast.success(`Sent "${f.name}" to ${peerDisplayName(targetNodeId)}`);
-        loadFiles();
+  const handlePush = React.useCallback(
+    async (f: FileRecord, targetNodeId: string) => {
+      try {
+        const res = await api.pushFile(f.id, targetNodeId);
+        if (res.queued) {
+          toast.info(`Peer offline — queued "${f.name}" for ${peerDisplayName(targetNodeId)}`);
+        } else {
+          toast.success(`Sent "${f.name}" to ${peerDisplayName(targetNodeId)}`);
+          void loadFiles();
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Push failed");
       }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Push failed");
-    }
-  };
+    },
+    [peerDisplayName, loadFiles]
+  );
 
-  const handleBroadcast = async (f: FileRecord) => {
-    try {
-      const res = await api.broadcastFile(f.id);
-      const pushedN = res.pushed?.length || 0;
-      const queuedN = res.queued?.length || 0;
-      const skippedN = res.skipped?.length || 0;
-      const failedN = res.failed?.length || 0;
-      if (res.total_peers === 0) {
-        toast.info("No paired nodes available to broadcast to");
-        return;
+  const handleBroadcast = React.useCallback(
+    async (f: FileRecord) => {
+      try {
+        const res = await api.broadcastFile(f.id);
+        const pushedN = res.pushed?.length || 0;
+        const queuedN = res.queued?.length || 0;
+        const skippedN = res.skipped?.length || 0;
+        const failedN = res.failed?.length || 0;
+        if (res.total_peers === 0) {
+          toast.info("No paired nodes available to broadcast to");
+          return;
+        }
+        if (pushedN === 0 && queuedN === 0 && failedN === 0 && skippedN > 0) {
+          toast.info(`"${f.name}" is already replicated on all ${skippedN} paired node${skippedN === 1 ? "" : "s"}`);
+          return;
+        }
+        const parts: string[] = [];
+        if (pushedN > 0) parts.push(`sent to ${pushedN}`);
+        if (queuedN > 0) parts.push(`queued for ${queuedN} offline`);
+        if (failedN > 0) parts.push(`${failedN} failed`);
+        if (failedN > 0 && pushedN === 0 && queuedN === 0) {
+          toast.error(`Broadcast failed for "${f.name}" (${res.failed[0]?.error || "peer error"})`);
+        } else {
+          toast.success(`Broadcast "${f.name}" — ${parts.join(" · ")}`);
+        }
+        void loadFiles();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Broadcast failed");
       }
-      if (pushedN === 0 && queuedN === 0 && failedN === 0 && skippedN > 0) {
-        toast.info(`"${f.name}" is already replicated on all ${skippedN} paired node${skippedN === 1 ? "" : "s"}`);
-        return;
-      }
-      const parts: string[] = [];
-      if (pushedN > 0) parts.push(`sent to ${pushedN}`);
-      if (queuedN > 0) parts.push(`queued for ${queuedN} offline`);
-      if (failedN > 0) parts.push(`${failedN} failed`);
-      if (failedN > 0 && pushedN === 0 && queuedN === 0) {
-        toast.error(`Broadcast failed for "${f.name}" (${res.failed[0]?.error || "peer error"})`);
-      } else {
-        toast.success(`Broadcast "${f.name}" — ${parts.join(" · ")}`);
-      }
-      loadFiles();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Broadcast failed");
-    }
-  };
+    },
+    [loadFiles]
+  );
 
   const handleBatchPush = async (targetNodeId: string) => {
     const picked = files.filter((f) => selectedIds.has(f.id));
@@ -364,7 +436,7 @@ function FilesWorkspace() {
     }
     toast.success(`Pushed ${sent} of ${picked.length} file(s) to ${peerDisplayName(targetNodeId)}`);
     setSelectedIds(new Set());
-    loadFiles();
+    void loadFiles();
   };
 
   const handleBatchBroadcast = async () => {
@@ -392,39 +464,45 @@ function FilesWorkspace() {
         : `All ${okFiles} file${okFiles === 1 ? "" : "s"} already synced across paired nodes`
     );
     setSelectedIds(new Set());
-    loadFiles();
+    void loadFiles();
   };
 
-  const handleMoveToTrash = async (f: FileRecord) => {
-    try {
-      await api.moveToTrash(f.id);
-      toast(`Moved "${f.name}" to Trash`, {
-        description: "Kept for 7 days before permanent purge",
-        duration: 8000,
-        action: {
-          label: "Undo",
-          onClick: () => {
-            api
-              .restoreFromTrash(f.id)
-              .then(() => {
-                toast.success(`Restored "${f.name}"`);
-                void loadFiles();
-              })
-              .catch((err) => toast.error(err instanceof Error ? err.message : "Undo failed"));
+  const handleMoveToTrash = React.useCallback(
+    async (f: FileRecord) => {
+      try {
+        await api.moveToTrash(f.id);
+        toast(`Moved "${f.name}" to Trash`, {
+          description: "Kept for 7 days before permanent purge",
+          duration: 8000,
+          action: {
+            label: "Undo",
+            onClick: () => {
+              api
+                .restoreFromTrash(f.id)
+                .then(() => {
+                  toast.success(`Restored "${f.name}"`);
+                  void loadFiles();
+                  void loadTrash();
+                })
+                .catch((err) => toast.error(err instanceof Error ? err.message : "Undo failed"));
+            },
           },
-        },
-      });
-      loadFiles();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not move to Trash");
-    }
-  };
+        });
+        void loadFiles();
+        void loadTrash();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not move to Trash");
+      }
+    },
+    [loadFiles, loadTrash]
+  );
 
   const handleRestoreFromTrash = async (f: FileRecord) => {
     try {
       await api.restoreFromTrash(f.id);
       toast.success(`Restored "${f.name}"`);
-      loadFiles();
+      void loadFiles();
+      void loadTrash();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Restore failed");
     }
@@ -434,13 +512,14 @@ function FilesWorkspace() {
     try {
       const res = await api.emptyTrash();
       toast.success(`Permanently purged ${res.purged} file${res.purged === 1 ? "" : "s"}`);
-      loadFiles();
+      void loadFiles();
+      void loadTrash();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to empty Trash");
     }
   };
 
-  const openVersions = async (f: FileRecord) => {
+  const openVersions = React.useCallback(async (f: FileRecord) => {
     setVersionsFile(f);
     setVersionsList([]);
     setVersionsLoading(true);
@@ -452,7 +531,7 @@ function FilesWorkspace() {
     } finally {
       setVersionsLoading(false);
     }
-  };
+  }, []);
 
   const handleDownloadVersion = async (parentFile: FileRecord, ver: FileRecord) => {
     try {
@@ -461,12 +540,7 @@ function FilesWorkspace() {
       );
       if (!resp.ok) throw new Error(`Download failed (HTTP ${resp.status})`);
       const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = ver.name;
-      a.click();
-      URL.revokeObjectURL(url);
+      downloadBlobSafely(blob, ver.name);
       toast.success(`Downloaded v${ver.version || 1} of "${ver.name}"`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Version download failed");
@@ -478,21 +552,24 @@ function FilesWorkspace() {
       const promoted = await api.restoreVersion(parentFile.id, ver.id);
       toast.success(`Restored v${ver.version || 1} as v${promoted.version || 1}`);
       setVersionsFile(null);
-      loadFiles();
+      void loadFiles();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Version restore failed");
     }
   };
 
-  const handleEvictLocalCopy = async (f: FileRecord) => {
-    try {
-      await api.evictLocalCopy(f.id);
-      toast.success(`Freed ${formatBytes(f.size)} locally — "${f.name}" remains downloadable from paired peer`);
-      loadFiles();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not evict local copy");
-    }
-  };
+  const handleEvictLocalCopy = React.useCallback(
+    async (f: FileRecord) => {
+      try {
+        await api.evictLocalCopy(f.id);
+        toast.success(`Freed ${formatBytes(f.size)} locally — "${f.name}" remains downloadable from paired peer`);
+        void loadFiles();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not evict local copy");
+      }
+    },
+    [loadFiles]
+  );
 
   const handleBatchDelete = async () => {
     const ids = Array.from(selectedIds);
@@ -508,7 +585,8 @@ function FilesWorkspace() {
     }
     toast.success(`Moved ${moved} file${moved === 1 ? "" : "s"} to Trash (7-day recovery)`);
     setSelectedIds(new Set());
-    loadFiles();
+    void loadFiles();
+    void loadTrash();
   };
 
   const handleRename = async () => {
@@ -517,7 +595,7 @@ function FilesWorkspace() {
       await api.updateFile(renameFile.id, { name: renameVal.trim() });
       toast.success("File renamed");
       setRenameFile(null);
-      loadFiles();
+      void loadFiles();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Rename failed");
     }
@@ -529,32 +607,45 @@ function FilesWorkspace() {
       await api.deleteFile(deleteTarget.id);
       toast.success(`Deleted "${deleteTarget.name}"`);
       setDeleteTarget(null);
-      loadFiles();
+      void loadFiles();
+      void loadTrash();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Delete failed");
     }
   };
 
-  const toggleSelect = (id: string) => {
+  const toggleSelect = React.useCallback((id: string) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
 
-  const toggleSelectAll = () => {
-    if (selectedIds.size === files.length) {
-      setSelectedIds(new Set());
-    } else {
-      setSelectedIds(new Set(files.map((f) => f.id)));
-    }
-  };
+  const toggleSelectAll = React.useCallback(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === files.length) return new Set();
+      return new Set(files.map((f) => f.id));
+    });
+  }, [files]);
+
+  const handleRenameOpen = React.useCallback((f: FileRecord) => {
+    setRenameFile(f);
+    setRenameVal(f.name);
+  }, []);
+
+  const handleQuickLookClose = React.useCallback(() => setQuickLookIndex(-1), []);
+  const handleQuickLookShare = React.useCallback((f: FileRecord) => {
+    setQuickLookIndex(-1);
+    setShareFile(f);
+  }, []);
+  const handleShareClose = React.useCallback(() => setShareFile(null), []);
 
   const folderSegments = folder ? folder.split("/") : [];
   const allSelected = files.length > 0 && selectedIds.size === files.length;
   const totalBytes = React.useMemo(() => files.reduce((acc, f) => acc + f.size, 0), [files]);
+  const selfId = selfNode?.node_id || "";
 
   const encLabel = encMode === "managed" ? "Managed" : encMode === "passphrase" ? "Passphrase" : "Unencrypted";
   const optsSummary = autoReplicate ? `${encLabel} · Sync` : encLabel;
@@ -595,10 +686,12 @@ function FilesWorkspace() {
 
       {/* Full-Viewport Monochrome Drop Overlay */}
       {windowDragOver && (
-        <div className="glass-chrome fixed inset-0 z-50 flex items-center justify-center p-6">
-          <div className="flex w-full max-w-md flex-col items-center rounded-2xl border border-dashed border-foreground/35 bg-card/90 p-10 text-center shadow-2xl">
+        <div data-state="open" className="glass-chrome gs-overlay fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6">
+          <div className="gs-bar-enter flex w-full max-w-md flex-col items-center rounded-2xl border border-dashed border-foreground/35 bg-card/90 p-8 text-center shadow-2xl sm:p-10">
             <UploadCloud className="h-10 w-10 text-foreground" />
-            <p className="mt-4 text-base font-semibold tracking-tight">Drop to upload into /{folder || "root"}</p>
+            <p className="mt-4 max-w-full truncate text-base font-semibold tracking-tight">
+              Drop to upload into /{folder || "root"}
+            </p>
             <p className="mt-1 text-xs text-muted-foreground">
               {encMode} encryption{autoReplicate ? " · auto-replicate enabled" : ""}
             </p>
@@ -608,7 +701,7 @@ function FilesWorkspace() {
 
       {/* Level 1: Canvas Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-5">
-        <div>
+        <div className="min-w-0">
           <h1 className="text-2xl font-semibold tracking-[-0.03em]">Files</h1>
           <p className="mt-1 text-sm text-muted-foreground tabular-nums">
             {loading
@@ -632,9 +725,9 @@ function FilesWorkspace() {
                 <span>{optsSummary}</span>
               </Button>
             </PopoverTrigger>
-            <PopoverContent align="end" className="w-80 space-y-4">
+            <PopoverContent align="end" className="space-y-4">
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <label className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
                     Encryption
                   </label>
@@ -679,7 +772,7 @@ function FilesWorkspace() {
                     placeholder="Minimum 8 characters"
                     value={passphrase}
                     onChange={(e) => setPassphrase(e.target.value)}
-                    className="h-8 text-xs"
+                    className="h-9 text-xs"
                   />
                 </div>
               ) : (
@@ -691,13 +784,13 @@ function FilesWorkspace() {
                     placeholder="Add context for this upload..."
                     value={uploadDesc}
                     onChange={(e) => setUploadDesc(e.target.value)}
-                    className="h-8 text-xs"
+                    className="h-9 text-xs"
                   />
                 </div>
               )}
 
               <div className="flex items-center justify-between gap-4 border-t border-border/60 pt-3.5">
-                <div className="space-y-0.5">
+                <div className="min-w-0 space-y-0.5">
                   <p className="text-xs font-medium text-foreground">Auto-replicate to LAN</p>
                   <p className="text-[11px] text-muted-foreground">ML-KEM-1024 HPKE with offline queue</p>
                 </div>
@@ -717,13 +810,13 @@ function FilesWorkspace() {
 
       {/* Level 2: Borderless Filter & Breadcrumb Control Strip */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <div className="inline-flex rounded-lg border border-border/80 bg-secondary/40 p-0.5 text-xs">
             <button
               type="button"
               onClick={() => setScope("mesh")}
               className={cn(
-                "rounded-md px-2.5 py-1 font-medium transition-[background-color,color] duration-150 ease-out-quint",
+                "rounded-md px-2.5 py-1 font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.97]",
                 scope === "mesh" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
               )}
             >
@@ -733,7 +826,7 @@ function FilesWorkspace() {
               type="button"
               onClick={() => setScope("local")}
               className={cn(
-                "rounded-md px-2.5 py-1 font-medium transition-[background-color,color] duration-150 ease-out-quint",
+                "rounded-md px-2.5 py-1 font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.97]",
                 scope === "local" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
               )}
             >
@@ -743,7 +836,7 @@ function FilesWorkspace() {
               type="button"
               onClick={() => setScope("trash")}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-[background-color,color] duration-150 ease-out-quint",
+                "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.97]",
                 scope === "trash" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
               )}
             >
@@ -756,8 +849,12 @@ function FilesWorkspace() {
           </div>
 
           {folderSegments.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
-              <button type="button" onClick={() => setFolder("")} className="inline-flex items-center gap-1 rounded px-1.5 py-1 hover:bg-secondary hover:text-foreground">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1 text-xs text-muted-foreground">
+              <button
+                type="button"
+                onClick={() => setFolder("")}
+                className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-1 transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary hover:text-foreground active:scale-[0.97]"
+              >
                 <Folder className="h-3.5 w-3.5" /> Root
               </button>
               {folderSegments.map((seg, idx) => {
@@ -765,14 +862,15 @@ function FilesWorkspace() {
                 const last = idx === folderSegments.length - 1;
                 return (
                   <React.Fragment key={target}>
-                    <ChevronRight className="h-3 w-3 opacity-50" />
+                    <ChevronRight className="h-3 w-3 shrink-0 opacity-50" />
                     <button
                       type="button"
                       onClick={() => setFolder(target)}
                       className={cn(
-                        "rounded px-1.5 py-1 hover:bg-secondary",
+                        "max-w-[140px] truncate rounded px-1.5 py-1 transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary active:scale-[0.97]",
                         last ? "font-medium text-foreground" : "hover:text-foreground"
                       )}
+                      title={seg}
                     >
                       {seg}
                     </button>
@@ -784,7 +882,7 @@ function FilesWorkspace() {
         </div>
 
         <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <div className="relative flex-1 sm:w-56 sm:flex-none">
+          <div className="relative min-w-[140px] flex-1 sm:w-56 sm:flex-none">
             <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
             <Input
               placeholder="Filter files..."
@@ -794,14 +892,14 @@ function FilesWorkspace() {
               className="h-8 pl-8 text-xs"
             />
           </div>
-          <div className="inline-flex rounded-lg border border-border/80 bg-secondary/40 p-0.5">
+          <div className="inline-flex shrink-0 rounded-lg border border-border/80 bg-secondary/40 p-0.5">
             <button
               type="button"
               onClick={() => changeViewMode("list")}
               title="List view"
               aria-label="List view"
               className={cn(
-                "rounded-md p-1.5 transition-[background-color,color] duration-150 ease-out-quint",
+                "rounded-md p-1.5 transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.95]",
                 viewMode === "list" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
               )}
             >
@@ -813,25 +911,32 @@ function FilesWorkspace() {
               title="Gallery grid view"
               aria-label="Gallery grid view"
               className={cn(
-                "rounded-md p-1.5 transition-[background-color,color] duration-150 ease-out-quint",
+                "rounded-md p-1.5 transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.95]",
                 viewMode === "grid" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
               )}
             >
               <LayoutGrid className="h-3.5 w-3.5" />
             </button>
           </div>
-          <Button variant="outline" size="sm" className="h-8 text-xs" onClick={handleDownloadZip} disabled={files.length === 0}>
+          <Button variant="outline" size="sm" className="h-8 shrink-0 text-xs" onClick={handleDownloadZip} disabled={files.length === 0}>
             <Archive className="h-3.5 w-3.5" /> ZIP
           </Button>
-          <Button variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-foreground" onClick={loadFiles} title="Refresh">
-            <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
+            onClick={() => void loadFiles()}
+            title="Refresh"
+            aria-label="Refresh files"
+          >
+            <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin motion-reduce:animate-none")} />
           </Button>
         </div>
       </div>
 
       {/* Multi-Select Action Bar */}
       {selectedIds.size > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-secondary/70 px-3.5 py-2">
+        <div className="gs-bar-enter flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-secondary/70 px-3.5 py-2">
           <span className="text-xs font-medium text-foreground tabular-nums">
             {selectedIds.size} selected
             {selectedIds.size === 1 && (
@@ -876,14 +981,21 @@ function FilesWorkspace() {
               <Trash2 className="h-3.5 w-3.5" /> Hold to Delete ({selectedIds.size})
             </HoldButton>
 
-            <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => setSelectedIds(new Set())} title="Clear selection">
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-8 w-8"
+              onClick={() => setSelectedIds(new Set())}
+              title="Clear selection"
+              aria-label="Clear selection"
+            >
               <X className="h-3.5 w-3.5" />
             </Button>
           </div>
         </div>
       )}
 
-      {/* Level 3: Primary File Surface (single clean surface — zero nested cards) */}
+      {/* Level 3: Primary File Surface */}
       <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
         {loading ? (
           <div className="space-y-3 p-5">
@@ -918,17 +1030,17 @@ function FilesWorkspace() {
               <div className="divide-y divide-border/50">
                 {trashFiles.map((f) => (
                   <div key={f.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-                    <div className="flex min-w-0 items-center gap-3">
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
                       <FileTypeIcon file={f} />
-                      <div className="min-w-0">
+                      <div className="min-w-0 flex-1">
                         <p className="truncate text-sm font-medium text-foreground">{f.name}</p>
-                        <p className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                        <p className="truncate font-mono text-[11px] text-muted-foreground tabular-nums">
                           {formatBytes(f.size)}
                           {f.deleted_at ? ` · Trashed ${formatDateTime(f.deleted_at)}` : ""}
                         </p>
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Button variant="outline" size="sm" onClick={() => handleRestoreFromTrash(f)}>
                         <RotateCcw className="h-3.5 w-3.5" /> Restore
                       </Button>
@@ -950,7 +1062,7 @@ function FilesWorkspace() {
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="flex w-full flex-col items-center justify-center px-6 py-16 text-center transition-colors duration-150 hover:bg-secondary/30"
+            className="flex w-full flex-col items-center justify-center px-6 py-16 text-center transition-[background-color,transform] duration-150 ease-out-quint hover:bg-secondary/30 active:scale-[0.99]"
           >
             <UploadCloud className="h-8 w-8 text-muted-foreground" />
             <p className="mt-3 text-sm font-medium text-foreground">No files yet</p>
@@ -959,137 +1071,36 @@ function FilesWorkspace() {
             </p>
           </button>
         ) : viewMode === "grid" ? (
-          <div className="grid grid-cols-2 gap-3.5 p-4 sm:grid-cols-3 lg:grid-cols-4">
-            {files.map((f, idx) => {
-              const selfId = selfNode?.node_id || "";
-              const reps = f.replicas && f.replicas.length > 0 ? f.replicas : f.origin_node_id ? [f.origin_node_id] : [];
-              const isLocal = !selfId || reps.includes(selfId);
-              const hasRemoteCopy = Boolean(selfId && reps.some((r) => r !== selfId));
-              const pushTargets = isLocal ? pairedPeers.filter((p) => !reps.includes(p.node_id)) : [];
-              const isSelected = selectedIds.has(f.id);
-              const kind = detectPreviewKind(f);
-              const canStream = (kind === "video" || kind === "audio") && (f.encryption_mode === "managed" || f.encryption_mode === "none");
-
-              return (
-                <div
-                  key={f.id}
-                  data-state={isSelected ? "selected" : undefined}
-                  className={cn(
-                    "group relative flex flex-col overflow-hidden rounded-xl border bg-background transition-colors duration-150",
-                    isSelected ? "border-foreground ring-1 ring-foreground/20" : "border-border/80 hover:border-foreground/35"
-                  )}
-                >
-                  <div className="relative">
-                    <button
-                      type="button"
-                      onClick={() => setQuickLookIndex(idx)}
-                      className="block w-full text-left"
-                      title="Quick Look preview"
-                    >
-                      <FileThumbnail file={f} isLocal={isLocal} />
-                    </button>
-                    <label className="absolute left-2 top-2 flex h-6 w-6 cursor-pointer items-center justify-center rounded-md bg-background/85 shadow-sm backdrop-blur-sm">
-                      <input
-                        type="checkbox"
-                        aria-label={`Select ${f.name}`}
-                        checked={isSelected}
-                        onChange={() => toggleSelect(f.id)}
-                        className="h-3.5 w-3.5 rounded border-input accent-foreground"
-                      />
-                    </label>
-                  </div>
-
-                  <div className="flex items-start justify-between gap-2 p-2.5">
-                    <div className="min-w-0">
-                      <button
-                        type="button"
-                        onClick={() => setQuickLookIndex(idx)}
-                        className="block max-w-full truncate text-left text-xs font-medium text-foreground hover:underline underline-offset-4"
-                      >
-                        {f.name}
-                      </button>
-                      <p className="mt-0.5 flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground tabular-nums">
-                        <span>{formatBytes(f.size)}</span>
-                        <span className={cn("h-1.5 w-1.5 rounded-full", isLocal ? "bg-emerald-500" : "bg-muted-foreground/50")} />
-                      </p>
-                    </div>
-                    <DropdownMenu>
-                      <DropdownMenuTrigger asChild>
-                        <Button variant="ghost" size="icon" className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground" aria-label="More actions">
-                          <MoreHorizontal className="h-3.5 w-3.5" />
-                        </Button>
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end">
-                        <DropdownMenuItem onClick={() => setQuickLookIndex(idx)}>
-                          <Eye className="h-4 w-4 text-muted-foreground" /> Quick Look
-                        </DropdownMenuItem>
-                        {canStream && (
-                          <DropdownMenuItem onClick={() => handleCopyStreamURL(f)}>
-                            <Play className="h-4 w-4 text-muted-foreground" /> Copy Stream URL (VLC)
-                          </DropdownMenuItem>
-                        )}
-                        <DropdownMenuItem onClick={() => handleDownload(f)}>
-                          <Download className="h-4 w-4 text-muted-foreground" /> Download
-                        </DropdownMenuItem>
-                        <DropdownMenuItem onClick={() => setShareFile(f)}>
-                          <Share2 className="h-4 w-4 text-muted-foreground" /> Share &amp; QR
-                        </DropdownMenuItem>
-                        {pushTargets.length > 0 && (
-                          <>
-                            <DropdownMenuSeparator />
-                            <DropdownMenuLabel>Push to Peer</DropdownMenuLabel>
-                            <DropdownMenuItem onClick={() => handleBroadcast(f)}>
-                              <Radio className="h-3.5 w-3.5 text-foreground" />
-                              <span className="font-medium">
-                                Broadcast to All{pushTargets.length > 1 ? ` (${pushTargets.length})` : ""}
-                              </span>
-                            </DropdownMenuItem>
-                            {pushTargets.map((p) => (
-                              <DropdownMenuItem key={p.node_id} onClick={() => handlePush(f, p.node_id)}>
-                                <Send className="h-3.5 w-3.5 text-muted-foreground" />
-                                {p.name || p.hostname}
-                              </DropdownMenuItem>
-                            ))}
-                          </>
-                        )}
-                        <DropdownMenuSeparator />
-                        <DropdownMenuItem
-                          onClick={() => {
-                            setRenameFile(f);
-                            setRenameVal(f.name);
-                          }}
-                        >
-                          <Pencil className="h-3.5 w-3.5 text-muted-foreground" /> Rename
-                        </DropdownMenuItem>
-                        <DropdownMenuItem onClick={() => openVersions(f)}>
-                          <History className="h-3.5 w-3.5 text-muted-foreground" /> Version History
-                          {(f.version || 1) > 1 && (
-                            <span className="ml-auto font-mono text-[10px] text-muted-foreground">v{f.version}</span>
-                          )}
-                        </DropdownMenuItem>
-                        {isLocal && hasRemoteCopy && (
-                          <DropdownMenuItem onClick={() => handleEvictLocalCopy(f)}>
-                            <HardDrive className="h-3.5 w-3.5 text-muted-foreground" /> Evict Local Copy
-                          </DropdownMenuItem>
-                        )}
-                        <DropdownMenuItem
-                          className="text-destructive focus:text-destructive"
-                          onClick={() => handleMoveToTrash(f)}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" /> Move to Trash
-                        </DropdownMenuItem>
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  </div>
-                </div>
-              );
-            })}
+          <div className="grid grid-cols-2 gap-3 p-3 sm:grid-cols-3 sm:gap-3.5 sm:p-4 lg:grid-cols-4">
+            {files.map((f, idx) => (
+              <FileGridCard
+                key={f.id}
+                file={f}
+                index={idx}
+                selfId={selfId}
+                pairedPeers={pairedPeers}
+                isSelected={selectedIds.has(f.id)}
+                peerDisplayName={peerDisplayName}
+                onQuickLook={setQuickLookIndex}
+                onToggleSelect={toggleSelect}
+                onDownload={handleDownload}
+                onShare={setShareFile}
+                onCopyStreamURL={handleCopyStreamURL}
+                onBroadcast={handleBroadcast}
+                onPush={handlePush}
+                onRenameOpen={handleRenameOpen}
+                onVersionsOpen={openVersions}
+                onEvictLocal={handleEvictLocalCopy}
+                onMoveToTrash={handleMoveToTrash}
+                onSelectFolder={setFolder}
+              />
+            ))}
           </div>
         ) : (
           <Table>
             <TableHeader>
               <TableRow className="border-border/60 hover:bg-transparent">
-                <TableHead className="w-10 pr-0">
+                <TableHead className="w-9 pr-0">
                   <input
                     type="checkbox"
                     aria-label="Select all files"
@@ -1107,210 +1118,97 @@ function FilesWorkspace() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {files.map((f, idx) => {
-                const selfId = selfNode?.node_id || "";
-                const reps = f.replicas && f.replicas.length > 0 ? f.replicas : f.origin_node_id ? [f.origin_node_id] : [];
-                const isLocal = !selfId || reps.includes(selfId);
-                const hasRemoteCopy = Boolean(selfId && reps.some((r) => r !== selfId));
-                const pushTargets = isLocal ? pairedPeers.filter((p) => !reps.includes(p.node_id)) : [];
-                const isSelected = selectedIds.has(f.id);
-
-                return (
-                  <TableRow
-                    key={f.id}
-                    data-state={isSelected ? "selected" : undefined}
-                    className="group border-border/50"
-                  >
-                    <TableCell className="w-10 pr-0">
-                      <input
-                        type="checkbox"
-                        aria-label={`Select ${f.name}`}
-                        checked={isSelected}
-                        onChange={() => toggleSelect(f.id)}
-                        className="h-3.5 w-3.5 rounded border-input accent-foreground"
-                      />
-                    </TableCell>
-                    <TableCell className="max-w-[200px] py-3 sm:max-w-xs">
-                      <div className="flex items-center gap-3">
-                        <FileTypeIcon file={f} />
-                        <div className="min-w-0">
-                          <button
-                            type="button"
-                            onClick={() => setQuickLookIndex(idx)}
-                            className="block max-w-full truncate text-left text-sm font-medium text-foreground hover:underline underline-offset-4"
-                            title="Quick Look preview"
-                          >
-                            <span className="truncate">{f.name}</span>
-                            {(f.version || 1) > 1 && (
-                              <span className="ml-1.5 inline-block rounded border border-border bg-secondary/70 px-1 py-0 font-mono text-[10px] font-normal text-muted-foreground">
-                                v{f.version}
-                              </span>
-                            )}
-                          </button>
-                          <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted-foreground">
-                            {f.folder_path && (
-                              <button
-                                type="button"
-                                onClick={() => setFolder(f.folder_path || "")}
-                                className="truncate hover:text-foreground hover:underline"
-                              >
-                                /{f.folder_path}
-                              </button>
-                            )}
-                            <span className="font-mono tabular-nums sm:hidden">{formatBytes(f.size)}</span>
-                            <span className="sm:hidden">
-                              {isLocal ? "This Node" : peerDisplayName(reps[0] || f.origin_node_id)}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-                    </TableCell>
-                    <TableCell className="hidden whitespace-nowrap font-mono text-xs text-muted-foreground tabular-nums sm:table-cell">
-                      {formatBytes(f.size)}
-                    </TableCell>
-                    <TableCell className="hidden md:table-cell">
-                      <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-                        {f.encryption_mode !== "none" && <Lock className="h-3 w-3" />}
-                        <span className="capitalize">{f.encryption_mode}</span>
-                      </span>
-                    </TableCell>
-                    <TableCell className="hidden sm:table-cell">
-                      <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-                        <span className={cn("h-1.5 w-1.5 rounded-full", isLocal ? "bg-emerald-500" : "bg-muted-foreground/50")} />
-                        {isLocal && reps.length > 1
-                          ? `This Node +${reps.length - 1}`
-                          : isLocal
-                          ? "This Node"
-                          : peerDisplayName(reps[0] || f.origin_node_id)}
-                      </span>
-                    </TableCell>
-                    <TableCell className="hidden whitespace-nowrap text-xs text-muted-foreground tabular-nums lg:table-cell">
-                      {formatDateTime(f.updated_at)}
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <div className="inline-flex items-center justify-end gap-0.5 opacity-80 transition-opacity duration-150 group-hover:opacity-100">
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="hidden h-8 w-8 text-muted-foreground hover:text-foreground sm:inline-flex"
-                          onClick={() => setQuickLookIndex(idx)}
-                          title="Quick Look"
-                        >
-                          <Eye className="h-3.5 w-3.5" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="h-8 w-8 text-muted-foreground hover:text-foreground"
-                          onClick={() => handleDownload(f)}
-                          title="Download"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="h-8 w-8 text-muted-foreground hover:text-foreground"
-                          onClick={() => setShareFile(f)}
-                          title="Share & QR"
-                        >
-                          <Share2 className="h-3.5 w-3.5" />
-                        </Button>
-                        <DropdownMenu>
-                          <DropdownMenuTrigger asChild>
-                            <Button variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-foreground" aria-label="More actions">
-                              <MoreHorizontal className="h-3.5 w-3.5" />
-                            </Button>
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end">
-                            <DropdownMenuItem onClick={() => setQuickLookIndex(idx)}>
-                              <Eye className="h-4 w-4 text-muted-foreground" /> Quick Look
-                            </DropdownMenuItem>
-                            {(detectPreviewKind(f) === "video" || detectPreviewKind(f) === "audio") &&
-                              (f.encryption_mode === "managed" || f.encryption_mode === "none") && (
-                                <DropdownMenuItem onClick={() => handleCopyStreamURL(f)}>
-                                  <Play className="h-4 w-4 text-muted-foreground" /> Copy Stream URL (VLC)
-                                </DropdownMenuItem>
-                              )}
-                            <DropdownMenuItem onClick={() => handleDownload(f)}>
-                              <Download className="h-4 w-4 text-muted-foreground" /> Download
-                            </DropdownMenuItem>
-                            <DropdownMenuItem onClick={() => setShareFile(f)}>
-                              <Share2 className="h-4 w-4 text-muted-foreground" /> Share &amp; QR
-                            </DropdownMenuItem>
-                            {pushTargets.length > 0 && (
-                              <>
-                                <DropdownMenuSeparator />
-                                <DropdownMenuLabel>Push to Peer</DropdownMenuLabel>
-                                <DropdownMenuItem onClick={() => handleBroadcast(f)}>
-                                  <Radio className="h-3.5 w-3.5 text-foreground" />
-                                  <span className="font-medium">
-                                    Broadcast to All{pushTargets.length > 1 ? ` (${pushTargets.length})` : ""}
-                                  </span>
-                                </DropdownMenuItem>
-                                {pushTargets.map((p) => (
-                                  <DropdownMenuItem key={p.node_id} onClick={() => handlePush(f, p.node_id)}>
-                                    <Send className="h-3.5 w-3.5 text-muted-foreground" />
-                                    {p.name || p.hostname}
-                                  </DropdownMenuItem>
-                                ))}
-                              </>
-                            )}
-                            <DropdownMenuSeparator />
-                            <DropdownMenuItem
-                              onClick={() => {
-                                setRenameFile(f);
-                                setRenameVal(f.name);
-                              }}
-                            >
-                              <Pencil className="h-3.5 w-3.5 text-muted-foreground" /> Rename
-                            </DropdownMenuItem>
-                            <DropdownMenuItem onClick={() => openVersions(f)}>
-                              <History className="h-3.5 w-3.5 text-muted-foreground" /> Version History
-                              {(f.version || 1) > 1 && (
-                                <span className="ml-auto font-mono text-[10px] text-muted-foreground">v{f.version}</span>
-                              )}
-                            </DropdownMenuItem>
-                            {isLocal && hasRemoteCopy && (
-                              <DropdownMenuItem onClick={() => handleEvictLocalCopy(f)}>
-                                <HardDrive className="h-3.5 w-3.5 text-muted-foreground" /> Evict Local Copy
-                              </DropdownMenuItem>
-                            )}
-                            <DropdownMenuItem
-                              className="text-destructive focus:text-destructive"
-                              onClick={() => handleMoveToTrash(f)}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" /> Move to Trash
-                            </DropdownMenuItem>
-                          </DropdownMenuContent>
-                        </DropdownMenu>
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
+              {files.map((f, idx) => (
+                <FileTableRow
+                  key={f.id}
+                  file={f}
+                  index={idx}
+                  selfId={selfId}
+                  pairedPeers={pairedPeers}
+                  isSelected={selectedIds.has(f.id)}
+                  peerDisplayName={peerDisplayName}
+                  onQuickLook={setQuickLookIndex}
+                  onToggleSelect={toggleSelect}
+                  onDownload={handleDownload}
+                  onShare={setShareFile}
+                  onCopyStreamURL={handleCopyStreamURL}
+                  onBroadcast={handleBroadcast}
+                  onPush={handlePush}
+                  onRenameOpen={handleRenameOpen}
+                  onVersionsOpen={openVersions}
+                  onEvictLocal={handleEvictLocalCopy}
+                  onMoveToTrash={handleMoveToTrash}
+                  onSelectFolder={setFolder}
+                />
+              ))}
             </TableBody>
           </Table>
         )}
       </div>
 
-      <QuickLookDialog
-        files={files}
-        index={quickLookIndex}
-        onIndexChange={setQuickLookIndex}
-        onClose={() => setQuickLookIndex(-1)}
-        onDownload={handleDownload}
-        onShare={(f) => {
-          setQuickLookIndex(-1);
-          setShareFile(f);
-        }}
-      />
+      {quickLookIndex >= 0 && (
+        <QuickLookDialog
+          files={files}
+          index={quickLookIndex}
+          onIndexChange={setQuickLookIndex}
+          onClose={handleQuickLookClose}
+          onDownload={handleDownload}
+          onShare={handleQuickLookShare}
+        />
+      )}
 
-      <ShareDialog file={shareFile} onClose={() => setShareFile(null)} />
+      {shareFile && <ShareDialog file={shareFile} onClose={handleShareClose} />}
+
+      {/* Masked Zero-Knowledge Passphrase Download Dialog (replaces insecure window.prompt) */}
+      <Dialog
+        open={!!passphraseTarget}
+        onOpenChange={(o) => {
+          if (!o) {
+            setDownloadPassphrase("");
+            setPassphraseTarget(null);
+          }
+        }}
+      >
+        <DialogContent className="max-w-sm">
+          <DialogHeader className="min-w-0 pr-6">
+            <DialogTitle className="flex items-center gap-2 truncate">
+              <Lock className="h-4 w-4 shrink-0" />
+              <span className="truncate">Decrypt File</span>
+            </DialogTitle>
+            <DialogDescription className="break-words">
+              Enter the zero-knowledge passphrase to decrypt &ldquo;{passphraseTarget?.name}&rdquo;.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handlePassphraseDownloadSubmit} className="space-y-4">
+            <Input
+              type="password"
+              placeholder="Zero-knowledge passphrase"
+              enterKeyHint="go"
+              value={downloadPassphrase}
+              onChange={(e) => setDownloadPassphrase(e.target.value)}
+            />
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  setDownloadPassphrase("");
+                  setPassphraseTarget(null);
+                }}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" disabled={!downloadPassphrase || downloadingPassphrase}>
+                {downloadingPassphrase ? "Decrypting..." : "Download"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={!!renameFile} onOpenChange={(o) => !o && setRenameFile(null)}>
         <DialogContent className="max-w-sm">
-          <DialogHeader>
+          <DialogHeader className="pr-6">
             <DialogTitle>Rename File</DialogTitle>
           </DialogHeader>
           <Input value={renameVal} onChange={(e) => setRenameVal(e.target.value)} onKeyDown={(e) => e.key === "Enter" && handleRename()} />
@@ -1325,10 +1223,10 @@ function FilesWorkspace() {
 
       <Dialog open={!!versionsFile} onOpenChange={(o) => !o && setVersionsFile(null)}>
         <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 truncate">
+          <DialogHeader className="min-w-0 pr-6">
+            <DialogTitle className="flex min-w-0 items-center gap-2">
               <History className="h-4 w-4 shrink-0" />
-              <span className="truncate">Versions · {versionsFile?.name}</span>
+              <span className="min-w-0 truncate">Versions · {versionsFile?.name}</span>
             </DialogTitle>
           </DialogHeader>
           {versionsLoading ? (
@@ -1336,11 +1234,11 @@ function FilesWorkspace() {
           ) : versionsList.length === 0 ? (
             <p className="py-8 text-center text-xs text-muted-foreground">No previous versions stored yet.</p>
           ) : (
-            <div className="max-h-80 divide-y divide-border/60 overflow-y-auto rounded-lg border border-border/80">
+            <div className="max-h-80 divide-y divide-border/60 overflow-y-auto overscroll-contain rounded-lg border border-border/80">
               {versionsList.map((ver, i) => (
                 <div key={ver.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono text-xs font-semibold tabular-nums">v{ver.version || 1}</span>
                       {i === 0 && (
                         <span className="rounded bg-foreground px-1.5 py-0.5 text-[10px] font-medium text-background">
@@ -1362,6 +1260,7 @@ function FilesWorkspace() {
                         size="sm"
                         className="h-7 text-xs"
                         onClick={() => handleDownloadVersion(versionsFile, ver)}
+                        aria-label={`Download version ${ver.version || 1}`}
                       >
                         <Download className="h-3 w-3" />
                       </Button>
@@ -1387,7 +1286,7 @@ function FilesWorkspace() {
       <AlertDialog open={!!deleteTarget} onOpenChange={(o) => !o && setDeleteTarget(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete &ldquo;{deleteTarget?.name}&rdquo;?</AlertDialogTitle>
+            <AlertDialogTitle className="break-words">Delete &ldquo;{deleteTarget?.name}&rdquo;?</AlertDialogTitle>
             <AlertDialogDescription>
               This removes the encrypted blob, revokes active share links, and broadcasts a deletion tombstone to paired LAN nodes.
             </AlertDialogDescription>

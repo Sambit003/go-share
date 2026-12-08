@@ -12,27 +12,41 @@ import {
 } from "lucide-react";
 import { apiFetch, FileRecord } from "@/lib/api";
 
-// Bounded in-memory objectURL cache so toggling List <-> Grid never re-fetches thumbnails.
-const MAX_CACHE = 96;
+// Mobile-safe bounded LRU objectURL cache so toggling List <-> Grid doesn't re-fetch
+// while preventing memory ballooning across large photo libraries.
+const MAX_CACHE = 48;
 const thumbCache = new Map<string, string | null>();
+const inflightFetches = new Map<string, Promise<string | null>>();
 
 function cachePut(key: string, val: string | null) {
-  if (thumbCache.has(key)) thumbCache.delete(key);
-  thumbCache.set(key, val);
-  if (thumbCache.size > MAX_CACHE) {
-    const oldestKey = thumbCache.keys().next().value;
-    if (oldestKey !== undefined) {
-      const oldestVal = thumbCache.get(oldestKey);
-      if (oldestVal) URL.revokeObjectURL(oldestVal);
-      thumbCache.delete(oldestKey);
-    }
+  if (thumbCache.has(key)) {
+    const prev = thumbCache.get(key);
+    if (prev && prev !== val) URL.revokeObjectURL(prev);
+    thumbCache.delete(key);
   }
+  thumbCache.set(key, val);
+  while (thumbCache.size > MAX_CACHE) {
+    const oldestKey = thumbCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldestVal = thumbCache.get(oldestKey);
+    if (oldestVal) URL.revokeObjectURL(oldestVal);
+    thumbCache.delete(oldestKey);
+  }
+}
+
+/** Revokes all cached thumbnail ObjectURLs (called on logout to free RAM & protect privacy). */
+export function clearThumbnailCache(): void {
+  for (const val of thumbCache.values()) {
+    if (val) URL.revokeObjectURL(val);
+  }
+  thumbCache.clear();
+  inflightFetches.clear();
 }
 
 function isImageFile(file: FileRecord): boolean {
   const ct = (file.content_type || "").toLowerCase();
   const ext = (file.name.split(".").pop() || "").toLowerCase();
-  return ct.startsWith("image/") || ["png", "jpg", "jpeg", "gif", "webp"].includes(ext);
+  return (ct.startsWith("image/") && !ct.includes("svg")) || ["png", "jpg", "jpeg", "gif", "webp", "avif"].includes(ext);
 }
 
 function isVideoFile(file: FileRecord): boolean {
@@ -59,56 +73,115 @@ function FallbackGlyph({ file }: { file: FileRecord }) {
   return <FileIcon className="h-7 w-7 text-muted-foreground/70" />;
 }
 
-export function FileThumbnail({ file, isLocal }: { file: FileRecord; isLocal: boolean }) {
-  const canThumb = isLocal && isImageFile(file) && (file.encryption_mode === "managed" || file.encryption_mode === "none");
+export const FileThumbnail = React.memo(function FileThumbnail({
+  file,
+  isLocal,
+}: {
+  file: FileRecord;
+  isLocal: boolean;
+}) {
+  const canThumb =
+    isLocal && isImageFile(file) && (file.encryption_mode === "managed" || file.encryption_mode === "none");
   const cacheKey = `${file.id}:${file.sha256 || file.updated_at}`;
 
-  const [src, setSrc] = React.useState<string | null>(() => (canThumb && thumbCache.has(cacheKey) ? thumbCache.get(cacheKey) || null : null));
+  const containerRef = React.useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = React.useState<boolean>(() => !canThumb || thumbCache.has(cacheKey));
+  const [src, setSrc] = React.useState<string | null>(() =>
+    canThumb && thumbCache.has(cacheKey) ? thumbCache.get(cacheKey) || null : null
+  );
+  const [loaded, setLoaded] = React.useState<boolean>(() => Boolean(src));
+
+  // Lazy-trigger thumbnail fetches only when the card nears the viewport.
+  React.useEffect(() => {
+    if (!canThumb || inView) return;
+    const el = containerRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      setInView(true);
+      return;
+    }
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setInView(true);
+          obs.disconnect();
+        }
+      },
+      { rootMargin: "200px" }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [canThumb, inView]);
 
   React.useEffect(() => {
     if (!canThumb) {
       setSrc(null);
+      setLoaded(false);
       return;
     }
     if (thumbCache.has(cacheKey)) {
-      setSrc(thumbCache.get(cacheKey) || null);
+      const cached = thumbCache.get(cacheKey) || null;
+      setSrc(cached);
+      setLoaded(Boolean(cached));
       return;
     }
+    if (!inView) return;
+
+    const controller = new AbortController();
     let active = true;
-    apiFetch(`/api/v1/files/${encodeURIComponent(file.id)}/thumbnail?w=360`)
-      .then(async (resp) => {
-        if (!active) return;
-        if (resp.status !== 200) {
-          cachePut(cacheKey, null);
-          setSrc(null);
-          return;
-        }
-        const blob = await resp.blob();
-        if (!active) return;
-        const url = URL.createObjectURL(blob);
-        cachePut(cacheKey, url);
-        setSrc(url);
+
+    let pending = inflightFetches.get(cacheKey);
+    if (!pending) {
+      pending = apiFetch(`/api/v1/files/${encodeURIComponent(file.id)}/thumbnail?w=360`, {
+        signal: controller.signal,
       })
-      .catch(() => {
-        if (active) setSrc(null);
-      });
+        .then(async (resp) => {
+          if (resp.status !== 200) {
+            cachePut(cacheKey, null);
+            return null;
+          }
+          const blob = await resp.blob();
+          const url = URL.createObjectURL(blob);
+          cachePut(cacheKey, url);
+          return url;
+        })
+        .catch(() => null)
+        .finally(() => {
+          inflightFetches.delete(cacheKey);
+        });
+      inflightFetches.set(cacheKey, pending);
+    }
+
+    pending.then((url) => {
+      if (active) {
+        setSrc(url);
+      }
+    });
+
     return () => {
       active = false;
+      controller.abort();
     };
-  }, [canThumb, cacheKey, file.id]);
+  }, [canThumb, cacheKey, file.id, inView]);
 
   const video = isVideoFile(file);
   const audio = isAudioFile(file);
 
   return (
-    <div className="relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden bg-secondary/45">
+    <div
+      ref={containerRef}
+      className="relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden bg-secondary/45"
+    >
       {src ? (
         /* eslint-disable-next-line @next/next/no-img-element */
         <img
           src={src}
           alt={file.name}
           loading="lazy"
-          className="h-full w-full object-cover transition-transform duration-200 ease-out-quint group-hover:scale-[1.03]"
+          decoding="async"
+          onLoad={() => setLoaded(true)}
+          className={`h-full w-full object-cover transition-[transform,opacity] duration-200 ease-out-quint group-hover:scale-[1.03] ${
+            loaded ? "opacity-100" : "opacity-0"
+          }`}
         />
       ) : (
         <div className="flex flex-col items-center gap-1.5">
@@ -128,4 +201,4 @@ export function FileThumbnail({ file, isLocal }: { file: FileRecord; isLocal: bo
       )}
     </div>
   );
-}
+});

@@ -4,6 +4,7 @@ import * as React from "react";
 import { ThemeProvider, useTheme } from "next-themes";
 import { Toaster, toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { clearThumbnailCache } from "@/components/file-thumbnail";
 import {
   api,
   clearTokens,
@@ -15,24 +16,33 @@ import {
   TokenPair,
   User,
 } from "@/lib/api";
+import { isSafeHTTPURL, safeCopyText } from "@/lib/preview";
 import { SSEMessage, SSEStatus, useEventStream } from "@/lib/sse";
 import { QueuedUploadItem, runResumableUpload } from "@/lib/uploader";
 
-interface AppContextValue {
+const MAX_FINISHED_UPLOADS = 20;
+
+export interface AuthContextValue {
   user: User | null;
   authLoading: boolean;
   token: string;
-  selfNode: NodeInfo | null;
-  peers: NodeInfo[];
-  sseStatus: SSEStatus;
-  eventTick: Record<string, number>;
   loginWithTokens: (user: User, tokens: TokenPair) => void;
   logout: () => void;
+}
+
+export interface MeshContextValue {
+  selfNode: NodeInfo | null;
+  peers: NodeInfo[];
   refreshPeers: () => Promise<void>;
   peerDisplayName: (nodeId?: string) => string;
+}
 
-  // Resumable Upload Dock state
-  uploads: QueuedUploadItem[];
+export interface SSEContextValue {
+  sseStatus: SSEStatus;
+  eventTick: Record<string, number>;
+}
+
+export interface UploadActionsValue {
   enqueueUploads: (
     files: { file: File; folderPath: string }[],
     opts: { encryptionMode: EncryptionMode; passphrase: string; description: string; syncPolicy: SyncPolicy }
@@ -42,12 +52,76 @@ interface AppContextValue {
   clearFinishedUploads: () => void;
 }
 
-const AppContext = React.createContext<AppContextValue | null>(null);
+export interface UploadContextValue extends UploadActionsValue {
+  uploads: QueuedUploadItem[];
+}
 
-export function useApp(): AppContextValue {
-  const ctx = React.useContext(AppContext);
-  if (!ctx) throw new Error("useApp must be used inside <Providers>");
+export interface AppContextValue
+  extends AuthContextValue,
+    MeshContextValue,
+    SSEContextValue,
+    UploadContextValue {}
+
+const AuthContext = React.createContext<AuthContextValue | null>(null);
+const MeshContext = React.createContext<MeshContextValue | null>(null);
+const SSEContext = React.createContext<SSEContextValue | null>(null);
+const UploadActionsContext = React.createContext<UploadActionsValue | null>(null);
+const UploadContext = React.createContext<UploadContextValue | null>(null);
+
+export function useAuth(): AuthContextValue {
+  const ctx = React.useContext(AuthContext);
+  if (!ctx) throw new Error("useAuth must be used inside <Providers>");
   return ctx;
+}
+
+export function useMesh(): MeshContextValue {
+  const ctx = React.useContext(MeshContext);
+  if (!ctx) throw new Error("useMesh must be used inside <Providers>");
+  return ctx;
+}
+
+export function useSSE(): SSEContextValue {
+  const ctx = React.useContext(SSEContext);
+  if (!ctx) throw new Error("useSSE must be used inside <Providers>");
+  return ctx;
+}
+
+export function useUploadActions(): UploadActionsValue {
+  const ctx = React.useContext(UploadActionsContext);
+  if (!ctx) throw new Error("useUploadActions must be used inside <Providers>");
+  return ctx;
+}
+
+export function useUploads(): UploadContextValue {
+  const ctx = React.useContext(UploadContext);
+  if (!ctx) throw new Error("useUploads must be used inside <Providers>");
+  return ctx;
+}
+
+/**
+ * Backward-compatible combined hook. Prefer granular useAuth/useMesh/useSSE/useUploads
+ * to avoid unnecessary re-renders during high-frequency upload progress updates.
+ */
+export function useApp(): AppContextValue {
+  const auth = useAuth();
+  const mesh = useMesh();
+  const sse = useSSE();
+  const uploads = useUploads();
+  return React.useMemo(
+    () => ({ ...auth, ...mesh, ...sse, ...uploads }),
+    [auth, mesh, sse, uploads]
+  );
+}
+
+function capFinishedUploads(list: QueuedUploadItem[]): QueuedUploadItem[] {
+  let finished = 0;
+  return list.filter((u) => {
+    if (u.status === "uploading" || u.status === "queued" || u.status === "paused") {
+      return true;
+    }
+    finished++;
+    return finished <= MAX_FINISHED_UPLOADS;
+  });
 }
 
 function AppStateProvider({ children }: { children: React.ReactNode }) {
@@ -61,6 +135,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   const pausedRef = React.useRef<Set<string>>(new Set());
   const cancelledRef = React.useRef<Set<string>>(new Set());
+  const controllersRef = React.useRef<Map<string, AbortController>>(new Map());
   const uploadsRef = React.useRef<QueuedUploadItem[]>([]);
   uploadsRef.current = uploads;
 
@@ -73,9 +148,12 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   // Fetch public self node identity immediately
   React.useEffect(() => {
-    api.getSelfNode().then((n) => {
-      if (n) setSelfNode(n);
-    }).catch(() => {});
+    api
+      .getSelfNode()
+      .then((n) => {
+        if (n) setSelfNode(n);
+      })
+      .catch(() => {});
   }, []);
 
   const refreshPeers = React.useCallback(async () => {
@@ -130,10 +208,13 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         toast.info("LAN Clipboard updated");
       } else if (msg.type === "mesh.beam") {
         const rawURL = typeof msg.data?.url === "string" ? msg.data.url : "";
-        const safeURL = /^https?:\/\//i.test(rawURL) ? rawURL : "";
+        const safeURL = isSafeHTTPURL(rawURL) ? rawURL : "";
         const title = typeof msg.data?.title === "string" && msg.data.title ? msg.data.title : "";
         const note = typeof msg.data?.note === "string" ? msg.data.note : "";
-        const from = typeof msg.data?.from_node_name === "string" && msg.data.from_node_name ? msg.data.from_node_name : "Paired node";
+        const from =
+          typeof msg.data?.from_node_name === "string" && msg.data.from_node_name
+            ? msg.data.from_node_name
+            : "Paired node";
 
         if (safeURL) {
           toast(`Beamed from ${from}`, {
@@ -153,8 +234,9 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
             action: {
               label: "Copy",
               onClick: () => {
-                navigator.clipboard.writeText(note).catch(() => {});
-                toast.success("Copied beamed note");
+                void safeCopyText(note).then((ok) => {
+                  if (ok) toast.success("Copied beamed note");
+                });
               },
             },
           });
@@ -193,6 +275,16 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = React.useCallback(() => {
+    // Abort any active uploads and scrub in-memory thumbnail & upload caches.
+    for (const ctrl of controllersRef.current.values()) {
+      ctrl.abort();
+    }
+    controllersRef.current.clear();
+    pausedRef.current.clear();
+    cancelledRef.current.clear();
+    setUploads([]);
+    clearThumbnailCache();
+
     clearTokens();
     setToken("");
     setUser(null);
@@ -210,25 +302,40 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   );
 
   const patchUpload = React.useCallback((clientId: string, patch: Partial<QueuedUploadItem>) => {
-    setUploads((prev) => prev.map((it) => (it.clientId === clientId ? { ...it, ...patch } : it)));
+    setUploads((prev) =>
+      capFinishedUploads(prev.map((it) => (it.clientId === clientId ? { ...it, ...patch } : it)))
+    );
   }, []);
 
   const runItem = React.useCallback(
     async (item: QueuedUploadItem) => {
+      const ctrl = new AbortController();
+      controllersRef.current.set(item.clientId, ctrl);
       try {
         const res = await runResumableUpload(
           item,
           () => pausedRef.current.has(item.clientId),
           () => cancelledRef.current.has(item.clientId),
-          (patch) => patchUpload(item.clientId, patch)
+          (patch) => patchUpload(item.clientId, patch),
+          ctrl.signal
         );
         if (res) {
           bumpEvent("file.created");
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : "Upload failed";
-        patchUpload(item.clientId, { status: "error", error: message });
-        toast.error(`Upload failed (${item.file.name}): ${message}`);
+        patchUpload(item.clientId, {
+          status: "error",
+          error: message,
+          passphrase: "",
+          file: undefined,
+        });
+        toast.error(`Upload failed (${item.fileName}): ${message}`);
+      } finally {
+        controllersRef.current.delete(item.clientId);
+        if (!pausedRef.current.has(item.clientId)) {
+          cancelledRef.current.delete(item.clientId);
+        }
       }
     },
     [bumpEvent, patchUpload]
@@ -242,6 +349,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
       const items: QueuedUploadItem[] = files.map(({ file, folderPath }) => ({
         clientId: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
         file,
+        fileName: file.name,
         folderPath,
         description: opts.description,
         encryptionMode: opts.encryptionMode,
@@ -253,7 +361,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         status: "queued",
       }));
 
-      setUploads((prev) => [...items, ...prev]);
+      setUploads((prev) => capFinishedUploads([...items, ...prev]));
 
       // Pump sequentially to keep LAN bandwidth saturated without overwhelming disk I/O
       (async () => {
@@ -272,7 +380,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
       if (!current) return;
       if (pausedRef.current.has(clientId)) {
         pausedRef.current.delete(clientId);
-        runItem({ ...current, status: "uploading" });
+        void runItem({ ...current, status: "uploading" });
       } else {
         pausedRef.current.add(clientId);
         patchUpload(clientId, { status: "paused" });
@@ -285,55 +393,63 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     (clientId: string) => {
       cancelledRef.current.add(clientId);
       pausedRef.current.delete(clientId);
-      patchUpload(clientId, { status: "cancelled" });
+      controllersRef.current.get(clientId)?.abort();
+      controllersRef.current.delete(clientId);
+      patchUpload(clientId, { status: "cancelled", passphrase: "", file: undefined });
     },
     [patchUpload]
   );
 
   const clearFinishedUploads = React.useCallback(() => {
-    setUploads((prev) => prev.filter((u) => u.status === "uploading" || u.status === "queued" || u.status === "paused"));
+    setUploads((prev) =>
+      prev.filter((u) => u.status === "uploading" || u.status === "queued" || u.status === "paused")
+    );
   }, []);
 
-  const value = React.useMemo<AppContextValue>(
+  const authValue = React.useMemo<AuthContextValue>(
+    () => ({ user, authLoading, token, loginWithTokens, logout }),
+    [user, authLoading, token, loginWithTokens, logout]
+  );
+
+  const meshValue = React.useMemo<MeshContextValue>(
+    () => ({ selfNode, peers, refreshPeers, peerDisplayName }),
+    [selfNode, peers, refreshPeers, peerDisplayName]
+  );
+
+  const sseValue = React.useMemo<SSEContextValue>(
+    () => ({ sseStatus, eventTick }),
+    [sseStatus, eventTick]
+  );
+
+  const uploadActionsValue = React.useMemo<UploadActionsValue>(
     () => ({
-      user,
-      authLoading,
-      token,
-      selfNode,
-      peers,
-      sseStatus,
-      eventTick,
-      loginWithTokens,
-      logout,
-      refreshPeers,
-      peerDisplayName,
-      uploads,
       enqueueUploads,
       togglePauseUpload,
       cancelUpload,
       clearFinishedUploads,
     }),
-    [
-      user,
-      authLoading,
-      token,
-      selfNode,
-      peers,
-      sseStatus,
-      eventTick,
-      loginWithTokens,
-      logout,
-      refreshPeers,
-      peerDisplayName,
-      uploads,
-      enqueueUploads,
-      togglePauseUpload,
-      cancelUpload,
-      clearFinishedUploads,
-    ]
+    [enqueueUploads, togglePauseUpload, cancelUpload, clearFinishedUploads]
   );
 
-  return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
+  const uploadValue = React.useMemo<UploadContextValue>(
+    () => ({
+      uploads,
+      ...uploadActionsValue,
+    }),
+    [uploads, uploadActionsValue]
+  );
+
+  return (
+    <AuthContext.Provider value={authValue}>
+      <MeshContext.Provider value={meshValue}>
+        <SSEContext.Provider value={sseValue}>
+          <UploadActionsContext.Provider value={uploadActionsValue}>
+            <UploadContext.Provider value={uploadValue}>{children}</UploadContext.Provider>
+          </UploadActionsContext.Provider>
+        </SSEContext.Provider>
+      </MeshContext.Provider>
+    </AuthContext.Provider>
+  );
 }
 
 function ThemedToaster() {
@@ -349,6 +465,11 @@ function ThemedToaster() {
         left: 16,
         right: 16,
       }}
+      toastOptions={{
+        style: {
+          fontFamily: "inherit",
+        },
+      }}
     />
   );
 }
@@ -356,7 +477,7 @@ function ThemedToaster() {
 export function Providers({ children }: { children: React.ReactNode }) {
   return (
     <ThemeProvider attribute="class" defaultTheme="dark" enableSystem>
-      <TooltipProvider delayDuration={250} skipDelayDuration={300}>
+      <TooltipProvider delayDuration={350} skipDelayDuration={250}>
         <AppStateProvider>
           {children}
           <ThemedToaster />
