@@ -279,10 +279,14 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/clipboard", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServePage(w, r, "clipboard") }))
 	rt.handle(http.MethodGet, "/drop", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServePage(w, r, "drop") }))
 	rt.handle(http.MethodGet, "/security", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServePage(w, r, "security") }))
+	rt.handle(http.MethodGet, "/share-target", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServePage(w, r, "share-target") }))
+	rt.handle(http.MethodPost, "/share-target", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/share-target", http.StatusSeeOther)
+	}))
 	rt.handle(http.MethodGet, "/logo.svg", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServeAsset(w, r, "logo.svg") }))
 	rt.handle(http.MethodGet, "/icon.svg", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServeAsset(w, r, "icon.svg") }))
 	// Next.js App Router static RSC prefetch payloads for zero-reload client navigation
-	for _, rscFile := range []string{"index.txt", "nodes.txt", "clipboard.txt", "drop.txt", "security.txt", "s.txt"} {
+	for _, rscFile := range []string{"index.txt", "nodes.txt", "clipboard.txt", "drop.txt", "security.txt", "share-target.txt", "s.txt"} {
 		name := rscFile
 		rt.handle(http.MethodGet, "/"+name, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			webui.ServeAsset(w, r, name)
