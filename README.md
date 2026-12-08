@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="docs/GUIDE.md"><strong>Setup &amp; Usage Guidebook</strong></a> ·
-  <a href="docs/Go-Share-Guidebook-v0.3.0.pdf"><strong>PDF Handbook</strong></a> ·
+  <a href="docs/Go-Share-Guidebook-v0.3.x.pdf"><strong>PDF Handbook</strong></a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#whats-inside">Features</a> ·
   <a href="#architecture">Architecture</a> ·
@@ -31,7 +31,7 @@
 
 Share gigabyte files, back up your phone's camera roll, mount your vault as a native OS network drive, sync your real OS clipboard (text & screenshots), or spin up live LAN broadcast rooms across **Windows, macOS, Linux, iOS, and Android** — all over padlock-trusted **Hybrid Post-Quantum TLS 1.3**, without a single byte ever leaving your local network.
 
-> **New to Go-Share?** Read the complete **[Setup & Usage Guidebook](docs/GUIDE.md)** or download the printable **[13-page PDF Guidebook (`Go-Share-Guidebook-v0.3.0.pdf`)](docs/Go-Share-Guidebook-v0.3.0.pdf)** covering all 27 CLI commands, desktop & mobile onboarding, Dual-CA Mesh PKI, WebDAV mounting, Universal Clipboard shortcuts, and troubleshooting.
+> **New to Go-Share?** Read the complete **[Setup & Usage Guidebook](docs/GUIDE.md)** or download the printable **[13-page PDF Guidebook (`Go-Share-Guidebook-v0.3.x.pdf`)](docs/Go-Share-Guidebook-v0.3.x.pdf)** covering all 27 CLI commands, desktop & mobile onboarding, Dual-CA Mesh PKI, WebDAV mounting, Universal Clipboard shortcuts, and troubleshooting.
 
 ---
 
@@ -149,7 +149,7 @@ Desktop & Ops         go-share context-menu <install|uninstall|status> | tray [-
 
 | Guide | What You'll Find |
 | :--- | :--- |
-| **[PDF Guidebook (v0.3.0)](docs/Go-Share-Guidebook-v0.3.0.pdf)** | Printable 13-page branded PDF manual with architecture diagram, mobile onboarding, Dual-CA PKI, all 27 CLI commands & flags, REST API, env vars, and troubleshooting playbook |
+| **[PDF Guidebook (v0.3.x)](docs/Go-Share-Guidebook-v0.3.x.pdf)** | Printable 13-page branded PDF manual with architecture diagram, mobile onboarding, Dual-CA PKI, all 27 CLI commands & flags, REST API, env vars, and troubleshooting playbook |
 | **[Setup & Usage Guidebook (Markdown)](docs/GUIDE.md)** | Online web-readable handbook covering installation, mobile HTTPS onboarding, Dual-CA mesh pairing, WebDAV, Universal Clipboard v2, Mobile Shortcuts, Broadcast Rooms, Security UX, and troubleshooting |
 | **[LAN Deployment Guide](docs/LAN_DEPLOYMENT.md)** | Dedicated production/appliance deployment patterns, Docker LAN profile, firewall rules, and systemd/launchd/Windows service setup |
 | **[OpenAPI 3.1 Spec](api/openapi.yaml)** | Complete machine-readable REST API specification (also served live at `GET /openapi.yaml`) |
