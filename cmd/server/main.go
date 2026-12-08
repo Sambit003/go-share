@@ -702,17 +702,37 @@ func runServe(args []string, out, errOut io.Writer) error {
 		}
 	}()
 
+	var meshPKI *mesh.PKIService
 	meshRegistry := mesh.NewPeerRegistry(localNode, logger)
 	meshRegistry.SetOnPeerOnline(func(n mesh.NodeInfo) {
 		eventBroker.Publish(events.Event{
 			Type: events.TypeMeshPeerOnline,
 			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "urls": n.URLs},
 		})
+		if meshPKI != nil {
+			go meshPKI.RenewIfNeeded(ctx)
+		}
 	})
 	fileSvc.SetLocalNodeID(localNode.NodeID)
 	meshPairing, err := mesh.NewPairingService(ctx, meshRegistry, peerRepo, pqcSigner, caCertPEM)
 	if err != nil {
 		return fmt.Errorf("initialize mesh pairing service: %w", err)
+	}
+	if tlsMgr != nil {
+		meshPairing.SetCACertProvider(tlsMgr.CACertPEM)
+	}
+	if tlsMgr != nil {
+		meshPKI = mesh.NewPKIService(tlsMgr, meshPairing, meshRegistry, cfg.TLSCertsDir, logger)
+		meshPairing.SetOnAcceptPaired(func(peer domain.TrustedPeer) {
+			go func() {
+				eCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				defer cancel()
+				if _, err := meshPKI.EnrollFromPeer(eCtx, peer, false); err != nil {
+					logger.Warn("automatic mesh Sub-CA enrollment deferred", "peer_node_id", peer.NodeID, "error", err)
+				}
+			}()
+		})
+		meshPKI.StartRenewalLoop(ctx, time.Hour)
 	}
 	meshIdentitySync := mesh.NewIdentitySyncService(ctx, meshPairing, userRepo, pqcKeyRepo, tokens, logger)
 	meshCatalog, err := mesh.NewCatalogService(meshPairing, meshRegistry, fileRepo, fileSvc, logger)
@@ -840,6 +860,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		PQCSigner:          pqcSigner,
 		MeshRegistry:       meshRegistry,
 		MeshPairing:        meshPairing,
+		MeshPKI:            meshPKI,
 		MeshIdentitySync:   meshIdentitySync,
 		MeshCatalog:        meshCatalog,
 		MeshTransfers:      meshTransfers,

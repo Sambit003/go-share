@@ -57,6 +57,7 @@ type Dependencies struct {
 	PQCSigner          crypto.Signer
 	MeshRegistry       *mesh.PeerRegistry
 	MeshPairing        *mesh.PairingService
+	MeshPKI            *mesh.PKIService
 	MeshIdentitySync   *mesh.IdentitySyncService
 	MeshCatalog        *mesh.CatalogService
 	MeshTransfers      *mesh.TransferQueue
@@ -239,6 +240,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	meshH := &meshHandler{
 		registry:       deps.MeshRegistry,
 		pairing:        deps.MeshPairing,
+		pki:            deps.MeshPKI,
 		identitySync:   deps.MeshIdentitySync,
 		catalog:        deps.MeshCatalog,
 		queue:          deps.MeshTransfers,
@@ -319,6 +321,10 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodPost, "/api/v1/mesh/pair/accept", limitMW(requireAuth(http.HandlerFunc(meshH.acceptPairing))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/pair/complete", limitMW(http.HandlerFunc(meshH.completePairing)))
 	rt.handle(http.MethodDelete, "/api/v1/mesh/peers/{nodeId}", limitMW(requireAuth(http.HandlerFunc(meshH.unpairPeer))))
+	rt.handle(http.MethodGet, "/api/v1/mesh/pki/status", limitMW(requireAuth(http.HandlerFunc(meshH.pkiStatus))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/pki/challenge", limitMW(http.HandlerFunc(meshH.pkiChallenge)))
+	rt.handle(http.MethodPost, "/api/v1/mesh/pki/enroll", limitMW(http.HandlerFunc(meshH.pkiEnroll("mesh.pki.enroll"))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/pki/renew", limitMW(http.HandlerFunc(meshH.pkiEnroll("mesh.pki.renew"))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/rpc/ping", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.rpcPing))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/sync/users", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.syncUsers))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/sync/catalog", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.syncCatalog))))
