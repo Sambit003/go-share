@@ -200,6 +200,16 @@ func (s *PairingService) Now() time.Time {
 	return fn().UTC()
 }
 
+// CancelPairing immediately invalidates any active 6-digit pairing offer on this node.
+// Returns true if an active offer was present and cleared.
+func (s *PairingService) CancelPairing() bool {
+	s.mu.Lock()
+	had := s.offer != nil
+	s.offer = nil
+	s.mu.Unlock()
+	return had
+}
+
 // StartPairing opens a short-lived 6-digit pairing window on this node.
 func (s *PairingService) StartPairing(ctx context.Context, ttlSeconds int64) (*PairingOffer, error) {
 	if err := ctx.Err(); err != nil {

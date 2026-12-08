@@ -26,7 +26,7 @@ import {
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { FileGridCard, FileTableRow, FileTypeIcon } from "@/components/file-list-items";
-import { useMesh, useSSE, useUploadActions } from "@/components/providers";
+import { useMesh, useSecurityUX, useSSE, useUploadActions } from "@/components/providers";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -75,6 +75,7 @@ function FilesWorkspace() {
   const { selfNode, peers, peerDisplayName } = useMesh();
   const { eventTick } = useSSE();
   const { enqueueUploads } = useUploadActions();
+  const { privacyMode, requestSudo } = useSecurityUX();
 
   const [files, setFiles] = React.useState<FileRecord[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -516,6 +517,11 @@ function FilesWorkspace() {
   };
 
   const handleEmptyTrash = async () => {
+    const sudoToken = await requestSudo({
+      title: "Confirm Password to Empty Trash",
+      description: "Emptying Trash permanently destroys all trashed files and cannot be undone.",
+    });
+    if (!sudoToken) return;
     try {
       const res = await api.emptyTrash();
       toast.success(`Permanently purged ${res.purged} file${res.purged === 1 ? "" : "s"}`);
@@ -878,9 +884,10 @@ function FilesWorkspace() {
                       onClick={() => setFolder(target)}
                       className={cn(
                         "max-w-[140px] truncate rounded px-1.5 py-1 transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary active:scale-[0.97]",
-                        last ? "font-medium text-foreground" : "hover:text-foreground"
+                        last ? "font-medium text-foreground" : "hover:text-foreground",
+                        privacyMode && "select-none blur-[4px]"
                       )}
-                      title={seg}
+                      title={privacyMode ? undefined : seg}
                     >
                       {seg}
                     </button>
@@ -1070,7 +1077,9 @@ function FilesWorkspace() {
                     <div className="flex min-w-0 flex-1 items-center gap-3">
                       <FileTypeIcon file={f} />
                       <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm font-medium text-foreground">{f.name}</p>
+                        <p className={cn("truncate text-sm font-medium text-foreground", privacyMode && "select-none blur-[5px]")}>
+                          {f.name}
+                        </p>
                         <p className="truncate font-mono text-[11px] text-muted-foreground tabular-nums">
                           {formatBytes(f.size)}
                           {f.deleted_at ? ` · Trashed ${formatDateTime(f.deleted_at)}` : ""}
@@ -1117,6 +1126,7 @@ function FilesWorkspace() {
                 selfId={selfId}
                 pairedPeers={pairedPeers}
                 isSelected={selectedIds.has(f.id)}
+                privacyMode={privacyMode}
                 peerDisplayName={peerDisplayName}
                 onQuickLook={setQuickLookIndex}
                 onToggleSelect={toggleSelect}
@@ -1163,6 +1173,7 @@ function FilesWorkspace() {
                   selfId={selfId}
                   pairedPeers={pairedPeers}
                   isSelected={selectedIds.has(f.id)}
+                  privacyMode={privacyMode}
                   peerDisplayName={peerDisplayName}
                   onQuickLook={setQuickLookIndex}
                   onToggleSelect={toggleSelect}

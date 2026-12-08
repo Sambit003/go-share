@@ -31,6 +31,13 @@ type AuthResult struct {
 	Tokens auth.TokenPair `json:"tokens"`
 }
 
+// SudoResult is returned after password re-verification for step-up actions.
+type SudoResult struct {
+	Verified  bool      `json:"verified"`
+	SudoToken string    `json:"sudo_token"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
 // AuthService coordinates user registration, login, and token refresh.
 type AuthService struct {
 	users            repository.UserRepository
@@ -157,4 +164,44 @@ func (s *AuthService) Refresh(ctx context.Context, refreshToken string) (*auth.T
 // GetProfile returns the authenticated user's profile.
 func (s *AuthService) GetProfile(ctx context.Context, userID string) (*domain.User, error) {
 	return s.users.GetByID(ctx, userID)
+}
+
+// RefreshTTL returns the configured refresh token duration (defaults to 7 days when unset).
+func (s *AuthService) RefreshTTL() time.Duration {
+	if s.tokens != nil && s.tokens.RefreshTTL() > 0 {
+		return s.tokens.RefreshTTL()
+	}
+	return 7 * 24 * time.Hour
+}
+
+// VerifyPassword re-authenticates an already signed-in user and issues a short-lived sudo token.
+func (s *AuthService) VerifyPassword(ctx context.Context, userID, password string, ttl time.Duration) (*SudoResult, error) {
+	if strings.TrimSpace(userID) == "" || password == "" {
+		return nil, domain.ErrInvalidCredentials
+	}
+	user, err := s.users.GetByID(ctx, userID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			if s.dummyHash != "" {
+				_ = s.hasher.Verify(s.dummyHash, password)
+			}
+			return nil, domain.ErrInvalidCredentials
+		}
+		return nil, err
+	}
+	if !s.hasher.Verify(user.PasswordHash, password) {
+		return nil, domain.ErrInvalidCredentials
+	}
+	if ttl <= 0 {
+		ttl = 3 * time.Minute
+	}
+	sudoTok, exp, err := s.tokens.IssueSudo(user.ID, user.Email, ttl)
+	if err != nil {
+		return nil, err
+	}
+	return &SudoResult{
+		Verified:  true,
+		SudoToken: sudoTok,
+		ExpiresAt: exp,
+	}, nil
 }

@@ -1,10 +1,10 @@
 "use client";
 
 import * as React from "react";
-import { Check, Copy, Flame, Lock, RefreshCw, Send } from "lucide-react";
+import { Check, Copy, Eye, EyeOff, Flame, Lock, RefreshCw, Send } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
-import { useMesh, useSSE } from "@/components/providers";
+import { useMesh, useSecurityUX, useSSE } from "@/components/providers";
 import { Button } from "@/components/ui/button";
 import { HoldButton } from "@/components/ui/hold-button";
 import { Progress } from "@/components/ui/progress";
@@ -21,8 +21,10 @@ const TEXT_ENCODER = typeof TextEncoder !== "undefined" ? new TextEncoder() : nu
 function ClipboardWorkspace() {
   const { peerDisplayName } = useMesh();
   const { eventTick } = useSSE();
+  const { privacyMode } = useSecurityUX();
   const [text, setText] = React.useState("");
   const [dirty, setDirty] = React.useState(false);
+  const [revealed, setRevealed] = React.useState(false);
   const [remotePending, setRemotePending] = React.useState(false);
   const [ttl, setTtl] = React.useState("300");
   const [gossip, setGossip] = React.useState(true);
@@ -54,6 +56,7 @@ function ClipboardWorkspace() {
       setMeta(snip);
       setText(snip ? snip.text : "");
       setDirty(false);
+      setRevealed(false);
       setRemotePending(false);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
@@ -85,6 +88,13 @@ function ClipboardWorkspace() {
     return () => window.clearTimeout(timer);
   }, [meta?.expires_at]);
 
+  // Re-mask automatically whenever global Privacy Mode turns on
+  React.useEffect(() => {
+    if (privacyMode) setRevealed(false);
+  }, [privacyMode]);
+
+  const isMasked = text.length > 0 && (privacyMode || !revealed);
+
   const byteLen = React.useMemo(() => {
     if (!text) return 0;
     return TEXT_ENCODER ? TEXT_ENCODER.encode(text).length : text.length;
@@ -106,6 +116,7 @@ function ClipboardWorkspace() {
       const saved = await api.setClipboard(text, parseInt(ttl, 10) || 300, gossip);
       setMeta(saved);
       setDirty(false);
+      setRevealed(false);
       setRemotePending(false);
       toast.success(gossip ? "Encrypted in RAM & synced to paired nodes" : "Encrypted in local RAM");
     } catch (err) {
@@ -135,6 +146,7 @@ function ClipboardWorkspace() {
       setText("");
       setMeta(null);
       setDirty(false);
+      setRevealed(false);
       setRemotePending(false);
       toast.success("Clipboard wiped from RAM");
     } catch (err) {
@@ -153,9 +165,23 @@ function ClipboardWorkspace() {
             AES-256-GCM volatile RAM buffer · never touches disk · auto-zeroed on expiry
           </p>
         </div>
-        <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
-          <Lock className="h-3.5 w-3.5" /> Zero-Disk RAM
-        </span>
+        <div className="flex shrink-0 items-center gap-2">
+          {text.length > 0 && !privacyMode && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 gap-1.5 text-xs"
+              onClick={() => setRevealed((v) => !v)}
+            >
+              {revealed ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              {revealed ? "Hide" : "Reveal"}
+            </Button>
+          )}
+          <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <Lock className="h-3.5 w-3.5" /> Zero-Disk RAM
+          </span>
+        </div>
       </div>
 
       {remotePending && (
@@ -169,16 +195,51 @@ function ClipboardWorkspace() {
 
       {/* Single Clean Surface: Editor + Integrated Control Footer */}
       <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
-        <Textarea
-          rows={7}
-          placeholder="Paste code, tokens, links, or notes to sync across your paired LAN devices..."
-          className="min-h-[11rem] resize-none rounded-none border-0 bg-transparent p-4 font-mono text-sm leading-relaxed shadow-none focus-visible:ring-0 sm:min-h-[16rem] sm:p-5"
-          value={text}
-          onChange={(e) => {
-            setText(e.target.value);
-            setDirty(true);
-          }}
-        />
+        <div className="relative">
+          <Textarea
+            rows={7}
+            placeholder="Paste code, tokens, links, or notes to sync across your paired LAN devices..."
+            className={cn(
+              "min-h-[11rem] resize-none rounded-none border-0 bg-transparent p-4 font-mono text-sm leading-relaxed shadow-none focus-visible:ring-0 sm:min-h-[16rem] sm:p-5",
+              isMasked && "pointer-events-none select-none blur-md"
+            )}
+            aria-hidden={isMasked || undefined}
+            tabIndex={isMasked ? -1 : undefined}
+            value={isMasked ? "••••••••••••••••••••••••••••••••••••••••••••••" : text}
+            onChange={(e) => {
+              if (isMasked) return;
+              setText(e.target.value);
+              setDirty(true);
+            }}
+          />
+          {isMasked && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-card/65 p-4 text-center backdrop-blur-sm">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                <EyeOff className="h-4 w-4 text-muted-foreground" />
+                <span>
+                  {privacyMode
+                    ? "Clipboard masked in Privacy Mode"
+                    : `Encrypted RAM snippet hidden (${formatBytes(byteLen)})`}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <Button type="button" size="sm" variant="secondary" onClick={handleCopy}>
+                  {copied ? (
+                    <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  Copy Without Revealing
+                </Button>
+                {!privacyMode && (
+                  <Button type="button" size="sm" variant="outline" onClick={() => setRevealed(true)}>
+                    <Eye className="h-3.5 w-3.5" /> Reveal to Edit
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
 
         <div className="space-y-4 border-t border-border/60 bg-background/40 p-4">
           <div className="space-y-1.5">

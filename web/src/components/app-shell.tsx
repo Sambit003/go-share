@@ -6,10 +6,13 @@ import { usePathname, useRouter } from "next/navigation";
 import { useTheme } from "next-themes";
 import {
   Clipboard,
+  Eye,
+  EyeOff,
   FileText,
   FolderOpen,
   HardDrive,
   Inbox,
+  Lock,
   LogOut,
   Moon,
   Network,
@@ -21,7 +24,8 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { BrandLogo, BrandWordmark } from "@/components/brand-logo";
-import { useAuth, useMesh, useSSE } from "@/components/providers";
+import { useAuth, useMesh, useSecurityUX, useSSE, useUploads } from "@/components/providers";
+import { VaultLockScreen } from "@/components/security-dialogs";
 import { UploadDock } from "@/components/upload-dock";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -251,6 +255,7 @@ const CommandPalette = React.memo(function CommandPalette({
 }) {
   const { user, logout } = useAuth();
   const { peers, refreshPeers } = useMesh();
+  const { privacyMode, togglePrivacyMode, lockVault } = useSecurityUX();
   const router = useRouter();
   const { resolvedTheme } = useTheme();
   const [cmdQuery, setCmdQuery] = React.useState("");
@@ -292,17 +297,19 @@ const CommandPalette = React.memo(function CommandPalette({
       }
     }
 
-    for (const f of recentFiles) {
-      const full = f.folder_path ? `${f.folder_path}/${f.name}` : f.name;
-      if (!q || full.toLowerCase().includes(q)) {
-        items.push({
-          id: `file:${f.id}`,
-          group: "Files",
-          label: f.name,
-          meta: `${f.folder_path ? `${f.folder_path} · ` : ""}${formatBytes(f.size)}`,
-          icon: <FileText className="h-4 w-4 text-muted-foreground" />,
-          run: () => router.push(f.folder_path ? `/?folder=${encodeURIComponent(f.folder_path)}` : "/"),
-        });
+    if (!privacyMode) {
+      for (const f of recentFiles) {
+        const full = f.folder_path ? `${f.folder_path}/${f.name}` : f.name;
+        if (!q || full.toLowerCase().includes(q)) {
+          items.push({
+            id: `file:${f.id}`,
+            group: "Files",
+            label: f.name,
+            meta: `${f.folder_path ? `${f.folder_path} · ` : ""}${formatBytes(f.size)}`,
+            icon: <FileText className="h-4 w-4 text-muted-foreground" />,
+            run: () => router.push(f.folder_path ? `/?folder=${encodeURIComponent(f.folder_path)}` : "/"),
+          });
+        }
       }
     }
 
@@ -325,6 +332,21 @@ const CommandPalette = React.memo(function CommandPalette({
     }
 
     const actions: PaletteEntry[] = [
+      {
+        id: "act:privacy",
+        group: "Actions",
+        label: privacyMode ? "Disable Privacy / Screen-Share Mode" : "Enable Privacy / Screen-Share Mode",
+        meta: "⇧⌘P",
+        icon: privacyMode ? (
+          <Eye className="h-4 w-4 text-amber-500" />
+        ) : (
+          <EyeOff className="h-4 w-4 text-muted-foreground" />
+        ),
+        run: () => {
+          togglePrivacyMode();
+          toast.info(privacyMode ? "Privacy Mode off" : "Privacy Mode on — sensitive data masked");
+        },
+      },
       {
         id: "act:theme",
         group: "Actions",
@@ -350,6 +372,16 @@ const CommandPalette = React.memo(function CommandPalette({
     ];
     if (user) {
       actions.push({
+        id: "act:lock",
+        group: "Actions",
+        label: "Lock Vault",
+        meta: "⇧⌘L",
+        icon: <Lock className="h-4 w-4 text-foreground" />,
+        run: () => {
+          lockVault();
+        },
+      });
+      actions.push({
         id: "act:logout",
         group: "Actions",
         label: "Sign Out",
@@ -364,7 +396,21 @@ const CommandPalette = React.memo(function CommandPalette({
     }
 
     return items;
-  }, [open, cmdQuery, recentFiles, peers, resolvedTheme, onToggleTheme, refreshPeers, user, logout, router]);
+  }, [
+    open,
+    cmdQuery,
+    recentFiles,
+    peers,
+    resolvedTheme,
+    onToggleTheme,
+    refreshPeers,
+    user,
+    logout,
+    router,
+    privacyMode,
+    togglePrivacyMode,
+    lockVault,
+  ]);
 
   React.useEffect(() => {
     setCmdIndex(0);
@@ -486,6 +532,8 @@ export function AppShell({
   const { user, authLoading, logout } = useAuth();
   const { selfNode, peers } = useMesh();
   const { sseStatus, eventTick } = useSSE();
+  const { privacyMode, togglePrivacyMode, vaultLocked, lockVault, unlockVaultWithPassword } = useSecurityUX();
+  const { uploads } = useUploads();
   const pathname = usePathname();
   const { resolvedTheme, setTheme } = useTheme();
   const [cmdOpen, setCmdOpen] = React.useState(false);
@@ -525,17 +573,29 @@ export function AppShell({
     tag.setAttribute("content", color);
   }, [resolvedTheme]);
 
-  // Global Cmd/Ctrl+K command palette shortcut (0ms open/close)
+  // Global shortcuts: Cmd/Ctrl+K palette, Cmd/Ctrl+Shift+P Privacy Mode, Cmd/Ctrl+Shift+L Lock Vault
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === "k" && !e.shiftKey) {
+        if (vaultLocked) return;
         e.preventDefault();
         setCmdOpen((o) => !o);
+      } else if (e.shiftKey && key === "p") {
+        e.preventDefault();
+        togglePrivacyMode();
+        toast.info(!privacyMode ? "Privacy Mode on — sensitive data masked" : "Privacy Mode off");
+      } else if (e.shiftKey && key === "l" && user && !vaultLocked) {
+        e.preventDefault();
+        setCmdOpen(false);
+        lockVault();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [vaultLocked, togglePrivacyMode, privacyMode, user, lockVault]);
 
   const toggleTheme = React.useCallback(() => {
     setTheme(resolvedTheme === "dark" ? "light" : "dark");
@@ -556,6 +616,24 @@ export function AppShell({
 
   if (!user && !allowGuest) {
     return <AuthGate />;
+  }
+
+  const activeUploadCount = uploads.filter(
+    (u) => u.status === "uploading" || u.status === "queued" || u.status === "paused"
+  ).length;
+
+  // When the vault is locked, unmount page children completely so decrypted clipboard/files
+  // are never present in the DOM while background uploads continue safely inside AppStateProvider.
+  if (user && vaultLocked) {
+    return (
+      <VaultLockScreen
+        userEmail={user.email}
+        nodeName={selfNode?.name}
+        activeUploadCount={activeUploadCount}
+        onUnlock={unlockVaultWithPassword}
+        onLogout={logout}
+      />
+    );
   }
 
   const isDark = resolvedTheme === "dark";
@@ -648,18 +726,32 @@ export function AppShell({
           )}
 
           {user && (
-            <div className="flex items-center justify-between gap-2 pt-0.5">
-              <span className="truncate text-[11px] text-muted-foreground">{user.email}</span>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
-                onClick={logout}
-                title="Sign Out"
-                aria-label="Sign Out"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-              </Button>
+            <div className="flex items-center justify-between gap-1 pt-0.5">
+              <span className={cn("truncate text-[11px] text-muted-foreground", privacyMode && "blur-[4px] select-none")}>
+                {user.email}
+              </span>
+              <div className="flex shrink-0 items-center gap-0.5">
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                  onClick={lockVault}
+                  title="Lock Vault (⇧⌘L)"
+                  aria-label="Lock Vault"
+                >
+                  <Lock className="h-3.5 w-3.5" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                  onClick={logout}
+                  title="Sign Out"
+                  aria-label="Sign Out"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                </Button>
+              </div>
             </div>
           )}
         </div>
@@ -711,6 +803,40 @@ export function AppShell({
             ) : (
               <Button size="sm" variant="outline" asChild>
                 <Link href="/">Sign In</Link>
+              </Button>
+            )}
+
+            <Button
+              variant={privacyMode ? "secondary" : "ghost"}
+              size="sm"
+              className={cn(
+                "h-8 gap-1.5 px-2 text-xs",
+                privacyMode
+                  ? "border border-amber-500/40 bg-amber-500/10 text-amber-600 hover:bg-amber-500/20 dark:text-amber-400"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+              onClick={() => {
+                togglePrivacyMode();
+                toast.info(!privacyMode ? "Privacy Mode on — sensitive data masked" : "Privacy Mode off");
+              }}
+              title="Privacy / Screen-Share Mode (⇧⌘P)"
+              aria-label={privacyMode ? "Disable Privacy Mode" : "Enable Privacy Mode"}
+              aria-pressed={privacyMode}
+            >
+              {privacyMode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              <span className="hidden md:inline">{privacyMode ? "Private" : "Mask"}</span>
+            </Button>
+
+            {user && (
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                onClick={lockVault}
+                title="Lock Vault (⇧⌘L)"
+                aria-label="Lock Vault"
+              >
+                <Lock className="h-4 w-4" />
               </Button>
             )}
 
