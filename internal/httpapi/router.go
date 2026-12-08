@@ -21,6 +21,7 @@ import (
 	"go-share/internal/service"
 	"go-share/internal/storage"
 	"go-share/internal/tlsutil"
+	"go-share/internal/webdav"
 	"go-share/internal/webui"
 )
 
@@ -76,7 +77,8 @@ type route struct {
 }
 
 type router struct {
-	routes []route
+	routes     []route
+	davHandler http.Handler
 }
 
 func (rt *router) handle(method, pattern string, handler http.Handler) {
@@ -90,6 +92,10 @@ func (rt *router) handle(method, pattern string, handler http.Handler) {
 func (rt *router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(r.URL.Path, "/_next/") {
 		webui.ServeNextAsset(w, r)
+		return
+	}
+	if rt.davHandler != nil && (r.URL.Path == webdav.Prefix || strings.HasPrefix(r.URL.Path, webdav.Prefix+"/")) {
+		rt.davHandler.ServeHTTP(w, r)
 		return
 	}
 
@@ -271,6 +277,18 @@ func NewHandler(deps Dependencies) http.Handler {
 	limitMW := limiter.Middleware(deps.TrustedProxies)
 	dropLimiter := NewRateLimiter(deps.DropRateLimitRPS, deps.DropRateLimitBurst)
 	dropLimitMW := dropLimiter.Middleware(deps.TrustedProxies)
+
+	if deps.AuthService != nil && deps.FileService != nil {
+		davH := webdav.NewHandler(webdav.Options{
+			AuthService:    deps.AuthService,
+			FileService:    deps.FileService,
+			Tokens:         deps.Tokens,
+			MaxUploadBytes: deps.MaxUploadBytes,
+			RequireTLS:     deps.TLSMode != "" && deps.TLSMode != tlsutil.ModeOff,
+			Logger:         deps.Logger,
+		})
+		rt.davHandler = limitMW(davH)
+	}
 
 	// Embedded air-gapped Next.js + shadcn/ui LAN Web Portal & public share landing pages
 	rt.handle(http.MethodGet, "/", http.HandlerFunc(webui.ServeIndex))
