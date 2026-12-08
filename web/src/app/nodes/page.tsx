@@ -22,7 +22,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { HoldButton } from "@/components/ui/hold-button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { api, MeshTransferJob, PairingOffer } from "@/lib/api";
+import { api, MeshPKIStatus, MeshTransferJob, PairingOffer } from "@/lib/api";
 import { isSafeHTTPURL, safeCopyText } from "@/lib/preview";
 import { cn, formatDateTime, truncateHash } from "@/lib/utils";
 
@@ -48,6 +48,8 @@ function MeshNodesWorkspace() {
   const [peerURL, setPeerURL] = React.useState("");
   const [pairCode, setPairCode] = React.useState("");
   const [expectedFP, setExpectedFP] = React.useState("");
+  const [expectedRootCAFP, setExpectedRootCAFP] = React.useState("");
+  const [pkiStatus, setPkiStatus] = React.useState<MeshPKIStatus | null>(null);
   const [scannerOpen, setScannerOpen] = React.useState(false);
   const [transfers, setTransfers] = React.useState<MeshTransferJob[]>([]);
   const [busy, setBusy] = React.useState(false);
@@ -75,11 +77,21 @@ function MeshNodesWorkspace() {
     }
   }, []);
 
+  const loadPKI = React.useCallback(async () => {
+    try {
+      const st = await api.getPKIStatus();
+      setPkiStatus(st);
+    } catch {
+      // ignore if TLS/PKI unavailable
+    }
+  }, []);
+
   // Initial load on mount
   React.useEffect(() => {
     void refreshPeers();
     void loadTransfers();
-  }, [refreshPeers, loadTransfers]);
+    void loadPKI();
+  }, [refreshPeers, loadTransfers, loadPKI]);
 
   // Only refresh transfers on transfer_progress (providers.tsx already refreshes peers on mesh.peer_online)
   const transferTick = eventTick["mesh.transfer_progress"] || 0;
@@ -148,18 +160,25 @@ function MeshNodesWorkspace() {
     const targetURL = peerURL.trim();
     const targetCode = pairCode.trim();
     const targetFP = expectedFP.trim();
+    const targetCAFP = expectedRootCAFP.trim();
     if (!isSafeHTTPURL(targetURL) || targetCode.length !== 6) {
       toast.error("Enter a valid http(s) peer URL and 6-digit pairing code");
       return;
     }
     setBusy(true);
     try {
-      const paired = await api.acceptPairing(targetURL, targetCode, targetFP || undefined);
+      const paired = await api.acceptPairing(
+        targetURL,
+        targetCode,
+        targetFP || undefined,
+        targetCAFP || undefined
+      );
       setPairCode("");
       setPeerURL("");
       setExpectedFP("");
-      toast.success(`Paired with ${paired.name || paired.node_id}`);
-      await refreshPeers();
+      setExpectedRootCAFP("");
+      toast.success(`Paired with ${paired.name || paired.node_id} (auto-enrolling mesh Sub-CA)`);
+      await Promise.all([refreshPeers(), loadPKI()]);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Pairing failed");
     } finally {
@@ -167,15 +186,16 @@ function MeshNodesWorkspace() {
     }
   };
 
-  // Fill pairing fields from QR and let the user explicitly confirm with "Pair Node" (prevents silent pairing via malicious QR)
+  // Fill pairing fields from QR (including root_ca_fp & pqc_fp pins) and let the user confirm with "Pair Node"
   const handleScannedPairingQR = React.useCallback((raw: string) => {
     try {
-      const parsed = JSON.parse(raw) as { url?: string; code?: string; pqc_fp?: string };
+      const parsed = JSON.parse(raw) as { url?: string; code?: string; pqc_fp?: string; root_ca_fp?: string };
       if (isSafeHTTPURL(parsed.url) && parsed.code && /^\d{6}$/.test(parsed.code)) {
         setPeerURL(parsed.url);
         setPairCode(parsed.code);
         setExpectedFP(typeof parsed.pqc_fp === "string" ? parsed.pqc_fp : "");
-        toast.info(`Scanned pairing QR for ${parsed.url} — review and tap "Pair Node" to confirm`);
+        setExpectedRootCAFP(typeof parsed.root_ca_fp === "string" ? parsed.root_ca_fp : "");
+        toast.info(`Scanned pinned pairing QR for ${parsed.url} — review and tap "Pair Node" to confirm`);
         return;
       }
     } catch {
@@ -307,7 +327,14 @@ function MeshNodesWorkspace() {
 
         <div className="min-w-0 space-y-1">
           <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Node ID</dt>
-          <dd className="truncate font-mono text-sm font-medium text-foreground">{selfNode?.node_id || "—"}</dd>
+          <dd className="flex flex-wrap items-center gap-2">
+            <span className="truncate font-mono text-sm font-medium text-foreground">{selfNode?.node_id || "—"}</span>
+            {pkiStatus && (
+              <Badge variant={pkiStatus.role === "founder" ? "default" : pkiStatus.role === "standby" ? "success" : "secondary"}>
+                {pkiStatus.role === "founder" ? "Founder CA₁" : pkiStatus.role === "standby" ? "Standby CA₂" : "Member"}
+              </Badge>
+            )}
+          </dd>
           <p className="text-xs text-muted-foreground">mDNS + direct HTTP liveness</p>
         </div>
 
@@ -487,6 +514,11 @@ function MeshNodesWorkspace() {
                   </Button>
                 </div>
                 <p className="break-all font-mono text-xs text-muted-foreground">{offer.url || selfLANURL}</p>
+                {offer.root_ca_fingerprint_short && (
+                  <p className="font-mono text-[11px] text-muted-foreground">
+                    Root CA: <span className="text-foreground">{offer.root_ca_fingerprint_short}</span>
+                  </p>
+                )}
                 <p className="text-[11px] text-muted-foreground tabular-nums">
                   Expires {formatDateTime(offer.expires_at)}
                 </p>
@@ -533,6 +565,32 @@ function MeshNodesWorkspace() {
                 Pair Node
               </Button>
             </div>
+            {(expectedRootCAFP || expectedFP) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-[11px] text-emerald-700 dark:text-emerald-300">
+                <span className="truncate font-mono">
+                  Pinned{expectedRootCAFP ? ` CA:${expectedRootCAFP.slice(0, 8)}…` : ""}
+                  {expectedFP ? ` PQC:${expectedFP.slice(0, 8)}…` : ""}
+                </span>
+                <button
+                  type="button"
+                  className="underline underline-offset-2 hover:opacity-80"
+                  onClick={() => {
+                    setExpectedFP("");
+                    setExpectedRootCAFP("");
+                  }}
+                >
+                  Clear pin
+                </button>
+              </div>
+            )}
+            <Input
+              autoCapitalize="none"
+              autoCorrect="off"
+              placeholder="Optional: Peer Root CA SHA-256 prefix (anti-MITM pin on shared Wi-Fi)"
+              className="font-mono text-xs"
+              value={expectedRootCAFP}
+              onChange={(e) => setExpectedRootCAFP(e.target.value)}
+            />
           </div>
         </div>
       </section>

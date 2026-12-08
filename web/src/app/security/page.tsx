@@ -1,23 +1,26 @@
 "use client";
 
 import * as React from "react";
-import { Check, Copy, Download, FileKey2, RefreshCw } from "lucide-react";
+import { AlertTriangle, Check, Copy, Download, FileKey2, RefreshCw, RotateCw, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { HoldButton } from "@/components/ui/hold-button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api, AuditEntry } from "@/lib/api";
+import { api, AuditEntry, MeshPKIStatus } from "@/lib/api";
 import { safeCopyText } from "@/lib/preview";
 import { cn, formatDateTime, truncateHash } from "@/lib/utils";
 
 function SecurityAuditWorkspace() {
   const [cryptoInfo, setCryptoInfo] = React.useState<Record<string, unknown> | null>(null);
   const [netInfo, setNetInfo] = React.useState<Record<string, unknown> | null>(null);
+  const [pkiStatus, setPkiStatus] = React.useState<MeshPKIStatus | null>(null);
   const [auditEntries, setAuditEntries] = React.useState<AuditEntry[]>([]);
   const [auditTotal, setAuditTotal] = React.useState(0);
   const [refreshing, setRefreshing] = React.useState(false);
+  const [rotatingRoot, setRotatingRoot] = React.useState(false);
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
   const copyTimerRef = React.useRef<number | null>(null);
   const abortRef = React.useRef<AbortController | null>(null);
@@ -35,14 +38,16 @@ function SecurityAuditWorkspace() {
     abortRef.current = controller;
     setRefreshing(true);
     try {
-      const [c, n, a] = await Promise.all([
+      const [c, n, a, p] = await Promise.all([
         api.getCryptoInfo(controller.signal).catch(() => null),
         api.getNetworkInfo(controller.signal).catch(() => null),
         api.getAuditLog(50, 0, controller.signal).catch(() => null),
+        api.getPKIStatus(controller.signal).catch(() => null),
       ]);
       if (controller.signal.aborted) return;
       if (c) setCryptoInfo(c);
       if (n) setNetInfo(n);
+      if (p) setPkiStatus(p);
       if (a) {
         setAuditEntries(a.items || []);
         setAuditTotal(a.total || 0);
@@ -70,6 +75,32 @@ function SecurityAuditWorkspace() {
       toast.success(label);
     });
   };
+
+  const handleRotateRoot = async () => {
+    setRotatingRoot(true);
+    try {
+      const res = await api.rotateRootCA();
+      if (res.has_transition_cross_cert) {
+        toast.success(`Rotated Mesh Root CA (${res.new_fingerprint_short}) with 90-day zero-downtime transition CrossCert`);
+      } else if (res.upgraded_from_v1) {
+        toast.success(`Upgraded legacy v1 CA to v2 Mesh PKI (${res.new_fingerprint_short}) — re-trust /ca.crt once`);
+      } else {
+        toast.success(`Rotated Mesh Root CA (${res.new_fingerprint_short})`);
+      }
+      await loadAll();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Root CA rotation failed");
+    } finally {
+      setRotatingRoot(false);
+    }
+  };
+
+  const pkiRoleLabel =
+    pkiStatus?.role === "founder"
+      ? "Founder CA₁"
+      : pkiStatus?.role === "standby"
+      ? "Standby CA₂"
+      : "Mesh Member";
 
   const tlsMode = String(cryptoInfo?.tls_mode || "off");
   const isTLSAuto = tlsMode === "auto";
@@ -171,6 +202,136 @@ function SecurityAuditWorkspace() {
           </dd>
         </div>
       </dl>
+
+      {/* Cloned NodeID Security Alert */}
+      {pkiStatus?.cloned_node_detected && (
+        <div
+          role="alert"
+          className="flex items-start gap-3 rounded-xl border border-destructive/50 bg-destructive/10 px-4 py-3.5 text-sm text-destructive"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div className="min-w-0 space-y-0.5">
+            <p className="font-semibold">Duplicate NodeID Clone Detected on LAN</p>
+            <p className="text-xs text-destructive/90">
+              Another host announced this node&apos;s exact ML-DSA-87 NodeID with a different ephemeral boot nonce
+              (copied signing key or cloned VM). Inspect the audit log and regenerate signing keys on any cloned machine.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Dual-CA & Per-Node Sub-CA Mesh PKI Panel */}
+      {pkiStatus && isTLSAuto && (
+        <section className="space-y-4 border-b border-border/60 pb-8">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-500" />
+                <h2 className="text-sm font-semibold tracking-tight">Mesh PKI &amp; Dual-CA Status</h2>
+                <Badge variant={pkiStatus.role === "founder" ? "default" : pkiStatus.role === "standby" ? "success" : "secondary"}>
+                  {pkiRoleLabel}
+                </Badge>
+                <Badge variant={pkiStatus.hierarchy_version >= 2 ? "outline" : "warning"}>
+                  v{pkiStatus.hierarchy_version} {pkiStatus.cert_info?.legacy_v1_root ? "(legacy)" : "3-tier"}
+                </Badge>
+                <span className="font-mono text-xs text-muted-foreground tabular-nums">epoch #{pkiStatus.epoch}</span>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                3-tier Name-Constrained LAN PKI — trust once on mobile, auto-enrolls paired nodes &amp; survives Founder offline via Standby CA₂.
+              </p>
+            </div>
+            <HoldButton
+              disabled={rotatingRoot}
+              onConfirm={handleRotateRoot}
+              holdingLabel={
+                <>
+                  <RotateCw className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" /> Rotating Root CA...
+                </>
+              }
+            >
+              <RotateCw className="h-3.5 w-3.5" /> Hold to Rotate Root CA
+            </HoldButton>
+          </div>
+
+          <dl className="grid grid-cols-1 gap-4 rounded-xl border border-border/80 bg-card p-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="min-w-0 space-y-1">
+              <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                Verify (OS) CA SHA-256
+              </dt>
+              <dd className="flex items-center gap-1.5">
+                <code className="truncate font-mono text-xs font-semibold text-foreground">
+                  {pkiStatus.cert_info?.ca_fingerprint_short || "—"}
+                </code>
+                {pkiStatus.cert_info?.ca_fingerprint_sha256 && (
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
+                    onClick={() =>
+                      copyCommand(
+                        "ca-fp-full",
+                        pkiStatus.cert_info?.ca_fingerprint_sha256 || "",
+                        "Copied full Root CA SHA-256"
+                      )
+                    }
+                    aria-label="Copy Root CA SHA-256"
+                    title="Copy full Root CA SHA-256"
+                  >
+                    {copiedKey === "ca-fp-full" ? (
+                      <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                  </Button>
+                )}
+              </dd>
+              <p className="text-[11px] text-muted-foreground">Match against iOS/Android OS cert prompt</p>
+            </div>
+
+            <div className="min-w-0 space-y-1">
+              <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Per-Node Sub-CA</dt>
+              <dd className="font-mono text-xs font-medium text-foreground tabular-nums">
+                {pkiStatus.cert_info?.subca_not_after
+                  ? `Expires ${formatDateTime(pkiStatus.cert_info.subca_not_after)}`
+                  : pkiStatus.cert_info?.legacy_v1_root
+                  ? "Legacy v1 (rotate to enable)"
+                  : "Auto-managed"}
+              </dd>
+              <p className="text-[11px] text-muted-foreground">
+                {pkiStatus.needs_renewal ? "Renewal queued (<=15d left)" : "Critical LAN Name Constraints"}
+              </p>
+            </div>
+
+            <div className="min-w-0 space-y-1">
+              <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Standby / CrossCert</dt>
+              <dd className="font-mono text-xs font-medium text-foreground tabular-nums">
+                {pkiStatus.has_standby_cross_cert && pkiStatus.standby_cross_not_after
+                  ? `CA₂ active · ${formatDateTime(pkiStatus.standby_cross_not_after)}`
+                  : pkiStatus.standby_node_id
+                  ? `Standby ${pkiStatus.standby_node_id.slice(0, 10)}…`
+                  : pkiStatus.cert_info?.has_cross_cert
+                  ? "Transition CrossCert active"
+                  : "Single node (pair for CA₂)"}
+              </dd>
+              <p className="text-[11px] text-muted-foreground">
+                {pkiStatus.can_sign_subca ? "Can sign peer Sub-CAs" : "Enrolls from CA₁ / CA₂"}
+              </p>
+            </div>
+
+            <div className="min-w-0 space-y-1">
+              <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Mesh ID &amp; Clock</dt>
+              <dd className="truncate font-mono text-xs font-medium text-foreground">
+                {pkiStatus.mesh_id || "—"}
+              </dd>
+              <p className="text-[11px] text-muted-foreground tabular-nums">
+                {pkiStatus.clock_offset_sec !== 0
+                  ? `RTC offset ${pkiStatus.clock_offset_sec > 0 ? "+" : ""}${pkiStatus.clock_offset_sec}s`
+                  : "Clock synced"}
+              </p>
+            </div>
+          </dl>
+        </section>
+      )}
 
       {/* Quick Artifact Downloads & Local CA Instructions */}
       <section className="space-y-4 border-b border-border/60 pb-8">

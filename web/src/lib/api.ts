@@ -72,9 +72,56 @@ export interface PairingOffer {
   code: string;
   url?: string;
   fingerprint_sha384: string;
+  root_ca_fingerprint_sha256?: string;
+  root_ca_fingerprint_short?: string;
   qr_payload?: string;
   qr_svg?: string;
   expires_at: string;
+}
+
+export interface MeshPKICertInfo {
+  ca_fingerprint_sha256: string;
+  ca_fingerprint_sha384: string;
+  ca_fingerprint_short?: string;
+  hierarchy_version: number;
+  legacy_v1_root?: boolean;
+  subca_subject_cn?: string;
+  subca_not_after?: string;
+  has_cross_cert?: boolean;
+  cross_cert_not_after?: string;
+  allow_cgnat?: boolean;
+  san_hostnames: string[];
+  san_ips: string[];
+  preferred_groups: string[];
+  not_after: string;
+}
+
+export interface MeshPKIStatus {
+  mesh_id: string;
+  epoch: number;
+  role: "founder" | "standby" | "member" | string;
+  primary_node_id?: string;
+  standby_node_id?: string;
+  has_standby_cross_cert?: boolean;
+  standby_cross_not_after?: string;
+  ca_exported_at?: number;
+  active_bridge_mesh_id?: string;
+  cloned_node_detected?: boolean;
+  hierarchy_version: number;
+  can_sign_subca: boolean;
+  can_sign_cross_cert: boolean;
+  needs_renewal: boolean;
+  clock_offset_sec: number;
+  high_water_utc: number;
+  cert_info?: MeshPKICertInfo;
+}
+
+export interface RotateRootResult {
+  old_fingerprint_sha256: string;
+  new_fingerprint_sha256: string;
+  new_fingerprint_short: string;
+  has_transition_cross_cert: boolean;
+  upgraded_from_v1: boolean;
 }
 
 export interface MeshTransferJob {
@@ -478,11 +525,26 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ttl_seconds: ttlSeconds }),
     }),
-  acceptPairing: (peer_url: string, code: string, expected_fingerprint?: string) =>
+  acceptPairing: (
+    peer_url: string,
+    code: string,
+    expected_fingerprint?: string,
+    expected_root_ca_fp?: string
+  ) =>
     apiJSON<NodeInfo>("/api/v1/mesh/pair/accept", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ peer_url, code, expected_fingerprint }),
+      body: JSON.stringify({
+        peer_url,
+        code,
+        expected_fingerprint: expected_fingerprint || undefined,
+        expected_root_ca_fp: expected_root_ca_fp || undefined,
+      }),
+    }),
+  getPKIStatus: (signal?: AbortSignal) => apiJSON<MeshPKIStatus>("/api/v1/mesh/pki/status", { signal }),
+  rotateRootCA: () =>
+    apiJSON<RotateRootResult>("/api/v1/mesh/pki/rotate-root", {
+      method: "POST",
     }),
   unpairPeer: (nodeId: string) =>
     apiJSON<void>(`/api/v1/mesh/peers/${encodeURIComponent(nodeId)}`, { method: "DELETE" }),
