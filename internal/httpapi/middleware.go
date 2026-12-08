@@ -239,7 +239,7 @@ func CORSMiddleware(allowedOrigins []string) Middleware {
 				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, ETag, X-Request-ID, Upload-Offset, Upload-Length, Content-Range, Accept-Ranges, Location")
 				w.Header().Set("Access-Control-Max-Age", "600")
 			}
-			if r.Method == http.MethodOptions {
+			if r.Method == http.MethodOptions && r.URL.Path != "/dav" && !strings.HasPrefix(r.URL.Path, "/dav/") {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}

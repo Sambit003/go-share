@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { AlertTriangle, Check, Copy, Download, FileKey2, RefreshCw, RotateCw, ShieldCheck } from "lucide-react";
+import { AlertTriangle, Check, Copy, Download, FileKey2, HardDrive, RefreshCw, RotateCw, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Badge } from "@/components/ui/badge";
@@ -122,6 +122,21 @@ function SecurityAuditWorkspace() {
       return "http://localhost:8080/trust";
     }
   }, [netInfo]);
+
+  const davURL = React.useMemo(() => {
+    const urls = Array.isArray(netInfo?.reachable_urls) ? (netInfo.reachable_urls as string[]) : [];
+    const candidate = urls.find((u) => !u.includes("localhost") && !u.includes("127.0.0.1")) || urls[0];
+    if (candidate) {
+      return `${candidate.replace(/\/+$/, "")}/dav/`;
+    }
+    if (typeof window !== "undefined") {
+      return `${window.location.origin}/dav/`;
+    }
+    return "https://localhost:8443/dav/";
+  }, [netInfo]);
+
+  const winMountCmd = `net use Z: "${davURL}" /user:you@email.com *`;
+  const linuxMountCmd = `gio mount ${davURL.replace(/^https:\/\//i, "davs://").replace(/^http:\/\//i, "dav://")}`;
 
   const networkJSON = React.useMemo(() => (netInfo ? JSON.stringify(netInfo, null, 2) : ""), [netInfo]);
 
@@ -417,6 +432,60 @@ function SecurityAuditWorkspace() {
           </TabsContent>
           <TabsContent value="macos" className="rounded-lg border border-border/80 bg-card p-3.5">
             {renderCopyableCmd("mac", macCmd, "macOS trust command")}
+          </TabsContent>
+        </Tabs>
+      </section>
+
+      {/* Native OS Network Drive Mount (WebDAV) */}
+      <section className="space-y-4 border-b border-border/60 pb-8">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <HardDrive className="h-4 w-4 shrink-0 text-muted-foreground" />
+              <h2 className="text-sm font-semibold tracking-tight">Mount as Native Network Drive (WebDAV)</h2>
+              <Badge variant="outline">RFC 4918</Badge>
+            </div>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              Browse, edit, and drag files natively in Windows Explorer, macOS Finder, Linux Files, or iOS Files using your Go-Share email &amp; password.
+            </p>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => copyCommand("dav-url", davURL, "Copied WebDAV mount URL")}
+          >
+            {copiedKey === "dav-url" ? (
+              <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}{" "}
+            Copy /dav/ URL
+          </Button>
+        </div>
+
+        <Tabs defaultValue="win-dav" className="min-w-0">
+          <TabsList className="no-scrollbar flex w-full justify-start overflow-x-auto sm:inline-flex sm:w-auto">
+            <TabsTrigger value="win-dav">Windows Explorer</TabsTrigger>
+            <TabsTrigger value="mac-dav">macOS Finder</TabsTrigger>
+            <TabsTrigger value="ios-dav">iOS / iPadOS Files</TabsTrigger>
+            <TabsTrigger value="linux-dav">Linux Files</TabsTrigger>
+          </TabsList>
+          <TabsContent value="win-dav" className="space-y-2 rounded-lg border border-border/80 bg-card p-3.5">
+            {renderCopyableCmd("win-dav", winMountCmd, "Windows mount command")}
+            <p className="text-[11px] text-muted-foreground">
+              Or open File Explorer → Map Network Drive → paste <code className="font-mono text-foreground">{davURL}</code> (trust the local CA first with <code>go-share trust-ca</code>).
+            </p>
+          </TabsContent>
+          <TabsContent value="mac-dav" className="rounded-lg border border-border/80 bg-card p-3.5 text-xs text-muted-foreground">
+            In Finder press <strong className="text-foreground">⌘K</strong> (Go → Connect to Server), enter{" "}
+            <code className="break-all font-mono text-foreground">{davURL}</code>, and sign in as a Registered User with your Go-Share email &amp; password.
+          </TabsContent>
+          <TabsContent value="ios-dav" className="rounded-lg border border-border/80 bg-card p-3.5 text-xs text-muted-foreground">
+            Open the Apple <strong className="text-foreground">Files</strong> app → tap <strong>•••</strong> →{" "}
+            <strong>Connect to Server</strong> → enter <code className="break-all font-mono text-foreground">{davURL}</code> (install the iOS CA profile from <code>/trust</code> first).
+          </TabsContent>
+          <TabsContent value="linux-dav" className="rounded-lg border border-border/80 bg-card p-3.5">
+            {renderCopyableCmd("linux-dav", linuxMountCmd, "Linux GVFS mount command")}
           </TabsContent>
         </Tabs>
       </section>
