@@ -54,7 +54,7 @@ func runSend(args []string, out, errOut io.Writer) error {
 	flags.StringVar(&opts.folderPrefix, "folder", "", "Optional remote destination folder prefix")
 	flags.StringVar(&opts.encryptionMode, "encryption", "managed", "Encryption mode (managed or none)")
 	flags.DurationVar(&opts.discoverTimeout, "discover-timeout", 2*time.Second, "mDNS browse timeout when --to is a node name")
-	flags.Int64Var(&opts.chunkSize, "chunk-size", 256<<10, "Resumable upload chunk size in bytes")
+	flags.Int64Var(&opts.chunkSize, "chunk-size", defaultUploadChunkSize, "Resumable upload chunk size in bytes")
 
 	if err := flags.Parse(reorderPositionalAfterFlags(args, flags)); err != nil {
 		return err
@@ -77,7 +77,7 @@ func runSend(args []string, out, errOut io.Writer) error {
 			return err
 		}
 	}
-	client := newLANHTTPClient(5 * time.Minute)
+	client := newUploadHTTPClient(5 * time.Minute)
 	token, err := resolveAuthToken(ctx, client, baseURL, opts)
 	if err != nil {
 		return err
@@ -101,7 +101,7 @@ func runWatch(args []string, out, errOut io.Writer) error {
 	flags.StringVar(&opts.folderPrefix, "folder", "", "Optional remote destination folder prefix")
 	flags.StringVar(&opts.encryptionMode, "encryption", "managed", "Encryption mode (managed or none)")
 	flags.DurationVar(&opts.discoverTimeout, "discover-timeout", 2*time.Second, "mDNS browse timeout when --to is a node name")
-	flags.Int64Var(&opts.chunkSize, "chunk-size", 256<<10, "Resumable upload chunk size in bytes")
+	flags.Int64Var(&opts.chunkSize, "chunk-size", defaultUploadChunkSize, "Resumable upload chunk size in bytes")
 	flags.DurationVar(&interval, "interval", 2*time.Second, "Directory polling interval")
 	flags.BoolVar(&once, "once", false, "Run a single watch sync pass and exit")
 
@@ -135,7 +135,7 @@ func runWatch(args []string, out, errOut io.Writer) error {
 			return err
 		}
 	}
-	client := newLANHTTPClient(5 * time.Minute)
+	client := newUploadHTTPClient(5 * time.Minute)
 	token, err := resolveAuthToken(ctx, client, baseURL, opts)
 	if err != nil {
 		return err
@@ -312,7 +312,7 @@ func uploadFileResumableWithResult(ctx context.Context, client *http.Client, bas
 
 	chunkSize := opts.chunkSize
 	if chunkSize <= 0 {
-		chunkSize = 256 << 10
+		chunkSize = defaultUploadChunkSize
 	}
 	buf := make([]byte, chunkSize)
 	hasher384 := sha512.New384()
@@ -333,6 +333,7 @@ func uploadFileResumableWithResult(ctx context.Context, client *http.Client, bas
 			patchReq.Header.Set("Authorization", "Bearer "+token)
 			patchReq.Header.Set("Content-Type", "application/offset+octet-stream")
 			patchReq.Header.Set("Upload-Offset", strconv.FormatInt(offset, 10))
+			patchReq.Header.Set("Expect", "100-continue")
 			patchResp, err := client.Do(patchReq)
 			if err != nil {
 				return nil, fmt.Errorf("upload chunk at offset %d: %w", offset, err)
@@ -460,7 +461,7 @@ func resolveSendTarget(ctx context.Context, target string, timeout time.Duration
 			strings.EqualFold(strings.TrimSuffix(p.Hostname, ".local"), needle) ||
 			strings.EqualFold(p.TXT["node_name"], t) ||
 			strings.EqualFold(p.TXT["node_id"], t) {
-			if u := p.URL(); u != "" {
+			if u := peerDialURL(ctx, p); u != "" {
 				return strings.TrimRight(u, "/"), nil
 			}
 		}
