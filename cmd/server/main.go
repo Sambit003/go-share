@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -326,7 +327,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 
 	cfg, err := config.Load(envFiles...)
 	if err != nil {
-		return fmt.Errorf("load configuration: %w (tip: run `go-share init` or pass `--auto-init`)", err)
+		return formatConfigLoadError(cfgFile, err)
 	}
 
 	detached := isDetachedChild()
@@ -1074,25 +1075,110 @@ func runServe(args []string, out, errOut io.Writer) error {
 	}
 }
 
+func formatConfigLoadError(cfgFile string, err error) error {
+	if strings.TrimSpace(cfgFile) != "" {
+		return fmt.Errorf("load configuration from %s: %w", cfgFile, err)
+	}
+	return fmt.Errorf("load configuration: %w (tip: run `go-share init` or pass `--auto-init`)", err)
+}
+
+func fileExistsNonDir(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir()
+}
+
+var goShareSpecificEnvKeys = map[string]struct{}{
+	"STORAGE_MASTER_KEY": {},
+	"DB_LOCAL_DIR":       {},
+	"DB_LOCAL_SYNC":      {},
+	"TLS_CERTS_DIR":      {},
+	"SIGNING_KEY_PATH":   {},
+	"PQC_PROFILE":        {},
+	"MDNS_ENABLED":       {},
+	"MDNS_HOSTNAME":      {},
+	"MDNS_INSTANCE_NAME": {},
+	"LAN_ONLY":           {},
+	"LAN_ALLOWED_CIDRS":  {},
+	"STARTUP_QR":         {},
+	"CLIPBOARD_SYNC":     {},
+	"STORAGE_BASE_PATH":  {},
+	"AUDIT_LOG_PATH":     {},
+	"UPLOAD_SESSION_TTL": {},
+}
+
+// looksLikeGoShareEnvFile guards the legacy ./.env fallback so running go-share from an unrelated
+// project directory that happens to contain a .env file never hijacks config resolution.
+func looksLikeGoShareEnvFile(path string) bool {
+	if !fileExistsNonDir(path) {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(io.LimitReader(f, 64*1024))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			if strings.Contains(strings.ToLower(line), "go-share") {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "export ") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		}
+		idx := strings.IndexByte(line, '=')
+		if idx <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:idx])
+		val := strings.Trim(strings.TrimSpace(line[idx+1:]), `"'`)
+		if _, ok := goShareSpecificEnvKeys[key]; ok {
+			return true
+		}
+		if key == "JWT_ALG" && strings.EqualFold(val, "MLDSA87") {
+			return true
+		}
+		if key == "JWT_ISSUER" && strings.EqualFold(val, "go-share") {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveExistingConfigPath(explicit string) string {
 	if strings.TrimSpace(explicit) != "" {
 		return strings.TrimSpace(explicit)
 	}
-	if _, err := os.Stat(".env"); err == nil {
-		return ".env"
-	}
+	// 1. Prefer OS-native user configuration file (e.g. ~/.config/go-share/go-share.env) so
+	// running `go-share` from any working directory uses the user's initialized installation
+	// rather than getting hijacked by an unrelated project's local .env file.
 	if paths, err := bootstrap.ResolvePaths("", ""); err == nil {
-		if _, err := os.Stat(paths.ConfigFile); err == nil {
+		if fileExistsNonDir(paths.ConfigFile) {
 			return paths.ConfigFile
 		}
 	}
-	// Cross-platform fallback: also check ~/.config/go-share/go-share.env (helps Windows users
+	// 2. Cross-platform fallback: also check ~/.config/go-share/go-share.env (helps Windows users
 	// who initialized under ~/.config instead of %APPDATA%).
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		xdgFallback := filepath.Join(home, ".config", "go-share", "go-share.env")
-		if _, err := os.Stat(xdgFallback); err == nil {
+		if fileExistsNonDir(xdgFallback) {
 			return xdgFallback
 		}
+	}
+	// 3. Explicit local go-share.env in the current directory.
+	if fileExistsNonDir("go-share.env") {
+		return "go-share.env"
+	}
+	// 4. Legacy ./.env fallback only when it actually looks like a Go-Share configuration file.
+	if looksLikeGoShareEnvFile(".env") {
+		return ".env"
 	}
 	return ""
 }

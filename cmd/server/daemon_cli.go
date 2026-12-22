@@ -251,7 +251,7 @@ func spawnDetachedServe(configPath, dataDir string, autoInit bool, logFileOverri
 	}
 	cfg, err := config.Load(envFiles...)
 	if err != nil {
-		return fmt.Errorf("load configuration: %w (tip: run `go-share init` or pass `--auto-init`)", err)
+		return formatConfigLoadError(cfgFile, err)
 	}
 
 	pidFile := cfg.ResolvedPIDFile()

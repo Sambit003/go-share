@@ -162,7 +162,7 @@ func InitConfig(opts InitOptions) (Result, error) {
 
 	if _, err := os.Stat(paths.ConfigFile); err == nil {
 		if !opts.Force {
-			return Result{ConfigPath: paths.ConfigFile, Created: false, Paths: paths}, ErrConfigExists
+			return Result{ConfigPath: paths.ConfigFile, Created: false, Paths: paths}, fmt.Errorf("%w: %s", ErrConfigExists, paths.ConfigFile)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Result{}, fmt.Errorf("stat config file: %w", err)
@@ -229,7 +229,7 @@ func RunInteractive(in io.Reader, out io.Writer, opts InitOptions) (Result, erro
 		return Result{}, err
 	}
 	if _, err := os.Stat(paths.ConfigFile); err == nil && !opts.Force {
-		return Result{ConfigPath: paths.ConfigFile, Created: false, Paths: paths}, ErrConfigExists
+		return Result{ConfigPath: paths.ConfigFile, Created: false, Paths: paths}, fmt.Errorf("%w: %s", ErrConfigExists, paths.ConfigFile)
 	}
 
 	opts = applyDefaults(opts)
@@ -509,7 +509,7 @@ func writeFileAtomic0600(dstPath string, data []byte, force bool) error {
 	} else {
 		// Re-check atomically right before rename to avoid clobbering on Windows.
 		if _, err := os.Stat(dstPath); err == nil {
-			return ErrConfigExists
+			return fmt.Errorf("%w: %s", ErrConfigExists, dstPath)
 		}
 	}
 	if err := os.Rename(tmpPath, dstPath); err != nil {
