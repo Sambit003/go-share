@@ -488,7 +488,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 
 	// Initialize crypto & auth primitives
 	hasher := crypto.NewPasswordHasher(crypto.DefaultPBKDF2Iterations)
-	envelope, err := crypto.NewEnvelopeCipher(cfg.StorageMasterKey, crypto.DefaultPBKDF2Iterations)
+	envelope, err := crypto.NewEnvelopeCipher(cfg.StorageMasterKey, crypto.DefaultPBKDF2SHA256Iterations)
 	if err != nil {
 		return fmt.Errorf("initialize envelope cipher: %w", err)
 	}

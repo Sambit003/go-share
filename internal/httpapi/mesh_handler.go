@@ -89,7 +89,7 @@ func (h *meshHandler) startPairing(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh pairing service is not configured", "")
 		return
 	}
-	if !validateOptionalSudoHeader(w, r, h.tokens) {
+	if !requireSudo(w, r, h.tokens) {
 		return
 	}
 	var in struct {
@@ -186,7 +186,7 @@ func (h *meshHandler) unpairPeer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh pairing service is not configured", "")
 		return
 	}
-	if !validateOptionalSudoHeader(w, r, h.tokens) {
+	if !requireSudo(w, r, h.tokens) {
 		return
 	}
 	nodeID := strings.TrimSpace(PathParam(r, "nodeId"))
@@ -944,7 +944,7 @@ func (h *meshHandler) pkiRotateRoot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotImplemented, "mesh_pki_unavailable", "mesh PKI service is not configured", "")
 		return
 	}
-	if !validateOptionalSudoHeader(w, r, h.tokens) {
+	if !requireSudo(w, r, h.tokens) {
 		return
 	}
 	res, err := h.pki.RotateRootCA(r.Context())

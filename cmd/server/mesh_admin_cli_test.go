@@ -46,6 +46,21 @@ func TestRunMeshAdminCLISubcommands(t *testing.T) {
 					{NodeID: "node-b", Name: "Laptop-B", Paired: true, Online: true, URLs: []string{"https://192.168.0.10:8443"}},
 				},
 			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/verify-password":
+			var in struct {
+				Password string `json:"password"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			if in.Password != "test-password" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid credentials"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"verified": true, "sudo_token": "test-sudo"})
+		case strings.TrimSpace(r.Header.Get("X-GoShare-Sudo")) != "test-sudo" &&
+			(r.URL.Path == "/api/v1/mesh/pair/start" || r.URL.Path == "/api/v1/mesh/pki/rotate-root" || r.Method == http.MethodDelete):
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "please confirm your password to do this"})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/mesh/pair/start":
 			_ = json.NewEncoder(w).Encode(mesh.PairingOffer{
 				Code:                   "654321",
@@ -96,7 +111,7 @@ func TestRunMeshAdminCLISubcommands(t *testing.T) {
 
 	// 3. mesh pair start
 	out.Reset()
-	if err := runMesh([]string{"pair", "start", "--no-qr", "--url", ts.URL, "--token", "test-jwt"}, &out, &errOut); err != nil {
+	if err := runMesh([]string{"pair", "start", "--no-qr", "--url", ts.URL, "--token", "test-jwt", "--password", "test-password"}, &out, &errOut); err != nil {
 		t.Fatalf("mesh pair start: %v", err)
 	}
 	if !strings.Contains(out.String(), "654 321") || !strings.Contains(out.String(), "0C1B 9265 … 108E 6A4F") {
@@ -121,16 +136,23 @@ func TestRunMeshAdminCLISubcommands(t *testing.T) {
 
 	// 5. mesh unpair
 	out.Reset()
-	if err := runMesh([]string{"unpair", "node-b", "--url", ts.URL, "--token", "test-jwt"}, &out, &errOut); err != nil {
+	if err := runMesh([]string{"unpair", "node-b", "--url", ts.URL, "--token", "test-jwt", "--password", "test-password"}, &out, &errOut); err != nil {
 		t.Fatalf("mesh unpair: %v", err)
 	}
 	if unpairedID != "node-b" {
 		t.Fatalf("expected node-b unpaired, got %q", unpairedID)
 	}
 
-	// 6. mesh rotate-root
+	// 6. mesh rotate-root needs the password even with a valid token, and the right one
+	t.Setenv("GOSHARE_PASSWORD", "")
+	for _, extra := range [][]string{nil, {"--password", "wrong"}} {
+		args := append([]string{"rotate-root", "--url", ts.URL, "--token", "test-jwt"}, extra...)
+		if err := runMesh(args, &out, &errOut); err == nil || rotated {
+			t.Fatalf("rotate-root with %v: err=%v rotated=%t, want refusal", extra, err, rotated)
+		}
+	}
 	out.Reset()
-	if err := runMesh([]string{"rotate-root", "--url", ts.URL, "--token", "test-jwt"}, &out, &errOut); err != nil {
+	if err := runMesh([]string{"rotate-root", "--url", ts.URL, "--token", "test-jwt", "--password", "test-password"}, &out, &errOut); err != nil {
 		t.Fatalf("mesh rotate-root: %v", err)
 	}
 	if !rotated || !strings.Contains(out.String(), "90-day CrossCert") {

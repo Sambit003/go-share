@@ -17,7 +17,8 @@ import (
 
 const (
 	// DefaultPBKDF2Iterations follows OWASP 2023+ guidance for PBKDF2-HMAC-SHA512 (210k).
-	// For legacy PBKDF2-HMAC-SHA256 verification, any stored iteration count in [1_000, 5_000_000] is honored.
+	// DefaultPBKDF2SHA256Iterations is the equivalent guidance for PBKDF2-HMAC-SHA256 (600k), used to
+	// wrap passphrase-protected file keys. Stored iteration counts in [1_000, 5_000_000] are honored.
 	DefaultPBKDF2Iterations       = 210_000
 	DefaultPBKDF2SHA256Iterations = 600_000
 	minPBKDF2Iterations           = 1_000

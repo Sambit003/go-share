@@ -339,7 +339,7 @@ go-share beam "deploy token note" --to macbook
 | :--- | :--- | :--- |
 | **Privacy / Screen-Share Mode** | `Ctrl/⌘ + Shift + P` or Header Eye icon | Globally blurs filenames, thumbnails, folders, clipboard, PINs, share URLs, peer IPs, sidebar email, Audit details/IPs, and Network JSON while keeping public Root CA SHA-256 visible |
 | **Vault Lock + Idle Auto-Lock** | `Ctrl/⌘ + Shift + L` or Header Lock icon | Unmounts all sensitive page trees behind a password-protected lock screen while background uploads keep running. Configure `Off / 5m / 15m / 30m` idle timeout in **Security (`/security`)** |
-| **Password Step-Up ("Sudo Mode")** | Automatic 3-min grace window | Requires password confirmation (`POST /api/v1/auth/verify-password`, 5-attempt lockout) before **Rotate Root CA**, **Generate Pairing Code**, **Unpair Node**, **Empty Trash**, and **Mint Shortcut Token** |
+| **Password Step-Up ("Sudo Mode")** | Automatic 3-min grace window | Requires password confirmation (`POST /api/v1/auth/verify-password`, 5-attempt lockout) before **Rotate Root CA**, **Generate Pairing Code**, **Unpair Node**, **Empty Trash**, and **Mint Shortcut Token**. The server enforces this, so `go-share mesh pair start`, `unpair` and `rotate-root` also need `--password` (or `GOSHARE_PASSWORD`), even with `--token` |
 | **HttpOnly Refresh Cookies** | Automatic on Web UI | 7-day refresh tokens live strictly in `HttpOnly; SameSite=Strict; Path=/api/v1/auth` cookies (`Secure` over HTTPS); short-lived access tokens stay in JS memory only (**zero tokens in `localStorage`**) |
 
 ### Offline Post-Quantum Verification (FIPS 204 ML-DSA-87)

@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"go-share/internal/audit"
+	"go-share/internal/auth"
 	"go-share/internal/domain"
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
@@ -27,6 +28,7 @@ type fileHandler struct {
 	trustedProxies []netip.Prefix
 	logger         *slog.Logger
 	maxUploadBytes int64
+	tokens         *auth.TokenManager
 }
 
 func (h *fileHandler) upload(w http.ResponseWriter, r *http.Request) {
@@ -278,6 +280,9 @@ func (h *fileHandler) listTrash(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *fileHandler) emptyTrash(w http.ResponseWriter, r *http.Request) {
+	if !requireSudo(w, r, h.tokens) {
+		return
+	}
 	ownerID := UserIDFromContext(r.Context())
 	removed, err := h.svc.EmptyTrash(r.Context(), ownerID)
 	if err != nil {

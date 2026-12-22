@@ -364,3 +364,35 @@ func registerAndGetAccessToken(t *testing.T, env *testEnv, email, password strin
 	}
 	return out.Tokens.AccessToken
 }
+
+// An access token alone must never open pairing, unpair, rotate the Root CA, mint a shortcut
+// token, or empty the Trash: the server, not just the portal, asks for the password again.
+func TestGuardedActionsRequirePasswordConfirmation(t *testing.T) {
+	env := newTestEnv(t, 100, 100)
+	_, tok, _ := env.registerUser(t, "guarded@lan.local", "Guarded", "Password123!")
+
+	guarded := []struct{ method, path string }{
+		{http.MethodPost, "/api/v1/mesh/pair/start"},
+		{http.MethodDelete, "/api/v1/mesh/peers/some-node"},
+		{http.MethodPost, "/api/v1/clipboard/shortcut-tokens"},
+		{http.MethodDelete, "/api/v1/files/trash"},
+	}
+	for _, g := range guarded {
+		for name, headers := range map[string]map[string]string{
+			"missing":                             nil,
+			"blank":                               {"X-GoShare-Sudo": "  "},
+			"access token reused as confirmation": {"X-GoShare-Sudo": tok},
+		} {
+			resp := env.doJSON(t, g.method, g.path, tok, nil, headers)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Errorf("%s %s with %s confirmation: status = %d, want 403", g.method, g.path, name, resp.StatusCode)
+			}
+		}
+		resp := env.doJSON(t, g.method, g.path, tok, nil, env.sudo(t, tok, "Password123!"))
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusForbidden {
+			t.Errorf("%s %s refused a confirmed password", g.method, g.path)
+		}
+	}
+}

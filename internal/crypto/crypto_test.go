@@ -349,3 +349,37 @@ func TestPasswordHasher(t *testing.T) {
 		t.Fatal("expected malformed hash to fail verification")
 	}
 }
+
+func TestPassphraseWrapIterations(t *testing.T) {
+	dek, err := GenerateDEK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	aad := []byte("file-id")
+
+	current, err := NewEnvelopeCipher(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped, err := current.WrapWithPassphrase(dek, "correct horse battery", aad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := binary.BigEndian.Uint32(wrapped[1:5]); got != DefaultPBKDF2SHA256Iterations {
+		t.Fatalf("new wraps use %d PBKDF2-HMAC-SHA256 iterations, want %d", got, DefaultPBKDF2SHA256Iterations)
+	}
+
+	// Files locked by v0.3.1 and earlier carry 210,000 iterations and must keep opening.
+	older, err := NewEnvelopeCipher(nil, 210_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := older.WrapWithPassphrase(dek, "correct horse battery", aad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := current.UnwrapWithPassphrase(legacy, "correct horse battery", aad)
+	if err != nil || !bytes.Equal(opened, dek) {
+		t.Fatalf("legacy wrap no longer opens: %v", err)
+	}
+}

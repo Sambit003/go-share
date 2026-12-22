@@ -523,7 +523,7 @@ function FilesWorkspace() {
     });
     if (!sudoToken) return;
     try {
-      const res = await api.emptyTrash();
+      const res = await api.emptyTrash(sudoToken);
       toast.success(`Permanently purged ${res.purged} file${res.purged === 1 ? "" : "s"}`);
       void loadFiles();
       void loadTrash();

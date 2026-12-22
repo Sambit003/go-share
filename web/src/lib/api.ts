@@ -559,7 +559,11 @@ export const api = {
     apiJSON<FileRecord>(`/api/v1/files/${encodeURIComponent(id)}/restore`, { method: "POST" }),
   listTrash: (signal?: AbortSignal) =>
     apiJSON<{ items: FileRecord[]; total: number; retention_days: number }>("/api/v1/files/trash", { signal }),
-  emptyTrash: () => apiJSON<{ purged: number }>("/api/v1/files/trash", { method: "DELETE" }),
+  emptyTrash: (sudoToken?: string) => {
+    const headers: Record<string, string> = {};
+    if (sudoToken) headers["X-GoShare-Sudo"] = sudoToken;
+    return apiJSON<{ purged: number }>("/api/v1/files/trash", { method: "DELETE", headers });
+  },
   listVersions: (id: string) =>
     apiJSON<{ items: FileRecord[]; total: number }>(`/api/v1/files/${encodeURIComponent(id)}/versions`),
   restoreVersion: (id: string, versionId: string) =>
