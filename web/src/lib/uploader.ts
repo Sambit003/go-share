@@ -2,9 +2,25 @@
 
 import { apiFetch, EncryptionMode, FileRecord, SyncPolicy } from "./api";
 
-export const CHUNK_SIZE = 256 * 1024; // 256 KiB resumable chunks
+// Large enough that a fast LAN upload stays inside a node's request limit (20 a second by default)
+export const CHUNK_SIZE = 4 * 1024 * 1024;
+const MAX_RATE_LIMIT_WAITS = 30;
 const PROGRESS_THROTTLE_MS = 100; // Cap React state updates to ~10 Hz on gigabit LAN
 const MAX_OFFSET_RETRIES = 8;
+
+// When the node's rate limiter turns a request away, waits as long as it asks and sends it again.
+async function uploadFetch(path: string, init: RequestInit): Promise<Response> {
+  for (let waits = 0; ; waits++) {
+    const resp = await apiFetch(path, init);
+    const seconds = Number(resp.headers.get("Retry-After"));
+    if (resp.status !== 429 || !(seconds > 0 && seconds <= 5) || waits >= MAX_RATE_LIMIT_WAITS) {
+      return resp;
+    }
+    void resp.body?.cancel().catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+    init.signal?.throwIfAborted();
+  }
+}
 
 export interface QueuedUploadItem {
   clientId: string;
@@ -55,7 +71,7 @@ export async function runResumableUpload(
     onProgress({ status: "uploading" });
     let resp: Response;
     try {
-      resp = await apiFetch("/api/v1/files", { method: "POST", headers, body: fd, signal });
+      resp = await uploadFetch("/api/v1/files", { method: "POST", headers, body: fd, signal });
     } catch (err) {
       if (isCancelled() || signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
         onProgress({ status: "cancelled", passphrase: "", file: undefined });
@@ -85,7 +101,7 @@ export async function runResumableUpload(
   if (!sessionId) {
     let createResp: Response;
     try {
-      createResp = await apiFetch("/api/v1/uploads", {
+      createResp = await uploadFetch("/api/v1/uploads", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -137,7 +153,7 @@ export async function runResumableUpload(
     const slice = fileObj.slice(offset, end);
     let resp: Response;
     try {
-      resp = await apiFetch(`/api/v1/uploads/${encodedSessionId}`, {
+      resp = await uploadFetch(`/api/v1/uploads/${encodedSessionId}`, {
         method: "PATCH",
         headers: {
           "Content-Type": "application/offset+octet-stream",
@@ -186,7 +202,7 @@ export async function runResumableUpload(
 
   const headers: Record<string, string> = {};
   if (item.passphrase) headers["X-File-Passphrase"] = item.passphrase;
-  const doneResp = await apiFetch(`/api/v1/uploads/${encodedSessionId}/complete`, {
+  const doneResp = await uploadFetch(`/api/v1/uploads/${encodedSessionId}/complete`, {
     method: "POST",
     headers,
     signal,

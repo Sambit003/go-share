@@ -214,7 +214,7 @@ func runSync(args []string, out, errOut io.Writer) error {
 		}
 	}
 
-	client := newLANHTTPClient(5 * time.Minute)
+	client := newUploadHTTPClient(5 * time.Minute)
 	token, err := resolveAuthToken(ctx, client, baseURL, opts)
 	if err != nil {
 		return err
