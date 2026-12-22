@@ -597,7 +597,7 @@ func (h *clipboardHandler) createShortcutToken(w http.ResponseWriter, r *http.Re
 		writeError(w, r, http.StatusNotImplemented, "shortcut_tokens_unavailable", "clipboard shortcut tokens are not configured", "")
 		return
 	}
-	if !validateOptionalSudoHeader(w, r, h.tokens) {
+	if !requireSudo(w, r, h.tokens) {
 		return
 	}
 	var in struct {

@@ -288,6 +288,20 @@ func (e *testEnv) doJSON(t *testing.T, method, path, bearer string, body any, he
 	return resp
 }
 
+// sudo confirms the user's password and returns the header that guarded actions require.
+func (e *testEnv) sudo(t *testing.T, bearer, password string) map[string]string {
+	t.Helper()
+	resp := e.doJSON(t, http.MethodPost, "/api/v1/auth/verify-password", bearer, map[string]string{"password": password}, nil)
+	defer resp.Body.Close()
+	var out struct {
+		SudoToken string `json:"sudo_token"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.SudoToken == "" {
+		t.Fatalf("verify-password status=%d err=%v", resp.StatusCode, err)
+	}
+	return map[string]string{"X-GoShare-Sudo": out.SudoToken}
+}
+
 func (e *testEnv) registerUser(t *testing.T, email, name, password string) (userID, accessToken, refreshToken string) {
 	t.Helper()
 	resp := e.doJSON(t, http.MethodPost, "/api/v1/auth/register", "", map[string]string{
@@ -1551,7 +1565,7 @@ func TestMeshTwoNodePairingSignedRPCAndRevocation(t *testing.T) {
 	_, tokenB, _ := nodeB.registerUser(t, "alice@lan.local", "Alice", "Password123!")
 
 	// 1. Node A starts a 6-digit pairing window
-	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", tokenA, nil, nil)
+	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", tokenA, nil, nodeA.sudo(t, tokenA, "Password123!"))
 	var offer mesh.PairingOffer
 	if err := json.NewDecoder(startResp.Body).Decode(&offer); err != nil {
 		t.Fatalf("decode pairing offer: %v", err)
@@ -1619,7 +1633,7 @@ func TestMeshTwoNodePairingSignedRPCAndRevocation(t *testing.T) {
 
 	// 6. Unpairing Node B on Node A immediately revokes Node B's RPC access
 	nodeBID := nodeB.meshReg.Self().NodeID
-	unpairResp := nodeA.doJSON(t, http.MethodDelete, "/api/v1/mesh/peers/"+nodeBID, tokenA, nil, nil)
+	unpairResp := nodeA.doJSON(t, http.MethodDelete, "/api/v1/mesh/peers/"+nodeBID, tokenA, nil, nodeA.sudo(t, tokenA, "Password123!"))
 	_ = unpairResp.Body.Close()
 	if unpairResp.StatusCode != http.StatusNoContent {
 		t.Fatalf("expected 204 on unpair, got %d", unpairResp.StatusCode)
@@ -1629,7 +1643,7 @@ func TestMeshTwoNodePairingSignedRPCAndRevocation(t *testing.T) {
 	}
 
 	// 7. 5 consecutive wrong pairing codes trigger 429 lockout
-	start2 := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", tokenA, nil, nil)
+	start2 := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", tokenA, nil, nodeA.sudo(t, tokenA, "Password123!"))
 	var offer2 mesh.PairingOffer
 	_ = json.NewDecoder(start2.Body).Decode(&offer2)
 	_ = start2.Body.Close()
@@ -1685,7 +1699,7 @@ func TestMeshFederatedSingleAccountAndMLDSA87JWTs(t *testing.T) {
 	}
 
 	// 2. Pair Node A and Node B (triggers automatic ML-DSA-87 JWT key registration + bidirectional user sync)
-	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nil)
+	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nodeA.sudo(t, aliceTokenA, "Password123!"))
 	var offer mesh.PairingOffer
 	_ = json.NewDecoder(startResp.Body).Decode(&offer)
 	_ = startResp.Body.Close()
@@ -1746,7 +1760,7 @@ func TestMeshFederatedSingleAccountAndMLDSA87JWTs(t *testing.T) {
 	}
 
 	// 7. Unpairing Node A on Node B immediately revokes Node A's ML-DSA-87 JWT trust!
-	unpairB := nodeB.doJSON(t, http.MethodDelete, "/api/v1/mesh/peers/"+offer.NodeID, bobTokenB, nil, nil)
+	unpairB := nodeB.doJSON(t, http.MethodDelete, "/api/v1/mesh/peers/"+offer.NodeID, bobTokenB, nil, nodeB.sudo(t, bobTokenB, "Password123!"))
 	_ = unpairB.Body.Close()
 	if unpairB.StatusCode != http.StatusNoContent {
 		t.Fatalf("expected 204 unpairing Node A on Node B, got %d", unpairB.StatusCode)
@@ -1766,7 +1780,7 @@ func TestMeshUnifiedCatalogProxyDownloadAndHPKEPush(t *testing.T) {
 	_, bobTokenB, _ := nodeB.registerUser(t, "bob-mesh@lan.local", "Bob", "Password123!")
 
 	// Pair Node A <-> Node B
-	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nil)
+	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nodeA.sudo(t, aliceTokenA, "Password123!"))
 	var offer mesh.PairingOffer
 	_ = json.NewDecoder(startResp.Body).Decode(&offer)
 	_ = startResp.Body.Close()
@@ -1889,7 +1903,7 @@ func TestMeshOfflineTransferQueueAndWakeOnReconnect(t *testing.T) {
 	_, bobTokenB, _ := nodeB.registerUser(t, "bob-queue@lan.local", "Bob", "Password123!")
 
 	// Pair Node A <-> Node B
-	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nil)
+	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nodeA.sudo(t, aliceTokenA, "Password123!"))
 	var offer mesh.PairingOffer
 	_ = json.NewDecoder(startResp.Body).Decode(&offer)
 	_ = startResp.Body.Close()
@@ -2052,7 +2066,7 @@ func TestSSEEventsClipboardGossipAndPWAAssets(t *testing.T) {
 	_, bobTokenB, _ := nodeB.registerUser(t, "bob-sse@lan.local", "Bob", "Password123!")
 
 	// Pair Node A <-> Node B
-	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nil)
+	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nodeA.sudo(t, aliceTokenA, "Password123!"))
 	var offer mesh.PairingOffer
 	_ = json.NewDecoder(startResp.Body).Decode(&offer)
 	_ = startResp.Body.Close()
@@ -2372,7 +2386,7 @@ func TestMeshBroadcastToAllPairedNodes(t *testing.T) {
 	_, carolTokenC, _ := nodeC.registerUser(t, "carol-bcast@lan.local", "Carol", "Password123!")
 
 	pairWithA := func(peer *testEnv, peerToken string) {
-		startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nil)
+		startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nodeA.sudo(t, aliceTokenA, "Password123!"))
 		var offer mesh.PairingOffer
 		_ = json.NewDecoder(startResp.Body).Decode(&offer)
 		_ = startResp.Body.Close()
@@ -2476,7 +2490,7 @@ func TestMeshBeamURLAndNoteDelivery(t *testing.T) {
 	aliceA, aliceTokenA, _ := nodeA.registerUser(t, "alice-beam@lan.local", "Alice", "Password123!")
 	_, bobTokenB, _ := nodeB.registerUser(t, "bob-beam@lan.local", "Bob", "Password123!")
 
-	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nil)
+	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nodeA.sudo(t, aliceTokenA, "Password123!"))
 	var offer mesh.PairingOffer
 	_ = json.NewDecoder(startResp.Body).Decode(&offer)
 	_ = startResp.Body.Close()
@@ -2793,7 +2807,7 @@ func TestTrashUndoAndAutoVersioning(t *testing.T) {
 
 	// Trash again and Empty Trash -> permanently gone
 	_ = env.doJSON(t, http.MethodPost, "/api/v1/files/"+f3.ID+"/trash", token, nil, nil).Body.Close()
-	emptyResp := env.doJSON(t, http.MethodDelete, "/api/v1/files/trash", token, nil, nil)
+	emptyResp := env.doJSON(t, http.MethodDelete, "/api/v1/files/trash", token, nil, env.sudo(t, token, "Password123!"))
 	var emptyOut struct {
 		Purged int `json:"purged"`
 	}
@@ -2811,7 +2825,7 @@ func TestSmartStorageSummaryAndEvictLocalCopy(t *testing.T) {
 	_, aliceTokenA, _ := nodeA.registerUser(t, "alice-evict@lan.local", "Alice", "Password123!")
 	_, bobTokenB, _ := nodeB.registerUser(t, "bob-evict@lan.local", "Bob", "Password123!")
 
-	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nil)
+	startResp := nodeA.doJSON(t, http.MethodPost, "/api/v1/mesh/pair/start", aliceTokenA, nil, nodeA.sudo(t, aliceTokenA, "Password123!"))
 	var offer mesh.PairingOffer
 	_ = json.NewDecoder(startResp.Body).Decode(&offer)
 	_ = startResp.Body.Close()

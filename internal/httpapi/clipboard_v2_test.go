@@ -154,6 +154,7 @@ func TestClipboardShortcutTokenScopeAndRevocation(t *testing.T) {
 	createReq, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/clipboard/shortcut-tokens", bytes.NewReader([]byte(`{"label":"iPhone Back-Tap","ttl_days":30}`)))
 	createReq.Header.Set("Content-Type", "application/json")
 	createReq.Header.Set("Authorization", "Bearer "+tok)
+	createReq.Header.Set("X-GoShare-Sudo", env.sudo(t, tok, "shortcut-password-1")["X-GoShare-Sudo"])
 	createResp, err := client.Do(createReq)
 	if err != nil {
 		t.Fatalf("create shortcut token: %v", err)

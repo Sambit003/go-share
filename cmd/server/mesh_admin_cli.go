@@ -52,6 +52,9 @@ func printMeshUsage(w io.Writer) {
   go-share mesh pair accept  --peer-url URL --code 123456 [--root-ca-fp HEX] [--pqc-fp HEX] [--url URL] [--token JWT]
   go-share mesh unpair       <node-id> [--url URL] [--token JWT | --email E --password P]
   go-share mesh rotate-root  [--url URL] [--token JWT | --email E --password P]
+
+pair start, unpair, and rotate-root always confirm your account password, even with --token:
+pass --password or set GOSHARE_PASSWORD.
 `)
 }
 
@@ -69,7 +72,7 @@ func bindMeshAdminFlags(fs *flag.FlagSet, f *meshAdminFlags) {
 	fs.StringVar(&f.configPath, "config", "", "Path to go-share.env configuration file")
 	fs.StringVar(&f.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN)")
 	fs.StringVar(&f.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token is not set")
-	fs.StringVar(&f.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token is not set")
+	fs.StringVar(&f.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login; also confirms pair start, unpair, and rotate-root")
 	fs.BoolVar(&f.jsonOut, "json", false, "Emit raw JSON output")
 }
 
@@ -91,7 +94,26 @@ func resolveMeshAdminClient(ctx context.Context, f meshAdminFlags) (*http.Client
 	return client, baseURL, token, nil
 }
 
+// confirmMeshAdminPassword exchanges the account password for a short-lived step-up token, which the
+// server requires before it opens pairing, unpairs a node, or rotates the Root CA.
+func confirmMeshAdminPassword(ctx context.Context, client *http.Client, baseURL, token, password string) (string, error) {
+	if password == "" {
+		return "", errors.New("this action needs your account password as well: pass --password or set GOSHARE_PASSWORD")
+	}
+	var res struct {
+		SudoToken string `json:"sudo_token"`
+	}
+	if err := doMeshAdminJSON(ctx, client, http.MethodPost, baseURL+"/api/v1/auth/verify-password", token, map[string]string{"password": password}, &res); err != nil {
+		return "", fmt.Errorf("confirm password: %w", err)
+	}
+	return res.SudoToken, nil
+}
+
 func doMeshAdminJSON(ctx context.Context, client *http.Client, method, targetURL, token string, body any, dst any) error {
+	return doMeshAdminSudoJSON(ctx, client, method, targetURL, token, "", body, dst)
+}
+
+func doMeshAdminSudoJSON(ctx context.Context, client *http.Client, method, targetURL, token, sudoToken string, body any, dst any) error {
 	var bodyReader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -105,6 +127,9 @@ func doMeshAdminJSON(ctx context.Context, client *http.Client, method, targetURL
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	if sudoToken != "" {
+		req.Header.Set("X-GoShare-Sudo", sudoToken)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -290,8 +315,12 @@ func runMeshPair(args []string, out, errOut io.Writer) error {
 		if err != nil {
 			return err
 		}
+		sudo, err := confirmMeshAdminPassword(ctx, client, baseURL, token, f.password)
+		if err != nil {
+			return err
+		}
 		var offer mesh.PairingOffer
-		if err := doMeshAdminJSON(ctx, client, http.MethodPost, baseURL+"/api/v1/mesh/pair/start", token, map[string]any{"ttl_seconds": ttl}, &offer); err != nil {
+		if err := doMeshAdminSudoJSON(ctx, client, http.MethodPost, baseURL+"/api/v1/mesh/pair/start", token, sudo, map[string]any{"ttl_seconds": ttl}, &offer); err != nil {
 			return err
 		}
 		if f.jsonOut {
@@ -384,8 +413,12 @@ func runMeshUnpair(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		return err
 	}
+	sudo, err := confirmMeshAdminPassword(ctx, client, baseURL, token, f.password)
+	if err != nil {
+		return err
+	}
 	target := baseURL + "/api/v1/mesh/peers/" + url.PathEscape(nodeID)
-	if err := doMeshAdminJSON(ctx, client, http.MethodDelete, target, token, nil, nil); err != nil {
+	if err := doMeshAdminSudoJSON(ctx, client, http.MethodDelete, target, token, sudo, nil, nil); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "Unpaired node %s.\n", nodeID)
@@ -406,8 +439,12 @@ func runMeshRotateRoot(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		return err
 	}
+	sudo, err := confirmMeshAdminPassword(ctx, client, baseURL, token, f.password)
+	if err != nil {
+		return err
+	}
 	var res tlsutil.RotateRootResult
-	if err := doMeshAdminJSON(ctx, client, http.MethodPost, baseURL+"/api/v1/mesh/pki/rotate-root", token, nil, &res); err != nil {
+	if err := doMeshAdminSudoJSON(ctx, client, http.MethodPost, baseURL+"/api/v1/mesh/pki/rotate-root", token, sudo, nil, &res); err != nil {
 		return err
 	}
 	if f.jsonOut {

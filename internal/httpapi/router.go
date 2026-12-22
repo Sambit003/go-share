@@ -206,6 +206,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		trustedProxies: deps.TrustedProxies,
 		logger:         deps.Logger,
 		maxUploadBytes: deps.MaxUploadBytes,
+		tokens:         deps.Tokens,
 	}
 	shareH := &shareHandler{
 		svc:           deps.ShareService,

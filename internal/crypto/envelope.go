@@ -34,14 +34,16 @@ type EnvelopeCipher struct {
 	passphraseIter     int
 }
 
-// NewEnvelopeCipher creates an EnvelopeCipher. masterKey may be nil if server-managed
+// NewEnvelopeCipher creates an EnvelopeCipher. passphraseIterations is the PBKDF2-HMAC-SHA256
+// count for newly wrapped DEKs (<= 0 selects DefaultPBKDF2SHA256Iterations); existing wraps carry
+// their own count and keep opening. masterKey may be nil if server-managed
 // encryption is disabled; otherwise it must be 32 bytes.
 func NewEnvelopeCipher(masterKey []byte, passphraseIterations int) (*EnvelopeCipher, error) {
 	if len(masterKey) > 0 && len(masterKey) != 32 {
 		return nil, ErrInvalidKey
 	}
 	if passphraseIterations <= 0 {
-		passphraseIterations = DefaultPBKDF2Iterations
+		passphraseIterations = DefaultPBKDF2SHA256Iterations
 	}
 	if passphraseIterations < minPBKDF2Iterations {
 		passphraseIterations = minPBKDF2Iterations

@@ -220,6 +220,7 @@ paths:
       summary: Open a time-boxed 6-digit pairing window on this node (locks out after 5 wrong guesses)
       responses:
         "201": { description: PairingOffer with 6-digit code, QR payload, and SHA-384 fingerprint }
+        "403": { description: "Password confirmation missing or expired; send X-GoShare-Sudo from POST /api/v1/auth/verify-password" }
   /api/v1/mesh/pair/accept:
     post:
       summary: Pair this node with a remote LAN peer using its URL and 6-digit pairing code

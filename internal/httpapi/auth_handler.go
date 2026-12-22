@@ -164,12 +164,13 @@ func clearRefreshCookie(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// validateOptionalSudoHeader validates X-GoShare-Sudo when provided, ensuring forged,
-// expired, or mismatched step-up tokens are rejected while preserving CLI compatibility.
-func validateOptionalSudoHeader(w http.ResponseWriter, r *http.Request, tokens *auth.TokenManager) bool {
+// requireSudo rejects the request unless X-GoShare-Sudo carries a live step-up token issued to the
+// authenticated user by POST /api/v1/auth/verify-password. An access token alone is not enough.
+func requireSudo(w http.ResponseWriter, r *http.Request, tokens *auth.TokenManager) bool {
 	raw := strings.TrimSpace(r.Header.Get(headerSudoToken))
 	if raw == "" {
-		return true
+		writeError(w, r, http.StatusForbidden, "sudo_required", "please confirm your password to do this", "")
+		return false
 	}
 	if tokens == nil {
 		writeError(w, r, http.StatusForbidden, "sudo_invalid", "step-up verification unavailable", "")
