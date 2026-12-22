@@ -401,3 +401,82 @@ func TestInsertMDNSReachableURLPrefersDirectLANIP(t *testing.T) {
 	}
 }
 
+func TestResolveExistingConfigPathIgnoresUnrelatedDotEnv(t *testing.T) {
+	for _, k := range []string{"JWT_SECRET", "JWT_ALG", "STORAGE_MASTER_KEY"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+
+	tmp := t.TempDir()
+	xdgCfg := filepath.Join(tmp, "xdg-config")
+	xdgData := filepath.Join(tmp, "xdg-data")
+	workDir := filepath.Join(tmp, "other-project")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", xdgCfg)
+	t.Setenv("XDG_DATA_HOME", xdgData)
+	t.Setenv("HOME", filepath.Join(tmp, "fake-home"))
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unrelated project .env (no Go-Share keys) must NOT be picked up.
+	unrelatedEnv := filepath.Join(workDir, ".env")
+	if err := os.WriteFile(unrelatedEnv, []byte("DATABASE_URL=postgres://localhost/other\nJWT_SECRET=short\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveExistingConfigPath(""); got != "" {
+		t.Fatalf("expected unrelated .env to be ignored, got %q", got)
+	}
+
+	// --auto-init in a directory with an unrelated .env must still create OS user go-share.env.
+	cfgPath, created, err := prepareServeConfig("", "", true)
+	if err != nil {
+		t.Fatalf("prepareServeConfig(--auto-init) failed: %v", err)
+	}
+	wantUserCfg := filepath.Join(xdgCfg, "go-share", "go-share.env")
+	if !created || cfgPath != wantUserCfg {
+		t.Fatalf("prepareServeConfig = (%q, %v), want (%q, true)", cfgPath, created, wantUserCfg)
+	}
+
+	// Once user go-share.env exists, it MUST take precedence even over a Go-Share-looking local .env.
+	if err := os.WriteFile(unrelatedEnv, []byte("# Go-Share local override\nSTORAGE_MASTER_KEY=0000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveExistingConfigPath(""); got != wantUserCfg {
+		t.Fatalf("expected OS user config %q to take precedence over local .env, got %q", wantUserCfg, got)
+	}
+
+	// Explicit --config .env must still be honored verbatim.
+	if got := resolveExistingConfigPath(".env"); got != ".env" {
+		t.Fatalf("expected explicit --config .env to be returned, got %q", got)
+	}
+
+	// Removing user config allows fallback to a genuine Go-Share local .env.
+	if err := os.Remove(wantUserCfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveExistingConfigPath(""); got != ".env" {
+		t.Fatalf("expected genuine Go-Share .env fallback when no user config exists, got %q", got)
+	}
+}
+
+func TestFormatConfigLoadErrorIncludesFilePath(t *testing.T) {
+	baseErr := os.ErrInvalid
+	withFile := formatConfigLoadError("/tmp/go-share.env", baseErr).Error()
+	if !strings.Contains(withFile, "/tmp/go-share.env") || strings.Contains(withFile, "--auto-init") {
+		t.Fatalf("unexpected error with file: %q", withFile)
+	}
+	withoutFile := formatConfigLoadError("", baseErr).Error()
+	if !strings.Contains(withoutFile, "--auto-init") {
+		t.Fatalf("expected --auto-init tip when no config file was loaded, got: %q", withoutFile)
+	}
+}
+
