@@ -262,3 +262,58 @@ func TestDeviceRevocationListConcurrency(t *testing.T) {
 		t.Fatalf("expected 16 revoked devices, got %d", list.Count())
 	}
 }
+
+func TestScopedUserDeviceRevocationAndAtomicTokenIDConsumption(t *testing.T) {
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+	tm, err := NewTokenManager(secret, "go-share", 15*time.Minute, 7*24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	tm.SetClock(func() time.Time { return now })
+
+	// 1. F-03: Revoking (member, shared-dev) must NEVER revoke (admin, shared-dev).
+	adminPair, err := tm.IssuePairForDevice("u-admin", "admin@lan.local", domain.RoleAdmin, "shared-dev")
+	if err != nil {
+		t.Fatalf("IssuePairForDevice admin: %v", err)
+	}
+	memberPair, err := tm.IssuePairForDevice("u-member", "member@lan.local", domain.RoleMember, "shared-dev")
+	if err != nil {
+		t.Fatalf("IssuePairForDevice member: %v", err)
+	}
+
+	tm.RevokeUserDevice("u-member", "shared-dev")
+	if _, err := tm.Verify(memberPair.AccessToken, TokenTypeAccess); !errors.Is(err, domain.ErrRevoked) {
+		t.Fatalf("expected member token revoked, got %v", err)
+	}
+	if _, err := tm.Verify(adminPair.AccessToken, TokenTypeAccess); err != nil {
+		t.Fatalf("SECURITY FAILURE (F-03): member user-device revocation impacted admin token: %v", err)
+	}
+
+	// 2. F-08: Explicit jti revocation & atomic single-use ConsumeTokenID under concurrent race.
+	claims, err := tm.Verify(adminPair.RefreshToken, TokenTypeRefresh)
+	if err != nil {
+		t.Fatalf("Verify admin refresh: %v", err)
+	}
+	var wins int
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if tm.ConsumeTokenID(claims.TokenID, time.Unix(claims.ExpiresAt, 0)) {
+				mu.Lock()
+				wins++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if wins != 1 {
+		t.Fatalf("expected exactly 1 atomic ConsumeTokenID winner, got %d", wins)
+	}
+	if _, err := tm.Verify(adminPair.RefreshToken, TokenTypeRefresh); !errors.Is(err, domain.ErrRevoked) {
+		t.Fatalf("expected consumed refresh jti to fail Verify with ErrRevoked, got %v", err)
+	}
+}

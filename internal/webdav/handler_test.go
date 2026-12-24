@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -206,5 +208,94 @@ func TestWebDAVSecurityHardening(t *testing.T) {
 	})
 	if recCross.Code != http.StatusBadRequest {
 		t.Fatalf("SECURITY FAILURE: cross-origin MOVE Destination was not rejected (got %d)", recCross.Code)
+	}
+}
+
+func TestWebDAVStoredXSSHeadersTrustedProxiesAndBoundedFailIPs(t *testing.T) {
+	h, email, pass, _ := setupTestWebDAV(t, false)
+	h.trustedProxies = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
+
+	// 1. F-02: Upload active HTML & SVG files and verify GET/HEAD enforce strict sandbox CSP, nosniff, and attachment disposition.
+	for _, tc := range []struct {
+		path    string
+		ct      string
+		payload string
+	}{
+		{"/dav/evil.html", "text/html; charset=utf-8", "<!doctype html><script>alert(document.domain)</script>"},
+		{"/dav/evil.svg", "image/svg+xml", `<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>`},
+		{"/dav/app.js", "application/javascript", "fetch('/api/v1/auth/refresh',{method:'POST'})"},
+	} {
+		putReq := httptest.NewRequest(http.MethodPut, "https://localhost:8443"+tc.path, strings.NewReader(tc.payload))
+		putReq.SetBasicAuth(email, pass)
+		putReq.Header.Set("Content-Type", tc.ct)
+		putRec := httptest.NewRecorder()
+		h.ServeHTTP(putRec, putReq)
+		if putRec.Code != http.StatusCreated {
+			t.Fatalf("PUT %s failed: %d", tc.path, putRec.Code)
+		}
+
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			req := httptest.NewRequest(method, "https://localhost:8443"+tc.path, nil)
+			req.SetBasicAuth(email, pass)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s %s status=%d, want 200", method, tc.path, rec.Code)
+			}
+			if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Fatalf("%s %s X-Content-Type-Options=%q, want nosniff", method, tc.path, got)
+			}
+			if got := rec.Header().Get("Content-Security-Policy"); got != "default-src 'none'; sandbox" {
+				t.Fatalf("%s %s CSP=%q, want default-src 'none'; sandbox", method, tc.path, got)
+			}
+			if disp := rec.Header().Get("Content-Disposition"); !strings.HasPrefix(disp, "attachment") {
+				t.Fatalf("%s %s Content-Disposition=%q, want attachment", method, tc.path, disp)
+			}
+		}
+	}
+
+	// 2. F-09: Behind trusted reverse proxy, failures from attacker IP do NOT lock out innocent client IP sharing the proxy.
+	for i := 0; i < maxAuthFailuresPerIP; i++ {
+		badReq := httptest.NewRequest("PROPFIND", "https://localhost:8443/dav/", nil)
+		badReq.RemoteAddr = "10.0.0.1:44321"
+		badReq.Header.Set("X-Forwarded-For", "192.168.1.200")
+		badReq.SetBasicAuth(email, "wrong-password")
+		badRec := httptest.NewRecorder()
+		h.ServeHTTP(badRec, badReq)
+		if badRec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d expected 401, got %d", i+1, badRec.Code)
+		}
+	}
+	lockedReq := httptest.NewRequest("PROPFIND", "https://localhost:8443/dav/", nil)
+	lockedReq.RemoteAddr = "10.0.0.1:44321"
+	lockedReq.Header.Set("X-Forwarded-For", "192.168.1.200")
+	lockedReq.SetBasicAuth(email, pass)
+	lockedRec := httptest.NewRecorder()
+	h.ServeHTTP(lockedRec, lockedReq)
+	if lockedRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("attacker XFF IP should be locked out (429), got %d", lockedRec.Code)
+	}
+
+	innocentReq := httptest.NewRequest("PROPFIND", "https://localhost:8443/dav/", nil)
+	innocentReq.RemoteAddr = "10.0.0.1:44322"
+	innocentReq.Header.Set("X-Forwarded-For", "192.168.1.10")
+	innocentReq.SetBasicAuth(email, pass)
+	innocentReq.Header.Set("Depth", "0")
+	innocentRec := httptest.NewRecorder()
+	h.ServeHTTP(innocentRec, innocentReq)
+	if innocentRec.Code != http.StatusMultiStatus {
+		t.Fatalf("innocent XFF client behind same trusted proxy must NOT be locked out: got %d", innocentRec.Code)
+	}
+
+	// 3. F-09: failIPs map stays strictly bounded <= maxFailIPEntries under IP-flood attack.
+	now := time.Now().UTC()
+	for i := 0; i < maxFailIPEntries+300; i++ {
+		h.recordAuthFailure(fmt.Sprintf("198.51.100.%d", i), now)
+	}
+	h.mu.Lock()
+	mapLen := len(h.failIPs)
+	h.mu.Unlock()
+	if mapLen > maxFailIPEntries {
+		t.Fatalf("failIPs map grew unbounded to %d (want <= %d)", mapLen, maxFailIPEntries)
 	}
 }

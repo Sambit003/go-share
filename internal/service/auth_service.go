@@ -19,6 +19,7 @@ const (
 	RegistrationModeClosed    = "closed"
 
 	DefaultLoginSudoGraceTTL = 5 * time.Minute
+	MaxLoginPasswordBytes    = 1024
 )
 
 // RegisterInput carries account registration fields.
@@ -363,6 +364,9 @@ func (s *AuthService) CreateUserByAdmin(ctx context.Context, email, name, passwo
 // Login authenticates a user by email and password without leaking whether the email exists,
 // returning JWT tokens and a 5-minute sudo grace token.
 func (s *AuthService) Login(ctx context.Context, in LoginInput) (*AuthResult, error) {
+	if len(in.Password) > MaxLoginPasswordBytes {
+		return nil, domain.NewValidationError("password", "must be at most 1024 bytes")
+	}
 	email := domain.NormalizeEmail(in.Email)
 	if email == "" || in.Password == "" {
 		return nil, domain.ErrInvalidCredentials
@@ -409,7 +413,7 @@ func (s *AuthService) Login(ctx context.Context, in LoginInput) (*AuthResult, er
 // Intentionally NEVER issues a SudoToken without explicit password step-up.
 func (s *AuthService) IssueTokensForUser(ctx context.Context, userID, deviceID string) (*AuthResult, error) {
 	did := strings.TrimSpace(deviceID)
-	if did != "" && s.tokens.IsDeviceRevoked(did) {
+	if did != "" && (s.tokens.IsDeviceRevoked(did) || s.tokens.IsUserDeviceRevoked(userID, did)) {
 		return nil, domain.ErrRevoked
 	}
 	user, err := s.users.GetByID(ctx, userID)
@@ -428,14 +432,15 @@ func (s *AuthService) IssueTokensForUser(ctx context.Context, userID, deviceID s
 	}, nil
 }
 
-// Refresh validates a refresh token (rejecting revoked devices) and issues a new token pair
-// preserving the device ID ("did") claim and refreshing the user's current role.
+// Refresh validates a refresh token (rejecting revoked devices or replayed jtis), atomically
+// rotates the consumed refresh token jti, and issues a new token pair preserving the device ID ("did")
+// claim and refreshing the user's current role.
 func (s *AuthService) Refresh(ctx context.Context, refreshToken string) (*auth.TokenPair, error) {
 	claims, err := s.tokens.Verify(refreshToken, auth.TokenTypeRefresh)
 	if err != nil {
 		return nil, domain.ErrInvalidToken
 	}
-	if claims.DeviceID != "" && s.tokens.IsDeviceRevoked(claims.DeviceID) {
+	if claims.DeviceID != "" && (s.tokens.IsDeviceRevoked(claims.DeviceID) || s.tokens.IsUserDeviceRevoked(claims.Subject, claims.DeviceID)) {
 		return nil, domain.ErrInvalidToken
 	}
 	user, err := s.users.GetByID(ctx, claims.Subject)
@@ -444,6 +449,9 @@ func (s *AuthService) Refresh(ctx context.Context, refreshToken string) (*auth.T
 			return nil, domain.ErrInvalidToken
 		}
 		return nil, err
+	}
+	if claims.TokenID != "" && !s.tokens.ConsumeTokenID(claims.TokenID, time.Unix(claims.ExpiresAt, 0)) {
+		return nil, domain.ErrInvalidToken
 	}
 	role := domain.NormalizeRole(user.Role)
 	pair, err := s.tokens.IssuePairForDevice(user.ID, user.Email, role, claims.DeviceID)
@@ -463,6 +471,28 @@ func (s *AuthService) GetProfile(ctx context.Context, userID string) (*domain.Us
 	return u, nil
 }
 
+// ResolveLiveUser resolves a JWT caller's current user record and live RBAC role by ID,
+// falling back to normalized email if federated mesh identity sync canonicalized the account's UUID.
+func (s *AuthService) ResolveLiveUser(ctx context.Context, userID, email string) (*domain.User, error) {
+	u, err := s.users.GetByID(ctx, userID)
+	if errors.Is(err, domain.ErrNotFound) && strings.TrimSpace(email) != "" {
+		u, err = s.users.GetByEmail(ctx, domain.NormalizeEmail(email))
+	}
+	if err != nil {
+		return nil, err
+	}
+	u.Role = domain.NormalizeRole(u.Role)
+	return u, nil
+}
+
+// AccessTTL returns the configured access token duration (defaults to 15 minutes when unset).
+func (s *AuthService) AccessTTL() time.Duration {
+	if s.tokens != nil && s.tokens.AccessTTL() > 0 {
+		return s.tokens.AccessTTL()
+	}
+	return 15 * time.Minute
+}
+
 // RefreshTTL returns the configured refresh token duration (defaults to 7 days when unset).
 func (s *AuthService) RefreshTTL() time.Duration {
 	if s.tokens != nil && s.tokens.RefreshTTL() > 0 {
@@ -473,6 +503,9 @@ func (s *AuthService) RefreshTTL() time.Duration {
 
 // VerifyPassword re-authenticates an already signed-in user and issues a short-lived sudo token.
 func (s *AuthService) VerifyPassword(ctx context.Context, userID, password string, ttl time.Duration) (*SudoResult, error) {
+	if len(password) > MaxLoginPasswordBytes {
+		return nil, domain.NewValidationError("password", "must be at most 1024 bytes")
+	}
 	if strings.TrimSpace(userID) == "" || password == "" {
 		return nil, domain.ErrInvalidCredentials
 	}

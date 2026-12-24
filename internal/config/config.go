@@ -264,7 +264,7 @@ func Load(envFiles ...string) (Config, error) {
 		S3SecretKey:     getEnv("S3_SECRET_KEY", ""),
 	}
 
-	origins := getEnv("CORS_ALLOWED_ORIGINS", "*")
+	origins := getEnv("CORS_ALLOWED_ORIGINS", "")
 	for _, part := range strings.Split(origins, ",") {
 		if trimmed := strings.TrimSpace(part); trimmed != "" {
 			cfg.CORSAllowedOrigins = append(cfg.CORSAllowedOrigins, trimmed)

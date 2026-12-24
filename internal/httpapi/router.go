@@ -288,7 +288,8 @@ func NewHandler(deps Dependencies) http.Handler {
 		wanMode:           deps.WANMode,
 		guestFunnel:       deps.GuestFunnel,
 		httpRedirectAddr:  deps.HTTPRedirectAddr,
-		recordDeviceOwner: deviceH.recordOwner,
+		claimDeviceOwner:  deviceH.claimOwner,
+		disconnectUserDev: deviceH.disconnectUserDevice,
 		logger:            deps.Logger,
 	}
 	fileH := &fileHandler{
@@ -339,12 +340,13 @@ func NewHandler(deps Dependencies) http.Handler {
 		guestFunnel:    deps.GuestFunnel,
 	}
 	eventsH := &eventsHandler{
-		broker:            deps.EventBroker,
-		tokens:            deps.Tokens,
-		presence:          presReg,
-		trustedProxies:    deps.TrustedProxies,
-		recordDeviceOwner: deviceH.recordOwner,
-		logger:            deps.Logger,
+		broker:           deps.EventBroker,
+		tokens:           deps.Tokens,
+		authSvc:          deps.AuthService,
+		presence:         presReg,
+		trustedProxies:   deps.TrustedProxies,
+		claimDeviceOwner: deviceH.claimOwner,
+		logger:           deps.Logger,
 	}
 	clipTokens := deps.ClipboardTokens
 	if clipTokens == nil {
@@ -354,6 +356,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		store:          deps.Clipboard,
 		shortcutTokens: clipTokens,
 		tokens:         deps.Tokens,
+		authSvc:        deps.AuthService,
 		broker:         deps.EventBroker,
 		pairing:        deps.MeshPairing,
 		registry:       deps.MeshRegistry,
@@ -428,14 +431,26 @@ func NewHandler(deps Dependencies) http.Handler {
 		logger:         deps.Logger,
 	}
 
-	requireAuth := AuthMiddleware(deps.Tokens)
+	requireAuth := AuthMiddlewareWithUsers(deps.Tokens, deps.AuthService)
 	requireAdmin := func(next http.Handler) http.Handler {
-		return requireAuth(RequireAdmin(next))
+		return requireAuth(RequireLiveAdmin(deps.AuthService)(next))
 	}
 	limiter := NewRateLimiter(deps.RateLimitRPS, deps.RateLimitBurst)
 	limitMW := limiter.Middleware(deps.TrustedProxies)
 	dropLimiter := NewRateLimiter(deps.DropRateLimitRPS, deps.DropRateLimitBurst)
 	dropLimitMW := dropLimiter.Middleware(deps.TrustedProxies)
+	sharePwRPS := deps.DropRateLimitRPS
+	sharePwBurst := deps.DropRateLimitBurst
+	if sharePwRPS <= 0 || sharePwBurst <= 0 {
+		if deps.RateLimitRPS > 0 && deps.RateLimitBurst > 0 {
+			sharePwRPS = min(deps.RateLimitRPS, defaultGuestFunnelPINLimitRPS)
+			sharePwBurst = min(deps.RateLimitBurst, defaultGuestFunnelPINLimitBurst)
+		} else {
+			sharePwRPS = defaultGuestFunnelPINLimitRPS
+			sharePwBurst = defaultGuestFunnelPINLimitBurst
+		}
+	}
+	shareH.pwLimiter = NewRateLimiter(sharePwRPS, sharePwBurst)
 	scanLimiter := NewRateLimiter(0.5, 5)
 	scanLimitMW := scanLimiter.Middleware(deps.TrustedProxies)
 	compatSendLimiter := NewRateLimiter(2, 15)
@@ -448,6 +463,7 @@ func NewHandler(deps Dependencies) http.Handler {
 			Tokens:         deps.Tokens,
 			MaxUploadBytes: deps.MaxUploadBytes,
 			RequireTLS:     deps.TLSMode != "" && deps.TLSMode != tlsutil.ModeOff,
+			TrustedProxies: deps.TrustedProxies,
 			Logger:         deps.Logger,
 		})
 		rt.davHandler = limitMW(davH)

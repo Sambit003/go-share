@@ -25,6 +25,9 @@ type ErrorBody struct {
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
+	if w.Header().Get("Cache-Control") == "" {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	if data == nil {
@@ -125,7 +128,114 @@ func decodeJSON(r *http.Request, dst any, maxBytes int64) error {
 	return nil
 }
 
-const inlineMediaCSP = "script-src 'none'; object-src 'self'; base-uri 'none'"
+const (
+	inlineMediaCSP          = "script-src 'none'; object-src 'self'; base-uri 'none'"
+	proxyDownloadSandboxCSP = "default-src 'none'; sandbox"
+)
+
+// safeProxyResponseWriter wraps http.ResponseWriter before delegating to mesh CatalogService.ProxyDownload
+// so untrusted or compromised peers can never inject executable Content-Type (HTML, SVG, XML, JS) or
+// inline Content-Disposition under the portal's origin (FINDING-02 defense-in-depth).
+type safeProxyResponseWriter struct {
+	http.ResponseWriter
+	fileName    string
+	allowInline bool
+	wroteHeader bool
+}
+
+func newSafeProxyResponseWriter(w http.ResponseWriter, fileName string, allowInline bool) *safeProxyResponseWriter {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", proxyDownloadSandboxCSP)
+	return &safeProxyResponseWriter{
+		ResponseWriter: w,
+		fileName:       fileName,
+		allowInline:    allowInline,
+	}
+}
+
+func (s *safeProxyResponseWriter) WriteHeader(statusCode int) {
+	if !s.wroteHeader {
+		s.wroteHeader = true
+		s.enforceSafeHeaders(statusCode)
+	}
+	s.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (s *safeProxyResponseWriter) Write(p []byte) (int, error) {
+	if !s.wroteHeader {
+		s.WriteHeader(http.StatusOK)
+	}
+	return s.ResponseWriter.Write(p)
+}
+
+func (s *safeProxyResponseWriter) Flush() {
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (s *safeProxyResponseWriter) Unwrap() http.ResponseWriter {
+	return s.ResponseWriter
+}
+
+func (s *safeProxyResponseWriter) enforceSafeHeaders(statusCode int) {
+	h := s.ResponseWriter.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Security-Policy", proxyDownloadSandboxCSP)
+	h.Set("Cache-Control", "no-store")
+
+	if statusCode < 200 || statusCode >= 300 {
+		return
+	}
+	cleanName := domain.SanitizeFilename(s.fileName)
+	if cleanName == "" {
+		cleanName = "download.bin"
+	}
+	rawCT := h.Get("Content-Type")
+	if s.allowInline {
+		if safeCT, ok := safeInlineContentType(rawCT, cleanName); ok {
+			disp := mime.FormatMediaType("inline", map[string]string{"filename": cleanName})
+			if disp == "" {
+				disp = "inline"
+			}
+			h.Set("Content-Type", safeCT)
+			h.Set("Content-Disposition", disp)
+			return
+		}
+		disp := mime.FormatMediaType("attachment", map[string]string{"filename": cleanName})
+		if disp == "" {
+			disp = "attachment"
+		}
+		h.Set("Content-Type", "application/octet-stream")
+		h.Set("Content-Disposition", disp)
+		return
+	}
+
+	disp := mime.FormatMediaType("attachment", map[string]string{"filename": cleanName})
+	if disp == "" {
+		disp = "attachment"
+	}
+	h.Set("Content-Disposition", disp)
+	if isActiveContentMIME(rawCT) {
+		h.Set("Content-Type", "application/octet-stream")
+	} else if strings.TrimSpace(rawCT) == "" {
+		h.Set("Content-Type", "application/octet-stream")
+	}
+}
+
+func isActiveContentMIME(contentType string) bool {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+		ct = strings.TrimSpace(ct[:semi])
+	}
+	switch ct {
+	case "text/html", "image/svg+xml", "application/xhtml+xml", "text/xml", "application/xml",
+		"text/javascript", "application/javascript", "application/x-javascript", "text/ecmascript",
+		"application/ecmascript", "text/xsl":
+		return true
+	}
+	return strings.HasSuffix(ct, "+xml") || strings.Contains(ct, "html") || strings.Contains(ct, "script")
+}
 
 // safeInlineContentType enforces a strict allowlist of passive MIME types permitted
 // for Content-Disposition: inline responses. Active document types (HTML, SVG, XML)

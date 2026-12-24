@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -252,5 +253,43 @@ func TestAuthServiceLoginSudoGraceAndDeviceRevocation(t *testing.T) {
 	}
 	if _, err := svc.IssueTokensForUser(ctx, reg.User.ID, "iphone-uuid-42"); !errors.Is(err, domain.ErrRevoked) {
 		t.Fatalf("expected IssueTokensForUser to reject revoked device, got %v", err)
+	}
+}
+
+func TestAuthServiceRefreshTokenSingleUseRotationAndMaxPasswordLength(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	svc, _, _ := newTestAuthService(t, now)
+
+	reg, err := svc.Register(ctx, RegisterInput{
+		Email: "rotate@lan.local", Name: "Rotate", Password: "StrongPassword123!",
+	})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	// 1. F-08: First Refresh succeeds and rotates refresh jti; replaying old refresh token MUST fail!
+	pair1, err := svc.Refresh(ctx, reg.Tokens.RefreshToken)
+	if err != nil {
+		t.Fatalf("1st Refresh: %v", err)
+	}
+	if pair1.RefreshToken == reg.Tokens.RefreshToken {
+		t.Fatal("expected rotated refresh token string to differ from consumed token")
+	}
+	if _, err := svc.Refresh(ctx, reg.Tokens.RefreshToken); !errors.Is(err, domain.ErrInvalidToken) {
+		t.Fatalf("SECURITY FAILURE (F-08): replayed refresh token was accepted (err=%v)", err)
+	}
+	// New rotated refresh token works once.
+	if _, err := svc.Refresh(ctx, pair1.RefreshToken); err != nil {
+		t.Fatalf("Refresh with rotated token failed: %v", err)
+	}
+
+	// 2. F-09: Passwords > 1024 bytes are rejected before PBKDF2 work on both Login and VerifyPassword.
+	hugePass := strings.Repeat("A", MaxLoginPasswordBytes+1)
+	if _, err := svc.Login(ctx, LoginInput{Email: "rotate@lan.local", Password: hugePass}); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected ErrValidation for >1024-byte Login password, got %v", err)
+	}
+	if _, err := svc.VerifyPassword(ctx, reg.User.ID, hugePass, time.Minute); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected ErrValidation for >1024-byte VerifyPassword password, got %v", err)
 	}
 }

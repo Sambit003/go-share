@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"sort"
@@ -23,6 +24,7 @@ import (
 
 	"go-share/internal/auth"
 	"go-share/internal/domain"
+	"go-share/internal/lan"
 	"go-share/internal/service"
 )
 
@@ -30,13 +32,15 @@ const (
 	// Prefix is the URL mount prefix for the built-in authenticated WebDAV server.
 	Prefix = "/dav"
 
-	basicCacheTTL        = 2 * time.Minute
-	basicCacheMaxEntries = 128
-	lockTTL              = 10 * time.Minute
-	maxActiveLocks       = 512
-	maxPropfindBodyBytes = 64 << 10
-	maxAuthFailuresPerIP = 8
-	authFailureWindow    = time.Minute
+	basicCacheTTL         = 2 * time.Minute
+	basicCacheMaxEntries  = 128
+	lockTTL               = 10 * time.Minute
+	maxActiveLocks        = 512
+	maxPropfindBodyBytes  = 64 << 10
+	maxAuthFailuresPerIP  = 8
+	authFailureWindow     = time.Minute
+	maxFailIPEntries      = 2048
+	maxBasicPasswordBytes = 1024
 )
 
 // Options configures the built-in pure-stdlib WebDAV handler.
@@ -45,7 +49,8 @@ type Options struct {
 	FileService    *service.FileService
 	Tokens         *auth.TokenManager
 	MaxUploadBytes int64
-	RequireTLS     bool // when true, Basic Auth is refused over non-TLS connections
+	RequireTLS     bool           // when true, Basic Auth is refused over non-TLS connections
+	TrustedProxies []netip.Prefix // validated reverse-proxy CIDRs for client IP extraction
 	Logger         *slog.Logger
 }
 
@@ -75,6 +80,7 @@ type Handler struct {
 	tokens         *auth.TokenManager
 	maxUploadBytes int64
 	requireTLS     bool
+	trustedProxies []netip.Prefix
 	logger         *slog.Logger
 
 	cacheSalt [32]byte
@@ -97,6 +103,7 @@ func NewHandler(opts Options) *Handler {
 		tokens:         opts.Tokens,
 		maxUploadBytes: opts.MaxUploadBytes,
 		requireTLS:     opts.RequireTLS,
+		trustedProxies: append([]netip.Prefix(nil), opts.TrustedProxies...),
 		logger:         logger,
 		authCache:      make(map[string]cachedBasicAuth),
 		failIPs:        make(map[string]failureBucket),
@@ -187,16 +194,28 @@ func (h *Handler) authenticate(r *http.Request) (userID string, status int, msg 
 		return "", http.StatusForbidden, "HTTPS is required for WebDAV Basic authentication"
 	}
 
-	ipKey := r.RemoteAddr
-	if idx := strings.LastIndex(ipKey, ":"); idx > 0 {
-		ipKey = ipKey[:idx]
+	ipKey := lan.ClientIPString(r, h.trustedProxies)
+	if ipKey == "" {
+		ipKey = r.RemoteAddr
+		if idx := strings.LastIndex(ipKey, ":"); idx > 0 {
+			ipKey = ipKey[:idx]
+		}
 	}
 	now := time.Now().UTC()
 
 	h.mu.Lock()
-	if b, ok := h.failIPs[ipKey]; ok && now.Before(b.resetAt) && b.count >= maxAuthFailuresPerIP {
+	if b, ok := h.failIPs[ipKey]; ok {
+		if !now.Before(b.resetAt) {
+			delete(h.failIPs, ipKey)
+		} else if b.count >= maxAuthFailuresPerIP {
+			h.mu.Unlock()
+			return "", http.StatusTooManyRequests, "too many failed WebDAV login attempts"
+		}
+	}
+	if len(password) > maxBasicPasswordBytes {
 		h.mu.Unlock()
-		return "", http.StatusTooManyRequests, "too many failed WebDAV login attempts"
+		h.recordAuthFailure(ipKey, now)
+		return "", http.StatusUnauthorized, "invalid credentials"
 	}
 	cacheKey := h.basicCacheKey(email, password)
 	if cached, ok := h.authCache[cacheKey]; ok && now.Before(cached.expiresAt) {
@@ -237,8 +256,25 @@ func (h *Handler) authenticate(r *http.Request) (userID string, status int, msg 
 func (h *Handler) recordAuthFailure(ipKey string, now time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	b := h.failIPs[ipKey]
-	if now.After(b.resetAt) {
+	b, exists := h.failIPs[ipKey]
+	if !exists || !now.Before(b.resetAt) {
+		if !exists && len(h.failIPs) >= maxFailIPEntries {
+			var earliestKey string
+			var earliestReset time.Time
+			for k, v := range h.failIPs {
+				if !now.Before(v.resetAt) {
+					delete(h.failIPs, k)
+					continue
+				}
+				if earliestKey == "" || v.resetAt.Before(earliestReset) {
+					earliestKey = k
+					earliestReset = v.resetAt
+				}
+			}
+			if len(h.failIPs) >= maxFailIPEntries && earliestKey != "" {
+				delete(h.failIPs, earliestKey)
+			}
+		}
 		b = failureBucket{count: 0, resetAt: now.Add(authFailureWindow)}
 	}
 	b.count++
@@ -342,7 +378,19 @@ func (h *Handler) handleGetOrHead(w http.ResponseWriter, r *http.Request, userID
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
+	safeName := domain.SanitizeFilename(res.File.Name)
+	if safeName == "" {
+		safeName = "download.bin"
+	}
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": safeName})
+	if disposition == "" {
+		disposition = "attachment"
+	}
 	w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Content-Disposition", disposition)
+	w.Header().Set("Cache-Control", "private, no-store")
 	if res.File.SHA256 != "" {
 		w.Header().Set("ETag", `"`+res.File.SHA256+`"`)
 	}

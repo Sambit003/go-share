@@ -400,3 +400,31 @@ func TestWANTSNetAndGuestFunnelConfig(t *testing.T) {
 		t.Fatal("expected negative FUNNEL_RATE_LIMIT_RPS to fail validation")
 	}
 }
+
+func TestCORSDefaultSameOriginAndExplicitOverride(t *testing.T) {
+	for _, k := range []string{"APP_ENV", "JWT_ALG", "JWT_SECRET", "CORS_ALLOWED_ORIGINS"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+
+	// F-01: Default CORS_ALLOWED_ORIGINS must be empty (same-origin only), never "*".
+	cfgDefault, err := Load()
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if len(cfgDefault.CORSAllowedOrigins) != 0 {
+		t.Fatalf("SECURITY FAILURE (F-01): expected empty default CORSAllowedOrigins, got %v", cfgDefault.CORSAllowedOrigins)
+	}
+
+	// Explicit env configuration continues to work cleanly.
+	t.Setenv("CORS_ALLOWED_ORIGINS", "http://localhost:3000, https://portal.home.arpa")
+	cfgExplicit, err := Load()
+	if err != nil {
+		t.Fatalf("Load explicit CORS_ALLOWED_ORIGINS: %v", err)
+	}
+	if len(cfgExplicit.CORSAllowedOrigins) != 2 ||
+		cfgExplicit.CORSAllowedOrigins[0] != "http://localhost:3000" ||
+		cfgExplicit.CORSAllowedOrigins[1] != "https://portal.home.arpa" {
+		t.Fatalf("unexpected explicit CORSAllowedOrigins: %v", cfgExplicit.CORSAllowedOrigins)
+	}
+}

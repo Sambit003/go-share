@@ -44,7 +44,8 @@ func TestPreferredShareBaseURLForMobileQR(t *testing.T) {
 		{"127.0.0.1 resolves to LAN IP", "127.0.0.1:8080", reachable, "http://192.168.0.129:8080"},
 		{"mDNS .local resolves to LAN IP", "goshare-sambit-avb-s14o.local:8080", reachable, "http://192.168.0.129:8080"},
 		{"LAN IP is preserved", "192.168.0.129:8080", reachable, "http://192.168.0.129:8080"},
-		{"custom DNS host is preserved", "files.home.arpa:8080", reachable, "http://files.home.arpa:8080"},
+		{"known custom DNS host is preserved", "files.home.arpa:8080", append([]string{"http://files.home.arpa:8080"}, reachable...), "http://files.home.arpa:8080"},
+		{"spoofed unknown Host header is rejected", "evil.attacker.com:8080", reachable, "http://192.168.0.129:8080"},
 		{"PUBLIC_BASE_URL takes precedence over LAN IP for localhost", "localhost:8080", []string{"https://share.example.com", "http://192.168.0.129:8080"}, "https://share.example.com"},
 		{"loopback fallback when no LAN URL exists", "127.0.0.1:9999", []string{"http://127.0.0.1:9999"}, "http://127.0.0.1:9999"},
 	}

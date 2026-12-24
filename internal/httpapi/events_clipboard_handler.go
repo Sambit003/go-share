@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -22,19 +23,22 @@ import (
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/presence"
+	"go-share/internal/service"
 )
 
 type eventsHandler struct {
-	broker            *events.Broker
-	tokens            *auth.TokenManager
-	presence          *presence.Registry
-	trustedProxies    []netip.Prefix
-	recordDeviceOwner func(deviceID, userID string)
-	logger            *slog.Logger
+	broker           *events.Broker
+	tokens           *auth.TokenManager
+	authSvc          *service.AuthService
+	presence         *presence.Registry
+	trustedProxies   []netip.Prefix
+	claimDeviceOwner func(deviceID, userID string) bool
+	logger           *slog.Logger
 }
 
 // stream serves GET /api/v1/events as a pure-stdlib Server-Sent Events (SSE) stream.
-// Accepts standard Authorization: Bearer <jwt> or ?access_token=<jwt> for browser EventSource compatibility.
+// Accepts Authorization: Bearer <jwt>, HttpOnly SameSite=Strict goshare_access cookie
+// (for zero-URL-JWT browser EventSource), or ?access_token=<jwt> for legacy compatibility.
 func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 	if h.broker == nil || h.tokens == nil {
 		writeError(w, r, http.StatusNotImplemented, "events_unavailable", "real-time event stream is not configured", "")
@@ -49,6 +53,11 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if rawToken == "" {
+		if cookieTok, ok := readAccessCookie(r); ok {
+			rawToken = cookieTok
+		}
+	}
+	if rawToken == "" {
 		rawToken = strings.TrimSpace(r.URL.Query().Get("access_token"))
 	}
 	if rawToken == "" {
@@ -60,9 +69,17 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusUnauthorized, "unauthorized", "invalid or expired access token", "")
 		return
 	}
-	if claims.DeviceID != "" && h.tokens.IsDeviceRevoked(claims.DeviceID) {
+	if claims.DeviceID != "" && (h.tokens.IsDeviceRevoked(claims.DeviceID) || h.tokens.IsUserDeviceRevoked(claims.Subject, claims.DeviceID)) {
 		writeError(w, r, http.StatusUnauthorized, "unauthorized", "device session has been revoked", "")
 		return
+	}
+	if h.authSvc != nil {
+		if _, uErr := h.authSvc.ResolveLiveUser(r.Context(), claims.Subject, claims.Email); uErr != nil {
+			if errors.Is(uErr, domain.ErrNotFound) {
+				writeError(w, r, http.StatusUnauthorized, "unauthorized", "account is no longer active", "")
+				return
+			}
+		}
 	}
 
 	flusher, ok := w.(http.Flusher)
@@ -70,6 +87,39 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusInternalServerError, "streaming_unsupported", "streaming not supported by response writer", "")
 		return
 	}
+
+	q := r.URL.Query()
+	// F-03: Signed JWT claims.DeviceID (mobile QR session) is ALWAYS authoritative;
+	// never allow ?device_id= query overrides to hide from revocation or hijack another user's device!
+	deviceID := strings.TrimSpace(claims.DeviceID)
+	fromSignedClaim := deviceID != ""
+	if !fromSignedClaim {
+		deviceID = sanitizeClientDeviceID(q.Get("device_id"))
+		if deviceID != "" && h.claimDeviceOwner != nil && !h.claimDeviceOwner(deviceID, claims.Subject) {
+			deviceID = ""
+		}
+	}
+	if deviceID == "" {
+		if genID, idErr := domain.NewUUID(); idErr == nil {
+			deviceID = genID
+		}
+	}
+	if h.claimDeviceOwner != nil {
+		h.claimDeviceOwner(deviceID, claims.Subject)
+	}
+
+	// F-09: Enforce per-user and global concurrent SSE subscriber caps BEFORE writing 200 OK headers.
+	ch, cancel, subErr := h.broker.TrySubscribeDevice(claims.Subject, deviceID)
+	if subErr != nil {
+		if errors.Is(subErr, events.ErrSubscriberLimitReached) {
+			writeError(w, r, http.StatusTooManyRequests, "sse_limit_reached", "too many concurrent event streams", "")
+			return
+		}
+		writeError(w, r, http.StatusServiceUnavailable, "events_unavailable", "real-time event stream unavailable", "")
+		return
+	}
+	defer cancel()
+
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
 
@@ -82,11 +132,6 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 	streamCtx, streamCancel := context.WithCancel(r.Context())
 	defer streamCancel()
 
-	q := r.URL.Query()
-	deviceID := strings.TrimSpace(q.Get("device_id"))
-	if deviceID == "" {
-		deviceID = strings.TrimSpace(claims.DeviceID)
-	}
 	deviceName := strings.TrimSpace(q.Get("device_name"))
 	platform := strings.TrimSpace(q.Get("platform"))
 	if deviceName == "" || platform == "" {
@@ -104,14 +149,11 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 		clientIP := lan.ClientIPString(r, h.trustedProxies)
 		connID, dev, _ := h.presence.Connect(claims.Subject, deviceID, deviceName, platform, clientIP, r.UserAgent(), streamCancel)
 		effectiveDeviceID = dev.DeviceID
-		if h.recordDeviceOwner != nil {
-			h.recordDeviceOwner(dev.DeviceID, claims.Subject)
+		if h.claimDeviceOwner != nil {
+			h.claimDeviceOwner(dev.DeviceID, claims.Subject)
 		}
 		defer h.presence.Disconnect(claims.Subject, dev.DeviceID, connID)
 	}
-
-	ch, cancel := h.broker.SubscribeDevice(claims.Subject, effectiveDeviceID)
-	defer cancel()
 
 	// Emit initial handshake event immediately so clients know stream is live.
 	_, _ = fmt.Fprintf(w, "event: connected\ndata: {\"user_id\":%q,\"device_id\":%q}\n\n", claims.Subject, effectiveDeviceID)
@@ -145,6 +187,7 @@ type clipboardHandler struct {
 	store          *clipboard.Store
 	shortcutTokens *clipboard.ShortcutTokenStore
 	tokens         *auth.TokenManager
+	authSvc        *service.AuthService
 	bridge         *clipbridge.Bridge
 	broker         *events.Broker
 	pairing        *mesh.PairingService
@@ -641,7 +684,7 @@ func (h *clipboardHandler) toggleBridge(w http.ResponseWriter, r *http.Request) 
 // requireClipboardAuth accepts either a normal access JWT OR a scoped revocable "gsc_..." shortcut token
 // (via X-Clipboard-Token or Authorization: Bearer gsc_...) ONLY on clipboard data endpoints.
 func (h *clipboardHandler) requireClipboardAuth(next http.Handler) http.Handler {
-	standardAuth := AuthMiddleware(h.tokens)(next)
+	standardAuth := AuthMiddlewareWithUsers(h.tokens, h.authSvc)(next)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rawShortcut := strings.TrimSpace(r.Header.Get("X-Clipboard-Token"))
 		if rawShortcut == "" {
