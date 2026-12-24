@@ -159,7 +159,7 @@ export function ConnectPhonePanel({
             {connectedInfo.device_name} connected!
           </p>
           <p className="text-xs text-muted-foreground">
-            Signed in with zero typing. Your phone is now live in the header and Nearby Devices strip.
+            Signed in with zero typing. Your phone is now live in the sidebar and Nearby Devices strip.
           </p>
         </div>
         <div className="flex flex-wrap items-center justify-center gap-2 pt-1">

@@ -49,9 +49,12 @@ export interface ConnectedDevice {
   device_name: string;
   platform: string;
   ip?: string;
+  user_agent?: string;
   connected_at?: string;
   last_seen?: string;
+  last_seen_at?: string;
   tabs?: number;
+  tab_count?: number;
   online?: boolean;
 }
 
@@ -459,6 +462,7 @@ const LEGACY_REFRESH_TOKEN_KEY = "goshare_refresh_token";
 const LEGACY_SESSION_TOKEN_KEY = "goshare_token";
 const LOGOUT_SYNC_KEY = "goshare_logout_at";
 const CLIENT_DEVICE_ID_KEY = "goshare_device_id";
+let memoryClientDeviceId = "";
 
 export interface ClientDeviceInfo {
   deviceId: string;
@@ -486,16 +490,23 @@ export function getOrCreateClientDeviceInfo(): ClientDeviceInfo {
   if (typeof window === "undefined") {
     return { deviceId: "web-ssr", deviceName: "Browser", platform: "web" };
   }
-  let deviceId = "";
+  let deviceId = memoryClientDeviceId;
   try {
-    deviceId = localStorage.getItem(CLIENT_DEVICE_ID_KEY) || "";
-    if (!deviceId) {
-      deviceId = generateUUID();
+    const stored = localStorage.getItem(CLIENT_DEVICE_ID_KEY) || "";
+    if (stored) {
+      deviceId = stored;
+    } else {
+      if (!deviceId) {
+        deviceId = generateUUID();
+      }
       localStorage.setItem(CLIENT_DEVICE_ID_KEY, deviceId);
     }
   } catch {
-    deviceId = generateUUID();
+    if (!deviceId) {
+      deviceId = generateUUID();
+    }
   }
+  memoryClientDeviceId = deviceId;
 
   const ua = navigator.userAgent || "";
   let platform = "web";

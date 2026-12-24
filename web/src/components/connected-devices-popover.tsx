@@ -16,22 +16,25 @@ import { useDevices, useSecurityUX } from "@/components/providers";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { api, ConnectedDevice } from "@/lib/api";
+import { getDeviceKind } from "@/lib/devices";
 import { runResumableUpload } from "@/lib/uploader";
 import { cn } from "@/lib/utils";
 
-function DeviceIcon({ platform, className = "h-4 w-4" }: { platform?: string; className?: string }) {
-  const p = (platform || "").toLowerCase();
-  if (p === "ios" || p === "android") return <Smartphone className={className} />;
-  if (p === "ipad" || p === "tablet") return <Tablet className={className} />;
+function DeviceIcon({ device, className = "h-4 w-4" }: { device: ConnectedDevice; className?: string }) {
+  const kind = getDeviceKind(device);
+  if (kind === "phone") return <Smartphone className={className} />;
+  if (kind === "tablet") return <Tablet className={className} />;
   return <Laptop className={className} />;
 }
 
 export function ConnectedDevicesPopover({
   onConnectPhone,
+  className,
 }: {
   onConnectPhone: () => void;
+  className?: string;
 }) {
-  const { connectedDevices, selfDeviceId, refreshConnectedDevices } = useDevices();
+  const { otherDevices: remoteDevices, refreshConnectedDevices } = useDevices();
   const { privacyMode } = useSecurityUX();
   const router = useRouter();
   const [open, setOpen] = React.useState(false);
@@ -39,15 +42,6 @@ export function ConnectedDevicesPopover({
   const [busyId, setBusyId] = React.useState<string | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const targetDeviceRef = React.useRef<ConnectedDevice | null>(null);
-
-  const remoteDevices = React.useMemo(
-    () =>
-      connectedDevices.filter((d) => {
-        const id = d.device_id || d.id || "";
-        return id && id !== selfDeviceId;
-      }),
-    [connectedDevices, selfDeviceId]
-  );
 
   const mobileCount = remoteDevices.length;
 
@@ -117,14 +111,16 @@ export function ConnectedDevicesPopover({
     return null;
   }
 
-  const desktopLabel =
-    mobileCount === 1
-      ? remoteDevices[0].device_name || "1 Device Connected"
-      : `${mobileCount} Devices Connected`;
-  const mobileLabel =
-    mobileCount === 1
-      ? remoteDevices[0].device_name || "1 live"
-      : `${mobileCount} live`;
+  const desktopLabel = privacyMode
+    ? `${mobileCount} ${mobileCount === 1 ? "Device" : "Devices"} Connected`
+    : mobileCount === 1
+    ? remoteDevices[0].device_name || "1 Device Connected"
+    : `${mobileCount} Devices Connected`;
+  const mobileLabel = privacyMode
+    ? `${mobileCount} live`
+    : mobileCount === 1
+    ? remoteDevices[0].device_name || "1 live"
+    : `${mobileCount} live`;
 
   return (
     <>
@@ -143,8 +139,11 @@ export function ConnectedDevicesPopover({
         <PopoverTrigger asChild>
           <button
             type="button"
-            className="inline-flex h-9 min-w-0 max-w-[108px] items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 text-xs font-medium text-emerald-700 transition-[background-color,transform] duration-150 ease-out-quint hover:bg-emerald-500/15 active:scale-[0.97] dark:text-emerald-400 sm:h-8 sm:max-w-[190px]"
-            title={privacyMode ? "View live connected devices" : desktopLabel}
+            className={cn(
+              "inline-flex h-9 min-w-0 max-w-[108px] items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 text-xs font-medium text-emerald-700 transition-[background-color,transform] duration-150 ease-out-quint hover:bg-emerald-500/15 active:scale-[0.97] dark:text-emerald-400 sm:h-8 sm:max-w-[190px]",
+              className
+            )}
+            title={privacyMode ? undefined : desktopLabel}
           >
             <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
             <span className="truncate sm:hidden">{mobileLabel}</span>
@@ -177,7 +176,7 @@ export function ConnectedDevicesPopover({
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2">
                       <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-secondary text-foreground">
-                        <DeviceIcon platform={dev.platform} className="h-3.5 w-3.5" />
+                        <DeviceIcon device={dev} className="h-3.5 w-3.5" />
                       </span>
                       <div className="min-w-0">
                         <p
@@ -185,7 +184,7 @@ export function ConnectedDevicesPopover({
                           title={privacyMode ? undefined : deviceName}
                         >
                           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
-                          <span className="truncate">{deviceName}</span>
+                          <span className={cn("truncate", privacyMode && "select-none blur-[4px]")}>{deviceName}</span>
                         </p>
                         <p
                           className={cn(

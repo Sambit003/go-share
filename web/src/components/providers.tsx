@@ -23,6 +23,7 @@ import {
   TokenPair,
   User,
 } from "@/lib/api";
+import { filterAndSortOtherDevices, parseDeviceEventPayload } from "@/lib/devices";
 import { downloadBlobSafely, isSafeHTTPURL, isSafeRelativePath, safeCopyText } from "@/lib/preview";
 import { SSEMessage, SSEStatus, useEventStream } from "@/lib/sse";
 import { QueuedUploadItem, runResumableUpload } from "@/lib/uploader";
@@ -106,6 +107,7 @@ export interface AuthContextValue {
 
 export interface DevicesContextValue {
   connectedDevices: ConnectedDevice[];
+  otherDevices: ConnectedDevice[];
   selfDeviceId: string;
   refreshConnectedDevices: () => Promise<void>;
   lastDeviceConnected: { device_id?: string; device_name?: string; platform?: string; at: number } | null;
@@ -790,15 +792,32 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
       setLastEvent(msg);
 
       if (msg.type === "device.connected" || msg.type === "device.disconnected" || msg.type === "device.updated") {
+        const parsedDev = parseDeviceEventPayload(msg.data);
+        if (msg.type === "device.disconnected") {
+          const dId = parsedDev?.device_id || (typeof msg.data?.device_id === "string" ? msg.data.device_id : "");
+          if (dId) {
+            setConnectedDevices((prev) => prev.filter((d) => (d.device_id || d.id) !== dId));
+          }
+        } else if (parsedDev) {
+          setConnectedDevices((prev) => {
+            const idx = prev.findIndex((d) => (d.device_id || d.id) === parsedDev.device_id);
+            if (idx === -1) return [...prev, parsedDev];
+            const next = prev.slice();
+            next[idx] = { ...prev[idx], ...parsedDev };
+            return next;
+          });
+        }
+
         void refreshConnectedDevices();
+
         if (msg.type === "device.connected") {
-          const dId = typeof msg.data?.device_id === "string" ? msg.data.device_id : undefined;
-          const dName = typeof msg.data?.device_name === "string" ? msg.data.device_name : "Device";
-          const dPlat = typeof msg.data?.platform === "string" ? msg.data.platform : "web";
+          const dId = parsedDev?.device_id;
+          const dName = parsedDev?.device_name || "Device";
+          const dPlat = parsedDev?.platform || "web";
           const myId = typeof window !== "undefined" ? getOrCreateClientDeviceInfo().deviceId : "";
           setLastDeviceConnected({ device_id: dId, device_name: dName, platform: dPlat, at: Date.now() });
           if (!vaultLockedRef.current && (!dId || dId !== myId)) {
-            toast.success(`${dName} connected`, {
+            toast.success(privacyModeRef.current ? "Device connected" : `${dName} connected`, {
               description: "Ready for instant file beaming & clipboard sync",
             });
           }
@@ -1010,6 +1029,14 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   );
 
   const sseStatus = useEventStream(user ? token : "", handleSSE);
+
+  // Hydrate live connected devices immediately whenever SSE connects or reconnects so
+  // phones that joined during a reload or brief network blip appear right away.
+  React.useEffect(() => {
+    if (user && sseStatus === "connected") {
+      void refreshConnectedDevices();
+    }
+  }, [user, sseStatus, refreshConnectedDevices]);
 
   // Refresh LAN peer & connected device status immediately when returning to the tab or waking from sleep.
   React.useEffect(() => {
@@ -1278,14 +1305,20 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     ]
   );
 
+  const otherDevices = React.useMemo(
+    () => filterAndSortOtherDevices(connectedDevices, selfDeviceId),
+    [connectedDevices, selfDeviceId]
+  );
+
   const devicesValue = React.useMemo<DevicesContextValue>(
     () => ({
       connectedDevices,
+      otherDevices,
       selfDeviceId,
       refreshConnectedDevices,
       lastDeviceConnected,
     }),
-    [connectedDevices, selfDeviceId, refreshConnectedDevices, lastDeviceConnected]
+    [connectedDevices, otherDevices, selfDeviceId, refreshConnectedDevices, lastDeviceConnected]
   );
 
   const meshValue = React.useMemo<MeshContextValue>(

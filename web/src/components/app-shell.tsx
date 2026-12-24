@@ -34,6 +34,7 @@ import { ConnectedDevicesPopover } from "@/components/connected-devices-popover"
 import { useAuth, useMesh, useSecurityUX, useSSE, useUploads } from "@/components/providers";
 import { PasswordInput, VaultLockScreen } from "@/components/security-dialogs";
 import { SetupWizard } from "@/components/setup-wizard";
+import { SidebarPhoneSection } from "@/components/sidebar-phone-card";
 import { UploadDock } from "@/components/upload-dock";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -966,16 +967,7 @@ export function AppShell({
           })}
 
           {user && (
-            <div className="pt-4">
-              <button
-                type="button"
-                onClick={() => setConnectPhoneOpen(true)}
-                className="flex w-full items-center gap-2.5 rounded-lg border border-border/80 bg-card px-2.5 py-2 text-[13px] font-medium text-foreground transition-[background-color,border-color,transform] duration-150 ease-out-quint hover:bg-secondary/60 active:scale-[0.98]"
-              >
-                <Smartphone className="h-4 w-4 text-emerald-500" />
-                <span>Connect Phone</span>
-              </button>
-            </div>
+            <SidebarPhoneSection onConnectPhone={() => setConnectPhoneOpen(true)} />
           )}
         </nav>
 
@@ -1090,7 +1082,7 @@ export function AppShell({
 
             {user ? (
               <>
-                <ConnectedDevicesPopover onConnectPhone={() => setConnectPhoneOpen(true)} />
+                <ConnectedDevicesPopover className="lg:hidden" onConnectPhone={() => setConnectPhoneOpen(true)} />
 
                 <Button
                   variant="outline"

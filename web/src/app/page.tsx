@@ -353,6 +353,8 @@ function FilesWorkspace() {
   // Window-wide drag-and-drop (mounted once; resets cleanly on dragend / window blur)
   React.useEffect(() => {
     const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types || []).includes("Files");
+    const isOverDeviceTarget = (e: DragEvent) =>
+      Boolean((e.target as Element | null)?.closest?.("[data-device-drop-target]"));
     const resetDrag = () => {
       dragDepthRef.current = 0;
       setWindowDragOver(false);
@@ -360,21 +362,34 @@ function FilesWorkspace() {
 
     const onDragEnter = (e: DragEvent) => {
       if (!hasFiles(e)) return;
+      if (isOverDeviceTarget(e)) {
+        resetDrag();
+        return;
+      }
       e.preventDefault();
       dragDepthRef.current += 1;
       setWindowDragOver(true);
     };
     const onDragOver = (e: DragEvent) => {
       if (!hasFiles(e)) return;
+      if (isOverDeviceTarget(e)) {
+        if (dragDepthRef.current !== 0) resetDrag();
+        return;
+      }
       e.preventDefault();
     };
     const onDragLeave = (e: DragEvent) => {
       if (!hasFiles(e)) return;
+      if (isOverDeviceTarget(e)) return;
       dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
       if (dragDepthRef.current === 0) setWindowDragOver(false);
     };
     const onDrop = async (e: DragEvent) => {
       if (!hasFiles(e)) return;
+      if (isOverDeviceTarget(e)) {
+        resetDrag();
+        return;
+      }
       e.preventDefault();
       resetDrag();
       if (e.dataTransfer) {
@@ -962,9 +977,9 @@ function FilesWorkspace() {
         }}
       />
 
-      {/* Full-Viewport Monochrome Drop Overlay */}
+      {/* Full-Viewport Monochrome Drop Overlay (keeps desktop sidebar exposed for direct phone beaming) */}
       {windowDragOver && (
-        <div data-state="open" className="glass-chrome gs-overlay fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6">
+        <div data-state="open" className="glass-chrome gs-overlay fixed inset-0 z-40 flex items-center justify-center p-4 sm:p-6 lg:left-56">
           <div className="gs-bar-enter flex w-full max-w-md flex-col items-center rounded-2xl border border-dashed border-foreground/35 bg-card/90 p-8 text-center shadow-2xl sm:p-10">
             <UploadCloud className="h-10 w-10 text-foreground" />
             <div className="mt-4 flex max-w-full items-center gap-1 text-base font-semibold tracking-tight">
