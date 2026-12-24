@@ -404,7 +404,11 @@ func spawnDetachedServe(configPath, dataDir string, autoInit, autoInitExplicit, 
 				details.Detached = true
 				if title, qrURL, pErr := pickQRTargetURL(details, false, false); pErr == nil {
 					printBrandBanner(out, noBanner, false)
-					fmt.Fprintf(out, "\n  %s %s\n", ui.Signal("✓"), ui.Bold("Go-Share is running in the background"))
+					check := "✓"
+					if !ui.Caps.Unicode {
+						check = "OK"
+					}
+					fmt.Fprintf(out, "\n  %s %s\n", ui.Signal(check), ui.Bold("Go-Share is running in the background"))
 					style, _ := resolveQRStyle("", false, out)
 					useColor := shouldUseColor(out) && style != qr.TerminalASCII
 					_ = renderConnectionCard(out, title, qrURL, details, style, useColor)
@@ -414,7 +418,11 @@ func spawnDetachedServe(configPath, dataDir string, autoInit, autoInitExplicit, 
 
 			printBrandBanner(out, noBanner || quiet, false)
 			if ui.Caps.IsTTY {
-				fmt.Fprintf(out, "\n  %s %s\n", ui.Signal("✓"), ui.Bold("Go-Share is running in the background"))
+				check := "✓"
+				if !ui.Caps.Unicode {
+					check = "OK"
+				}
+				fmt.Fprintf(out, "\n  %s %s\n", ui.Signal(check), ui.Bold("Go-Share is running in the background"))
 				rows := []termui.KVRow{}
 				if st.URL != "" {
 					rows = append(rows, termui.KVRow{Key: "Open", Value: st.URL, Bold: true})

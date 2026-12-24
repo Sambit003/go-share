@@ -541,8 +541,8 @@ func TestRenderConnectionCard80ColLongMDNSNoWrap(t *testing.T) {
 	if !strings.Contains(plain, longMDNS) {
 		t.Fatalf("expected long mDNS URL %q in rendered card:\n%s", longMDNS, plain)
 	}
-	if !strings.Contains(plain, "alt: "+longMDNS) {
-		t.Fatalf("expected long mDNS URL to wrap onto dedicated indented alt: row:\n%s", plain)
+	if !strings.Contains(plain, "mDNS") {
+		t.Fatalf("expected aligned mDNS row in rendered card:\n%s", plain)
 	}
 	for _, line := range strings.Split(plain, "\n") {
 		if w := termui.VisibleWidth(line); w > 78 {

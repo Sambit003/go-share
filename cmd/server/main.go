@@ -95,8 +95,8 @@ func runCLIDispatch(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runLogoutIO(args[1:], out, errOut)
 	case "qr":
 		return runQR(args[1:], out, errOut)
-	case "guide", "welcome":
-		return runGuide(args[1:], out, errOut)
+	case "setup", "guide", "welcome":
+		return runGuideIO(args[1:], in, out, errOut)
 	case "init":
 		return runInit(args[1:], in, out, errOut)
 	case "doctor":
@@ -174,7 +174,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, "    %-21s %s\n", "go-share", ui.Muted("Start sharing & show QR code for your phone"))
 	fmt.Fprintf(w, "    %-21s %s\n", "go-share --quick", ui.Muted("Instant guest link + 6-digit PIN (no setup)"))
 	fmt.Fprintf(w, "    %-21s %s\n", "go-share send <file>", ui.Muted("Send a file straight from this terminal"))
-	fmt.Fprintf(w, "    %-21s %s\n\n", "go-share guide", ui.Muted("2-minute walkthrough for first-time users"))
+	fmt.Fprintf(w, "    %-21s %s\n\n", "go-share setup", ui.Muted("Resumable first-time setup wizard (alias: guide)"))
 
 	type helpItem struct {
 		cmd  string
@@ -227,7 +227,7 @@ func printUsage(w io.Writer) {
 		{
 			title: "Setup, Checks & Backup",
 			items: []helpItem{
-				{"guide", "Step-by-step first-time walkthrough (alias: welcome)"},
+				{"setup", "Resumable first-time setup wizard (aliases: guide, welcome)"},
 				{"init", "Create a fresh config file with secure keys"},
 				{"doctor", "Check setup, browser trust, firewall & discovery"},
 				{"verify", "Verify a file's signature offline"},

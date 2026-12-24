@@ -54,32 +54,47 @@ func TestConsumerStartupCardVerboseAndTruthfulTLS(t *testing.T) {
 		LogFile:    "/tmp/server.log",
 	}
 
-	// 1. Default consumer card hides technical jargon AND does NOT print misleading [VERIFIED] when CA is untrusted.
+	// 1. Default crisp compact side-by-side KV card shows aligned fields, omits Mode on pure LAN,
+	// and does NOT print misleading [VERIFIED] when CA is untrusted.
 	var defBuf bytes.Buffer
 	if err := renderConnectionCardWithVerbose(&defBuf, "Go-Share Smart Connect", base.TrustURL+"?next=portal", base, qr.TerminalASCII, false, false); err != nil {
 		t.Fatalf("renderConnectionCard default: %v", err)
 	}
 	defStr := defBuf.String()
 	for _, want := range []string{
-		"Go-Share is ready on sambit-laptop",
-		"Step 1",
-		"Step 2",
-		"Scan this QR code with your phone camera",
-		"Private Wi-Fi only",
-		"Encrypted",
-		"go-share guide",
+		"Go-Share Smart Connect",
+		"Scan with your phone camera to connect",
+		"QR URL",
+		"http://192.168.0.129:8080/trust?next=portal",
+		"Portal",
+		"https://192.168.0.129:8443",
+		"mDNS",
+		"https://goshare-sambit.local:8443",
+		"Local",
+		"https://127.0.0.1:8443",
+		"Trust CA",
+		"http://192.168.0.129:8080/trust",
+		"Security",
+		"TLS 1.3",
+		"auto",
+		"hybrid",
+		"CA SHA256",
+		"Node",
+		"sambit-laptop (9f15c03fd942b9cb)",
+		"Logs",
+		"go-share logs -f  (pid 41208)",
 	} {
 		if !strings.Contains(defStr, want) {
-			t.Fatalf("default consumer card missing %q:\n%s", want, defStr)
+			t.Fatalf("default compact card missing %q:\n%s", want, defStr)
 		}
 	}
-	for _, forbid := range []string{"[VERIFIED]", "CA SHA256", "TLS 1.3", "hybrid", "--wan=off", "pid 41208"} {
+	for _, forbid := range []string{"[VERIFIED]", "Step 1", "Step 2", "Mode", "CA Full"} {
 		if strings.Contains(defStr, forbid) {
-			t.Fatalf("default consumer card must NOT contain %q:\n%s", forbid, defStr)
+			t.Fatalf("default compact card must NOT contain %q:\n%s", forbid, defStr)
 		}
 	}
 
-	// 2. Trusted local CA lights up [VERIFIED].
+	// 2. Trusted local CA lights up [VERIFIED] on Security row.
 	trusted := base
 	trusted.CATrusted = true
 	var trBuf bytes.Buffer
@@ -90,25 +105,40 @@ func TestConsumerStartupCardVerboseAndTruthfulTLS(t *testing.T) {
 		t.Fatalf("expected [VERIFIED] when CATrusted=true:\n%s", trBuf.String())
 	}
 
-	// 3. Verbose mode exposes full technical readout.
+	// 3. Non-default Mode (WAN != off or LocalSend enabled) appears on default card.
+	wanCard := trusted
+	wanCard.WANMode = "overlay"
+	wanCard.CompatLocalSend = true
+	var wanBuf bytes.Buffer
+	if err := renderConnectionCardWithVerbose(&wanBuf, "Go-Share Smart Connect", wanCard.TrustURL+"?next=portal", wanCard, qr.TerminalASCII, false, false); err != nil {
+		t.Fatalf("renderConnectionCard wan/localsend: %v", err)
+	}
+	for _, want := range []string{"Mode", "WAN (overlay)", "LocalSend bridge"} {
+		if !strings.Contains(wanBuf.String(), want) {
+			t.Fatalf("non-default mode card missing %q:\n%s", want, wanBuf.String())
+		}
+	}
+
+	// 4. Verbose mode adds full CA SHA-256, Pure LAN mode, Config, and Log File details.
+	trusted.ConfigPath = "/tmp/go-share.env"
 	var verbBuf bytes.Buffer
 	if err := renderConnectionCardWithVerbose(&verbBuf, "Go-Share Smart Connect", trusted.TrustURL+"?next=portal", trusted, qr.TerminalASCII, false, true); err != nil {
 		t.Fatalf("renderConnectionCard verbose: %v", err)
 	}
 	verbStr := verbBuf.String()
-	for _, want := range []string{"Technical Details", "TLS 1.3", "hybrid", "CA SHA256", "9f15c03fd942b9cb", "Pure LAN (--wan=off)", "pid 41208"} {
+	for _, want := range []string{"CA Full", strings.Repeat("ab", 32), "Pure LAN (--wan=off)", "Config", "/tmp/go-share.env", "Log File", "/tmp/server.log"} {
 		if !strings.Contains(verbStr, want) {
 			t.Fatalf("verbose card missing %q:\n%s", want, verbStr)
 		}
 	}
 
-	// 4. Plain HTTP (TLS_MODE=off) must NEVER print "TLS 1.3 · off · hybrid" or "[VERIFIED]".
+	// 5. Plain HTTP (TLS_MODE=off) must NEVER print "TLS 1.3 · off · hybrid" or "[VERIFIED]".
 	plainHTTP := base
 	plainHTTP.TLSMode = "off"
 	plainHTTP.PortalURL = "http://192.168.0.129:8080"
 	plainHTTP.TrustURL = ""
 	var httpBuf bytes.Buffer
-	if err := renderConnectionCardWithVerbose(&httpBuf, "Go-Share LAN Portal", plainHTTP.PortalURL, plainHTTP, qr.TerminalASCII, false, true); err != nil {
+	if err := renderConnectionCardWithVerbose(&httpBuf, "Go-Share LAN Portal", plainHTTP.PortalURL, plainHTTP, qr.TerminalASCII, false, false); err != nil {
 		t.Fatalf("renderConnectionCard plain HTTP: %v", err)
 	}
 	httpStr := httpBuf.String()
@@ -122,42 +152,69 @@ func TestConsumerStartupCardVerboseAndTruthfulTLS(t *testing.T) {
 
 func TestGuideCommandHelpQuickStartAndSubcommandHelpExitZero(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/mesh/self" {
+		switch r.URL.Path {
+		case "/healthz":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/api/v1/mesh/self":
+			_ = json.NewEncoder(w).Encode(mesh.NodeInfo{
+				NodeID: "abc123",
+				Name:   "LivingRoom",
+				URLs:   []string{"https://192.168.1.44:8443"},
+			})
+		case "/api/v1/auth/setup-status":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"needs_setup": true,
+				"tls_mode":    "auto",
+			})
+		default:
 			http.NotFound(w, r)
-			return
 		}
-		_ = json.NewEncoder(w).Encode(mesh.NodeInfo{
-			NodeID: "abc123",
-			Name:   "LivingRoom",
-			URLs:   []string{"https://192.168.1.44:8443"},
-		})
 	}))
 	defer ts.Close()
 
-	// 1. `go-share guide` and `go-share welcome` work cleanly and inject live URL when running.
-	for _, cmd := range []string{"guide", "welcome"} {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "go-share.env")
+	dataDir := filepath.Join(tmp, "data")
+	if _, err := bootstrap.InitConfig(bootstrap.InitOptions{
+		ConfigPath: cfgPath,
+		DataDir:    dataDir,
+	}); err != nil {
+		t.Fatalf("InitConfig: %v", err)
+	}
+
+	// 1. `go-share setup`, `go-share guide`, and `go-share welcome` work cleanly in non-TTY mode without blocking on stdin.
+	for _, cmd := range []string{"setup", "guide", "welcome"} {
 		var out, errOut bytes.Buffer
-		if err := runCLI([]string{cmd, "--url", ts.URL}, strings.NewReader(""), &out, &errOut); err != nil {
+		if err := runCLI([]string{cmd, "--url", ts.URL, "--config", cfgPath, "--data-dir", dataDir}, failOnReadReader{}, &out, &errOut); err != nil {
 			t.Fatalf("runCLI %s failed: %v", cmd, err)
 		}
 		got := out.String()
 		if strings.Contains(got, "\x1b[") {
 			t.Fatalf("non-TTY %s emitted ANSI escapes:\n%q", cmd, got)
 		}
-		for _, want := range []string{"Quick Guide", "1. Open on this computer", "https://192.168.1.44:8443", "2. Connect your phone", "3. Share with friends", "4. Sync your clipboard"} {
+		for _, want := range []string{
+			"First-Time Setup",
+			"Step 1: Initialize private config & keys",
+			"Step 2: Start Go-Share server",
+			"Step 3: Create your admin account",
+			"https://192.168.1.44:8443",
+			"Next (Step 3/5)",
+			"go-share open",
+		} {
 			if !strings.Contains(got, want) {
 				t.Fatalf("%s missing %q:\n%s", cmd, want, got)
 			}
 		}
 	}
 
-	// 2. `--help` has Quick Start block and every line <= 80 columns.
+	// 2. `--help` has Quick Start block, `go-share setup`, and every line <= 80 columns.
 	var helpOut, helpErr bytes.Buffer
 	if err := runCLI([]string{"--help"}, strings.NewReader(""), &helpOut, &helpErr); err != nil {
 		t.Fatalf("--help failed: %v", err)
 	}
-	if !strings.Contains(helpOut.String(), "Quick Start") || !strings.Contains(helpOut.String(), "go-share guide") {
-		t.Fatalf("--help missing Quick Start or go-share guide:\n%s", helpOut.String())
+	if !strings.Contains(helpOut.String(), "Quick Start") || !strings.Contains(helpOut.String(), "go-share setup") {
+		t.Fatalf("--help missing Quick Start or go-share setup:\n%s", helpOut.String())
 	}
 	for _, line := range strings.Split(helpOut.String(), "\n") {
 		if len([]rune(line)) > 80 {
@@ -171,6 +228,7 @@ func TestGuideCommandHelpQuickStartAndSubcommandHelpExitZero(t *testing.T) {
 		{"send", "--help"},
 		{"qr", "--help"},
 		{"status", "--help"},
+		{"setup", "--help"},
 		{"guide", "--help"},
 		{"backup", "--help"},
 		{"restore", "--help"},
@@ -180,6 +238,221 @@ func TestGuideCommandHelpQuickStartAndSubcommandHelpExitZero(t *testing.T) {
 		if err := runCLI(sub, strings.NewReader(""), &o, &e); err != nil {
 			t.Fatalf("runCLI(%v) returned error %v, want nil (exit 0)", sub, err)
 		}
+	}
+}
+
+type failOnReadReader struct{}
+
+func (failOnReadReader) Read([]byte) (int, error) {
+	return 0, fmt.Errorf("unexpected stdin read in non-interactive/--status mode")
+}
+
+func TestResumableSetupWizardAutoPickupPersistResumeAndReset(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("NO_COLOR", "")
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "go-share.env")
+	dataDir := filepath.Join(tmp, "data")
+	if _, err := bootstrap.InitConfig(bootstrap.InitOptions{
+		ConfigPath: cfgPath,
+		DataDir:    dataDir,
+	}); err != nil {
+		t.Fatalf("InitConfig: %v", err)
+	}
+
+	needsSetup := false
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/api/v1/mesh/self":
+			_ = json.NewEncoder(w).Encode(mesh.NodeInfo{
+				NodeID: "9f15c03fd942b9cb",
+				Name:   "StudioMac",
+				URLs: []string{
+					"https://192.168.1.50:8443",
+					"https://goshare-studio.local:8443",
+					"https://127.0.0.1:8443",
+				},
+			})
+		case "/api/v1/auth/setup-status":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"needs_setup": needsSetup,
+				"tls_mode":    "auto",
+				"trust_url":   "http://192.168.1.50:8080/trust",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	var openedURL string
+	deps := guideDeps{
+		isInteractive:    func(io.Reader, io.Writer) bool { return true },
+		isLocalCATrusted: func(string) bool { return false },
+		openBrowser: func(u string) error {
+			openedURL = u
+			needsSetup = false
+			return nil
+		},
+		trustCA: func(string, io.Writer, io.Writer) error { return nil },
+	}
+
+	statePath := filepath.Join(dataDir, onboardingStateFileName)
+
+	// 1. Auto-pickup skips already-completed Steps 1-3 and resumes at Step 4; user presses 'q' to stop early.
+	var out, errOut bytes.Buffer
+	err := runGuideWithDeps(
+		[]string{"--url", ts.URL, "--config", cfgPath, "--data-dir", dataDir, "--no-color"},
+		strings.NewReader("q\n"),
+		&out, &errOut, deps,
+	)
+	if err != nil {
+		t.Fatalf("runGuideWithDeps quit at Step 4: %v", err)
+	}
+	s1 := out.String()
+	for _, want := range []string{
+		"✓ Step 1: Initialize private config & keys",
+		"✓ Step 2: Start Go-Share server",
+		"✓ Step 3: Create your admin account",
+		"→ Step 4: Trust this computer",
+		"Resuming at Step 4 of 5",
+		"Progress saved at Step 4/5",
+	} {
+		if !strings.Contains(s1, want) {
+			t.Fatalf("Step 4 auto-pickup output missing %q:\n%s", want, s1)
+		}
+	}
+
+	// Verify state file persisted atomically with 0600 permissions and zero secrets.
+	fi, statErr := os.Stat(statePath)
+	if statErr != nil {
+		t.Fatalf("expected onboarding-state.json at %s: %v", statePath, statErr)
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		t.Fatalf("onboarding-state.json mode = %o, want 0600", fi.Mode().Perm())
+	}
+	rawState, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read onboarding-state.json: %v", err)
+	}
+	rawStateStr := string(rawState)
+	for _, forbiddenSecret := range []string{"JWT_SECRET", "STORAGE_MASTER_KEY", "password", "token"} {
+		if strings.Contains(strings.ToLower(rawStateStr), strings.ToLower(forbiddenSecret)) {
+			t.Fatalf("onboarding-state.json must never store secrets (%q):\n%s", forbiddenSecret, rawStateStr)
+		}
+	}
+	var persisted onboardingState
+	if err := json.Unmarshal(rawState, &persisted); err != nil {
+		t.Fatalf("unmarshal onboarding-state.json: %v", err)
+	}
+	if persisted.LastStep != 4 || persisted.Completed {
+		t.Fatalf("unexpected persisted state after quit at Step 4: %+v", persisted)
+	}
+	// Ensure no leftover atomic temp files remain in dataDir.
+	entries, _ := os.ReadDir(dataDir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".onboarding-state-") {
+			t.Fatalf("leftover temp file in dataDir: %s", e.Name())
+		}
+	}
+
+	// 2. Next run resumes at Step 4, user skips Step 4 ('s'), sees Step 5 QR card (/trust?next=portal), and quits ('q').
+	out.Reset()
+	errOut.Reset()
+	err = runGuideWithDeps(
+		[]string{"--url", ts.URL, "--config", cfgPath, "--data-dir", dataDir, "--no-color"},
+		strings.NewReader("s\nq\n"),
+		&out, &errOut, deps,
+	)
+	if err != nil {
+		t.Fatalf("runGuideWithDeps skip Step 4 & quit at Step 5: %v", err)
+	}
+	s2 := out.String()
+	for _, want := range []string{
+		"Step 5/5 — Connect your phone",
+		"http://192.168.1.50:8080/trust?next=portal",
+		"Progress saved at Step 5/5",
+	} {
+		if !strings.Contains(s2, want) {
+			t.Fatalf("Step 5 QR/pause output missing %q:\n%s", want, s2)
+		}
+	}
+
+	// 3. Subsequent run resumes directly at Step 5 (Steps 1-4 all marked complete/skipped), user presses Enter to finish.
+	out.Reset()
+	errOut.Reset()
+	err = runGuideWithDeps(
+		[]string{"--url", ts.URL, "--config", cfgPath, "--data-dir", dataDir, "--no-color"},
+		strings.NewReader("\n"),
+		&out, &errOut, deps,
+	)
+	if err != nil {
+		t.Fatalf("runGuideWithDeps finish Step 5: %v", err)
+	}
+	s3 := out.String()
+	for _, want := range []string{
+		"Resuming at Step 5 of 5",
+		"Go-Share first-time setup is complete!",
+	} {
+		if !strings.Contains(s3, want) {
+			t.Fatalf("Step 5 completion output missing %q:\n%s", want, s3)
+		}
+	}
+
+	// 4. --status never blocks on stdin and shows all 5 steps complete.
+	out.Reset()
+	errOut.Reset()
+	err = runGuideWithDeps(
+		[]string{"--url", ts.URL, "--config", cfgPath, "--data-dir", dataDir, "--status", "--no-color"},
+		failOnReadReader{},
+		&out, &errOut, deps,
+	)
+	if err != nil {
+		t.Fatalf("runGuideWithDeps --status failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "All 5 setup steps are complete!") {
+		t.Fatalf("--status expected completed summary, got:\n%s", out.String())
+	}
+
+	// 5. --reset clears saved state file and resets Step 4/5 while live Steps 1-3 stay auto-detected.
+	out.Reset()
+	errOut.Reset()
+	err = runGuideWithDeps(
+		[]string{"--url", ts.URL, "--config", cfgPath, "--data-dir", dataDir, "--reset", "--status", "--no-color"},
+		failOnReadReader{},
+		&out, &errOut, deps,
+	)
+	if err != nil {
+		t.Fatalf("runGuideWithDeps --reset --status failed: %v", err)
+	}
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatalf("expected --reset to delete onboarding-state.json, stat err=%v", err)
+	}
+	if !strings.Contains(out.String(), "Saved setup progress cleared") || !strings.Contains(out.String(), "Next (Step 4/5)") {
+		t.Fatalf("--reset --status output unexpected:\n%s", out.String())
+	}
+
+	// 6. Step 3 interactive browser open + live re-check detects admin account creation and advances.
+	needsSetup = true
+	out.Reset()
+	errOut.Reset()
+	err = runGuideWithDeps(
+		[]string{"--url", ts.URL, "--config", cfgPath, "--data-dir", dataDir, "--no-color"},
+		strings.NewReader("o\n\nq\n"),
+		&out, &errOut, deps,
+	)
+	if err != nil {
+		t.Fatalf("runGuideWithDeps Step 3 open & recheck failed: %v", err)
+	}
+	if openedURL != "https://192.168.1.50:8443" {
+		t.Fatalf("expected Step 3 openBrowser to launch portal URL, got %q", openedURL)
+	}
+	if !strings.Contains(out.String(), "Admin account detected!") || !strings.Contains(out.String(), "Progress saved at Step 4/5") {
+		t.Fatalf("expected Step 3 -> Step 4 transition, got:\n%s", out.String())
 	}
 }
 
@@ -256,7 +529,7 @@ func TestRunServePortConflictFailsBeforePrintingQR(t *testing.T) {
 		t.Fatalf("expected address-in-use error, got: %v", serveErr)
 	}
 	// Must NOT have printed any Smart Connect QR banner before failing.
-	if strings.Contains(errOut.String(), "Step 1") || strings.Contains(errOut.String(), "Scan this QR") || strings.Contains(errOut.String(), "##") {
+	if strings.Contains(errOut.String(), "QR URL") || strings.Contains(errOut.String(), "Scan with your phone") || strings.Contains(errOut.String(), "##") {
 		t.Fatalf("runServe printed QR before verifying listener bind:\n%s", errOut.String())
 	}
 }

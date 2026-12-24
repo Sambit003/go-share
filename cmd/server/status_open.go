@@ -12,7 +12,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -24,6 +26,16 @@ import (
 	"go-share/internal/termui"
 	"go-share/internal/tlsutil"
 )
+
+type setupStatusResponse struct {
+	NeedsSetup       bool   `json:"needs_setup"`
+	RegistrationOpen bool   `json:"registration_open"`
+	QuickMode        bool   `json:"quick_mode"`
+	TLSMode          string `json:"tls_mode"`
+	WANMode          string `json:"wan_mode"`
+	TrustURL         string `json:"trust_url"`
+	QuickDropURL     string `json:"quick_drop_url"`
+}
 
 func runStatus(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
@@ -50,7 +62,7 @@ func runStatus(args []string, out, errOut io.Writer) error {
 	fs.BoolVar(&wantMDNS, "mdns", false, "With --qr, encode the .local mDNS URL")
 	fs.StringVar(&styleStr, "style", "", "With --qr, rendering style: compact, large, invert, or ascii (default: compact)")
 	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI colors")
-	fs.BoolVar(&verbose, "verbose", false, "Show technical TLS, PQC, Node ID, PID, and log details")
+	fs.BoolVar(&verbose, "verbose", false, "With --qr, include full CA fingerprint and file paths")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -120,98 +132,96 @@ func runStatus(args []string, out, errOut io.Writer) error {
 		fmt.Fprintf(out, "Go-Share Status: RUNNING\n")
 	}
 
-	if ui.Caps.IsTTY && !verbose {
-		deviceLine := info.Name
-		if info.Version != "" {
-			deviceLine = fmt.Sprintf("%s (%s)", info.Name, info.Version)
-		}
-		openURL := details.PortalURL
-		if openURL == "" {
-			openURL = details.TargetURL
-		}
-		rows := []termui.KVRow{
-			{Key: "Device", Value: deviceLine, Bold: true},
-			{Key: "Open", Value: openURL, Bold: true},
-		}
-		if details.MDNSURL != "" && details.MDNSURL != openURL {
-			rows = append(rows, termui.KVRow{Key: "Also via", Value: details.MDNSURL})
-		}
-		if details.TrustURL != "" {
-			rows = append(rows, termui.KVRow{Key: "Phone setup", Value: details.TrustURL})
-		}
-		rows = append(rows, termui.KVRow{
-			Key:           "Privacy",
-			Value:         formatConsumerPrivacySummary(ui, sep, openURL, details),
-			TrustedStyled: true,
-		})
-		ui.KV(rows)
-		fmt.Fprintln(out)
-		ui.Hint("run `go-share open` to open in your browser, or `go-share status --verbose` for technical details.")
-	} else {
-		nodeLine := fmt.Sprintf("%s (%s/%s)", info.Name, info.OS, info.Arch)
-		if info.Version != "" {
-			nodeLine += sep + info.Version
-		}
-		rows := []termui.KVRow{
-			{Key: "Node", Value: nodeLine, Bold: true},
-			{Key: "Node ID", Value: info.NodeID},
-		}
+	nodeLine := fmt.Sprintf("%s (%s/%s)", info.Name, info.OS, info.Arch)
+	if info.Version != "" {
+		nodeLine += sep + info.Version
+	}
+	rows := []termui.KVRow{
+		{Key: "Node", Value: nodeLine, Bold: true},
+		{Key: "Node ID", Value: info.NodeID},
+	}
 
-		shownURLs := make(map[string]bool)
-		if details.PortalURL != "" {
-			rows = append(rows, termui.KVRow{Key: "Portal", Value: details.PortalURL, Bold: true})
-			shownURLs[details.PortalURL] = true
+	shownURLs := make(map[string]bool)
+	if details.PortalURL != "" {
+		rows = append(rows, termui.KVRow{Key: "Portal", Value: details.PortalURL, Bold: true})
+		shownURLs[details.PortalURL] = true
+	}
+	if details.MDNSURL != "" && !shownURLs[details.MDNSURL] {
+		rows = append(rows, termui.KVRow{Key: "mDNS", Value: details.MDNSURL})
+		shownURLs[details.MDNSURL] = true
+	}
+	if details.LocalURL != "" && !shownURLs[details.LocalURL] {
+		rows = append(rows, termui.KVRow{Key: "Local", Value: details.LocalURL})
+		shownURLs[details.LocalURL] = true
+	}
+	for _, rawURL := range info.URLs {
+		u := strings.TrimSpace(rawURL)
+		if u != "" && !shownURLs[u] {
+			rows = append(rows, termui.KVRow{Key: "URL", Value: u})
+			shownURLs[u] = true
 		}
-		if details.MDNSURL != "" && !shownURLs[details.MDNSURL] {
-			rows = append(rows, termui.KVRow{Key: "mDNS", Value: details.MDNSURL})
-			shownURLs[details.MDNSURL] = true
-		}
-		if details.LocalURL != "" && !shownURLs[details.LocalURL] {
-			rows = append(rows, termui.KVRow{Key: "Local", Value: details.LocalURL})
-			shownURLs[details.LocalURL] = true
-		}
-		for _, rawURL := range info.URLs {
-			u := strings.TrimSpace(rawURL)
-			if u != "" && !shownURLs[u] {
-				rows = append(rows, termui.KVRow{Key: "URL", Value: u})
-				shownURLs[u] = true
+	}
+	if len(shownURLs) == 0 {
+		rows = append(rows, termui.KVRow{Key: "Endpoint", Value: details.TargetURL})
+	}
+	if details.TrustURL != "" {
+		rows = append(rows, termui.KVRow{Key: "Trust / CA", Value: details.TrustURL})
+	}
+	if details.TLSMode != "" || details.PQCProfile != "" {
+		tlsMode := strings.ToLower(strings.TrimSpace(details.TLSMode))
+		var tlsSummary string
+		if tlsMode == "off" {
+			tlsSummary = "Plain HTTP (TLS off)"
+		} else {
+			if tlsMode == "" {
+				tlsMode = "auto"
+			}
+			tlsSummary = tlsMode
+			if details.PQCProfile != "" {
+				tlsSummary = fmt.Sprintf("%s%s%s PQC", tlsSummary, sep, details.PQCProfile)
 			}
 		}
-		if len(shownURLs) == 0 {
-			rows = append(rows, termui.KVRow{Key: "Endpoint", Value: details.TargetURL})
+		rows = append(rows, termui.KVRow{Key: "TLS / PQC", Value: tlsSummary})
+	}
+	if details.CASHA256 != "" {
+		rows = append(rows, termui.KVRow{Key: "CA SHA-256", Value: tlsutil.FormatShortFingerprint(details.CASHA256)})
+	}
+	if details.ConfigPath != "" {
+		rows = append(rows, termui.KVRow{Key: "Config", Value: details.ConfigPath})
+	}
+	if details.PID > 0 {
+		rows = append(rows, termui.KVRow{Key: "PID", Value: fmt.Sprintf("%d", details.PID)})
+	}
+	if details.LogFile != "" {
+		rows = append(rows, termui.KVRow{Key: "Log File", Value: details.LogFile})
+	}
+	ui.KV(rows)
+
+	if ui.Caps.IsTTY {
+		needsSetup := false
+		probeTimeout := timeout
+		if probeTimeout <= 0 || probeTimeout > 500*time.Millisecond {
+			probeTimeout = 500 * time.Millisecond
 		}
-		if details.TrustURL != "" {
-			rows = append(rows, termui.KVRow{Key: "Trust / CA", Value: details.TrustURL})
-		}
-		if details.TLSMode != "" || details.PQCProfile != "" {
-			tlsMode := strings.ToLower(strings.TrimSpace(details.TLSMode))
-			var tlsSummary string
-			if tlsMode == "off" {
-				tlsSummary = "Plain HTTP (TLS off)"
-			} else {
-				if tlsMode == "" {
-					tlsMode = "auto"
-				}
-				tlsSummary = tlsMode
-				if details.PQCProfile != "" {
-					tlsSummary = fmt.Sprintf("%s%s%s PQC", tlsSummary, sep, details.PQCProfile)
-				}
-			}
-			rows = append(rows, termui.KVRow{Key: "TLS / PQC", Value: tlsSummary})
-		}
-		if details.CASHA256 != "" {
-			rows = append(rows, termui.KVRow{Key: "CA SHA-256", Value: tlsutil.FormatShortFingerprint(details.CASHA256)})
-		}
+		var caPEM []byte
 		if details.ConfigPath != "" {
-			rows = append(rows, termui.KVRow{Key: "Config", Value: details.ConfigPath})
+			if cfg, cErr := config.Load(details.ConfigPath); cErr == nil && cfg.TLSCertsDir != "" {
+				caPEM, _ = os.ReadFile(filepath.Join(cfg.TLSCertsDir, "ca.crt"))
+			}
 		}
-		if details.PID > 0 {
-			rows = append(rows, termui.KVRow{Key: "PID", Value: fmt.Sprintf("%d", details.PID)})
+		ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+		st, stErr := fetchSetupStatus(ctx, details.TargetURL, caPEM, probeTimeout)
+		cancel()
+		if stErr == nil && st != nil && st.NeedsSetup {
+			needsSetup = true
 		}
-		if details.LogFile != "" {
-			rows = append(rows, termui.KVRow{Key: "Log File", Value: details.LogFile})
+		caUntrusted := strings.EqualFold(strings.TrimSpace(details.TLSMode), string(tlsutil.ModeAuto)) && !details.CATrusted
+		fmt.Fprintln(out)
+		if needsSetup || caUntrusted {
+			ui.Hint("run `go-share open` to open in browser, or `go-share setup` for guided first-time setup")
+		} else {
+			ui.Hint("run `go-share open` to open in browser, or `go-share qr` to connect your phone")
 		}
-		ui.KV(rows)
 	}
 
 	if showQR {
@@ -281,7 +291,7 @@ func resolveLocalServerURL(explicitURL, configPath string) (string, string) {
 	return fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, port)), resolvedCfg
 }
 
-func fetchNodeSelf(ctx context.Context, baseURL string, caPEM []byte, timeout time.Duration) (*mesh.NodeInfo, error) {
+func newLocalProbeHTTPClient(caPEM []byte, timeout time.Duration) *http.Client {
 	tr := &http.Transport{
 		Proxy: nil, // Bypass system HTTP proxies for direct localhost/LAN probe.
 	}
@@ -294,10 +304,15 @@ func fetchNodeSelf(ctx context.Context, baseURL string, caPEM []byte, timeout ti
 			}
 		}
 	}
-	client := &http.Client{
-		Timeout:   timeout,
-		Transport: tr,
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     tr,
+		CheckRedirect: cliCheckRedirect,
 	}
+}
+
+func fetchNodeSelf(ctx context.Context, baseURL string, caPEM []byte, timeout time.Duration) (*mesh.NodeInfo, error) {
+	client := newLocalProbeHTTPClient(caPEM, timeout)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/v1/mesh/self", nil)
 	if err != nil {
 		return nil, err
@@ -315,6 +330,54 @@ func fetchNodeSelf(ctx context.Context, baseURL string, caPEM []byte, timeout ti
 		return nil, err
 	}
 	return &info, nil
+}
+
+func fetchSetupStatus(ctx context.Context, baseURL string, caPEM []byte, timeout time.Duration) (*setupStatusResponse, error) {
+	client := newLocalProbeHTTPClient(caPEM, timeout)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/v1/auth/setup-status", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected HTTP %d", resp.StatusCode)
+	}
+	var st setupStatusResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+func probeLocalServerHealth(ctx context.Context, baseURL string, caPEM []byte, timeout time.Duration) bool {
+	client := newLocalProbeHTTPClient(caPEM, timeout)
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return false
+	}
+	for _, endpoint := range []string{"/healthz", "/api/v1/health"} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+endpoint, nil)
+		if err != nil {
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return false
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return true
+		}
+		if resp.StatusCode != http.StatusNotFound {
+			return false
+		}
+	}
+	return false
 }
 
 func openBrowser(targetURL string) error {

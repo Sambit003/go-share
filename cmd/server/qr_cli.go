@@ -147,6 +147,8 @@ func inspectRunningNode(baseURL, configPath string, timeout time.Duration) (node
 			details.TLSMode = string(cfg.TLSMode)
 			details.PQCProfile = string(cfg.PQCProfile)
 			details.RedirectAddr = cfg.HTTPRedirectAddr
+			details.WANMode = cfg.EffectiveWANMode()
+			details.CompatLocalSend = cfg.CompatLocalSend
 			if cfg.TLSCertsDir != "" {
 				caPEM, _ = os.ReadFile(filepath.Join(cfg.TLSCertsDir, "ca.crt"))
 				details.CASHA256 = loadCAFingerprintSHA256(caPEM)
@@ -345,7 +347,7 @@ func pickQRTargetURLWithOptions(details nodeRuntimeDetails, wantTrust, wantMDNS,
 		return "Go-Share LAN Portal", details.PortalURL, nil
 	}
 	if details.QuickURL != "" {
-		return "Go-Share Instant Drop", details.QuickURL, nil
+		return "Go-Share Quick Drop (Zero-CA)", details.QuickURL, nil
 	}
 	if strings.EqualFold(strings.TrimSpace(details.TLSMode), string(tlsutil.ModeAuto)) && details.TrustURL != "" {
 		return "Go-Share Smart Connect", details.TrustURL + "?next=portal", nil
@@ -411,11 +413,21 @@ func buildConnectionInfoLinesWithVerbose(ui *termui.Renderer, title, qrURL strin
 		return fmt.Sprintf("%s  %s", ui.Muted(fmt.Sprintf("%-10s", k)), v)
 	}
 	sep := " · "
+	dash := "—"
 	if !ui.Caps.Unicode {
 		sep = " - "
+		dash = "-"
+	}
+
+	subtitle := "Scan with your phone camera to connect"
+	if d.QuickPIN != "" {
+		subtitle = "Scan with any phone " + dash + " no certificate install needed"
 	}
 
 	cleanTitle := termui.Sanitize(title)
+	if cleanTitle == "" {
+		cleanTitle = "Go-Share Smart Connect"
+	}
 	cleanQRURL := termui.Sanitize(qrURL)
 	cleanPortal := termui.Sanitize(d.PortalURL)
 	cleanMDNS := termui.Sanitize(d.MDNSURL)
@@ -428,16 +440,13 @@ func buildConnectionInfoLinesWithVerbose(ui *termui.Renderer, title, qrURL strin
 		cleanNodeID = termui.Sanitize(d.Info.NodeID)
 	}
 
+	lines := []string{
+		ui.Bold(cleanTitle),
+		ui.Muted(subtitle),
+		ui.Rule(41),
+	}
+
 	if d.QuickPIN != "" {
-		subtitle := "Share with anyone on this Wi-Fi — no account or setup needed"
-		if !ui.Caps.Unicode {
-			subtitle = "Share with anyone on this Wi-Fi - no account or setup needed"
-		}
-		lines := []string{
-			ui.Bold(cleanTitle),
-			ui.Muted(subtitle),
-			ui.Rule(41),
-		}
 		pinDisplay := termui.Sanitize(d.QuickPIN)
 		if len(pinDisplay) == 6 {
 			pinDisplay = pinDisplay[:3] + " " + pinDisplay[3:]
@@ -454,7 +463,11 @@ func buildConnectionInfoLinesWithVerbose(ui *termui.Renderer, title, qrURL strin
 			plate = fmt.Sprintf(" %s  %s ", ui.Muted("PIN"), ui.SignalBold(pinDisplay))
 		}
 		lines = append(lines, ui.Box([]string{plate})...)
-		lines = append(lines, label("Open", ui.Bold(cleanQRURL)))
+	}
+
+	lines = append(lines, label("QR URL", ui.Bold(cleanQRURL)))
+
+	if d.QuickPIN != "" {
 		if !d.QuickExpiresAt.IsZero() {
 			expStr := d.QuickExpiresAt.Local().Format("15:04:05")
 			if rem := time.Until(d.QuickExpiresAt); rem > 0 {
@@ -463,131 +476,21 @@ func buildConnectionInfoLinesWithVerbose(ui *termui.Renderer, title, qrURL strin
 			lines = append(lines, label("Expires", expStr))
 		}
 		if d.QuickStagedCount > 0 {
-			lines = append(lines, label("Ready", fmt.Sprintf("%d file(s) to download", d.QuickStagedCount)))
+			lines = append(lines, label("Staged", fmt.Sprintf("%d file(s) ready to fetch", d.QuickStagedCount)))
 		}
-		if cleanName != "" {
-			lines = append(lines, label("Device", cleanName))
-		}
-		lines = append(lines,
-			label("Privacy", "This Wi-Fi only"+sep+"Temporary link"),
-			label("Actions", ui.Muted("Ctrl+C to end this Instant Drop")),
-		)
-		if verbose {
-			lines = appendVerboseConnectionLines(lines, ui, label, sep, cleanPortal, cleanMDNS, cleanLocal, cleanTrust, cleanName, cleanNodeID, d)
-		}
-		return lines
+		lines = append(lines, label("Scope", ui.Muted("Pure LAN only (--wan=off enforced)")))
 	}
 
-	header := cleanTitle
-	if cleanTitle != "Go-Share LAN Portal (mDNS)" && cleanTitle != "Go-Share CA Trust Onboarding" {
-		if cleanName != "" {
-			header = "Go-Share is ready on " + cleanName
-		} else if cleanTitle == "" || cleanTitle == "Go-Share Smart Connect" || cleanTitle == "Go-Share LAN Portal" {
-			header = "Go-Share is ready"
-		}
-	}
-
-	step1URL := cleanPortal
-	if step1URL == "" {
-		step1URL = cleanQRURL
-	}
-
-	lines := []string{
-		ui.Bold(header),
-		ui.Muted("Two quick steps to start sharing files privately."),
-		ui.Rule(46),
-		"",
-		ui.Bold("Step 1" + sep + "Computer"),
-		"  " + ui.Bold(step1URL),
-	}
-	if cleanMDNS != "" && cleanMDNS != step1URL {
-		inlineAlt := "or run: go-share open  (alt: " + cleanMDNS + ")"
-		// SideBySideQR adds 2-col left padding; keep total rendered width <= 78 cols.
-		if 2+2+termui.VisibleWidth(inlineAlt) <= 78 {
-			lines = append(lines, "  "+ui.Muted(inlineAlt))
-		} else {
-			lines = append(lines,
-				"  "+ui.Muted("or run: go-share open"),
-				"  "+ui.Muted("alt: "+cleanMDNS),
-			)
-		}
-	} else {
-		lines = append(lines, "  "+ui.Muted("or run: go-share open"))
-	}
-
-	lines = append(lines,
-		"",
-		ui.Bold("Step 2"+sep+"Phone"),
-		"  Scan this QR code with your phone camera",
-		"  "+ui.Bold(cleanQRURL),
-		"",
-		label("Privacy", formatConsumerPrivacySummary(ui, sep, step1URL, d)),
-	)
-
-	actions := "go-share status" + sep + "go-share send <file>" + sep + "Ctrl+C to stop"
-	if d.Detached || d.PID > 0 {
-		actions = "go-share open" + sep + "go-share send <file>" + sep + "go-share stop"
-	}
-	lines = append(lines, label("Actions", ui.Muted(actions)))
-	if !verbose {
-		lines = append(lines, label("New here?", ui.Muted("go-share guide"+sep+"Details: go-share qr --verbose")))
-	} else {
-		lines = appendVerboseConnectionLines(lines, ui, label, sep, cleanPortal, cleanMDNS, cleanLocal, cleanTrust, cleanName, cleanNodeID, d)
-	}
-	return lines
-}
-
-func formatConsumerPrivacySummary(ui *termui.Renderer, sep, primaryURL string, d nodeRuntimeDetails) string {
-	tlsMode := strings.ToLower(strings.TrimSpace(d.TLSMode))
-	isPlainHTTP := tlsMode == "off" || (tlsMode == "" && strings.HasPrefix(strings.ToLower(primaryURL), "http://"))
-
-	wanMode := strings.ToLower(strings.TrimSpace(d.WANMode))
-	scope := "Private Wi-Fi only"
-	if wanMode != "" && wanMode != "off" {
-		scope = "Remote access (" + termui.Sanitize(d.WANMode) + ")"
-	}
-
-	if isPlainHTTP {
-		summary := scope + sep + "Unencrypted HTTP"
-		if d.CompatLocalSend {
-			summary += sep + "LocalSend enabled"
-		}
-		return summary + "  " + ui.BadgeWarn("[LOCAL HTTP]")
-	}
-
-	summary := scope + sep + "Encrypted"
-	if wanMode != "" && wanMode != "off" {
-		summary = "Encrypted" + sep + scope
-	}
-	if d.CompatLocalSend {
-		summary += sep + "LocalSend enabled"
-	}
-	// Never claim [VERIFIED] unless local OS trust is actually verified or custom CA is configured.
-	if d.CATrusted || tlsMode == "custom" {
-		summary += "  " + ui.BadgeSignal("[VERIFIED]")
-	}
-	return summary
-}
-
-func appendVerboseConnectionLines(
-	lines []string,
-	ui *termui.Renderer,
-	label func(k, v string) string,
-	sep string,
-	cleanPortal, cleanMDNS, cleanLocal, cleanTrust, cleanName, cleanNodeID string,
-	d nodeRuntimeDetails,
-) []string {
-	lines = append(lines, "", ui.Rule(46), ui.Bold("Technical Details"))
-	if cleanPortal != "" {
+	if cleanPortal != "" && cleanPortal != cleanQRURL {
 		lines = append(lines, label("Portal", cleanPortal))
 	}
-	if cleanMDNS != "" {
+	if cleanMDNS != "" && cleanMDNS != cleanQRURL {
 		lines = append(lines, label("mDNS", cleanMDNS))
 	}
-	if cleanLocal != "" {
+	if cleanLocal != "" && cleanLocal != cleanQRURL {
 		lines = append(lines, label("Local", cleanLocal))
 	}
-	if cleanTrust != "" {
+	if cleanTrust != "" && cleanTrust != cleanQRURL {
 		lines = append(lines, label("Trust CA", cleanTrust))
 	}
 	if d.TLSMode != "" || d.PQCProfile != "" {
@@ -602,6 +505,7 @@ func appendVerboseConnectionLines(
 			if cleanPQC := termui.Sanitize(d.PQCProfile); cleanPQC != "" {
 				tlsDesc += sep + cleanPQC
 			}
+			// Only show [VERIFIED] when local OS CA trust is actually confirmed or custom TLS cert is configured.
 			if d.CATrusted || tlsMode == "custom" {
 				tlsDesc += "  " + ui.BadgeSignal("[VERIFIED]")
 			}
@@ -618,11 +522,18 @@ func appendVerboseConnectionLines(
 		}
 		lines = append(lines, label("Node", nodeVal))
 	}
-	if d.WANMode != "" || d.CompatLocalSend {
+
+	wanMode := strings.ToLower(strings.TrimSpace(d.WANMode))
+	hasNonDefaultMode := (wanMode != "" && wanMode != "off") || d.CompatLocalSend
+	if hasNonDefaultMode || (verbose && d.WANMode != "") {
 		var modeParts []string
-		switch strings.ToLower(strings.TrimSpace(d.WANMode)) {
+		switch wanMode {
 		case "", "off":
-			modeParts = append(modeParts, "Pure LAN (--wan=off)")
+			if verbose {
+				modeParts = append(modeParts, "Pure LAN (--wan=off)")
+			} else {
+				modeParts = append(modeParts, "Pure LAN")
+			}
 		default:
 			modeParts = append(modeParts, fmt.Sprintf("WAN (%s)", termui.Sanitize(d.WANMode)))
 		}
@@ -631,6 +542,7 @@ func appendVerboseConnectionLines(
 		}
 		lines = append(lines, label("Mode", strings.Join(modeParts, sep)))
 	}
+
 	if d.LogFile != "" {
 		logVal := "go-share logs -f"
 		if d.PID > 0 {
@@ -640,8 +552,17 @@ func appendVerboseConnectionLines(
 	} else if d.PID > 0 {
 		lines = append(lines, label("PID", fmt.Sprintf("%d", d.PID)))
 	}
-	if cleanCfg := termui.Sanitize(d.ConfigPath); cleanCfg != "" {
-		lines = append(lines, label("Config", cleanCfg))
+
+	if verbose {
+		if cleanFull := termui.Sanitize(d.CASHA256); len(cleanFull) > 16 {
+			lines = append(lines, label("CA Full", cleanFull))
+		}
+		if cleanCfg := termui.Sanitize(d.ConfigPath); cleanCfg != "" {
+			lines = append(lines, label("Config", cleanCfg))
+		}
+		if cleanLog := termui.Sanitize(d.LogFile); cleanLog != "" {
+			lines = append(lines, label("Log File", cleanLog))
+		}
 	}
 	return lines
 }
