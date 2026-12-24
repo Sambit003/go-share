@@ -18,6 +18,7 @@ import (
 
 	"go-share/internal/audit"
 	"go-share/internal/crypto"
+	"go-share/internal/termui"
 )
 
 func runVerify(args []string, out, errOut io.Writer) error {
@@ -93,12 +94,16 @@ func runVerify(args []string, out, errOut io.Writer) error {
 		return fmt.Errorf("SHA-384 mismatch: local=%s manifest=%s", gotSHA384, manifest.SHA384)
 	}
 
-	fmt.Fprintf(out, "VERIFIED OK\n")
-	fmt.Fprintf(out, "  File:      %s (%d bytes)\n", manifest.Name, n)
-	fmt.Fprintf(out, "  Algorithm: %s (kid=%s)\n", manifest.Algorithm, manifest.KeyID)
-	fmt.Fprintf(out, "  SHA-384:   %s\n", gotSHA384)
-	fmt.Fprintf(out, "  SHA-256:   %s\n", gotSHA256)
-	fmt.Fprintf(out, "  Signed At: %s\n", manifest.SignedAt)
+	ui := termui.New(out)
+	ui.Header("File Verification", "")
+	fmt.Fprintf(out, "  %s\n\n", ui.BadgeSignal("VERIFIED OK"))
+	ui.KV([]termui.KVRow{
+		{Key: "File", Value: fmt.Sprintf("%s (%s · %d bytes)", manifest.Name, termui.FormatBytes(n), n), Bold: true},
+		{Key: "Algorithm", Value: fmt.Sprintf("%s (kid=%s)", manifest.Algorithm, manifest.KeyID)},
+		{Key: "SHA-384", Value: gotSHA384},
+		{Key: "SHA-256", Value: gotSHA256, Tone: termui.TokenZinc},
+		{Key: "Signed At", Value: manifest.SignedAt, Tone: termui.TokenZinc},
+	})
 	return nil
 }
 
@@ -161,7 +166,19 @@ func runSignFile(args []string, out, errOut io.Writer) error {
 		if err := os.WriteFile(outPath, encoded, 0o644); err != nil {
 			return fmt.Errorf("write manifest: %w", err)
 		}
-		fmt.Fprintf(out, "Signed %s -> %s (alg=%s kid=%s)\n", filePath, outPath, manifest.Algorithm, manifest.KeyID)
+		ui := termui.New(out)
+		ui.Header("File Signed", "")
+		fmt.Fprintf(out, "  %s Signed %s %s %s\n\n",
+			ui.SignalBold("✓"),
+			ui.Bold(termui.Sanitize(filePath)),
+			ui.Muted("->"),
+			ui.Bold(termui.Sanitize(outPath)),
+		)
+		ui.KV([]termui.KVRow{
+			{Key: "Size", Value: fmt.Sprintf("%s (%d bytes)", termui.FormatBytes(n), n)},
+			{Key: "Algorithm", Value: fmt.Sprintf("%s (kid=%s)", manifest.Algorithm, manifest.KeyID)},
+			{Key: "SHA-384", Value: manifest.SHA384, Tone: termui.TokenZinc},
+		})
 		return nil
 	}
 	_, err = out.Write(encoded)
@@ -191,10 +208,23 @@ func runAuditVerify(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("audit log verification FAILED: %w", err)
 	}
-	fmt.Fprintf(out, "AUDIT LOG VERIFIED OK\n")
-	fmt.Fprintf(out, "  Entries:   %d (seq %d..%d)\n", report.VerifiedCount, report.FirstSeq, report.LastSeq)
-	fmt.Fprintf(out, "  Algorithm: %s (kid=%s)\n", report.Algorithm, report.KeyID)
-	fmt.Fprintf(out, "  Head Hash: %s\n", report.HeadHashSHA384)
+	ui := termui.New(out)
+	ui.Header("Audit Log Verification", "")
+	fmt.Fprintf(out, "  %s\n\n", ui.BadgeSignal("AUDIT LOG VERIFIED OK"))
+	fmt.Fprintf(out, "  %s   %s %s\n",
+		ui.Muted("Entries:"),
+		ui.Bold(fmt.Sprintf("%d", report.VerifiedCount)),
+		ui.Muted(fmt.Sprintf("(seq %d..%d)", report.FirstSeq, report.LastSeq)),
+	)
+	fmt.Fprintf(out, "  %s %s %s\n",
+		ui.Muted("Algorithm:"),
+		termui.Sanitize(report.Algorithm),
+		ui.Muted(fmt.Sprintf("(kid=%s)", termui.Sanitize(report.KeyID))),
+	)
+	fmt.Fprintf(out, "  %s %s\n",
+		ui.Muted("Head Hash:"),
+		termui.Sanitize(report.HeadHashSHA384),
+	)
 	return nil
 }
 

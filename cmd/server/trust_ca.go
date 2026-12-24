@@ -24,6 +24,7 @@ import (
 	"go-share/internal/bootstrap"
 	"go-share/internal/config"
 	"go-share/internal/crypto"
+	"go-share/internal/termui"
 	"go-share/internal/tlsutil"
 )
 
@@ -206,7 +207,7 @@ func renderTrustOnboardingHTML(nodeName, httpsURL string, info *tlsutil.CertInfo
 
 func runTLS(args []string, out, errOut io.Writer) error {
 	if len(args) == 0 {
-		fmt.Fprintln(errOut, "Usage: go-share tls <enable|rotate-root> [--config PATH] ...")
+		printTLSUsage(errOut)
 		return errors.New("expected subcommand `enable` or `rotate-root`")
 	}
 	switch args[0] {
@@ -214,10 +215,23 @@ func runTLS(args []string, out, errOut io.Writer) error {
 		return runTLSEnable(args[1:], out, errOut)
 	case "rotate-root":
 		return runTLSRotateRoot(args[1:], out, errOut)
+	case "help", "-h", "--help":
+		printTLSUsage(out)
+		return nil
 	default:
-		fmt.Fprintln(errOut, "Usage: go-share tls <enable|rotate-root> [--config PATH] ...")
+		printTLSUsage(errOut)
 		return fmt.Errorf("unknown tls subcommand %q (expected `enable` or `rotate-root`)", args[0])
 	}
+}
+
+func printTLSUsage(w io.Writer) {
+	ui := termui.New(w)
+	ui.Header("TLS & Root CA", "Manage HTTPS-first LAN TLS and local Mesh Root CA rotation")
+	fmt.Fprintln(w)
+	ui.KV([]termui.KVRow{
+		{Key: "go-share tls enable", Value: "Upgrade config to enforced HTTPS-first LAN TLS [--config PATH] [--https-addr :8443]"},
+		{Key: "go-share tls rotate-root", Value: "Rotate local Mesh Root CA with 90-day transition CrossCert [--config PATH] [--overlay]"},
+	})
 }
 
 func runTLSRotateRoot(args []string, out, errOut io.Writer) error {
@@ -272,24 +286,46 @@ func runTLSRotateRoot(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("rotate Root CA: %w", err)
 	}
-	fmt.Fprintf(out, "Rotated Go-Share Mesh Root CA in %s:\n", certsDir)
-	fmt.Fprintf(out, "  Old SHA-256:    %s\n", res.OldFingerprintSHA256)
-	fmt.Fprintf(out, "  New SHA-256:    %s\n", res.NewFingerprintSHA256)
-	fmt.Fprintf(out, "  Verify (OS):    %s\n", res.NewFingerprintShort)
+	ui := termui.New(out)
+	ui.Header("Root CA Rotated", certsDir)
+	fmt.Fprintf(out, "  %s Rotated Go-Share Mesh Root CA\n\n", ui.SignalBold("✓"))
+
+	rows := []termui.KVRow{
+		{Key: "Old SHA-256:", Value: res.OldFingerprintSHA256, Tone: termui.TokenZinc},
+		{Key: "New SHA-256:", Value: res.NewFingerprintSHA256},
+		{Key: "Verify (OS):", Value: res.NewFingerprintShort, Bold: true},
+	}
 	if allowOverlay {
-		fmt.Fprintln(out, "  WAN Overlay:    enabled (100.64.0.0/10 + .internal/.ts.net Name Constraints)")
+		rows = append(rows, termui.KVRow{
+			Key:   "WAN Overlay:",
+			Value: "enabled (100.64.0.0/10 + .internal/.ts.net Name Constraints)",
+			Tone:  termui.TokenSignal,
+		})
 	}
 	if res.HasTransitionCross {
-		fmt.Fprintln(out, "  Transition:     90-day CrossCert(CA_next by old_CA) active — existing phones remain trusted with zero downtime.")
+		rows = append(rows, termui.KVRow{
+			Key:   "Transition:",
+			Value: "90-day CrossCert(CA_next by old_CA) active — existing phones remain trusted with zero downtime.",
+			Tone:  termui.TokenSignal,
+		})
 	} else if res.UpgradedFromV1 {
-		fmt.Fprintln(out, "  Upgrade:        Migrated legacy v1 Root CA to v2 3-tier Name-Constrained Mesh PKI.")
-		fmt.Fprintln(out, "\nNext steps:")
-		fmt.Fprintln(out, "  1. Trust the new v2 Root CA locally:  go-share trust-ca")
-		fmt.Fprintln(out, "  2. Restart your browser and server:   go-share restart")
-		fmt.Fprintln(out, "  3. Trust /ca.crt once on phones via:  http://<lan-ip>:8080/trust")
+		rows = append(rows, termui.KVRow{
+			Key:   "Upgrade:",
+			Value: "Migrated legacy v1 Root CA to v2 3-tier Name-Constrained Mesh PKI.",
+			Tone:  termui.TokenAmber,
+		})
+	}
+	ui.KV(rows)
+
+	if !res.HasTransitionCross && res.UpgradedFromV1 {
+		fmt.Fprintf(out, "\n  %s\n", ui.Bold("Next steps"))
+		fmt.Fprintf(out, "  %s Trust the new v2 Root CA locally:  %s\n", ui.Muted("1."), ui.Bold("go-share trust-ca"))
+		fmt.Fprintf(out, "  %s Restart your browser and server:   %s\n", ui.Muted("2."), ui.Bold("go-share restart"))
+		fmt.Fprintf(out, "  %s Trust /ca.crt once on phones via:  %s\n", ui.Muted("3."), ui.Muted("http://<lan-ip>:8080/trust"))
 		return nil
 	}
-	fmt.Fprintln(out, "\nNext step: restart Go-Share (`go-share restart`) if running in background, or call POST /api/v1/mesh/pki/rotate-root for live zero-downtime rotation.")
+	fmt.Fprintln(out)
+	ui.Hint("restart Go-Share (`go-share restart`) if running in background, or call POST /api/v1/mesh/pki/rotate-root for live zero-downtime rotation.")
 	return nil
 }
 
@@ -322,14 +358,18 @@ func runTLSEnable(args []string, out, errOut io.Writer) error {
 		return fmt.Errorf("provision local Root CA: %w", err)
 	}
 
-	fmt.Fprintf(out, "Enabled enforced HTTPS-first LAN TLS in %s:\n", resolved)
-	fmt.Fprintf(out, "  TLS_MODE:           auto (Hybrid PQC TLS 1.3)\n")
-	fmt.Fprintf(out, "  HTTP_ADDR:          %s (HTTPS)\n", httpsAddr)
-	fmt.Fprintf(out, "  HTTP_REDIRECT_ADDR: %s (redirects to HTTPS; serves /trust & /ca.crt)\n", redirectAddr)
-	fmt.Fprintf(out, "  TLS_CERTS_DIR:      %s\n", certsDir)
-	fmt.Fprintf(out, "\nNext steps:\n")
-	fmt.Fprintf(out, "  1. Trust the Root CA locally:  go-share trust-ca --config %q\n", resolved)
-	fmt.Fprintf(out, "  2. Restart Go-Share:           go-share serve\n")
+	ui := termui.New(out)
+	ui.Header("TLS Enabled", resolved)
+	fmt.Fprintf(out, "  %s Enabled enforced HTTPS-first LAN TLS\n\n", ui.SignalBold("✓"))
+	ui.KV([]termui.KVRow{
+		{Key: "TLS_MODE", Value: "auto (Hybrid PQC TLS 1.3)", Tone: termui.TokenSignal},
+		{Key: "HTTP_ADDR", Value: fmt.Sprintf("%s (HTTPS)", httpsAddr), Bold: true},
+		{Key: "HTTP_REDIRECT_ADDR", Value: fmt.Sprintf("%s (redirects to HTTPS; serves /trust & /ca.crt)", redirectAddr)},
+		{Key: "TLS_CERTS_DIR", Value: certsDir, Tone: termui.TokenZinc},
+	})
+	fmt.Fprintf(out, "\n  %s\n", ui.Bold("Next steps"))
+	fmt.Fprintf(out, "  %s Trust the Root CA locally:  %s\n", ui.Muted("1."), ui.Bold(fmt.Sprintf("go-share trust-ca --config %q", resolved)))
+	fmt.Fprintf(out, "  %s Restart Go-Share:           %s\n", ui.Muted("2."), ui.Bold("go-share serve"))
 	return nil
 }
 
@@ -487,13 +527,17 @@ func runTrustCA(args []string, out, errOut io.Writer) error {
 	fp256 := hex.EncodeToString(sum256[:])
 	fp384 := hex.EncodeToString(sum384[:])
 
-	fmt.Fprintf(out, "Go-Share Local Root CA\n")
-	fmt.Fprintf(out, "  Subject:    %s\n", cert.Subject.CommonName)
-	fmt.Fprintf(out, "  Expires:    %s\n", cert.NotAfter.UTC().Format(time.RFC3339))
-	fmt.Fprintf(out, "  Verify (OS): %s\n", tlsutil.FormatShortFingerprint(fp256))
-	fmt.Fprintf(out, "  SHA-256:    %s\n", fp256)
-	fmt.Fprintf(out, "  SHA-384:    %s\n", fp384)
-	fmt.Fprintf(out, "  Cert Path:  %s\n", caPath)
+	ui := termui.New(out)
+	ui.Header("Local Root CA", "")
+	fmt.Fprintln(out)
+	ui.KV([]termui.KVRow{
+		{Key: "Subject", Value: cert.Subject.CommonName, Bold: true},
+		{Key: "Expires", Value: cert.NotAfter.UTC().Format(time.RFC3339)},
+		{Key: "Verify (OS)", Value: tlsutil.FormatShortFingerprint(fp256), Bold: true},
+		{Key: "SHA-256", Value: fp256},
+		{Key: "SHA-384", Value: fp384, Tone: termui.TokenZinc},
+		{Key: "Cert Path", Value: caPath, Tone: termui.TokenZinc},
+	})
 
 	if printOnly {
 		return nil
@@ -507,11 +551,12 @@ func runTrustCA(args []string, out, errOut io.Writer) error {
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("certutil install failed: %w", err)
 		}
-		fmt.Fprintln(out, "\nInstalled Go-Share Root CA into Windows Current User Trusted Root store (restart browser to apply).")
+		fmt.Fprintf(out, "\n  %s Installed Go-Share Root CA into Windows Current User Trusted Root store.\n", ui.SignalBold("✓"))
+		ui.Hint("restart your browser to apply.")
 		return nil
 	case "darwin":
 		if macOSCertAlreadyTrusted(caPath, fp256, cert.Subject.CommonName, systemStore, runMacOSSecurityCmd) {
-			fmt.Fprintln(out, "\n✓ Root CA already trusted")
+			fmt.Fprintf(out, "\n  %s\n", ui.SignalBold("✓ Root CA already trusted"))
 			printFirefoxEnterpriseRootsNote(out)
 			return nil
 		}
@@ -526,7 +571,7 @@ func runTrustCA(args []string, out, errOut io.Writer) error {
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("macOS keychain install failed: %w", err)
 		}
-		fmt.Fprintf(out, "\nInstalled Go-Share Root CA into %s.\n", targetDesc)
+		fmt.Fprintf(out, "\n  %s Installed Go-Share Root CA into %s.\n", ui.SignalBold("✓"), targetDesc)
 		printFirefoxEnterpriseRootsNote(out)
 		return nil
 	default:
@@ -543,9 +588,9 @@ func runTrustCA(args []string, out, errOut io.Writer) error {
 		if err := updCmd.Run(); err != nil {
 			return fmt.Errorf("linux update-ca-certificates failed: %w", err)
 		}
-	fmt.Fprintf(out, "\nInstalled Go-Share Root CA into %s and updated system certificates.\n", dst)
-	printFirefoxEnterpriseRootsNote(out)
-	return nil
+		fmt.Fprintf(out, "\n  %s Installed Go-Share Root CA into %s and updated system certificates.\n", ui.SignalBold("✓"), dst)
+		printFirefoxEnterpriseRootsNote(out)
+		return nil
 	}
 }
 
@@ -665,7 +710,7 @@ func macOSTrustCommand(caPath, homeDir string, systemStore bool) (cmdName string
 }
 
 func printFirefoxEnterpriseRootsNote(w io.Writer) {
-	fmt.Fprintln(w, "Note for Firefox users: open about:config and set security.enterprise_roots.enabled = true so Firefox trusts your OS Root CA store.")
+	termui.New(w).Hint("Firefox users: open about:config and set security.enterprise_roots.enabled = true so Firefox trusts your OS Root CA store.")
 }
 
 func fetchRemoteCA(targetURL string) ([]byte, error) {

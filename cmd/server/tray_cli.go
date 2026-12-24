@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"go-share/internal/config"
+	"go-share/internal/termui"
 )
 
 type trayDeps struct {
@@ -77,7 +78,12 @@ func runTray(args []string, out, errOut io.Writer) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "Installed Go-Share Tray autostart entry: %s\n", p)
+		ui := termui.New(out)
+		ui.Header("System Tray", "Login Autostart")
+		fmt.Fprintf(out, "  %s Installed Go-Share Tray autostart entry\n\n", ui.SignalBold("✓"))
+		ui.KV([]termui.KVRow{
+			{Key: "Entry", Value: p},
+		})
 		return nil
 	}
 	if uninstallAutostart {
@@ -85,7 +91,8 @@ func runTray(args []string, out, errOut io.Writer) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "Removed Go-Share Tray autostart entry: %s\n", p)
+		ui := termui.New(out)
+		fmt.Fprintf(out, "  %s Removed Go-Share Tray autostart entry: %s\n", ui.SignalBold("✓"), ui.Muted(termui.Sanitize(p)))
 		return nil
 	}
 
@@ -95,7 +102,7 @@ func runTray(args []string, out, errOut io.Writer) error {
 		if cfgPath, _, pErr := prepareServeConfigWithOptions(configPath, "", true, false, false); pErr == nil && cfgPath != "" {
 			resolvedCfg = cfgPath
 		} else if pErr != nil {
-			fmt.Fprintf(errOut, "go-share tray: auto-init warning: %v\n", pErr)
+			termui.New(errOut).WarningBox("tray auto-init", pErr.Error())
 		}
 	}
 
@@ -144,7 +151,15 @@ func runTray(args []string, out, errOut io.Writer) error {
 	}
 
 	ctrl := newTrayController(deps, host.stdin, out, errOut)
-	fmt.Fprintf(out, "Go-Share System Tray active (%s).\n", targetURL)
+	ui := termui.New(out)
+	ui.Header("System Tray", "")
+	fmt.Fprintln(out)
+	ui.KV([]termui.KVRow{
+		{Key: "Status", Value: ui.BadgeSignal("ACTIVE"), TrustedStyled: true},
+		{Key: "Server", Value: targetURL, Bold: true},
+	})
+	fmt.Fprintln(out)
+	ui.Hint("press Ctrl+C or choose Quit from the tray menu to stop.")
 	runErr := ctrl.Run(ctx, host.stdout)
 	_ = host.stdin.Close()
 	var waitErr error

@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"go-share/internal/buildinfo"
+	"go-share/internal/termui"
 )
 
 const (
@@ -107,7 +108,11 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 		opts.goarch = runtime.GOARCH
 	}
 
+	ui := termui.New(out)
+	fetchSp := termui.NewSpinner(ui, "Checking latest release…")
+	fetchSp.Start()
 	rel, err := fetchGitHubRelease(ctx, opts.httpClient, opts.apiBaseURL, opts.repo, opts.targetVersion)
+	fetchSp.Stop()
 	if err != nil {
 		return err
 	}
@@ -116,22 +121,43 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 	}
 
 	cmp := compareSemver(opts.currentVersion, rel.TagName)
-	fmt.Fprintf(out, "Current version: %s\n", opts.currentVersion)
-	fmt.Fprintf(out, "Target release:  %s\n", rel.TagName)
+	ui.Header("Self-Update", opts.repo)
+	fmt.Fprintln(out)
 
 	if opts.checkOnly {
 		if cmp >= 0 && !isDevVersion(opts.currentVersion) {
-			fmt.Fprintln(out, "Status:          Up to date.")
+			ui.KV([]termui.KVRow{
+				{Key: "Current", Value: opts.currentVersion},
+				{Key: "Target", Value: rel.TagName, Bold: true},
+				{Key: "Status", Value: "Up to date", Tone: termui.TokenSignal},
+			})
 		} else {
-			fmt.Fprintf(out, "Status:          Update available (%s -> %s). Run `go-share update` to install.\n", opts.currentVersion, rel.TagName)
+			ui.KV([]termui.KVRow{
+				{Key: "Current", Value: opts.currentVersion},
+				{Key: "Target", Value: rel.TagName, Bold: true},
+				{Key: "Status", Value: fmt.Sprintf("Update available (%s -> %s)", opts.currentVersion, rel.TagName), Tone: termui.TokenSignal, Bold: true},
+			})
+			fmt.Fprintln(out)
+			ui.Hint("run `go-share update` to download, SHA-384 verify, and install.")
 		}
 		return nil
 	}
 
 	if !opts.force && !isDevVersion(opts.currentVersion) && cmp >= 0 {
-		fmt.Fprintln(out, "Already running the latest release (use --force to reinstall).")
+		ui.KV([]termui.KVRow{
+			{Key: "Current", Value: opts.currentVersion},
+			{Key: "Target", Value: rel.TagName, Bold: true},
+			{Key: "Status", Value: "Already running the latest release (use --force to reinstall)", Tone: termui.TokenSignal},
+		})
 		return nil
 	}
+
+	ui.KV([]termui.KVRow{
+		{Key: "Current", Value: opts.currentVersion},
+		{Key: "Target", Value: rel.TagName, Bold: true},
+		{Key: "Status", Value: fmt.Sprintf("Updating %s -> %s", opts.currentVersion, rel.TagName), Tone: termui.TokenZinc},
+	})
+	fmt.Fprintln(out)
 
 	assetName := expectedReleaseAssetName(rel.TagName, opts.goos, opts.goarch)
 	var (
@@ -154,8 +180,10 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 		return fmt.Errorf("release %s is missing SHA384SUMS.txt; refusing unverified binary update", rel.TagName)
 	}
 
-	fmt.Fprintf(out, "Fetching SHA384SUMS.txt...\n")
+	sumsSp := termui.NewSpinner(ui, "Fetching SHA384SUMS.txt…")
+	sumsSp.Start()
 	sumsBytes, err := downloadBytes(ctx, opts.httpClient, sumsAsset.BrowserDownloadURL, 1<<20)
+	sumsSp.Stop()
 	if err != nil {
 		return fmt.Errorf("download SHA384SUMS.txt: %w", err)
 	}
@@ -164,7 +192,6 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 		return err
 	}
 
-	fmt.Fprintf(out, "Downloading %s...\n", assetName)
 	tmpArchive, err := os.CreateTemp("", "go-share-release-*")
 	if err != nil {
 		return err
@@ -172,7 +199,7 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 	tmpArchivePath := tmpArchive.Name()
 	defer os.Remove(tmpArchivePath)
 
-	gotHex, err := downloadToFileSHA384(ctx, opts.httpClient, archiveAsset.BrowserDownloadURL, tmpArchive, maxUpdateBinarySize)
+	gotHex, err := downloadToFileSHA384WithProgress(ctx, opts.httpClient, archiveAsset.BrowserDownloadURL, tmpArchive, maxUpdateBinarySize, archiveAsset.Size, ui, assetName)
 	_ = tmpArchive.Close()
 	if err != nil {
 		return fmt.Errorf("download %s: %w", assetName, err)
@@ -181,7 +208,7 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 	if subtle.ConstantTimeCompare([]byte(strings.ToLower(gotHex)), []byte(strings.ToLower(expectedHex))) != 1 {
 		return fmt.Errorf("SHA-384 checksum mismatch for %s (expected=%s got=%s)", assetName, expectedHex, gotHex)
 	}
-	fmt.Fprintf(out, "SHA-384 verified: %s\n", gotHex[:24]+"...")
+	fmt.Fprintf(out, "  %s SHA-384 verified %s\n", ui.SignalBold("✓"), ui.Muted(gotHex[:24]+"…"))
 
 	wantBinName := "go-share"
 	if opts.goos == "windows" {
@@ -200,6 +227,10 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 			_ = os.Remove(stagedPath)
 		}
 	}()
+
+	installSp := termui.NewSpinner(ui, fmt.Sprintf("Extracting and installing %s…", rel.TagName))
+	installSp.Start()
+	defer installSp.Stop()
 
 	var extractErr error
 	if strings.HasSuffix(assetName, ".zip") {
@@ -224,8 +255,9 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 		return err
 	}
 	cleanupStaged = false
+	installSp.Stop()
 
-	fmt.Fprintf(out, "Updated %s to %s successfully.\n", opts.exePath, rel.TagName)
+	fmt.Fprintf(out, "  %s Updated %s to %s\n", ui.SignalBold("✓"), ui.Bold(termui.Sanitize(opts.exePath)), ui.SignalBold(rel.TagName))
 	return nil
 }
 
@@ -333,6 +365,10 @@ func downloadBytes(ctx context.Context, client *http.Client, rawURL string, maxB
 }
 
 func downloadToFileSHA384(ctx context.Context, client *http.Client, rawURL string, dst io.Writer, maxBytes int64) (string, error) {
+	return downloadToFileSHA384WithProgress(ctx, client, rawURL, dst, maxBytes, 0, nil, "")
+}
+
+func downloadToFileSHA384WithProgress(ctx context.Context, client *http.Client, rawURL string, dst io.Writer, maxBytes, expectedSize int64, ui *termui.Renderer, label string) (string, error) {
 	if err := validateUpdateURL(rawURL); err != nil {
 		return "", err
 	}
@@ -350,13 +386,56 @@ func downloadToFileSHA384(ctx context.Context, client *http.Client, rawURL strin
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("HTTP %d downloading %s", resp.StatusCode, rawURL)
 	}
+
+	totalSize := expectedSize
+	if totalSize <= 0 && resp.ContentLength > 0 {
+		totalSize = resp.ContentLength
+	}
+	var (
+		pb   *termui.ProgressBar
+		sp   *termui.Spinner
+		body io.Reader = io.LimitReader(resp.Body, maxBytes+1)
+	)
+	if ui != nil && ui.Caps.IsTTY {
+		if totalSize > 0 {
+			pb = termui.NewProgressBar(ui, label, totalSize)
+			body = termui.NewProgressReader(body, pb)
+		} else {
+			sp = termui.NewSpinner(ui, "Downloading "+label+"…")
+			sp.Start()
+		}
+	}
+
 	h384 := sha512.New384()
-	n, err := io.Copy(io.MultiWriter(dst, h384), io.LimitReader(resp.Body, maxBytes+1))
+	n, err := io.Copy(io.MultiWriter(dst, h384), body)
 	if err != nil {
+		if pb != nil {
+			pb.Abort()
+		}
+		if sp != nil {
+			sp.Stop()
+		}
 		return "", err
 	}
 	if n > maxBytes {
+		if pb != nil {
+			pb.Abort()
+		}
+		if sp != nil {
+			sp.Stop()
+		}
 		return "", fmt.Errorf("release archive exceeds %d MiB limit", maxBytes>>20)
+	}
+
+	if ui != nil {
+		summary := fmt.Sprintf("  %s Downloaded %s %s", ui.SignalBold("✓"), ui.Bold(termui.Sanitize(label)), ui.Muted("("+termui.FormatBytes(n)+")"))
+		if pb != nil {
+			pb.Finish(summary)
+		} else if sp != nil {
+			sp.StopWithMessage(summary)
+		} else if label != "" {
+			fmt.Fprintf(ui.Out, "  Downloaded %s (%s)\n", termui.Sanitize(label), termui.FormatBytes(n))
+		}
 	}
 	return hex.EncodeToString(h384.Sum(nil)), nil
 }

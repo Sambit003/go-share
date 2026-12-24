@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"go-share/internal/termui"
 )
 
 type contextMenuOptions struct {
@@ -17,7 +19,7 @@ type contextMenuOptions struct {
 
 func runContextMenu(args []string, out, errOut io.Writer) error {
 	if len(args) == 0 {
-		fmt.Fprintln(errOut, "Usage: go-share context-menu <install|uninstall|status> [--to NODE_OR_URL] [--exe PATH]")
+		printContextMenuUsage(errOut)
 		return errors.New("expected subcommand: install, uninstall, or status")
 	}
 	sub := args[0]
@@ -47,11 +49,23 @@ func runContextMenu(args []string, out, errOut io.Writer) error {
 	case "status":
 		return statusOSContextMenu(out)
 	case "help", "-h", "--help":
-		fmt.Fprintln(out, "Usage: go-share context-menu <install|uninstall|status> [--to NODE_OR_URL] [--exe PATH]")
+		printContextMenuUsage(out)
 		return nil
 	default:
+		printContextMenuUsage(errOut)
 		return fmt.Errorf("unknown context-menu subcommand %q (expected install, uninstall, or status)", sub)
 	}
+}
+
+func printContextMenuUsage(w io.Writer) {
+	ui := termui.New(w)
+	ui.Header("Context Menu", "Manage OS right-click 'Send with Go-Share' integration")
+	fmt.Fprintln(w)
+	ui.KV([]termui.KVRow{
+		{Key: "go-share context-menu install", Value: "Register right-click 'Send with Go-Share' [--to NODE_OR_URL] [--exe PATH]"},
+		{Key: "go-share context-menu uninstall", Value: "Remove OS right-click integration"},
+		{Key: "go-share context-menu status", Value: "Check whether context menu integration is installed"},
+	})
 }
 
 func resolveSafeContextMenuExe(override string) (string, error) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"image/png"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -96,5 +97,45 @@ func TestAppIconPNGAndMultiSizeICO(t *testing.T) {
 		if _, err := png.Decode(bytes.NewReader(icoData[offset : offset+size])); err != nil {
 			t.Fatalf("ICO frame %d is not valid PNG: %v", i, err)
 		}
+	}
+}
+
+func TestUnixContextMenuInstallStatusUninstallOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix context-menu filesystem test")
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("NO_COLOR", "1")
+
+	var out, errOut bytes.Buffer
+	if err := runContextMenu([]string{"status"}, &out, &errOut); err != nil {
+		t.Fatalf("status before install: %v", err)
+	}
+	if !strings.Contains(out.String(), "NOT INSTALLED") || strings.Contains(out.String(), "\x1b[") {
+		t.Fatalf("unexpected pre-install status output:\n%q", out.String())
+	}
+
+	out.Reset()
+	if err := runContextMenu([]string{"install", "--exe", "/usr/local/bin/go-share"}, &out, &errOut); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	if strings.Contains(out.String(), "\x1b[") {
+		t.Fatalf("non-TTY install emitted ANSI:\n%q", out.String())
+	}
+
+	out.Reset()
+	if err := runContextMenu([]string{"status"}, &out, &errOut); err != nil {
+		t.Fatalf("status after install: %v", err)
+	}
+	if !strings.Contains(out.String(), "INSTALLED") || strings.Contains(out.String(), "NOT INSTALLED") {
+		t.Fatalf("unexpected post-install status output:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := runContextMenu([]string{"uninstall"}, &out, &errOut); err != nil {
+		t.Fatalf("uninstall: %v", err)
+	}
+	if !strings.Contains(out.String(), "Removed Go-Share context menu integration") {
+		t.Fatalf("unexpected uninstall output:\n%s", out.String())
 	}
 }

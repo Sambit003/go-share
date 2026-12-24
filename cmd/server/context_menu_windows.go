@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"go-share/internal/termui"
 )
 
 var windowsContextMenuKeys = []string{
@@ -61,11 +63,16 @@ func installOSContextMenu(opts contextMenuOptions, out io.Writer) error {
 		}
 	}
 
-	fmt.Fprintln(out, "Installed Windows Explorer right-click context menu (HKCU — no admin required):")
-	fmt.Fprintln(out, "  Label:   Send with Go-Share (Files & Folders)")
-	fmt.Fprintf(out, "  Icon:    %s\n", iconPath)
-	fmt.Fprintf(out, "  Command: %s\n", cmdStr)
-	fmt.Fprintln(out, "\nTip: On Windows 11, click 'Show more options' (Shift+Right-Click) to see classic Explorer verbs.")
+	ui := termui.New(out)
+	ui.Header("Context Menu", "Windows Explorer (HKCU · no admin required)")
+	fmt.Fprintf(out, "  %s Installed Windows Explorer right-click context menu\n\n", ui.SignalBold("✓"))
+	ui.KV([]termui.KVRow{
+		{Key: "Label", Value: "Send with Go-Share (Files & Folders)", Bold: true},
+		{Key: "Icon", Value: iconPath, Tone: termui.TokenZinc},
+		{Key: "Command", Value: cmdStr},
+	})
+	fmt.Fprintln(out)
+	ui.Hint("On Windows 11, click 'Show more options' (Shift+Right-Click) to see classic Explorer verbs.")
 	return nil
 }
 
@@ -81,36 +88,49 @@ func uninstallOSContextMenu(out io.Writer) error {
 			_ = os.Remove(iconPath)
 		}
 	}
+	ui := termui.New(out)
 	if removed == 0 {
-		fmt.Fprintln(out, "Go-Share Explorer context menu was not installed.")
+		fmt.Fprintf(out, "  %s Go-Share Explorer context menu was not installed.\n", ui.BadgeMuted("NOT INSTALLED"))
 		return nil
 	}
-	fmt.Fprintf(out, "Removed Go-Share right-click context menu (%d registry key(s) deleted).\n", removed)
+	fmt.Fprintf(out, "  %s Removed Go-Share right-click context menu (%d registry key(s) deleted).\n", ui.SignalBold("✓"), removed)
 	return nil
 }
 
 func statusOSContextMenu(out io.Writer) error {
+	ui := termui.New(out)
+	ui.Header("Context Menu", "Windows Explorer (HKCU)")
+	fmt.Fprintln(out)
+
 	cmdKey := windowsContextMenuKeys[0] + `\command`
 	raw, err := exec.Command("reg.exe", "query", cmdKey, "/ve").CombinedOutput()
 	if err != nil {
-		fmt.Fprintln(out, "Go-Share context menu: NOT INSTALLED")
+		ui.KV([]termui.KVRow{
+			{Key: "Status", Value: ui.BadgeMuted("NOT INSTALLED"), TrustedStyled: true},
+		})
+		fmt.Fprintln(out)
+		ui.Hint("run `go-share context-menu install` to add 'Send with Go-Share' to Explorer.")
 		return nil
 	}
-	fmt.Fprintln(out, "Go-Share context menu: INSTALLED (HKCU Windows Explorer)")
+	rows := []termui.KVRow{
+		{Key: "Status", Value: ui.BadgeSignal("INSTALLED"), TrustedStyled: true},
+		{Key: "Scope", Value: "HKCU Windows Explorer", Tone: termui.TokenZinc},
+	}
 	if iconRaw, iErr := exec.Command("reg.exe", "query", windowsContextMenuKeys[0], "/v", "Icon").CombinedOutput(); iErr == nil {
 		for _, line := range strings.Split(string(iconRaw), "\n") {
 			trimmed := strings.TrimSpace(line)
 			if strings.Contains(trimmed, "REG_SZ") {
-				fmt.Fprintf(out, "  %s\n", trimmed)
+				rows = append(rows, termui.KVRow{Key: "Icon", Value: trimmed, Tone: termui.TokenZinc})
 			}
 		}
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.Contains(trimmed, "REG_SZ") {
-			fmt.Fprintf(out, "  %s\n", trimmed)
+			rows = append(rows, termui.KVRow{Key: "Command", Value: trimmed})
 		}
 	}
+	ui.KV(rows)
 	return nil
 }
 

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"go-share/internal/termui"
 )
 
 func unixContextMenuPaths() (appDesktop, dolphinMenu, linuxIconSVG, linuxIconPNG, macScript, macIconPNG string, err error) {
@@ -46,10 +48,15 @@ func installOSContextMenu(opts contextMenuOptions, out io.Writer) error {
 		if pngBytes, err := buildAppIconPNG(256); err == nil {
 			_ = os.WriteFile(macIconPNG, pngBytes, 0o644)
 		}
-		fmt.Fprintln(out, "Installed macOS Go-Share Finder helper script:")
-		fmt.Fprintf(out, "  Script: %s\n", macScript)
-		fmt.Fprintf(out, "  Icon:   %s\n", macIconPNG)
-		fmt.Fprintln(out, "  Quick Action setup: Open Automator -> Quick Action -> Workflow receives 'files or folders' in 'Finder' -> set Image to the PNG above -> Run Shell Script (Pass input: as arguments) -> invoke the script above.")
+		ui := termui.New(out)
+		ui.Header("Context Menu", "macOS Finder Quick Action")
+		fmt.Fprintf(out, "  %s Installed macOS Go-Share Finder helper script\n\n", ui.SignalBold("✓"))
+		ui.KV([]termui.KVRow{
+			{Key: "Script", Value: macScript},
+			{Key: "Icon", Value: macIconPNG, Tone: termui.TokenZinc},
+		})
+		fmt.Fprintln(out)
+		ui.Hint("Open Automator -> Quick Action -> Workflow receives 'files or folders' in 'Finder' -> set Image to the PNG above -> Run Shell Script (Pass input: as arguments) -> invoke the script above.")
 		return nil
 	}
 
@@ -73,10 +80,14 @@ func installOSContextMenu(opts contextMenuOptions, out io.Writer) error {
 		_ = os.WriteFile(dolphinMenu, []byte(buildDolphinServiceMenu(opts.ExePath, opts.Target)), 0o644)
 	}
 
-	fmt.Fprintln(out, "Installed Linux right-click file manager actions:")
-	fmt.Fprintf(out, "  Desktop Entry: %s\n", appDesktop)
-	fmt.Fprintf(out, "  KDE Dolphin:   %s\n", dolphinMenu)
-	fmt.Fprintf(out, "  App Icon:      %s\n", linuxIconSVG)
+	ui := termui.New(out)
+	ui.Header("Context Menu", "Linux File Manager Actions")
+	fmt.Fprintf(out, "  %s Installed Linux right-click file manager actions\n\n", ui.SignalBold("✓"))
+	ui.KV([]termui.KVRow{
+		{Key: "Desktop Entry", Value: appDesktop},
+		{Key: "KDE Dolphin", Value: dolphinMenu},
+		{Key: "App Icon", Value: linuxIconSVG, Tone: termui.TokenZinc},
+	})
 	return nil
 }
 
@@ -91,11 +102,12 @@ func uninstallOSContextMenu(out io.Writer) error {
 			removed++
 		}
 	}
+	ui := termui.New(out)
 	if removed == 0 {
-		fmt.Fprintln(out, "Go-Share context menu integration was not installed.")
+		fmt.Fprintf(out, "  %s Go-Share context menu integration was not installed.\n", ui.BadgeMuted("NOT INSTALLED"))
 		return nil
 	}
-	fmt.Fprintf(out, "Removed Go-Share context menu integration (%d file(s) deleted).\n", removed)
+	fmt.Fprintf(out, "  %s Removed Go-Share context menu integration (%d file(s) deleted).\n", ui.SignalBold("✓"), removed)
 	return nil
 }
 
@@ -104,22 +116,36 @@ func statusOSContextMenu(out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	ui := termui.New(out)
+	ui.Header("Context Menu", "")
+	fmt.Fprintln(out)
+
 	checkPath := appDesktop
 	if runtime.GOOS == "darwin" {
 		checkPath = macScript
 	}
 	if _, err := os.Stat(checkPath); err != nil {
-		fmt.Fprintln(out, "Go-Share context menu: NOT INSTALLED")
+		ui.KV([]termui.KVRow{
+			{Key: "Status", Value: ui.BadgeMuted("NOT INSTALLED"), TrustedStyled: true},
+		})
+		fmt.Fprintln(out)
+		ui.Hint("run `go-share context-menu install` to add 'Send with Go-Share' to your file manager.")
 		return nil
 	}
-	fmt.Fprintf(out, "Go-Share context menu: INSTALLED (%s)\n", checkPath)
-	if runtime.GOOS != "darwin" {
+	rows := []termui.KVRow{
+		{Key: "Status", Value: ui.BadgeSignal("INSTALLED"), TrustedStyled: true},
+	}
+	if runtime.GOOS == "darwin" {
+		rows = append(rows, termui.KVRow{Key: "Script", Value: checkPath})
+	} else {
+		rows = append(rows, termui.KVRow{Key: "Desktop Entry", Value: checkPath})
 		if _, err := os.Stat(dolphinMenu); err == nil {
-			fmt.Fprintf(out, "  KDE Dolphin: %s\n", dolphinMenu)
+			rows = append(rows, termui.KVRow{Key: "KDE Dolphin", Value: dolphinMenu})
 		}
 		if _, err := os.Stat(linuxIconSVG); err == nil {
-			fmt.Fprintf(out, "  App Icon:    %s\n", linuxIconSVG)
+			rows = append(rows, termui.KVRow{Key: "App Icon", Value: linuxIconSVG, Tone: termui.TokenZinc})
 		}
 	}
+	ui.KV(rows)
 	return nil
 }

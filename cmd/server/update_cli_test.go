@@ -16,6 +16,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"go-share/internal/termui"
 )
 
 func buildTestReleaseArchive(t *testing.T, tag, goos, goarch string, binContent []byte) (assetName string, archiveBytes []byte) {
@@ -190,6 +192,61 @@ func TestValidateUpdateURLBlocksInsecureRemoteHTTP(t *testing.T) {
 		if err := validateUpdateURL(blocked); err == nil {
 			t.Fatalf("expected %q blocked as insecure updater URL", blocked)
 		}
+	}
+}
+
+func TestUpdateDownloadProgressBarTTYAndNonTTY(t *testing.T) {
+	payload := bytes.Repeat([]byte("go-share-release-chunk-"), 1024)
+	wantSum := sha512.Sum384(payload)
+	wantHex := hex.EncodeToString(wantSum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			_, _ = w.Write(payload)
+		case "/fail":
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Simulated TTY renders Signal progress bar and finishes cleanly.
+	var ttyBuf, dst bytes.Buffer
+	ttyUI := termui.NewWithCaps(&ttyBuf, termui.Caps{
+		IsTTY:   true,
+		Unicode: true,
+		Profile: termui.Profile256,
+		Width:   100,
+	})
+	gotHex, err := downloadToFileSHA384WithProgress(t.Context(), srv.Client(), srv.URL+"/ok", &dst, maxUpdateBinarySize, int64(len(payload)), ttyUI, "go-share_v0.4.0.tar.gz")
+	if err != nil {
+		t.Fatalf("downloadToFileSHA384WithProgress TTY failed: %v", err)
+	}
+	if gotHex != wantHex {
+		t.Fatalf("SHA-384 mismatch: got %s want %s", gotHex, wantHex)
+	}
+	if !strings.Contains(ttyBuf.String(), "\x1b[38;5;36m") || !strings.Contains(ttyBuf.String(), "Downloaded") {
+		t.Fatalf("expected Signal progress bar and summary on TTY, got:\n%q", ttyBuf.String())
+	}
+
+	// 2. Non-TTY emits zero ANSI escapes and zero carriage returns.
+	var plainBuf, dstPlain bytes.Buffer
+	plainUI := termui.NewPlain(&plainBuf)
+	gotHex, err = downloadToFileSHA384WithProgress(t.Context(), srv.Client(), srv.URL+"/ok", &dstPlain, maxUpdateBinarySize, int64(len(payload)), plainUI, "go-share_v0.4.0.tar.gz")
+	if err != nil || gotHex != wantHex {
+		t.Fatalf("downloadToFileSHA384WithProgress plain failed: err=%v hex=%s", err, gotHex)
+	}
+	if strings.Contains(plainBuf.String(), "\x1b[") || strings.Contains(plainBuf.String(), "\r") {
+		t.Fatalf("non-TTY download emitted ANSI or carriage return:\n%q", plainBuf.String())
+	}
+
+	// 3. Error path returns HTTP error cleanly.
+	var errDst bytes.Buffer
+	if _, err := downloadToFileSHA384WithProgress(t.Context(), srv.Client(), srv.URL+"/fail", &errDst, maxUpdateBinarySize, 1024, ttyUI, "bad.tar.gz"); err == nil {
+		t.Fatal("expected error on HTTP 500")
 	}
 }
 

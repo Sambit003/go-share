@@ -159,3 +159,111 @@ func TestRunMeshAdminCLISubcommands(t *testing.T) {
 		t.Fatalf("unexpected rotate-root output:\n%s", out.String())
 	}
 }
+
+func TestMeshAdminCLIJSONContractsCloneAlertAndSanitization(t *testing.T) {
+	t.Setenv("FORCE_COLOR", "1")
+	t.Setenv("NO_COLOR", "")
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/mesh/pki/status":
+			subExp := time.Now().UTC().Add(20 * 24 * time.Hour)
+			_ = json.NewEncoder(w).Encode(mesh.PKIStatus{
+				MeshID:             "mesh-alert",
+				Epoch:              3,
+				Role:               mesh.PKIRoleFounder,
+				HierarchyVersion:   2,
+				ClonedNodeDetected: true,
+				CertInfo: &tlsutil.CertInfo{
+					CAFingerprintShort: "0C1B 9265 … 108E 6A4F",
+					SubCANotAfter:      &subExp,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/mesh/peers":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"self": mesh.NodeInfo{NodeID: "node-self", Name: "Studio"},
+				"peers": []mesh.NodeInfo{
+					{NodeID: "node-evil", Name: "Peer\x1b]0;pwned\x07\x1b[31mEvil", Paired: true, Online: false, URLs: []string{"https://192.168.0.22:8443"}},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/verify-password":
+			_ = json.NewEncoder(w).Encode(map[string]any{"verified": true, "sudo_token": "sudo-ok"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/mesh/pair/start":
+			_ = json.NewEncoder(w).Encode(mesh.PairingOffer{
+				Code:                   "654321",
+				NodeID:                 "node-self",
+				URL:                    "https://192.168.0.20:8443",
+				QRPayload:              "goshare://pair?code=654321&u=https://192.168.0.20:8443",
+				FingerprintSHA384:      strings.Repeat("b", 96),
+				RootCAFingerprintShort: "0C1B 9265 … 108E 6A4F",
+				ExpiresAt:              time.Now().UTC().Add(5 * time.Minute),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/mesh/pki/rotate-root":
+			_ = json.NewEncoder(w).Encode(tlsutil.RotateRootResult{
+				OldFingerprintSHA256: "oldfp",
+				NewFingerprintSHA256: "newfp",
+				NewFingerprintShort:  "ABCD 1234 … 5678 EF00",
+				HasTransitionCross:   true,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	// 1. All --json commands MUST remain valid JSON with zero ANSI or banner output even under FORCE_COLOR=1.
+	jsonCases := [][]string{
+		{"status", "--json", "--url", ts.URL, "--token", "t"},
+		{"peers", "--json", "--url", ts.URL, "--token", "t"},
+		{"pair", "start", "--json", "--url", ts.URL, "--token", "t", "--password", "pw"},
+		{"rotate-root", "--json", "--url", ts.URL, "--token", "t", "--password", "pw"},
+	}
+	for _, args := range jsonCases {
+		var out, errOut bytes.Buffer
+		if err := runMesh(args, &out, &errOut); err != nil {
+			t.Fatalf("mesh %v failed: %v", args, err)
+		}
+		raw := out.String()
+		if strings.Contains(raw, "\x1b[") {
+			t.Fatalf("mesh %v --json emitted ANSI escapes:\n%q", args, raw)
+		}
+		var parsed any
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			t.Fatalf("mesh %v --json emitted invalid JSON (%v):\n%s", args, err, raw)
+		}
+	}
+
+	// 2. ClonedNodeDetected renders bold Red security alert box.
+	var statusOut, errOut bytes.Buffer
+	if err := runMesh([]string{"status", "--url", ts.URL, "--token", "t"}, &statusOut, &errOut); err != nil {
+		t.Fatalf("mesh status: %v", err)
+	}
+	if !strings.Contains(statusOut.String(), "WARNING: DUPLICATE NodeID CLONE DETECTED ON LAN") {
+		t.Fatalf("expected clone alert box in status output:\n%s", statusOut.String())
+	}
+
+	// 3. Peer names with injected escape sequences are sanitized.
+	var peersOut bytes.Buffer
+	if err := runMesh([]string{"peers", "--url", ts.URL, "--token", "t"}, &peersOut, &errOut); err != nil {
+		t.Fatalf("mesh peers: %v", err)
+	}
+	if strings.Contains(peersOut.String(), "\x1b]0;") || strings.Contains(peersOut.String(), "pwned") {
+		t.Fatalf("unsanitized OSC escape leaked into mesh peers table:\n%q", peersOut.String())
+	}
+	if !strings.Contains(peersOut.String(), "PeerEvil") || !strings.Contains(peersOut.String(), "offline") {
+		t.Fatalf("expected sanitized peer name and offline state:\n%s", peersOut.String())
+	}
+
+	// 4. mesh pair start with QR emits framed PIN plate and zero Cyan ANSI.
+	var pairOut bytes.Buffer
+	if err := runMesh([]string{"pair", "start", "--url", ts.URL, "--token", "t", "--password", "pw"}, &pairOut, &errOut); err != nil {
+		t.Fatalf("mesh pair start: %v", err)
+	}
+	if !strings.Contains(pairOut.String(), "654 321") {
+		t.Fatalf("expected formatted PIN in pair start output:\n%s", pairOut.String())
+	}
+	if strings.Contains(pairOut.String(), "\x1b[1;36m") || strings.Contains(pairOut.String(), "\x1b[36m") {
+		t.Fatalf("forbidden cyan ANSI found in pair start output:\n%q", pairOut.String())
+	}
+}

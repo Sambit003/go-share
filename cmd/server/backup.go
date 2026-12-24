@@ -21,6 +21,7 @@ import (
 	"go-share/internal/buildinfo"
 	"go-share/internal/config"
 	"go-share/internal/repository/localdb"
+	"go-share/internal/termui"
 )
 
 type backupEntry struct {
@@ -76,13 +77,20 @@ func runBackup(args []string, out, errOut io.Writer) error {
 		}
 	}
 
+	ui := termui.New(out)
+	sp := termui.NewSpinner(ui, "Creating verified backup archive…")
+	sp.Start()
+	defer sp.Stop()
+
 	// Compact localdb cleanly when the DB is offline so snapshot + WAL are minimal and consistent.
 	if st, err := os.Stat(stateDir); err == nil && st.IsDir() {
+		sp.Update("Compacting local database…")
 		if ldb, openErr := localdb.Open(context.Background(), localdb.Options{Dir: stateDir, SyncMode: "full"}); openErr == nil {
 			_ = ldb.Compact(context.Background())
 			_ = ldb.Close()
 		}
 	}
+	sp.Update("Archiving state, certs, and blobs…")
 
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0o750); err != nil && filepath.Dir(outputPath) != "." {
 		return fmt.Errorf("create output directory: %w", err)
@@ -220,6 +228,7 @@ func runBackup(args []string, out, errOut io.Writer) error {
 		return err
 	}
 
+	sp.Update("Finalizing backup archive…")
 	if err := tw.Close(); err != nil {
 		return fmt.Errorf("finalize tar: %w", err)
 	}
@@ -234,9 +243,28 @@ func runBackup(args []string, out, errOut io.Writer) error {
 		return fmt.Errorf("commit backup archive: %w", err)
 	}
 	cleanup = false
+	sp.Stop()
 
-	fmt.Fprintf(out, "Backup created: %s (%d files, include_blobs=%v)\n", outputPath, len(manifest.Files), includeBlobs)
-	fmt.Fprintf(out, "SECURITY NOTE: This archive contains configuration secrets (STORAGE_MASTER_KEY) and private signing/CA keys. Store it securely.\n")
+	var archiveSize int64
+	if st, err := os.Stat(outputPath); err == nil {
+		archiveSize = st.Size()
+	}
+	blobsStatus := "excluded"
+	if includeBlobs {
+		blobsStatus = "included"
+	}
+
+	ui.Header("Backup Complete", "")
+	fmt.Fprintf(out, "  %s Backup created: %s\n\n", ui.SignalBold("✓"), ui.Bold(termui.Sanitize(outputPath)))
+	rows := []termui.KVRow{
+		{Key: "Archive", Value: outputPath},
+		{Key: "Size", Value: fmt.Sprintf("%s (%d bytes)", termui.FormatBytes(archiveSize), archiveSize)},
+		{Key: "Files", Value: fmt.Sprintf("%d file(s)", len(manifest.Files))},
+		{Key: "Blobs", Value: blobsStatus, Tone: termui.TokenZinc},
+	}
+	ui.KV(rows)
+	fmt.Fprintln(out)
+	ui.WarningBox("SECURITY NOTE", "This archive contains configuration secrets (STORAGE_MASTER_KEY) and private signing/CA keys. Store it securely.")
 	return nil
 }
 
@@ -267,11 +295,20 @@ func runRestore(args []string, out, errOut io.Writer) error {
 		return fmt.Errorf("create target directory: %w", err)
 	}
 
+	ui := termui.New(out)
+	sp := termui.NewSpinner(ui, "Extracting and verifying backup archive…")
+	sp.Start()
+	defer sp.Stop()
+
 	f, err := os.Open(inputPath)
 	if err != nil {
 		return fmt.Errorf("open backup archive: %w", err)
 	}
 	defer f.Close()
+	var archiveSize int64
+	if st, statErr := f.Stat(); statErr == nil {
+		archiveSize = st.Size()
+	}
 
 	gz, err := gzip.NewReader(f)
 	if err != nil {
@@ -357,6 +394,7 @@ func runRestore(args []string, out, errOut io.Writer) error {
 		}
 	}
 
+	sp.Update("Verifying SHA-256 integrity manifest…")
 	if manifest == nil {
 		return errors.New("backup archive is missing MANIFEST.json integrity manifest")
 	}
@@ -369,8 +407,20 @@ func runRestore(args []string, out, errOut io.Writer) error {
 			return fmt.Errorf("integrity check failed for %q: sha256 mismatch", want.Path)
 		}
 	}
+	sp.Stop()
 
-	fmt.Fprintf(out, "Restored %d verified file(s) to %s (created %s, app=%s)\n",
-		len(manifest.Files), absTarget, manifest.CreatedAt, manifest.AppVersion)
+	ui.Header("Restore Complete", "")
+	fmt.Fprintf(out, "  %s Restored %s verified file(s) to %s\n\n",
+		ui.SignalBold("✓"),
+		ui.Bold(fmt.Sprintf("%d", len(manifest.Files))),
+		ui.Bold(termui.Sanitize(absTarget)),
+	)
+	ui.KV([]termui.KVRow{
+		{Key: "Target", Value: absTarget},
+		{Key: "Archive", Value: fmt.Sprintf("%s (%s)", inputPath, termui.FormatBytes(archiveSize)), Tone: termui.TokenZinc},
+		{Key: "Integrity", Value: fmt.Sprintf("%d file(s) SHA-256 verified", len(manifest.Files)), Tone: termui.TokenSignal},
+		{Key: "Created", Value: manifest.CreatedAt, Tone: termui.TokenZinc},
+		{Key: "App Version", Value: manifest.AppVersion, Tone: termui.TokenZinc},
+	})
 	return nil
 }
