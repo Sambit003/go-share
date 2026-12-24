@@ -312,7 +312,146 @@ func TestTrustOnboardingUserAgentAndOptions(t *testing.T) {
 			t.Errorf("macOS /trust missing expected snippet %q", want)
 		}
 	}
-	if strings.Contains(bodyMac, "javascript:alert(1)") || strings.Contains(bodyMac, `<div class="quick-hatch">`) {
+	if strings.Contains(bodyMac, "javascript:alert(1)") || strings.Contains(bodyMac, "Skip CA install") {
 		t.Error("SECURITY FAILURE: unsafe javascript: QuickDropURL was not rejected")
+	}
+	if !strings.Contains(bodyMac, "Ask the host for a 6-digit Instant Drop code.") {
+		t.Error("expected calm Instant Drop escape hatch reassurance when QuickDropURL is empty/rejected")
+	}
+
+	// 6. Consumer rewrite, FAQ accordion, Technical details disclosure, mobile 390px unclipped tabs,
+	// frame-0 dark-mode defaults, and visual tap-path chips.
+	for _, tc := range []struct {
+		name string
+		ua   string
+		want []string
+	}{
+		{
+			name: "iOS Safari consumer polish",
+			ua:   uaCases[0].ua,
+			want: []string{
+				`<meta name="color-scheme" content="dark light">`,
+				`@media(prefers-color-scheme:dark){:root,html,body{color-scheme:dark;background:#09090b;`,
+				`.pills{display:flex;flex-wrap:wrap;gap:6px;`,
+				`.pill{appearance:none;border:1px solid var(--bd);background:var(--soft);color:var(--muted);min-height:44px;`,
+				`Private HTTPS`,
+				`One-Time Safe Connection Profile`,
+				`<details class="why-box">`,
+				`Why does my browser show a security warning?`,
+				`<details class="meta">`,
+				`<summary>Technical details</summary>`,
+				`Hybrid PQC TLS 1.3`,
+				`Dual-CA · Local Root CA`,
+				`Tap Download`,
+				`Profile Downloaded`,
+				`tap-chip-on">Toggle ON`,
+			},
+		},
+		{
+			name: "iOS non-Safari tap-path chips",
+			ua:   uaCases[1].ua,
+			want: []string{
+				`Copy URL`,
+				`Open Safari`,
+				`Paste &amp; Go`,
+			},
+		},
+		{
+			name: "Android search mock and tap-path chips",
+			ua:   uaCases[4].ua,
+			want: []string{
+				`class="search-mock"`,
+				`Install anyway`,
+				`go-share-ca.cer`,
+				`Alternative download (.crt)`,
+			},
+		},
+		{
+			name: "macOS tap-path chips and plain-English copy",
+			ua:   uaCases[5].ua,
+			want: []string{
+				`Set Up Automatically (Recommended)`,
+				`Copy command`,
+				`Open Terminal`,
+				`Paste &amp; Enter`,
+				`Advanced options`,
+			},
+		},
+		{
+			name: "Windows tap-path chips",
+			ua:   uaCases[6].ua,
+			want: []string{
+				`data-panel="windows"`,
+				`no Administrator prompt needed`,
+				`Copy command`,
+			},
+		},
+		{
+			name: "Linux tap-path chips",
+			ua:   uaCases[7].ua,
+			want: []string{
+				`data-panel="linux"`,
+				`update-ca-certificates`,
+				`Copy command`,
+			},
+		},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://192.168.1.20:8080/trust", nil)
+		req.Header.Set("User-Agent", tc.ua)
+		rec := httptest.NewRecorder()
+		WriteTrustOnboardingResponseWithOptions(rec, req, TrustOnboardingOptions{
+			NodeName: "Home-Laptop",
+			HTTPSURL: "https://192.168.1.20:8443/",
+			CertInfo: info,
+		})
+		body := rec.Body.String()
+		for _, w := range tc.want {
+			if !strings.Contains(body, w) {
+				t.Errorf("%s missing expected snippet %q", tc.name, w)
+			}
+		}
+		for _, banned := range []string{
+			"local Name-Constrained Root CA",
+			"Zero-Sudo Login Keychain",
+			"<script src=",
+			"fonts.googleapis.com",
+			"cdn.jsdelivr.net",
+		} {
+			if strings.Contains(body, banned) {
+				t.Errorf("%s contains banned jargon or external dependency %q", tc.name, banned)
+			}
+		}
+		// Ensure Hybrid PQC TLS 1.3 only lives inside <details class="meta"> Technical details.
+		metaIdx := strings.Index(body, `<details class="meta">`)
+		pqcIdx := strings.Index(body, "Hybrid PQC TLS 1.3")
+		if metaIdx < 0 || pqcIdx < metaIdx {
+			t.Errorf("%s must tuck Hybrid PQC TLS 1.3 inside <details class=\"meta\">", tc.name)
+		}
+	}
+
+	// 7. BuildMobileConfig uses plain-English labels shown in iOS Settings.
+	dir := t.TempDir()
+	mgr, err := NewManager(ManagerOptions{CertsDir: dir, Hostnames: []string{"localhost"}})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mcInfo := mgr.Info()
+	mc, err := BuildMobileConfig("LivingRoom", mgr.CACertPEM(), &mcInfo)
+	if err != nil {
+		t.Fatalf("BuildMobileConfig: %v", err)
+	}
+	mcStr := string(mc)
+	for _, want := range []string{
+		"Go-Share Safe Connection (LivingRoom)",
+		"Go-Share Private HTTPS (LivingRoom)",
+		"Go-Share Local Wi-Fi",
+		"Private connection profile for LivingRoom on local Wi-Fi",
+	} {
+		if !strings.Contains(mcStr, want) {
+			t.Errorf("BuildMobileConfig missing plain-English string %q", want)
+		}
+	}
+	if strings.Contains(mcStr, "Hybrid PQC") {
+		t.Error("BuildMobileConfig should not expose Hybrid PQC jargon in iOS Settings")
 	}
 }
