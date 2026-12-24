@@ -559,3 +559,203 @@ func TestLocalDBMeshTransferQueueDurability(t *testing.T) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
 }
+
+func TestUserRolesAndShareLinkEncryptedTokenPersistence(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name string
+		open func(t *testing.T) repoBundle
+	}{
+		{
+			name: "memory",
+			open: func(t *testing.T) repoBundle {
+				s := memory.NewStore()
+				return repoBundle{users: s.Users(), files: s.Files(), shares: s.Shares(), health: s}
+			},
+		},
+		{
+			name: "localdb",
+			open: func(t *testing.T) repoBundle {
+				s, err := localdb.Open(ctx, localdb.Options{Dir: t.TempDir()})
+				if err != nil {
+					t.Fatalf("localdb.Open: %v", err)
+				}
+				t.Cleanup(func() { _ = s.Close() })
+				return repoBundle{users: s.Users(), files: s.Files(), shares: s.Shares(), health: s}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := tc.open(t)
+
+			cnt, err := b.users.CountUsers(ctx)
+			if err != nil || cnt != 0 {
+				t.Fatalf("CountUsers(empty): cnt=%d err=%v", cnt, err)
+			}
+
+			u1 := &domain.User{ID: "u-1", Email: "owner@lan.local", Name: "Owner", PasswordHash: "h1", CreatedAt: now, UpdatedAt: now}
+			if err := b.users.CreateUserWithRole(ctx, u1, domain.RoleAdmin); err != nil {
+				t.Fatalf("CreateUserWithRole admin: %v", err)
+			}
+			u2 := &domain.User{ID: "u-2", Email: "bob@lan.local", Name: "Bob", PasswordHash: "h2", CreatedAt: now.Add(time.Minute), UpdatedAt: now.Add(time.Minute)}
+			if err := b.users.Create(ctx, u2); err != nil {
+				t.Fatalf("Create default member: %v", err)
+			}
+
+			cnt, err = b.users.CountUsers(ctx)
+			if err != nil || cnt != 2 {
+				t.Fatalf("CountUsers: cnt=%d err=%v", cnt, err)
+			}
+			users, err := b.users.ListUsers(ctx)
+			if err != nil || len(users) != 2 {
+				t.Fatalf("ListUsers: len=%d err=%v", len(users), err)
+			}
+			if users[0].ID != "u-1" || users[0].Role != domain.RoleAdmin {
+				t.Fatalf("unexpected first user: %+v", users[0])
+			}
+			if users[1].ID != "u-2" || users[1].Role != domain.RoleMember {
+				t.Fatalf("unexpected second user: %+v", users[1])
+			}
+
+			// UpdateUserRole
+			if err := b.users.UpdateUserRole(ctx, "u-2", domain.RoleAdmin); err != nil {
+				t.Fatalf("UpdateUserRole: %v", err)
+			}
+			got2, err := b.users.GetByID(ctx, "u-2")
+			if err != nil || got2.Role != domain.RoleAdmin {
+				t.Fatalf("GetByID after role update: got=%+v err=%v", got2, err)
+			}
+			if err := b.users.UpdateUserRole(ctx, "u-2", "invalid"); !errors.Is(err, domain.ErrValidation) {
+				t.Fatalf("expected ErrValidation for invalid role, got %v", err)
+			}
+			if err := b.users.UpdateUserRole(ctx, "missing", domain.RoleMember); !errors.Is(err, domain.ErrNotFound) {
+				t.Fatalf("expected ErrNotFound for missing user, got %v", err)
+			}
+
+			// UpsertSynced must never escalate a local member or create a remote admin
+			if err := b.users.UpdateUserRole(ctx, "u-2", domain.RoleMember); err != nil {
+				t.Fatalf("demote u-2: %v", err)
+			}
+			if err := b.users.UpsertSynced(ctx, &domain.User{
+				ID: "u-2", Email: "bob@lan.local", Name: "Bob Synced", Role: domain.RoleAdmin,
+				PasswordHash: "h2", CreatedAt: now.Add(time.Minute), UpdatedAt: now.Add(2 * time.Minute),
+			}); err != nil {
+				t.Fatalf("UpsertSynced existing: %v", err)
+			}
+			got2, _ = b.users.GetByID(ctx, "u-2")
+			if got2.Role != domain.RoleMember {
+				t.Fatalf("UpsertSynced escalated existing member to %q", got2.Role)
+			}
+			if err := b.users.UpsertSynced(ctx, &domain.User{
+				ID: "u-3", Email: "remote@lan.local", Name: "Remote", Role: domain.RoleAdmin,
+				PasswordHash: "h3", CreatedAt: now.Add(2 * time.Minute), UpdatedAt: now.Add(2 * time.Minute),
+			}); err != nil {
+				t.Fatalf("UpsertSynced new: %v", err)
+			}
+			got3, _ := b.users.GetByID(ctx, "u-3")
+			if got3.Role != domain.RoleMember {
+				t.Fatalf("UpsertSynced granted admin to new remote user: %q", got3.Role)
+			}
+
+			// ShareLink.EncryptedToken persists while plaintext Token is never persisted
+			_ = b.files.Create(ctx, &domain.File{
+				ID: "f-1", OwnerID: "u-1", Name: "doc.pdf", Size: 10, SHA256: "abc", StorageKey: "u-1/f-1",
+				CreatedAt: now, UpdatedAt: now,
+			})
+			if err := b.shares.CreateLink(ctx, &domain.ShareLink{
+				ID: "l-1", FileID: "f-1", CreatedBy: "u-1",
+				TokenHash: "hash-1", EncryptedToken: "enc-token-v1", Token: "plaintext-should-not-persist",
+				CreatedAt: now,
+			}); err != nil {
+				t.Fatalf("CreateLink: %v", err)
+			}
+			links, err := b.shares.ListLinksByFile(ctx, "f-1")
+			if err != nil || len(links) != 1 {
+				t.Fatalf("ListLinksByFile: len=%d err=%v", len(links), err)
+			}
+			if links[0].EncryptedToken != "enc-token-v1" {
+				t.Fatalf("expected EncryptedToken=enc-token-v1, got %q", links[0].EncryptedToken)
+			}
+			if links[0].Token != "" {
+				t.Fatalf("expected plaintext Token not to be persisted, got %q", links[0].Token)
+			}
+		})
+	}
+}
+
+func TestLocalDBLegacyV03SnapshotAutoPromotesEarliestAdmin(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	// Write a raw v0.3.x snapshot.json whose storedUser objects lack any "role" field.
+	legacySnapshot := `{
+  "version": 1,
+  "saved_at": "2026-12-01T10:00:00Z",
+  "users": {
+    "u-later": {
+      "id": "u-later",
+      "email": "second@lan.local",
+      "name": "Second",
+      "password_hash": "hash2",
+      "created_at": "2026-12-01T12:00:00Z",
+      "updated_at": "2026-12-01T12:00:00Z"
+    },
+    "u-earliest": {
+      "id": "u-earliest",
+      "email": "first@lan.local",
+      "name": "First Owner",
+      "password_hash": "hash1",
+      "created_at": "2026-12-01T08:00:00Z",
+      "updated_at": "2026-12-01T08:00:00Z"
+    }
+  },
+  "files": {},
+  "links": {},
+  "shares": {}
+}`
+	if err := os.WriteFile(filepath.Join(dir, "snapshot.json"), []byte(legacySnapshot), 0o600); err != nil {
+		t.Fatalf("write legacy snapshot: %v", err)
+	}
+
+	s, err := localdb.Open(ctx, localdb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open legacy snapshot: %v", err)
+	}
+
+	uFirst, err := s.Users().GetByID(ctx, "u-earliest")
+	if err != nil {
+		t.Fatalf("GetByID u-earliest: %v", err)
+	}
+	if uFirst.Role != domain.RoleAdmin {
+		t.Fatalf("expected earliest v0.3.x user to be auto-promoted to admin, got %q", uFirst.Role)
+	}
+	uSecond, err := s.Users().GetByID(ctx, "u-later")
+	if err != nil {
+		t.Fatalf("GetByID u-later: %v", err)
+	}
+	if uSecond.Role != domain.RoleMember {
+		t.Fatalf("expected later v0.3.x user to default to member, got %q", uSecond.Role)
+	}
+
+	// Compact, close, and reopen: promotion must persist cleanly and never promote additional users.
+	if err := s.Compact(ctx); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	s2, err := localdb.Open(ctx, localdb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("reopen after compact: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	uFirst2, _ := s2.Users().GetByID(ctx, "u-earliest")
+	uSecond2, _ := s2.Users().GetByID(ctx, "u-later")
+	if uFirst2.Role != domain.RoleAdmin || uSecond2.Role != domain.RoleMember {
+		t.Fatalf("roles did not persist across reopen: first=%q second=%q", uFirst2.Role, uSecond2.Role)
+	}
+}

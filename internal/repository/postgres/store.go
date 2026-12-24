@@ -75,13 +75,29 @@ func isUniqueViolation(err error) bool {
 type UserRepo struct{ db *sql.DB }
 
 func (r *UserRepo) Create(ctx context.Context, user *domain.User) error {
+	role := user.Role
+	if strings.TrimSpace(role) == "" {
+		role = domain.RoleMember
+	}
+	return r.CreateUserWithRole(ctx, user, role)
+}
+
+func (r *UserRepo) CreateUserWithRole(ctx context.Context, user *domain.User, role string) error {
+	role = strings.ToLower(strings.TrimSpace(role))
+	if role == "" {
+		role = domain.RoleMember
+	}
+	if !domain.IsValidRole(role) {
+		return domain.NewValidationError("role", "must be admin or member")
+	}
 	const q = `
-		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6)`
+		INSERT INTO users (id, email, name, role, password_hash, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)`
 	_, err := r.db.ExecContext(ctx, q,
 		user.ID,
 		domain.NormalizeEmail(user.Email),
 		user.Name,
+		role,
 		user.PasswordHash,
 		user.CreatedAt.UTC(),
 		user.UpdatedAt.UTC(),
@@ -92,13 +108,31 @@ func (r *UserRepo) Create(ctx context.Context, user *domain.User) error {
 		}
 		return fmt.Errorf("insert user: %w", err)
 	}
+	user.Role = role
+	return nil
+}
+
+func (r *UserRepo) UpdateUserRole(ctx context.Context, userID, role string) error {
+	role = strings.ToLower(strings.TrimSpace(role))
+	if !domain.IsValidRole(role) {
+		return domain.NewValidationError("role", "must be admin or member")
+	}
+	const q = `UPDATE users SET role = $1, updated_at = $2 WHERE id = $3`
+	res, err := r.db.ExecContext(ctx, q, role, time.Now().UTC(), userID)
+	if err != nil {
+		return fmt.Errorf("update user role: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return domain.ErrNotFound
+	}
 	return nil
 }
 
 func (r *UserRepo) UpsertSynced(ctx context.Context, user *domain.User) error {
+	// Never allow synced remote records to escalate local roles or insert admins.
 	const q = `
-		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO users (id, email, name, role, password_hash, created_at, updated_at)
+		VALUES ($1, $2, $3, 'member', $4, $5, $6)
 		ON CONFLICT (email) DO UPDATE SET
 			name = CASE WHEN EXCLUDED.updated_at > users.updated_at THEN EXCLUDED.name ELSE users.name END,
 			password_hash = CASE WHEN EXCLUDED.updated_at > users.updated_at THEN EXCLUDED.password_hash ELSE users.password_hash END,
@@ -114,7 +148,7 @@ func (r *UserRepo) UpsertSynced(ctx context.Context, user *domain.User) error {
 }
 
 func (r *UserRepo) ListAll(ctx context.Context) ([]domain.User, error) {
-	const q = `SELECT id, email, name, password_hash, created_at, updated_at FROM users ORDER BY created_at ASC`
+	const q = `SELECT id, email, name, role, password_hash, created_at, updated_at FROM users ORDER BY created_at ASC, id ASC`
 	rows, err := r.db.QueryContext(ctx, q)
 	if err != nil {
 		return nil, fmt.Errorf("list users: %w", err)
@@ -123,37 +157,61 @@ func (r *UserRepo) ListAll(ctx context.Context) ([]domain.User, error) {
 	out := make([]domain.User, 0)
 	for rows.Next() {
 		var u domain.User
-		if err := rows.Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.CreatedAt, &u.UpdatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.PasswordHash, &u.CreatedAt, &u.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan user: %w", err)
 		}
+		u.Role = domain.NormalizeRole(u.Role)
 		out = append(out, u)
 	}
 	return out, rows.Err()
 }
 
+func (r *UserRepo) ListUsers(ctx context.Context) ([]*domain.User, error) {
+	all, err := r.ListAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*domain.User, len(all))
+	for i := range all {
+		u := all[i]
+		out[i] = &u
+	}
+	return out, nil
+}
+
+func (r *UserRepo) CountUsers(ctx context.Context) (int, error) {
+	var count int
+	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count users: %w", err)
+	}
+	return count, nil
+}
+
 func (r *UserRepo) GetByID(ctx context.Context, id string) (*domain.User, error) {
-	const q = `SELECT id, email, name, password_hash, created_at, updated_at FROM users WHERE id = $1`
+	const q = `SELECT id, email, name, role, password_hash, created_at, updated_at FROM users WHERE id = $1`
 	var u domain.User
-	err := r.db.QueryRowContext(ctx, q, id).Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.CreatedAt, &u.UpdatedAt)
+	err := r.db.QueryRowContext(ctx, q, id).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.PasswordHash, &u.CreatedAt, &u.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, domain.ErrNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get user by id: %w", err)
 	}
+	u.Role = domain.NormalizeRole(u.Role)
 	return &u, nil
 }
 
 func (r *UserRepo) GetByEmail(ctx context.Context, email string) (*domain.User, error) {
-	const q = `SELECT id, email, name, password_hash, created_at, updated_at FROM users WHERE email = $1`
+	const q = `SELECT id, email, name, role, password_hash, created_at, updated_at FROM users WHERE email = $1`
 	var u domain.User
-	err := r.db.QueryRowContext(ctx, q, domain.NormalizeEmail(email)).Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.CreatedAt, &u.UpdatedAt)
+	err := r.db.QueryRowContext(ctx, q, domain.NormalizeEmail(email)).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.PasswordHash, &u.CreatedAt, &u.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, domain.ErrNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get user by email: %w", err)
 	}
+	u.Role = domain.NormalizeRole(u.Role)
 	return &u, nil
 }
 
@@ -459,10 +517,10 @@ type ShareRepo struct{ db *sql.DB }
 
 func (r *ShareRepo) CreateLink(ctx context.Context, link *domain.ShareLink) error {
 	const q = `
-		INSERT INTO share_links (id, file_id, created_by, token_hash, password_hash, expires_at, max_downloads, download_count, revoked_at, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`
+		INSERT INTO share_links (id, file_id, created_by, token_hash, encrypted_token, password_hash, expires_at, max_downloads, download_count, revoked_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
 	_, err := r.db.ExecContext(ctx, q,
-		link.ID, link.FileID, link.CreatedBy, link.TokenHash, link.PasswordHash,
+		link.ID, link.FileID, link.CreatedBy, link.TokenHash, link.EncryptedToken, link.PasswordHash,
 		link.ExpiresAt, link.MaxDownloads, link.DownloadCount, link.RevokedAt, link.CreatedAt.UTC(),
 	)
 	if err != nil {
@@ -479,7 +537,7 @@ func scanShareLink(scanner interface{ Scan(dest ...any) error }) (*domain.ShareL
 	var expiresAt, revokedAt sql.NullTime
 	var maxDownloads sql.NullInt64
 	if err := scanner.Scan(
-		&l.ID, &l.FileID, &l.CreatedBy, &l.TokenHash, &l.PasswordHash,
+		&l.ID, &l.FileID, &l.CreatedBy, &l.TokenHash, &l.EncryptedToken, &l.PasswordHash,
 		&expiresAt, &maxDownloads, &l.DownloadCount, &revokedAt, &l.CreatedAt,
 	); err != nil {
 		return nil, err
@@ -502,7 +560,7 @@ func scanShareLink(scanner interface{ Scan(dest ...any) error }) (*domain.ShareL
 
 func (r *ShareRepo) GetLinkByID(ctx context.Context, id string) (*domain.ShareLink, error) {
 	const q = `
-		SELECT id, file_id, created_by, token_hash, password_hash, expires_at, max_downloads, download_count, revoked_at, created_at
+		SELECT id, file_id, created_by, token_hash, encrypted_token, password_hash, expires_at, max_downloads, download_count, revoked_at, created_at
 		FROM share_links WHERE id = $1`
 	l, err := scanShareLink(r.db.QueryRowContext(ctx, q, id))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -516,7 +574,7 @@ func (r *ShareRepo) GetLinkByID(ctx context.Context, id string) (*domain.ShareLi
 
 func (r *ShareRepo) GetLinkByTokenHash(ctx context.Context, tokenHash string) (*domain.ShareLink, error) {
 	const q = `
-		SELECT id, file_id, created_by, token_hash, password_hash, expires_at, max_downloads, download_count, revoked_at, created_at
+		SELECT id, file_id, created_by, token_hash, encrypted_token, password_hash, expires_at, max_downloads, download_count, revoked_at, created_at
 		FROM share_links WHERE token_hash = $1`
 	l, err := scanShareLink(r.db.QueryRowContext(ctx, q, tokenHash))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -530,7 +588,7 @@ func (r *ShareRepo) GetLinkByTokenHash(ctx context.Context, tokenHash string) (*
 
 func (r *ShareRepo) ListLinksByFile(ctx context.Context, fileID string) ([]domain.ShareLink, error) {
 	const q = `
-		SELECT id, file_id, created_by, token_hash, password_hash, expires_at, max_downloads, download_count, revoked_at, created_at
+		SELECT id, file_id, created_by, token_hash, encrypted_token, password_hash, expires_at, max_downloads, download_count, revoked_at, created_at
 		FROM share_links WHERE file_id = $1 ORDER BY created_at DESC`
 	rows, err := r.db.QueryContext(ctx, q, fileID)
 	if err != nil {

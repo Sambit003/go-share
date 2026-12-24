@@ -2,11 +2,15 @@ package auth
 
 import (
 	"encoding/base64"
+	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"go-share/internal/crypto"
+	"go-share/internal/domain"
 )
 
 func TestTokenManagerLifecycle(t *testing.T) {
@@ -154,5 +158,107 @@ func TestTokenManagerHS384AndMLDSA87WithRotation(t *testing.T) {
 	}
 	if _, err := mldsaTM1.Verify(pqPair2.AccessToken, TokenTypeAccess); err == nil {
 		t.Fatal("old verifier without signer2 must reject token signed by signer2")
+	}
+}
+
+func TestTokenManagerRoleDeviceClaimsAndRevocation(t *testing.T) {
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	tm, err := NewTokenManager(secret, "go-share", 15*time.Minute, 7*24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	tm.SetClock(func() time.Time { return now })
+
+	// Role + DeviceID stamped into both access & refresh tokens
+	pair, err := tm.IssuePairForDevice("u-admin", "admin@lan.local", domain.RoleAdmin, "dev-iphone-1")
+	if err != nil {
+		t.Fatalf("IssuePairForDevice: %v", err)
+	}
+	accClaims, err := tm.Parse(pair.AccessToken, TokenTypeAccess)
+	if err != nil {
+		t.Fatalf("Parse access: %v", err)
+	}
+	if accClaims.Role != domain.RoleAdmin || accClaims.DeviceID != "dev-iphone-1" {
+		t.Fatalf("unexpected access claims: %+v", accClaims)
+	}
+	refClaims, err := tm.Verify(pair.RefreshToken, TokenTypeRefresh)
+	if err != nil {
+		t.Fatalf("Verify refresh: %v", err)
+	}
+	if refClaims.Role != domain.RoleAdmin || refClaims.DeviceID != "dev-iphone-1" {
+		t.Fatalf("unexpected refresh claims: %+v", refClaims)
+	}
+
+	// Second device & non-device tokens stay independent
+	otherPair, err := tm.IssuePairForDevice("u-admin", "admin@lan.local", domain.RoleAdmin, "dev-laptop-2")
+	if err != nil {
+		t.Fatalf("IssuePairForDevice other: %v", err)
+	}
+	plainPair, err := tm.IssuePair("u-admin", "admin@lan.local", domain.RoleAdmin)
+	if err != nil {
+		t.Fatalf("IssuePair plain: %v", err)
+	}
+
+	// Revoking dev-iphone-1 immediately invalidates BOTH its 15m access JWT and 7d refresh JWT
+	tm.RevokeDevice("dev-iphone-1")
+	if !tm.IsDeviceRevoked("dev-iphone-1") {
+		t.Fatal("expected IsDeviceRevoked(dev-iphone-1) == true")
+	}
+	if _, err := tm.Verify(pair.AccessToken, TokenTypeAccess); !errors.Is(err, domain.ErrInvalidToken) || !errors.Is(err, domain.ErrRevoked) {
+		t.Fatalf("expected revoked access token to fail with ErrInvalidToken+ErrRevoked, got %v", err)
+	}
+	if _, err := tm.Verify(pair.RefreshToken, TokenTypeRefresh); !errors.Is(err, domain.ErrInvalidToken) || !errors.Is(err, domain.ErrRevoked) {
+		t.Fatalf("expected revoked refresh token to fail with ErrInvalidToken+ErrRevoked, got %v", err)
+	}
+
+	// Unrevoked device and device-less tokens remain valid
+	if _, err := tm.Verify(otherPair.AccessToken, TokenTypeAccess); err != nil {
+		t.Fatalf("unrelated device token should remain valid: %v", err)
+	}
+	if _, err := tm.Verify(plainPair.AccessToken, TokenTypeAccess); err != nil {
+		t.Fatalf("device-less token should remain valid: %v", err)
+	}
+
+	// Revocation must outlive the full 7-day refresh TTL
+	tm.SetClock(func() time.Time { return now.Add(7*24*time.Hour - time.Second) })
+	if !tm.IsDeviceRevoked("dev-iphone-1") {
+		t.Fatal("device revocation expired before refresh TTL elapsed")
+	}
+	if _, err := tm.Verify(pair.RefreshToken, TokenTypeRefresh); err == nil {
+		t.Fatal("revoked refresh token must remain invalid throughout its entire refresh TTL")
+	}
+
+	// After revocation TTL elapses, revocation entry expires and can be pruned
+	tm.SetClock(func() time.Time { return now.Add(7*24*time.Hour + 10*time.Minute) })
+	if tm.IsDeviceRevoked("dev-iphone-1") {
+		t.Fatal("expected revocation entry to expire after TTL")
+	}
+	tm.DeviceRevocationList().Prune()
+	if got := tm.DeviceRevocationList().Count(); got != 0 {
+		t.Fatalf("expected 0 active revocations after prune, got %d", got)
+	}
+}
+
+func TestDeviceRevocationListConcurrency(t *testing.T) {
+	list := NewDeviceRevocationList(time.Hour)
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			did := fmt.Sprintf("dev-%d", id)
+			for j := 0; j < 50; j++ {
+				list.Revoke(did, time.Hour)
+				_ = list.IsRevoked(did)
+				_ = list.Count()
+				list.Prune()
+			}
+		}(i)
+	}
+	wg.Wait()
+	if list.Count() != 16 {
+		t.Fatalf("expected 16 revoked devices, got %d", list.Count())
 	}
 }

@@ -77,3 +77,15 @@ func TestAllUpEmbedsAllUpMigrationsInOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrations009And010Contents(t *testing.T) {
+	if !strings.Contains(UserRolesUp, "ADD COLUMN IF NOT EXISTS role") {
+		t.Fatalf("009_user_roles.up.sql missing idempotent role column addition: %s", UserRolesUp)
+	}
+	if !strings.Contains(UserRolesUp, "SET role = 'admin'") || !strings.Contains(UserRolesUp, "NOT EXISTS") {
+		t.Fatalf("009_user_roles.up.sql missing idempotent earliest-user admin promotion: %s", UserRolesUp)
+	}
+	if !strings.Contains(ShareLinkEncryptedTokenUp, "ADD COLUMN IF NOT EXISTS encrypted_token") {
+		t.Fatalf("010_share_link_encrypted_token.up.sql missing encrypted_token column addition: %s", ShareLinkEncryptedTokenUp)
+	}
+}

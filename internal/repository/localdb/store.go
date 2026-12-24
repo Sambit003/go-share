@@ -130,8 +130,57 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	if truncated && s.logger != nil {
 		s.logger.Warn("recovered localdb from torn trailing WAL frame", "dir", absDir, "replayed_ops", ops)
 	}
+	if err := s.ensureAdminRoleOnLoadLocked(); err != nil {
+		_ = walFile.Close()
+		_ = lock.Release()
+		return nil, err
+	}
 
 	return s, nil
+}
+
+// ensureAdminRoleOnLoadLocked provides v0.3.x snapshot/WAL backward compatibility:
+// any user missing a role defaults to "member", and if existing users are present
+// without any "admin", the earliest existing user is promoted to "admin".
+func (s *Store) ensureAdminRoleOnLoadLocked() error {
+	if len(s.users) == 0 {
+		return nil
+	}
+	hasAdmin := false
+	var earliestID string
+	var earliest domain.User
+	for id, u := range s.users {
+		if u.Role == "" {
+			u.Role = domain.RoleMember
+			s.users[id] = u
+		}
+		if u.Role == domain.RoleAdmin {
+			hasAdmin = true
+		}
+		if earliestID == "" || u.CreatedAt.Before(earliest.CreatedAt) || (u.CreatedAt.Equal(earliest.CreatedAt) && u.ID < earliest.ID) {
+			earliestID = id
+			earliest = u
+		}
+	}
+	if hasAdmin || earliestID == "" {
+		return nil
+	}
+	now := time.Now().UTC()
+	upd := userRoleUpdateOp{
+		ID:        earliestID,
+		Role:      domain.RoleAdmin,
+		UpdatedAt: now,
+	}
+	if err := s.commitWALAndMaybeCompactLocked(walRecord{Op: opUserRoleUpdate, UserRoleUpdate: &upd}); err != nil {
+		return fmt.Errorf("auto-promote earliest user to admin: %w", err)
+	}
+	earliest.Role = domain.RoleAdmin
+	earliest.UpdatedAt = now
+	s.users[earliestID] = earliest
+	if s.logger != nil {
+		s.logger.Info("promoted earliest existing user to admin on upgrade", "user_id", earliest.ID, "email", earliest.Email)
+	}
+	return s.maybeCompactLocked()
 }
 
 func (s *Store) loadSnapshot(snap *snapshotPayload) {
@@ -179,6 +228,17 @@ func (s *Store) applyRecordLocked(rec walRecord) error {
 			return errors.New("missing user in wal record")
 		}
 		s.applyUserUpsertLocked(rec.User.toDomain())
+	case opUserRoleUpdate:
+		if rec.UserRoleUpdate == nil {
+			return errors.New("missing user_role_update in wal record")
+		}
+		if u, ok := s.users[rec.UserRoleUpdate.ID]; ok {
+			u.Role = domain.NormalizeRole(rec.UserRoleUpdate.Role)
+			if !rec.UserRoleUpdate.UpdatedAt.IsZero() {
+				u.UpdatedAt = rec.UserRoleUpdate.UpdatedAt
+			}
+			s.users[u.ID] = u
+		}
 	case opFileCreate:
 		if rec.File == nil {
 			return errors.New("missing file in wal record")
@@ -426,9 +486,25 @@ func (s *Store) MeshTransfers() repository.MeshTransferRepository { return &mesh
 type userRepo struct{ s *Store }
 
 func (r *userRepo) Create(ctx context.Context, user *domain.User) error {
+	role := user.Role
+	if strings.TrimSpace(role) == "" {
+		role = domain.RoleMember
+	}
+	return r.CreateUserWithRole(ctx, user, role)
+}
+
+func (r *userRepo) CreateUserWithRole(ctx context.Context, user *domain.User, role string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	role = strings.ToLower(strings.TrimSpace(role))
+	if role == "" {
+		role = domain.RoleMember
+	}
+	if !domain.IsValidRole(role) {
+		return domain.NewValidationError("role", "must be admin or member")
+	}
+
 	r.s.mu.Lock()
 	defer r.s.mu.Unlock()
 
@@ -442,6 +518,8 @@ func (r *userRepo) Create(ctx context.Context, user *domain.User) error {
 
 	cp := *user
 	cp.Email = email
+	cp.Role = role
+	user.Role = role
 	su := toStoredUser(cp)
 	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opUserCreate, User: &su}); err != nil {
 		return err
@@ -451,11 +529,45 @@ func (r *userRepo) Create(ctx context.Context, user *domain.User) error {
 	return r.s.maybeCompactLocked()
 }
 
+func (r *userRepo) UpdateUserRole(ctx context.Context, userID, role string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	role = strings.ToLower(strings.TrimSpace(role))
+	if !domain.IsValidRole(role) {
+		return domain.NewValidationError("role", "must be admin or member")
+	}
+
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+
+	u, ok := r.s.users[userID]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	now := time.Now().UTC()
+	upd := userRoleUpdateOp{
+		ID:        userID,
+		Role:      role,
+		UpdatedAt: now,
+	}
+	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opUserRoleUpdate, UserRoleUpdate: &upd}); err != nil {
+		return err
+	}
+	u.Role = role
+	u.UpdatedAt = now
+	r.s.users[userID] = u
+	return r.s.maybeCompactLocked()
+}
+
 func (s *Store) applyUserUpsertLocked(incoming domain.User) {
 	incoming.Email = domain.NormalizeEmail(incoming.Email)
 	if existingID, exists := s.usersByEmail[incoming.Email]; exists {
 		cur := s.users[existingID]
 		canonical := cur
+		if canonical.Role == "" {
+			canonical.Role = domain.RoleMember
+		}
 		if incoming.CreatedAt.Before(cur.CreatedAt) || (incoming.CreatedAt.Equal(cur.CreatedAt) && incoming.ID < cur.ID) {
 			delete(s.users, cur.ID)
 			canonical.ID = incoming.ID
@@ -466,10 +578,13 @@ func (s *Store) applyUserUpsertLocked(incoming domain.User) {
 			canonical.PasswordHash = incoming.PasswordHash
 			canonical.UpdatedAt = incoming.UpdatedAt
 		}
+		// Never allow synced remote records to escalate or overwrite local user roles.
 		s.users[canonical.ID] = canonical
 		s.usersByEmail[incoming.Email] = canonical.ID
 		return
 	}
+	// Newly synced remote users are never granted admin privileges automatically.
+	incoming.Role = domain.RoleMember
 	s.users[incoming.ID] = incoming
 	s.usersByEmail[incoming.Email] = incoming.ID
 }
@@ -483,6 +598,7 @@ func (r *userRepo) UpsertSynced(ctx context.Context, user *domain.User) error {
 
 	cp := *user
 	cp.Email = domain.NormalizeEmail(cp.Email)
+	cp.Role = domain.RoleMember
 	su := toStoredUser(cp)
 	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opUserUpsert, User: &su}); err != nil {
 		return err
@@ -500,10 +616,40 @@ func (r *userRepo) ListAll(ctx context.Context) ([]domain.User, error) {
 
 	out := make([]domain.User, 0, len(r.s.users))
 	for _, u := range r.s.users {
+		if u.Role == "" {
+			u.Role = domain.RoleMember
+		}
 		out = append(out, u)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
 	return out, nil
+}
+
+func (r *userRepo) ListUsers(ctx context.Context) ([]*domain.User, error) {
+	all, err := r.ListAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*domain.User, len(all))
+	for i := range all {
+		u := all[i]
+		out[i] = &u
+	}
+	return out, nil
+}
+
+func (r *userRepo) CountUsers(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+	return len(r.s.users), nil
 }
 
 func (r *userRepo) GetByID(ctx context.Context, id string) (*domain.User, error) {
@@ -781,6 +927,7 @@ func (r *shareRepo) CreateLink(ctx context.Context, link *domain.ShareLink) erro
 		return domain.ErrConflict
 	}
 	cp := cloneLink(*link)
+	cp.Token = "" // Plaintext share token is never persisted.
 	sl := toStoredLink(cp)
 	if err := r.s.commitWALAndMaybeCompactLocked(walRecord{Op: opLinkCreate, Link: &sl}); err != nil {
 		return err

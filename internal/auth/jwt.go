@@ -25,12 +25,17 @@ const (
 	AlgHS256   = "HS256"
 	AlgHS384   = "HS384"
 	AlgMLDSA87 = "MLDSA87"
+
+	defaultDeviceRevocationTTL = 7*24*time.Hour + 5*time.Minute
+	maxRevokedDevices          = 16384
 )
 
 // Claims represents validated JWT claims.
 type Claims struct {
 	Subject   string `json:"sub"`
 	Email     string `json:"email,omitempty"`
+	Role      string `json:"role,omitempty"`
+	DeviceID  string `json:"did,omitempty"`
 	Issuer    string `json:"iss"`
 	TokenID   string `json:"jti"`
 	TokenType string `json:"typ"`
@@ -46,15 +51,137 @@ type TokenPair struct {
 	ExpiresIn    int64  `json:"expires_in"`
 }
 
+// DeviceRevocationList tracks revoked device IDs ("did" JWT claims) with TTL >= refresh TTL
+// so signing out a mobile device immediately invalidates both active access JWTs and refresh tokens.
+type DeviceRevocationList struct {
+	mu         sync.RWMutex
+	defaultTTL time.Duration
+	entries    map[string]time.Time
+	now        func() time.Time
+}
+
+// NewDeviceRevocationList constructs a thread-safe revocation list with a minimum TTL of
+// defaultTTL (falling back to 7d+5m when <= 0).
+func NewDeviceRevocationList(defaultTTL time.Duration) *DeviceRevocationList {
+	if defaultTTL <= 0 {
+		defaultTTL = defaultDeviceRevocationTTL
+	}
+	return &DeviceRevocationList{
+		defaultTTL: defaultTTL,
+		entries:    make(map[string]time.Time),
+		now:        time.Now,
+	}
+}
+
+// SetClock overrides the time source (intended for deterministic tests).
+func (l *DeviceRevocationList) SetClock(fn func() time.Time) {
+	if fn == nil {
+		return
+	}
+	l.mu.Lock()
+	l.now = fn
+	l.mu.Unlock()
+}
+
+// Revoke adds deviceID to the revocation list until now + ttl (or defaultTTL if ttl <= 0).
+func (l *DeviceRevocationList) Revoke(deviceID string, ttl time.Duration) {
+	did := strings.TrimSpace(deviceID)
+	if did == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := l.now().UTC()
+	l.pruneLocked(now)
+	if ttl <= 0 {
+		ttl = l.defaultTTL
+	}
+	exp := now.Add(ttl)
+	if existing, ok := l.entries[did]; ok && existing.After(exp) {
+		return
+	}
+	if len(l.entries) >= maxRevokedDevices {
+		// Evict the entry expiring soonest to bound memory under abuse.
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range l.entries {
+			if oldestKey == "" || v.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v
+			}
+		}
+		if oldestKey != "" {
+			delete(l.entries, oldestKey)
+		}
+	}
+	l.entries[did] = exp
+}
+
+// IsRevoked reports whether deviceID is currently revoked.
+func (l *DeviceRevocationList) IsRevoked(deviceID string) bool {
+	if l == nil {
+		return false
+	}
+	did := strings.TrimSpace(deviceID)
+	if did == "" {
+		return false
+	}
+	l.mu.RLock()
+	exp, ok := l.entries[did]
+	now := l.now().UTC()
+	l.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	return now.Before(exp)
+}
+
+// Prune removes expired device revocation records.
+func (l *DeviceRevocationList) Prune() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.pruneLocked(l.now().UTC())
+	l.mu.Unlock()
+}
+
+// Count returns the number of currently active (non-expired) revoked device IDs.
+func (l *DeviceRevocationList) Count() int {
+	if l == nil {
+		return 0
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	now := l.now().UTC()
+	n := 0
+	for _, exp := range l.entries {
+		if now.Before(exp) {
+			n++
+		}
+	}
+	return n
+}
+
+func (l *DeviceRevocationList) pruneLocked(now time.Time) {
+	for k, exp := range l.entries {
+		if !now.Before(exp) {
+			delete(l.entries, k)
+		}
+	}
+}
+
 // TokenManagerOptions configures algorithm-agile JWT signing (HS256, HS384, or MLDSA87).
 type TokenManagerOptions struct {
-	Algorithm  string          // HS256, HS384, or MLDSA87 (default: HS256 when omitted)
-	Secret     []byte          // Required (>=32 bytes) for HS256 / HS384
-	Signer     crypto.Signer   // Required for MLDSA87 (active signing key)
-	VerifyKeys []crypto.Signer // Optional additional verification keys for zero-downtime rotation
-	Issuer     string
-	AccessTTL  time.Duration
-	RefreshTTL time.Duration
+	Algorithm        string                // HS256, HS384, or MLDSA87 (default: HS256 when omitted)
+	Secret           []byte                // Required (>=32 bytes) for HS256 / HS384
+	Signer           crypto.Signer         // Required for MLDSA87 (active signing key)
+	VerifyKeys       []crypto.Signer       // Optional additional verification keys for zero-downtime rotation
+	Issuer           string
+	AccessTTL        time.Duration
+	RefreshTTL       time.Duration
+	DeviceRevocation *DeviceRevocationList // Optional shared revocation list; auto-created when nil
 }
 
 type peerVerifyKey struct {
@@ -64,16 +191,18 @@ type peerVerifyKey struct {
 
 // TokenManager issues and verifies JWTs using the configured pinned algorithm.
 type TokenManager struct {
-	mu         sync.RWMutex
-	alg        string
-	secret     []byte
-	signer     crypto.Signer
-	verifyKeys map[string]crypto.Signer
-	peerKeys   map[string]peerVerifyKey
-	issuer     string
-	accessTTL  time.Duration
-	refreshTTL time.Duration
-	now        func() time.Time
+	mu             sync.RWMutex
+	alg            string
+	secret         []byte
+	signer         crypto.Signer
+	verifyKeys     map[string]crypto.Signer
+	peerKeys       map[string]peerVerifyKey
+	issuer         string
+	accessTTL      time.Duration
+	refreshTTL     time.Duration
+	revokedDevices *DeviceRevocationList
+	ownsRevocation bool
+	now            func() time.Time
 }
 
 // NewTokenManager constructs an HS256 TokenManager with strict secret validation.
@@ -98,12 +227,25 @@ func NewTokenManagerWithOptions(opts TokenManagerOptions) (*TokenManager, error)
 		issuer = "go-share"
 	}
 
+	revList := opts.DeviceRevocation
+	ownsRev := false
+	if revList == nil {
+		revTTL := opts.RefreshTTL + 5*time.Minute
+		if revTTL < defaultDeviceRevocationTTL {
+			revTTL = defaultDeviceRevocationTTL
+		}
+		revList = NewDeviceRevocationList(revTTL)
+		ownsRev = true
+	}
+
 	tm := &TokenManager{
-		alg:        alg,
-		issuer:     issuer,
-		accessTTL:  opts.AccessTTL,
-		refreshTTL: opts.RefreshTTL,
-		now:        time.Now,
+		alg:            alg,
+		issuer:         issuer,
+		accessTTL:      opts.AccessTTL,
+		refreshTTL:     opts.RefreshTTL,
+		revokedDevices: revList,
+		ownsRevocation: ownsRev,
+		now:            time.Now,
 	}
 
 	switch alg {
@@ -171,8 +313,51 @@ func (m *TokenManager) RemoveVerifyKey(kid string) {
 // SetClock overrides the time source (intended for deterministic tests).
 func (m *TokenManager) SetClock(fn func() time.Time) {
 	if fn != nil {
+		m.mu.Lock()
 		m.now = fn
+		if m.ownsRevocation && m.revokedDevices != nil {
+			m.revokedDevices.SetClock(fn)
+		}
+		m.mu.Unlock()
 	}
+}
+
+// SetDeviceRevocationList replaces the active device revocation list.
+func (m *TokenManager) SetDeviceRevocationList(list *DeviceRevocationList) {
+	m.mu.Lock()
+	m.revokedDevices = list
+	m.ownsRevocation = false
+	m.mu.Unlock()
+}
+
+// DeviceRevocationList returns the active device revocation list.
+func (m *TokenManager) DeviceRevocationList() *DeviceRevocationList {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.revokedDevices
+}
+
+// RevokeDevice marks deviceID ("did" claim) as revoked for at least the refresh token TTL,
+// immediately invalidating both 15m access JWTs and 7d refresh tokens bound to that device.
+func (m *TokenManager) RevokeDevice(deviceID string) {
+	m.mu.RLock()
+	rev := m.revokedDevices
+	ttl := m.refreshTTL + 5*time.Minute
+	if ttl < defaultDeviceRevocationTTL {
+		ttl = defaultDeviceRevocationTTL
+	}
+	m.mu.RUnlock()
+	if rev != nil {
+		rev.Revoke(deviceID, ttl)
+	}
+}
+
+// IsDeviceRevoked reports whether deviceID has been revoked.
+func (m *TokenManager) IsDeviceRevoked(deviceID string) bool {
+	m.mu.RLock()
+	rev := m.revokedDevices
+	m.mu.RUnlock()
+	return rev != nil && rev.IsRevoked(deviceID)
 }
 
 // RefreshTTL returns the configured refresh token lifetime.
@@ -181,12 +366,20 @@ func (m *TokenManager) RefreshTTL() time.Duration {
 }
 
 // IssueSudo creates a short-lived step-up verification token after password re-authentication.
-func (m *TokenManager) IssueSudo(userID, email string, ttl time.Duration) (string, time.Time, error) {
+// An optional role may be supplied as the fourth argument.
+func (m *TokenManager) IssueSudo(userID, email string, ttl time.Duration, role ...string) (string, time.Time, error) {
 	if ttl <= 0 {
 		ttl = 3 * time.Minute
 	}
-	expiresAt := m.now().UTC().Add(ttl)
-	tok, err := m.sign(userID, email, TokenTypeSudo, ttl)
+	userRole := ""
+	if len(role) > 0 {
+		userRole = strings.TrimSpace(role[0])
+	}
+	m.mu.RLock()
+	nowFn := m.now
+	m.mu.RUnlock()
+	expiresAt := nowFn().UTC().Add(ttl)
+	tok, err := m.sign(userID, email, userRole, "", TokenTypeSudo, ttl)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -194,12 +387,22 @@ func (m *TokenManager) IssueSudo(userID, email string, ttl time.Duration) (strin
 }
 
 // IssuePair creates a fresh access and refresh token pair for a user.
-func (m *TokenManager) IssuePair(userID, email string) (TokenPair, error) {
-	access, err := m.sign(userID, email, TokenTypeAccess, m.accessTTL)
+// An optional role may be supplied as the third argument.
+func (m *TokenManager) IssuePair(userID, email string, role ...string) (TokenPair, error) {
+	userRole := ""
+	if len(role) > 0 {
+		userRole = strings.TrimSpace(role[0])
+	}
+	return m.IssuePairForDevice(userID, email, userRole, "")
+}
+
+// IssuePairForDevice creates a fresh access and refresh token pair stamped with role and device ID ("did").
+func (m *TokenManager) IssuePairForDevice(userID, email, role, deviceID string) (TokenPair, error) {
+	access, err := m.sign(userID, email, role, deviceID, TokenTypeAccess, m.accessTTL)
 	if err != nil {
 		return TokenPair{}, err
 	}
-	refresh, err := m.sign(userID, email, TokenTypeRefresh, m.refreshTTL)
+	refresh, err := m.sign(userID, email, role, deviceID, TokenTypeRefresh, m.refreshTTL)
 	if err != nil {
 		return TokenPair{}, err
 	}
@@ -211,7 +414,13 @@ func (m *TokenManager) IssuePair(userID, email string) (TokenPair, error) {
 	}, nil
 }
 
-// Verify parses and validates a JWT against the manager's pinned algorithm and expected token type.
+// Parse is an alias for Verify that validates tokenString against expectedType and device revocation.
+func (m *TokenManager) Parse(tokenString, expectedType string) (*Claims, error) {
+	return m.Verify(tokenString, expectedType)
+}
+
+// Verify parses and validates a JWT against the manager's pinned algorithm, expected token type,
+// expiration, and device revocation list.
 func (m *TokenManager) Verify(tokenString, expectedType string) (*Claims, error) {
 	parts := strings.Split(tokenString, ".")
 	if len(parts) != 3 {
@@ -278,7 +487,10 @@ func (m *TokenManager) Verify(tokenString, expectedType string) (*Claims, error)
 		return nil, domain.ErrInvalidToken
 	}
 
+	m.mu.RLock()
 	now := m.now().Unix()
+	m.mu.RUnlock()
+
 	if claims.Subject == "" || claims.Issuer != m.issuer {
 		return nil, domain.ErrInvalidToken
 	}
@@ -287,6 +499,9 @@ func (m *TokenManager) Verify(tokenString, expectedType string) (*Claims, error)
 	}
 	if claims.ExpiresAt <= now {
 		return nil, domain.ErrInvalidToken
+	}
+	if claims.DeviceID != "" && m.IsDeviceRevoked(claims.DeviceID) {
+		return nil, fmt.Errorf("%w: %w", domain.ErrInvalidToken, domain.ErrRevoked)
 	}
 	return &claims, nil
 }
@@ -297,12 +512,14 @@ type jwtHeader struct {
 	Kid string `json:"kid,omitempty"`
 }
 
-func (m *TokenManager) sign(userID, email, tokenType string, ttl time.Duration) (string, error) {
+func (m *TokenManager) sign(userID, email, role, deviceID, tokenType string, ttl time.Duration) (string, error) {
 	jti, err := domain.NewUUID()
 	if err != nil {
 		return "", err
 	}
+	m.mu.RLock()
 	now := m.now().UTC()
+	m.mu.RUnlock()
 	hdr := jwtHeader{Alg: m.alg, Typ: "JWT"}
 	if m.alg == AlgMLDSA87 {
 		hdr.Kid = m.signer.KeyID()
@@ -314,6 +531,8 @@ func (m *TokenManager) sign(userID, email, tokenType string, ttl time.Duration) 
 	claims := Claims{
 		Subject:   userID,
 		Email:     email,
+		Role:      strings.TrimSpace(role),
+		DeviceID:  strings.TrimSpace(deviceID),
 		Issuer:    m.issuer,
 		TokenID:   jti,
 		TokenType: tokenType,

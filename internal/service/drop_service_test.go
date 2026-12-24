@@ -254,3 +254,216 @@ func TestUploadSessionAppendChunkNonBlockingAcrossUsersAndSameSessionConflict(t 
 		t.Fatalf("user A Complete failed: %v", err)
 	}
 }
+
+func TestDropServicePerIPLockoutIsolation(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.NewLocalStorage(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	mem := memory.NewStore()
+	envCipher, _ := crypto.NewEnvelopeCipher(bytes.Repeat([]byte{0x21}, 32), 1000)
+	fileSvc := NewFileService(mem.Files(), mem.Shares(), store, envCipher)
+	dropSvc := NewDropService(fileSvc, 0)
+
+	sessA, err := dropSvc.Create(ctx, "owner-A", CreateDropSessionInput{Description: "Alice Inbox"})
+	if err != nil {
+		t.Fatalf("Create A: %v", err)
+	}
+	sessB, err := dropSvc.Create(ctx, "owner-B", CreateDropSessionInput{Description: "Bob Inbox"})
+	if err != nil {
+		t.Fatalf("Create B: %v", err)
+	}
+
+	// Attacker at IP X makes DropLockoutFailedLimit wrong PIN guesses
+	for i := 0; i < DropLockoutFailedLimit-1; i++ {
+		if _, err := dropSvc.VerifyPIN("192.168.1.99", "000000"); !errors.Is(err, domain.ErrInvalidPassphrase) {
+			t.Fatalf("guess %d expected ErrInvalidPassphrase, got %v", i, err)
+		}
+	}
+	if _, err := dropSvc.VerifyPIN("192.168.1.99", "000000"); !errors.Is(err, ErrDropLockedOut) {
+		t.Fatalf("expected ErrDropLockedOut for attacker IP on guess #%d, got %v", DropLockoutFailedLimit, err)
+	}
+	// Even with a valid PIN, the locked attacker IP remains locked out
+	if _, err := dropSvc.VerifyPIN("192.168.1.99", sessA.PIN); !errors.Is(err, ErrDropLockedOut) {
+		t.Fatalf("expected locked attacker IP to stay blocked, got %v", err)
+	}
+
+	// Legitimate clients at other IPs MUST NOT be locked out of User A's or User B's sessions!
+	if _, err := dropSvc.VerifyPIN("192.168.1.10", sessA.PIN); err != nil {
+		t.Fatalf("User A session was locked out by attacker IP: %v", err)
+	}
+	if _, err := dropSvc.VerifyPIN("192.168.1.20", sessB.PIN); err != nil {
+		t.Fatalf("User B session was locked out by attacker IP: %v", err)
+	}
+	if _, err := dropSvc.UploadByPIN(ctx, "192.168.1.20", sessB.PIN, "photo.jpg", "image/jpeg", bytes.NewReader([]byte("jpg-data"))); err != nil {
+		t.Fatalf("User B upload failed after unrelated IP lockout: %v", err)
+	}
+}
+
+func TestDropServiceDefaultsVerifyPINDropTokenAutoFolderAndDropText(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.NewLocalStorage(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	mem := memory.NewStore()
+	envCipher, _ := crypto.NewEnvelopeCipher(bytes.Repeat([]byte{0x22}, 32), 1000)
+	fileSvc := NewFileService(mem.Files(), mem.Shares(), store, envCipher)
+	dropSvc := NewDropService(fileSvc, 10<<20)
+	now := time.Date(2026, 12, 24, 15, 30, 0, 0, time.UTC)
+	dropSvc.SetClock(func() time.Time { return now })
+	dropSvc.SetHostName("Studio-MacBook")
+
+	// 1. Raised defaults & auto-folder with date when description omitted
+	defaultSess, err := dropSvc.Create(ctx, "owner-1", CreateDropSessionInput{})
+	if err != nil {
+		t.Fatalf("Create default: %v", err)
+	}
+	if defaultSess.MaxFiles != DefaultDropMaxFiles || DefaultDropMaxFiles != 50 {
+		t.Fatalf("expected DefaultDropMaxFiles=50, got %d", defaultSess.MaxFiles)
+	}
+	if gotTTL := defaultSess.ExpiresAt.Sub(now); gotTTL != DefaultDropTTL || DefaultDropTTL != 30*time.Minute {
+		t.Fatalf("expected DefaultDropTTL=30m, got %v", gotTTL)
+	}
+	if defaultSess.FolderPath != "Quick Drop/2026-12-24" {
+		t.Fatalf("expected auto date folder 'Quick Drop/2026-12-24', got %q", defaultSess.FolderPath)
+	}
+
+	// 2. Max TTL 24h & MaxFiles 500 allowed; above rejected
+	labeledSess, err := dropSvc.Create(ctx, "owner-1", CreateDropSessionInput{
+		TTLSeconds:  int64((24 * time.Hour).Seconds()),
+		MaxFiles:    500,
+		Description: "Client Assets",
+	})
+	if err != nil {
+		t.Fatalf("Create 24h/500 session: %v", err)
+	}
+	if labeledSess.FolderPath != "Quick Drop/Client Assets" {
+		t.Fatalf("expected labeled auto folder 'Quick Drop/Client Assets', got %q", labeledSess.FolderPath)
+	}
+	if _, err := dropSvc.Create(ctx, "owner-1", CreateDropSessionInput{TTLSeconds: int64((24*time.Hour + time.Second).Seconds())}); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected ErrValidation for TTL > 24h, got %v", err)
+	}
+	if _, err := dropSvc.Create(ctx, "owner-1", CreateDropSessionInput{MaxFiles: 501}); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected ErrValidation for MaxFiles > 500, got %v", err)
+	}
+
+	// 3. VerifyPIN returns metadata + scoped DropToken
+	verifyRes, err := dropSvc.VerifyPIN("192.168.1.50", labeledSess.PIN)
+	if err != nil {
+		t.Fatalf("VerifyPIN: %v", err)
+	}
+	if verifyRes.SessionID != labeledSess.ID ||
+		verifyRes.HostName != "Studio-MacBook" ||
+		verifyRes.Description != "Client Assets" ||
+		verifyRes.FolderPath != "Quick Drop/Client Assets" ||
+		verifyRes.RemainingFiles != 500 ||
+		verifyRes.RemainingBytes != 10<<20 ||
+		verifyRes.DropToken == "" {
+		t.Fatalf("unexpected VerifyPIN result: %+v", verifyRes)
+	}
+
+	// 4. ValidateDropToken validates token & optional PIN binding
+	validated, err := dropSvc.ValidateDropToken(labeledSess.PIN, verifyRes.DropToken)
+	if err != nil || validated.ID != labeledSess.ID || validated.PIN != "" {
+		t.Fatalf("ValidateDropToken: sess=%+v err=%v", validated, err)
+	}
+	if _, err := dropSvc.ValidateDropToken("000000", verifyRes.DropToken); !errors.Is(err, domain.ErrInvalidPassphrase) {
+		t.Fatalf("expected ErrInvalidPassphrase for mismatched PIN, got %v", err)
+	}
+	if _, err := dropSvc.ValidateDropToken(labeledSess.PIN, "forged-token"); !errors.Is(err, domain.ErrInvalidToken) {
+		t.Fatalf("expected ErrInvalidToken for forged DropToken, got %v", err)
+	}
+
+	// 5. Upload using DropToken + sender metadata + subfolder
+	uploadedFile, updatedSess, err := dropSvc.UploadByPINWithMeta(
+		ctx,
+		"192.168.1.50",
+		"", // no PIN needed when DropToken is supplied
+		verifyRes.DropToken,
+		"render.png",
+		"image/png",
+		bytes.NewReader([]byte("png-binary-payload")),
+		DropUploadMeta{SenderName: "Maya", Note: "Final export", SubFolder: "v2/stills"},
+	)
+	if err != nil {
+		t.Fatalf("UploadByPINWithMeta: %v", err)
+	}
+	if uploadedFile.FolderPath != "Quick Drop/Client Assets/v2/stills" {
+		t.Fatalf("unexpected FolderPath: %q", uploadedFile.FolderPath)
+	}
+	if uploadedFile.EncryptionMode != domain.EncryptionManaged {
+		t.Fatalf("expected EncryptionManaged, got %q", uploadedFile.EncryptionMode)
+	}
+	if updatedSess.Uploaded != 1 || len(updatedSess.ReceivedFiles) != 1 || updatedSess.ReceivedFiles[0].SenderName != "Maya" {
+		t.Fatalf("unexpected ReceivedFiles after upload: %+v", updatedSess)
+	}
+
+	// 6. DropText stores encrypted UTF-8 .txt note in session folder & updates ReceivedFiles
+	textFile, sessAfterText, err := dropSvc.DropText(
+		ctx,
+		"192.168.1.50",
+		labeledSess.PIN,
+		verifyRes.DropToken,
+		"Alex Phone",
+		"https://example.com/meeting-notes\nLine 2",
+	)
+	if err != nil {
+		t.Fatalf("DropText: %v", err)
+	}
+	if !strings.HasSuffix(textFile.Name, ".txt") || textFile.ContentType != "text/plain; charset=utf-8" {
+		t.Fatalf("unexpected text drop file metadata: %+v", textFile)
+	}
+	if textFile.FolderPath != "Quick Drop/Client Assets" {
+		t.Fatalf("unexpected text drop FolderPath: %q", textFile.FolderPath)
+	}
+	if textFile.EncryptionMode != domain.EncryptionManaged {
+		t.Fatalf("expected encrypted text drop, got %q", textFile.EncryptionMode)
+	}
+	if sessAfterText.Uploaded != 2 || len(sessAfterText.ReceivedFiles) != 2 || sessAfterText.ReceivedFiles[1].SenderName != "Alex Phone" {
+		t.Fatalf("unexpected ReceivedFiles after DropText: %+v", sessAfterText.ReceivedFiles)
+	}
+
+	// Empty text rejected
+	if _, _, err := dropSvc.DropText(ctx, "192.168.1.50", labeledSess.PIN, verifyRes.DropToken, "Alex", "   "); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected ErrValidation for empty DropText, got %v", err)
+	}
+
+	// Verify decrypted content of DropText matches original UTF-8 text
+	dl, err := fileSvc.Download(ctx, "owner-1", textFile.ID, "")
+	if err != nil {
+		t.Fatalf("Download text drop: %v", err)
+	}
+	gotText, _ := io.ReadAll(dl.Reader)
+	_ = dl.Reader.Close()
+	if string(gotText) != "https://example.com/meeting-notes\nLine 2" {
+		t.Fatalf("decrypted DropText content mismatch: %q", string(gotText))
+	}
+
+	// ListByOwner exposes live ReceivedFiles feed
+	sessions, err := dropSvc.ListByOwner(ctx, "owner-1")
+	if err != nil {
+		t.Fatalf("ListByOwner: %v", err)
+	}
+	foundLabeled := false
+	for _, s := range sessions {
+		if s.ID == labeledSess.ID {
+			foundLabeled = true
+			if len(s.ReceivedFiles) != 2 {
+				t.Fatalf("ListByOwner expected 2 received files, got %d", len(s.ReceivedFiles))
+			}
+		}
+	}
+	if !foundLabeled {
+		t.Fatal("labeled session missing from ListByOwner")
+	}
+
+	// Closing session invalidates its DropToken immediately
+	if err := dropSvc.Close(ctx, "owner-1", labeledSess.ID); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := dropSvc.ValidateDropToken(labeledSess.PIN, verifyRes.DropToken); !errors.Is(err, domain.ErrInvalidToken) {
+		t.Fatalf("expected DropToken invalid after session Close, got %v", err)
+	}
+}

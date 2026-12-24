@@ -42,6 +42,16 @@ var FolderPathsUp string
 //go:embed 008_trash_and_versions.up.sql
 var TrashAndVersionsUp string
 
+// UserRolesUp adds user role columns and promotes the earliest existing user to admin.
+//
+//go:embed 009_user_roles.up.sql
+var UserRolesUp string
+
+// ShareLinkEncryptedTokenUp adds encrypted token storage for owner-only share link re-copying.
+//
+//go:embed 010_share_link_encrypted_token.up.sql
+var ShareLinkEncryptedTokenUp string
+
 // AllUp returns the ordered, idempotent SQL migration statements.
 func AllUp() []string {
 	return []string{
@@ -53,5 +63,7 @@ func AllUp() []string {
 		MeshTransfersUp,
 		FolderPathsUp,
 		TrashAndVersionsUp,
+		UserRolesUp,
+		ShareLinkEncryptedTokenUp,
 	}
 }

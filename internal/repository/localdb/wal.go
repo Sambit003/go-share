@@ -25,8 +25,9 @@ var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 type opType string
 
 const (
-	opUserCreate  opType = "user_create"
-	opUserUpsert  opType = "user_upsert"
+	opUserCreate     opType = "user_create"
+	opUserUpsert     opType = "user_upsert"
+	opUserRoleUpdate opType = "user_role_update"
 	opFileCreate     opType = "file_create"
 	opFileUpsertMesh opType = "file_upsert_mesh"
 	opFileUpdate     opType = "file_update"
@@ -51,6 +52,7 @@ type storedUser struct {
 	ID           string    `json:"id"`
 	Email        string    `json:"email"`
 	Name         string    `json:"name"`
+	Role         string    `json:"role,omitempty"`
 	PasswordHash string    `json:"password_hash"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
@@ -61,6 +63,7 @@ func toStoredUser(u domain.User) storedUser {
 		ID:           u.ID,
 		Email:        u.Email,
 		Name:         u.Name,
+		Role:         u.Role,
 		PasswordHash: u.PasswordHash,
 		CreatedAt:    u.CreatedAt,
 		UpdatedAt:    u.UpdatedAt,
@@ -72,6 +75,7 @@ func (u storedUser) toDomain() domain.User {
 		ID:           u.ID,
 		Email:        domain.NormalizeEmail(u.Email),
 		Name:         u.Name,
+		Role:         u.Role,
 		PasswordHash: u.PasswordHash,
 		CreatedAt:    u.CreatedAt,
 		UpdatedAt:    u.UpdatedAt,
@@ -178,53 +182,63 @@ func (f storedFile) toDomain() domain.File {
 }
 
 type storedLink struct {
-	ID            string     `json:"id"`
-	FileID        string     `json:"file_id"`
-	CreatedBy     string     `json:"created_by"`
-	TokenHash     string     `json:"token_hash"`
-	PasswordHash  string     `json:"password_hash,omitempty"`
-	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
-	MaxDownloads  *int       `json:"max_downloads,omitempty"`
-	DownloadCount int        `json:"download_count"`
-	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
+	ID             string     `json:"id"`
+	FileID         string     `json:"file_id"`
+	CreatedBy      string     `json:"created_by"`
+	TokenHash      string     `json:"token_hash"`
+	EncryptedToken string     `json:"encrypted_token,omitempty"`
+	PasswordHash   string     `json:"password_hash,omitempty"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	MaxDownloads   *int       `json:"max_downloads,omitempty"`
+	DownloadCount  int        `json:"download_count"`
+	RevokedAt      *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
 }
 
 func toStoredLink(l domain.ShareLink) storedLink {
 	cp := cloneLink(l)
 	return storedLink{
-		ID:            cp.ID,
-		FileID:        cp.FileID,
-		CreatedBy:     cp.CreatedBy,
-		TokenHash:     cp.TokenHash,
-		PasswordHash:  cp.PasswordHash,
-		ExpiresAt:     cp.ExpiresAt,
-		MaxDownloads:  cp.MaxDownloads,
-		DownloadCount: cp.DownloadCount,
-		RevokedAt:     cp.RevokedAt,
-		CreatedAt:     cp.CreatedAt,
+		ID:             cp.ID,
+		FileID:         cp.FileID,
+		CreatedBy:      cp.CreatedBy,
+		TokenHash:      cp.TokenHash,
+		EncryptedToken: cp.EncryptedToken,
+		PasswordHash:   cp.PasswordHash,
+		ExpiresAt:      cp.ExpiresAt,
+		MaxDownloads:   cp.MaxDownloads,
+		DownloadCount:  cp.DownloadCount,
+		RevokedAt:      cp.RevokedAt,
+		CreatedAt:      cp.CreatedAt,
 	}
 }
 
 func (l storedLink) toDomain() domain.ShareLink {
 	return cloneLink(domain.ShareLink{
-		ID:            l.ID,
-		FileID:        l.FileID,
-		CreatedBy:     l.CreatedBy,
-		TokenHash:     l.TokenHash,
-		PasswordHash:  l.PasswordHash,
-		HasPassword:   l.PasswordHash != "",
-		ExpiresAt:     l.ExpiresAt,
-		MaxDownloads:  l.MaxDownloads,
-		DownloadCount: l.DownloadCount,
-		RevokedAt:     l.RevokedAt,
-		CreatedAt:     l.CreatedAt,
+		ID:             l.ID,
+		FileID:         l.FileID,
+		CreatedBy:      l.CreatedBy,
+		TokenHash:      l.TokenHash,
+		EncryptedToken: l.EncryptedToken,
+		PasswordHash:   l.PasswordHash,
+		HasPassword:    l.PasswordHash != "",
+		ExpiresAt:      l.ExpiresAt,
+		MaxDownloads:   l.MaxDownloads,
+		DownloadCount:  l.DownloadCount,
+		RevokedAt:      l.RevokedAt,
+		CreatedAt:      l.CreatedAt,
 	})
 }
 
+type userRoleUpdateOp struct {
+	ID        string    `json:"id"`
+	Role      string    `json:"role"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 type walRecord struct {
-	Op           opType                  `json:"op"`
-	User         *storedUser             `json:"user,omitempty"`
+	Op             opType                  `json:"op"`
+	User           *storedUser             `json:"user,omitempty"`
+	UserRoleUpdate *userRoleUpdateOp       `json:"user_role_update,omitempty"`
 	File         *storedFile             `json:"file,omitempty"`
 	FileUpdate   *fileUpdateOp           `json:"file_update,omitempty"`
 	ID           string                  `json:"id,omitempty"`

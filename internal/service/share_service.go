@@ -2,11 +2,16 @@ package service
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -15,7 +20,12 @@ import (
 	"go-share/internal/repository"
 )
 
-const maxShareLinkTTL = 365 * 24 * time.Hour
+const (
+	maxShareLinkTTL           = 365 * 24 * time.Hour
+	shareLinkTokenDomainLabel = "share-link-token-v1"
+	shareLinkTokenEncVersion  = byte(1)
+	shareLinkTokenNonceLen    = 12
+)
 
 // CreateShareLinkInput configures a new public share link.
 type CreateShareLinkInput struct {
@@ -93,6 +103,133 @@ func (s *ShareService) SetPQCService(pqcSvc *PQCService) {
 	s.pqcSvc = pqcSvc
 }
 
+func (s *ShareService) envelopeCipher() *crypto.EnvelopeCipher {
+	if s.fileSvc == nil {
+		return nil
+	}
+	return s.fileSvc.Envelope()
+}
+
+func (s *ShareService) hasMasterKey() bool {
+	env := s.envelopeCipher()
+	return env != nil && env.HasMasterKey()
+}
+
+// encryptLinkToken encrypts rawToken using AES-256-GCM under a per-link HKDF subkey with domain
+// separation label "share-link-token-v1", wrapping the per-link key under the node's managed master key.
+// When HasMasterKey() is false, returns ("", nil) gracefully so legacy/unencrypted nodes keep working.
+func (s *ShareService) encryptLinkToken(linkID, fileID, rawToken string) (string, error) {
+	env := s.envelopeCipher()
+	if env == nil || !env.HasMasterKey() {
+		return "", nil
+	}
+	linkKey, err := crypto.GenerateDEK()
+	if err != nil {
+		return "", fmt.Errorf("generate share link key: %w", err)
+	}
+	defer zeroBytes(linkKey)
+
+	wrapAAD := []byte(shareLinkTokenDomainLabel + ":" + linkID)
+	wrappedKey, err := env.WrapManaged(linkKey, wrapAAD)
+	if err != nil {
+		return "", fmt.Errorf("wrap share link key: %w", err)
+	}
+	if len(wrappedKey) > 0xffff {
+		return "", errors.New("wrapped share link key exceeds wire format limit")
+	}
+
+	prk := crypto.HKDFExtract(linkKey, []byte(linkID))
+	defer zeroBytes(prk)
+	subkey, err := crypto.HKDFExpand(prk, []byte(shareLinkTokenDomainLabel), 32)
+	if err != nil {
+		return "", fmt.Errorf("derive share link token subkey: %w", err)
+	}
+	defer zeroBytes(subkey)
+
+	block, err := aes.NewCipher(subkey)
+	if err != nil {
+		return "", fmt.Errorf("init share link cipher: %w", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", fmt.Errorf("init share link GCM: %w", err)
+	}
+	nonce := make([]byte, shareLinkTokenNonceLen)
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", fmt.Errorf("generate share link nonce: %w", err)
+	}
+	tokenAAD := []byte(shareLinkTokenDomainLabel + "|" + linkID + "|" + fileID)
+	ciphertext := gcm.Seal(nil, nonce, []byte(rawToken), tokenAAD)
+
+	wire := make([]byte, 1+2+len(wrappedKey)+shareLinkTokenNonceLen+len(ciphertext))
+	wire[0] = shareLinkTokenEncVersion
+	binary.BigEndian.PutUint16(wire[1:3], uint16(len(wrappedKey)))
+	offset := 3
+	copy(wire[offset:offset+len(wrappedKey)], wrappedKey)
+	offset += len(wrappedKey)
+	copy(wire[offset:offset+shareLinkTokenNonceLen], nonce)
+	offset += shareLinkTokenNonceLen
+	copy(wire[offset:], ciphertext)
+
+	return base64.RawURLEncoding.EncodeToString(wire), nil
+}
+
+// decryptLinkToken recovers the plaintext share token for owner-only display.
+// Returns "" gracefully when no master key is configured, the link is legacy (empty EncryptedToken),
+// or decryption/integrity checks fail.
+func (s *ShareService) decryptLinkToken(link domain.ShareLink) string {
+	env := s.envelopeCipher()
+	if env == nil || !env.HasMasterKey() || strings.TrimSpace(link.EncryptedToken) == "" {
+		return ""
+	}
+	wire, err := base64.RawURLEncoding.DecodeString(link.EncryptedToken)
+	if err != nil || len(wire) < 1+2+shareLinkTokenNonceLen+16 || wire[0] != shareLinkTokenEncVersion {
+		return ""
+	}
+	wrappedLen := int(binary.BigEndian.Uint16(wire[1:3]))
+	if wrappedLen <= 0 || len(wire) < 3+wrappedLen+shareLinkTokenNonceLen+16 {
+		return ""
+	}
+	wrappedKey := wire[3 : 3+wrappedLen]
+	nonceStart := 3 + wrappedLen
+	nonce := wire[nonceStart : nonceStart+shareLinkTokenNonceLen]
+	ciphertext := wire[nonceStart+shareLinkTokenNonceLen:]
+
+	wrapAAD := []byte(shareLinkTokenDomainLabel + ":" + link.ID)
+	linkKey, err := env.UnwrapManaged(wrappedKey, wrapAAD)
+	if err != nil {
+		return ""
+	}
+	defer zeroBytes(linkKey)
+
+	prk := crypto.HKDFExtract(linkKey, []byte(link.ID))
+	defer zeroBytes(prk)
+	subkey, err := crypto.HKDFExpand(prk, []byte(shareLinkTokenDomainLabel), 32)
+	if err != nil {
+		return ""
+	}
+	defer zeroBytes(subkey)
+
+	block, err := aes.NewCipher(subkey)
+	if err != nil {
+		return ""
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return ""
+	}
+	tokenAAD := []byte(shareLinkTokenDomainLabel + "|" + link.ID + "|" + link.FileID)
+	plain, err := gcm.Open(nil, nonce, ciphertext, tokenAAD)
+	if err != nil {
+		return ""
+	}
+	tok := string(plain)
+	if hashToken(tok) != link.TokenHash {
+		return ""
+	}
+	return tok
+}
+
 // CreateLink creates a cryptographically random public share link for an owned file.
 func (s *ShareService) CreateLink(ctx context.Context, userID, fileID string, in CreateShareLinkInput) (*CreatedShareLink, error) {
 	file, err := s.files.GetByID(ctx, fileID)
@@ -140,16 +277,22 @@ func (s *ShareService) CreateLink(ctx context.Context, userID, fileID string, in
 		return nil, err
 	}
 
+	encToken, err := s.encryptLinkToken(linkID, file.ID, rawToken)
+	if err != nil {
+		return nil, err
+	}
+
 	link := &domain.ShareLink{
-		ID:           linkID,
-		FileID:       file.ID,
-		CreatedBy:    userID,
-		TokenHash:    tokenHash,
-		PasswordHash: passwordHash,
-		HasPassword:  passwordHash != "",
-		ExpiresAt:    expiresAt,
-		MaxDownloads: in.MaxDownloads,
-		CreatedAt:    now,
+		ID:             linkID,
+		FileID:         file.ID,
+		CreatedBy:      userID,
+		TokenHash:      tokenHash,
+		EncryptedToken: encToken,
+		PasswordHash:   passwordHash,
+		HasPassword:    passwordHash != "",
+		ExpiresAt:      expiresAt,
+		MaxDownloads:   in.MaxDownloads,
+		CreatedAt:      now,
 	}
 	if err := s.shares.CreateLink(ctx, link); err != nil {
 		return nil, err
@@ -157,7 +300,8 @@ func (s *ShareService) CreateLink(ctx context.Context, userID, fileID string, in
 	return &CreatedShareLink{Link: *link, Token: rawToken}, nil
 }
 
-// ListLinks returns all share links created for a file (owner-only).
+// ListLinks returns all share links created for a file (owner-only), decrypting
+// re-copyable tokens into Link.Token when the server master key is configured.
 func (s *ShareService) ListLinks(ctx context.Context, userID, fileID string) ([]domain.ShareLink, error) {
 	file, err := s.files.GetByID(ctx, fileID)
 	if err != nil {
@@ -169,7 +313,16 @@ func (s *ShareService) ListLinks(ctx context.Context, userID, fileID string) ([]
 	if file.OwnerID != userID {
 		return nil, domain.ErrForbidden
 	}
-	return s.shares.ListLinksByFile(ctx, file.ID)
+	links, err := s.shares.ListLinksByFile(ctx, file.ID)
+	if err != nil {
+		return nil, err
+	}
+	if s.hasMasterKey() {
+		for i := range links {
+			links[i].Token = s.decryptLinkToken(links[i])
+		}
+	}
+	return links, nil
 }
 
 // RevokeLink revokes an active share link (owner-only).

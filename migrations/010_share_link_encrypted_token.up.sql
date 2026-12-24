@@ -1,0 +1,1 @@
+ALTER TABLE share_links ADD COLUMN IF NOT EXISTS encrypted_token TEXT NOT NULL DEFAULT '';

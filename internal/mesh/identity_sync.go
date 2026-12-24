@@ -21,6 +21,7 @@ type UserSyncRecord struct {
 	ID           string             `json:"id"`
 	Email        string             `json:"email"`
 	Name         string             `json:"name"`
+	Role         string             `json:"role,omitempty"`
 	PasswordHash string             `json:"password_hash"`
 	CreatedAt    time.Time          `json:"created_at"`
 	UpdatedAt    time.Time          `json:"updated_at"`
@@ -242,13 +243,19 @@ func (s *IdentitySyncService) applyRecords(ctx context.Context, records []UserSy
 		}
 		email := domain.NormalizeEmail(rec.Email)
 		passwordHash := rec.PasswordHash
-		if existing, err := s.users.GetByEmail(ctx, email); err == nil && existing != nil && existing.PasswordHash != "" {
-			passwordHash = existing.PasswordHash
+		// Never allow remote synced records to escalate an existing or newly synced local user to admin.
+		role := domain.RoleMember
+		if existing, err := s.users.GetByEmail(ctx, email); err == nil && existing != nil {
+			if existing.PasswordHash != "" {
+				passwordHash = existing.PasswordHash
+			}
+			role = domain.NormalizeRole(existing.Role)
 		}
 		u := &domain.User{
 			ID:           rec.ID,
 			Email:        email,
 			Name:         name,
+			Role:         role,
 			PasswordHash: passwordHash,
 			CreatedAt:    rec.CreatedAt,
 			UpdatedAt:    updatedAt,

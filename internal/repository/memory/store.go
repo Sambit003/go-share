@@ -56,9 +56,25 @@ func (s *Store) Close() error                   { return nil }
 // --- UserRepository ---
 
 func (s *Store) Create(ctx context.Context, user *domain.User) error {
+	role := user.Role
+	if strings.TrimSpace(role) == "" {
+		role = domain.RoleMember
+	}
+	return s.CreateUserWithRole(ctx, user, role)
+}
+
+func (s *Store) CreateUserWithRole(ctx context.Context, user *domain.User, role string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	role = strings.ToLower(strings.TrimSpace(role))
+	if role == "" {
+		role = domain.RoleMember
+	}
+	if !domain.IsValidRole(role) {
+		return domain.NewValidationError("role", "must be admin or member")
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -66,10 +82,37 @@ func (s *Store) Create(ctx context.Context, user *domain.User) error {
 	if _, exists := s.usersByEmail[email]; exists {
 		return domain.ErrConflict
 	}
+	if _, exists := s.users[user.ID]; exists {
+		return domain.ErrConflict
+	}
 	cp := *user
 	cp.Email = email
+	cp.Role = role
+	user.Role = role
 	s.users[cp.ID] = cp
 	s.usersByEmail[email] = cp.ID
+	return nil
+}
+
+func (s *Store) UpdateUserRole(ctx context.Context, userID, role string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	role = strings.ToLower(strings.TrimSpace(role))
+	if !domain.IsValidRole(role) {
+		return domain.NewValidationError("role", "must be admin or member")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	u, ok := s.users[userID]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	u.Role = role
+	u.UpdatedAt = time.Now().UTC()
+	s.users[userID] = u
 	return nil
 }
 
@@ -83,6 +126,9 @@ func (s *Store) GetByID(ctx context.Context, id string) (*domain.User, error) {
 	u, ok := s.users[id]
 	if !ok {
 		return nil, domain.ErrNotFound
+	}
+	if u.Role == "" {
+		u.Role = domain.RoleMember
 	}
 	cp := u
 	return &cp, nil
@@ -100,11 +146,15 @@ func (s *Store) GetByEmail(ctx context.Context, email string) (*domain.User, err
 		return nil, domain.ErrNotFound
 	}
 	u := s.users[id]
+	if u.Role == "" {
+		u.Role = domain.RoleMember
+	}
 	return &u, nil
 }
 
 // UpsertSynced merges a federated user record deterministically by email:
 // keeps earliest CreatedAt (tie-broken by smaller ID) as canonical ID, and adopts newer UpdatedAt fields.
+// Synced remote records can never escalate an existing or new local user's role to admin.
 func (s *Store) UpsertSynced(ctx context.Context, user *domain.User) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -119,6 +169,9 @@ func (s *Store) UpsertSynced(ctx context.Context, user *domain.User) error {
 	if existingID, exists := s.usersByEmail[email]; exists {
 		cur := s.users[existingID]
 		canonical := cur
+		if canonical.Role == "" {
+			canonical.Role = domain.RoleMember
+		}
 		if incoming.CreatedAt.Before(cur.CreatedAt) || (incoming.CreatedAt.Equal(cur.CreatedAt) && incoming.ID < cur.ID) {
 			delete(s.users, cur.ID)
 			canonical.ID = incoming.ID
@@ -133,6 +186,7 @@ func (s *Store) UpsertSynced(ctx context.Context, user *domain.User) error {
 		s.usersByEmail[email] = canonical.ID
 		return nil
 	}
+	incoming.Role = domain.RoleMember
 	s.users[incoming.ID] = incoming
 	s.usersByEmail[email] = incoming.ID
 	return nil
@@ -147,10 +201,40 @@ func (s *Store) ListAll(ctx context.Context) ([]domain.User, error) {
 
 	out := make([]domain.User, 0, len(s.users))
 	for _, u := range s.users {
+		if u.Role == "" {
+			u.Role = domain.RoleMember
+		}
 		out = append(out, u)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
 	return out, nil
+}
+
+func (s *Store) ListUsers(ctx context.Context) ([]*domain.User, error) {
+	all, err := s.ListAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*domain.User, len(all))
+	for i := range all {
+		u := all[i]
+		out[i] = &u
+	}
+	return out, nil
+}
+
+func (s *Store) CountUsers(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.users), nil
 }
 
 // --- FileRepository ---
@@ -420,6 +504,7 @@ func (s *Store) CreateLink(ctx context.Context, link *domain.ShareLink) error {
 		return domain.ErrConflict
 	}
 	cp := cloneLink(*link)
+	cp.Token = "" // Plaintext share token is never persisted.
 	s.links[cp.ID] = cp
 	s.linksByHash[cp.TokenHash] = cp.ID
 	return nil

@@ -16,10 +16,10 @@ import (
 
 // Minimal fake database/sql/driver to test PostgreSQL repository SQL construction and error mapping locally.
 type fakeDriver struct {
-	mu       sync.Mutex
-	execFn   func(query string, args []driver.NamedValue) (driver.Result, error)
-	queryFn  func(query string, args []driver.NamedValue) (driver.Rows, error)
-	queries  []string
+	mu      sync.Mutex
+	execFn  func(query string, args []driver.NamedValue) (driver.Result, error)
+	queryFn func(query string, args []driver.NamedValue) (driver.Rows, error)
+	queries []string
 }
 
 func (d *fakeDriver) Open(string) (driver.Conn, error) { return &fakeConn{d: d}, nil }
@@ -98,7 +98,7 @@ func TestPostgresUserRepoConflictAndNotFound(t *testing.T) {
 	store := openFakeDB(t)
 
 	drv.execFn = func(query string, args []driver.NamedValue) (driver.Result, error) {
-		if !strings.Contains(query, "INSERT INTO users") {
+		if !strings.Contains(query, "INSERT INTO users") || !strings.Contains(query, "role") {
 			t.Fatalf("unexpected query: %s", query)
 		}
 		return nil, errors.New("ERROR: duplicate key value violates unique constraint (SQLSTATE 23505)")
@@ -111,16 +111,116 @@ func TestPostgresUserRepoConflictAndNotFound(t *testing.T) {
 	}
 
 	drv.queryFn = func(query string, args []driver.NamedValue) (driver.Rows, error) {
-		return &fakeRows{cols: []string{"id", "email", "name", "password_hash", "created_at", "updated_at"}}, nil
+		return &fakeRows{cols: []string{"id", "email", "name", "role", "password_hash", "created_at", "updated_at"}}, nil
 	}
 	if _, err := store.Users().GetByEmail(ctx, "missing@example.com"); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
 }
 
-func TestPostgresConsumeLinkDownloadAtomic(t *testing.T) {
+func TestPostgresUserRolesCountListAndSyncNonEscalation(t *testing.T) {
 	ctx := context.Background()
 	store := openFakeDB(t)
+	now := time.Now().UTC()
+
+	// CreateUserWithRole validates role and passes it into INSERT
+	if err := store.Users().CreateUserWithRole(ctx, &domain.User{ID: "u1", Email: "a@ex.com", PasswordHash: "h", CreatedAt: now, UpdatedAt: now}, "superadmin"); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected ErrValidation for invalid role, got %v", err)
+	}
+
+	var gotRoleArg any
+	drv.execFn = func(query string, args []driver.NamedValue) (driver.Result, error) {
+		gotRoleArg = args[3].Value
+		return driver.RowsAffected(1), nil
+	}
+	u := &domain.User{ID: "u1", Email: "admin@ex.com", Name: "Admin", PasswordHash: "h", CreatedAt: now, UpdatedAt: now}
+	if err := store.Users().CreateUserWithRole(ctx, u, domain.RoleAdmin); err != nil {
+		t.Fatalf("CreateUserWithRole: %v", err)
+	}
+	if gotRoleArg != domain.RoleAdmin || u.Role != domain.RoleAdmin {
+		t.Fatalf("expected role=%q, got arg=%v user.Role=%q", domain.RoleAdmin, gotRoleArg, u.Role)
+	}
+
+	// UpdateUserRole
+	drv.execFn = func(query string, args []driver.NamedValue) (driver.Result, error) {
+		if !strings.Contains(query, "UPDATE users SET role = $1") {
+			t.Fatalf("unexpected UpdateUserRole query: %s", query)
+		}
+		return driver.RowsAffected(1), nil
+	}
+	if err := store.Users().UpdateUserRole(ctx, "u1", domain.RoleMember); err != nil {
+		t.Fatalf("UpdateUserRole: %v", err)
+	}
+	drv.execFn = func(string, []driver.NamedValue) (driver.Result, error) {
+		return driver.RowsAffected(0), nil
+	}
+	if err := store.Users().UpdateUserRole(ctx, "missing", domain.RoleAdmin); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on missing user, got %v", err)
+	}
+
+	// UpsertSynced must always insert 'member' and never update role on conflict
+	drv.execFn = func(query string, args []driver.NamedValue) (driver.Result, error) {
+		if !strings.Contains(query, "'member'") {
+			t.Fatalf("expected UpsertSynced to force 'member' on insert: %s", query)
+		}
+		if strings.Contains(strings.Split(query, "DO UPDATE SET")[1], "role") {
+			t.Fatalf("UpsertSynced must never overwrite role on conflict: %s", query)
+		}
+		return driver.RowsAffected(1), nil
+	}
+	if err := store.Users().UpsertSynced(ctx, &domain.User{
+		ID: "u2", Email: "peer@ex.com", Name: "Peer", Role: domain.RoleAdmin, PasswordHash: "h", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertSynced: %v", err)
+	}
+
+	// CountUsers & ListUsers
+	drv.queryFn = func(query string, args []driver.NamedValue) (driver.Rows, error) {
+		if strings.Contains(query, "COUNT(*)") {
+			return &fakeRows{cols: []string{"count"}, data: [][]driver.Value{{int64(2)}}}, nil
+		}
+		return &fakeRows{
+			cols: []string{"id", "email", "name", "role", "password_hash", "created_at", "updated_at"},
+			data: [][]driver.Value{
+				{"u1", "admin@ex.com", "Admin", "admin", "h", now, now},
+				{"u2", "peer@ex.com", "Peer", "", "h", now.Add(time.Minute), now.Add(time.Minute)},
+			},
+		}, nil
+	}
+	cnt, err := store.Users().CountUsers(ctx)
+	if err != nil || cnt != 2 {
+		t.Fatalf("CountUsers: cnt=%d err=%v", cnt, err)
+	}
+	users, err := store.Users().ListUsers(ctx)
+	if err != nil || len(users) != 2 {
+		t.Fatalf("ListUsers: len=%d err=%v", len(users), err)
+	}
+	if users[0].Role != domain.RoleAdmin || users[1].Role != domain.RoleMember {
+		t.Fatalf("unexpected roles: %+v %+v", users[0], users[1])
+	}
+}
+
+func TestPostgresConsumeLinkDownloadAtomicAndEncryptedToken(t *testing.T) {
+	ctx := context.Background()
+	store := openFakeDB(t)
+
+	// CreateLink persists encrypted_token column
+	var sawEncryptedToken bool
+	drv.execFn = func(query string, args []driver.NamedValue) (driver.Result, error) {
+		if strings.Contains(query, "encrypted_token") && args[4].Value == "enc-blob-v1" {
+			sawEncryptedToken = true
+		}
+		return driver.RowsAffected(1), nil
+	}
+	if err := store.Shares().CreateLink(ctx, &domain.ShareLink{
+		ID: "link-enc", FileID: "file-1", CreatedBy: "user-1",
+		TokenHash: "hash-enc", EncryptedToken: "enc-blob-v1", CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("CreateLink: %v", err)
+	}
+	if !sawEncryptedToken {
+		t.Fatal("expected CreateLink to persist encrypted_token")
+	}
 
 	// Atomic update succeeds
 	drv.execFn = func(query string, args []driver.NamedValue) (driver.Result, error) {
@@ -139,9 +239,9 @@ func TestPostgresConsumeLinkDownloadAtomic(t *testing.T) {
 	}
 	drv.queryFn = func(string, []driver.NamedValue) (driver.Rows, error) {
 		return &fakeRows{
-			cols: []string{"id", "file_id", "created_by", "token_hash", "password_hash", "expires_at", "max_downloads", "download_count", "revoked_at", "created_at"},
+			cols: []string{"id", "file_id", "created_by", "token_hash", "encrypted_token", "password_hash", "expires_at", "max_downloads", "download_count", "revoked_at", "created_at"},
 			data: [][]driver.Value{{
-				"link-1", "file-1", "user-1", "hash", "", nil, int64(1), int64(1), nil, time.Now(),
+				"link-1", "file-1", "user-1", "hash", "enc-blob-v1", "", nil, int64(1), int64(1), nil, time.Now(),
 			}},
 		}, nil
 	}

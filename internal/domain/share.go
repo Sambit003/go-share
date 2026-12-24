@@ -16,17 +16,19 @@ func (r ShareRole) IsValid() bool {
 
 // ShareLink represents a public (optionally expiring, download-capped, password-protected) link to a file.
 type ShareLink struct {
-	ID            string     `json:"id"`
-	FileID        string     `json:"file_id"`
-	CreatedBy     string     `json:"created_by"`
-	TokenHash     string     `json:"-"`
-	PasswordHash  string     `json:"-"`
-	HasPassword   bool       `json:"has_password"`
-	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
-	MaxDownloads  *int       `json:"max_downloads,omitempty"`
-	DownloadCount int        `json:"download_count"`
-	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
+	ID             string     `json:"id"`
+	FileID         string     `json:"file_id"`
+	CreatedBy      string     `json:"created_by"`
+	TokenHash      string     `json:"-"`
+	EncryptedToken string     `json:"-"`
+	Token          string     `json:"token,omitempty"`
+	PasswordHash   string     `json:"-"`
+	HasPassword    bool       `json:"has_password"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	MaxDownloads   *int       `json:"max_downloads,omitempty"`
+	DownloadCount  int        `json:"download_count"`
+	RevokedAt      *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
 }
 
 // ValidateActive returns a domain error if the link is revoked, expired, or exhausted.
