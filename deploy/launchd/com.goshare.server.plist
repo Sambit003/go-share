@@ -1,13 +1,29 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Go-Share macOS LaunchAgent (user-scoped).
+
+  Before loading:
+    1. Binary path: Apple Silicon Homebrew installs to /opt/homebrew/bin/go-share;
+       Intel Macs and manual installs typically use /usr/local/bin/go-share.
+       Update ProgramArguments[0] below to match `which go-share` (or use `brew services start go-share`).
+    2. User-scoped logs (never /tmp): launchd does not expand `~` or `$HOME`, so replace
+       YOUR_USERNAME in StandardOutPath / StandardErrorPath with your macOS short username (`whoami`)
+       and create the directory with mode 0700:
+         mkdir -p -m 700 ~/Library/Logs/go-share
+    3. Load with:
+         cp deploy/launchd/com.goshare.server.plist ~/Library/LaunchAgents/
+         launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.goshare.server.plist
+-->
 <plist version="1.0">
 <dict>
   <key>Label</key>
   <string>com.goshare.server</string>
 
+  <!-- Apple Silicon Homebrew: /opt/homebrew/bin/go-share | Intel / manual: /usr/local/bin/go-share -->
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/local/bin/go-share</string>
+    <string>/opt/homebrew/bin/go-share</string>
     <string>serve</string>
     <string>--auto-init</string>
   </array>
@@ -21,14 +37,19 @@
     <false/>
   </dict>
 
+  <!-- Replace YOUR_USERNAME with `whoami` (mirrors ~/Library/Logs/go-share/ with 0700 perms) -->
   <key>StandardOutPath</key>
-  <string>/tmp/go-share.out.log</string>
+  <string>/Users/YOUR_USERNAME/Library/Logs/go-share/go-share.out.log</string>
 
   <key>StandardErrorPath</key>
-  <string>/tmp/go-share.err.log</string>
+  <string>/Users/YOUR_USERNAME/Library/Logs/go-share/go-share.err.log</string>
 
   <key>EnvironmentVariables</key>
   <dict>
+    <key>HTTP_ADDR</key>
+    <string>:8443</string>
+    <key>HTTP_REDIRECT_ADDR</key>
+    <string>:8080</string>
     <key>BIND_MODE</key>
     <string>lan</string>
     <key>LAN_ONLY</key>

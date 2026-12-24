@@ -15,31 +15,43 @@ RUN apk add --no-cache ca-certificates git
 ARG VERSION=dev
 ARG COMMIT=none
 ARG BUILD_DATE=unknown
+ARG BUILD_TAGS=""
+ARG PGX_VERSION=v5.7.5
 
 COPY go.mod ./
 COPY . .
 COPY --from=web-builder /web/out ./internal/webui/dist
-RUN go get github.com/jackc/pgx/v5/stdlib@v5.7.5 && \
-    CGO_ENABLED=0 GOOS=linux go build -tags postgres -trimpath \
-      -ldflags="-s -w -X go-share/internal/buildinfo.Version=${VERSION} -X go-share/internal/buildinfo.Commit=${COMMIT} -X go-share/internal/buildinfo.Date=${BUILD_DATE}" \
-      -o /out/go-share ./cmd/server
+RUN set -eu; \
+    if [ -n "${BUILD_TAGS}" ]; then \
+      case " $(printf '%s' "${BUILD_TAGS}" | tr ',' ' ') " in \
+        *" postgres "*) \
+          go get "github.com/jackc/pgx/v5/stdlib@${PGX_VERSION}" ;; \
+      esac; \
+      CGO_ENABLED=0 GOOS=linux go build -tags "${BUILD_TAGS}" -trimpath \
+        -ldflags="-s -w -X go-share/internal/buildinfo.Version=${VERSION} -X go-share/internal/buildinfo.Commit=${COMMIT} -X go-share/internal/buildinfo.Date=${BUILD_DATE}" \
+        -o /out/go-share ./cmd/server; \
+    else \
+      CGO_ENABLED=0 GOOS=linux go build -trimpath \
+        -ldflags="-s -w -X go-share/internal/buildinfo.Version=${VERSION} -X go-share/internal/buildinfo.Commit=${COMMIT} -X go-share/internal/buildinfo.Date=${BUILD_DATE}" \
+        -o /out/go-share ./cmd/server; \
+    fi
 
-FROM alpine:3.21
+FROM alpine:3.21 AS final
 RUN apk add --no-cache ca-certificates tzdata && \
     addgroup -S goshare && adduser -S goshare -G goshare && \
-    mkdir -p /var/lib/go-share/uploads && \
+    mkdir -p /var/lib/go-share/uploads /var/lib/go-share/certs /var/lib/go-share/audit /var/lib/go-share/state && \
     chown -R goshare:goshare /var/lib/go-share
 
 COPY --from=builder /out/go-share /usr/local/bin/go-share
 
 USER goshare
 WORKDIR /var/lib/go-share
-ENV HTTP_ADDR=:8080 \
-    STORAGE_BASE_PATH=/var/lib/go-share/uploads \
+ENV STORAGE_BASE_PATH=/var/lib/go-share/uploads \
     LOG_FORMAT=json
 
-EXPOSE 8080
-HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
-  CMD wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1
+EXPOSE 8080 8443
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["/usr/local/bin/go-share", "doctor", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/go-share"]
+CMD ["serve", "--auto-init"]

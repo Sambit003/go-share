@@ -10,7 +10,6 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./migrations/001_initial_schema.up.sql:/docker-entrypoint-initdb.d/001_initial_schema.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-goshare} -d ${DB_NAME:-goshare_db}"]
       interval: 5s
@@ -41,8 +40,12 @@ services:
       "
 
   api:
-    build: .
+    build:
+      context: .
+      args:
+        BUILD_TAGS: postgres
     restart: unless-stopped
+    command: ["serve"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -53,10 +56,13 @@ services:
     environment:
       APP_ENV: ${APP_ENV:-production}
       HTTP_ADDR: ":8080"
+      TLS_MODE: ${TLS_MODE:-off}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       LOG_FORMAT: json
-      JWT_SECRET: ${JWT_SECRET:-replace-me-with-a-strong-random-32-char-secret-key}
-      STORAGE_MASTER_KEY: ${STORAGE_MASTER_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      JWT_ALG: MLDSA87
+      SIGNING_KEY_PATH: /var/lib/go-share/certs/signing-mldsa87.key
+      AUDIT_LOG_PATH: /var/lib/go-share/audit/audit.jsonl
+      STORAGE_MASTER_KEY: ${STORAGE_MASTER_KEY:?Set STORAGE_MASTER_KEY in .env (64 hex chars, e.g. openssl rand -hex 32)}
       DB_DRIVER: postgres
       DB_HOST: postgres
       DB_PORT: "5432"
@@ -74,8 +80,12 @@ services:
       S3_USE_PATH_STYLE: "true"
     volumes:
       - uploads:/var/lib/go-share/uploads
+      - certs:/var/lib/go-share/certs
+      - audit:/var/lib/go-share/audit
 
 volumes:
   pgdata:
   miniodata:
   uploads:
+  certs:
+  audit:

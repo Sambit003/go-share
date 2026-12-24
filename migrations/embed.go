@@ -37,7 +37,21 @@ var MeshTransfersUp string
 //go:embed 007_folder_paths.up.sql
 var FolderPathsUp string
 
+// TrashAndVersionsUp adds file versioning and soft-delete trash columns to files.
+//
+//go:embed 008_trash_and_versions.up.sql
+var TrashAndVersionsUp string
+
 // AllUp returns the ordered, idempotent SQL migration statements.
 func AllUp() []string {
-	return []string{InitialSchemaUp, SHA384DigestUp, PQCKeysUp, MeshPeersUp, MeshCatalogUp, MeshTransfersUp, FolderPathsUp}
+	return []string{
+		InitialSchemaUp,
+		SHA384DigestUp,
+		PQCKeysUp,
+		MeshPeersUp,
+		MeshCatalogUp,
+		MeshTransfersUp,
+		FolderPathsUp,
+		TrashAndVersionsUp,
+	}
 }

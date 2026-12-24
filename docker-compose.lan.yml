@@ -1,6 +1,6 @@
-# Single-container local-network appliance stack (zero Postgres/MinIO required).
-# Uses host networking on Linux so mDNS (UDP 5353) and LAN NIC discovery report real LAN IPs.
-# On Docker Desktop (macOS/Windows), see docs/LAN_DEPLOYMENT.md for port-publishing + PUBLIC_BASE_URL.
+# LINUX HOST-NETWORK MODE ONLY: Single-container local-network appliance stack (zero Postgres/MinIO required).
+# Uses `network_mode: host` on Linux so mDNS (UDP 5353) and LAN NIC discovery report real LAN IPs.
+# On macOS or Windows Docker Desktop, use `docker-compose.desktop.yml` instead.
 
 services:
   go-share:
@@ -18,13 +18,14 @@ services:
     environment:
       APP_ENV: production
       HTTP_ADDR: ":8443"
+      HTTP_REDIRECT_ADDR: ":8080"
       BIND_MODE: lan
       LAN_ONLY: "true"
       TLS_MODE: auto
       TLS_CERTS_DIR: /var/lib/go-share/certs
       SIGNING_KEY_PATH: /var/lib/go-share/certs/signing-mldsa87.key
+      AUDIT_LOG_PATH: /var/lib/go-share/audit/audit.jsonl
       MDNS_ENABLED: "true"
-      MDNS_HOSTNAME: goshare
       MDNS_INSTANCE_NAME: Go-Share LAN
       DB_DRIVER: local
       DB_LOCAL_DIR: /var/lib/go-share/state
@@ -33,9 +34,15 @@ services:
       STORAGE_BASE_PATH: /var/lib/go-share/uploads
       PQC_PROFILE: hybrid
       HASH_ALGORITHM: sha384
-      JWT_ALG: HS384
+      JWT_ALG: MLDSA87
       STARTUP_QR: "true"
       LOG_FORMAT: json
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/go-share", "doctor", "--healthcheck", "--config=/var/lib/go-share/go-share.env"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
     volumes:
       - goshare_lan_data:/var/lib/go-share
 

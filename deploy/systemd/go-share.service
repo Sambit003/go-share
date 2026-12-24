@@ -1,3 +1,9 @@
+# Install steps (Debian/Ubuntu/Fedora/Arch):
+#   sudo useradd --system --home-dir /var/lib/go-share --shell /usr/sbin/nologin goshare
+#   sudo usermod -aG goshare "$USER"   # allows non-root CLI commands (status, qr, trust-ca) to read /var/lib/go-share
+#   sudo cp deploy/systemd/go-share.service /etc/systemd/system/go-share.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now go-share
+
 [Unit]
 Description=Go-Share Encrypted Local-Network File Sharing Server
 Documentation=https://github.com/Sambit003/go-share/blob/main/docs/LAN_DEPLOYMENT.md
@@ -10,10 +16,11 @@ ExecStart=/usr/local/bin/go-share serve --auto-init --config /var/lib/go-share/g
 Restart=on-failure
 RestartSec=3
 
-# Dedicated unprivileged runtime identity & persistent state directory
-DynamicUser=yes
+# Dedicated static system user/group & persistent state directory (0750 allows `goshare` group CLI access)
+User=goshare
+Group=goshare
 StateDirectory=go-share
-StateDirectoryMode=0700
+StateDirectoryMode=0750
 WorkingDirectory=/var/lib/go-share
 
 # Optional: allow binding privileged ports (e.g. :443 / :80) without running as root
@@ -37,7 +44,8 @@ RestrictSUIDSGID=yes
 RestrictNamespaces=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
-UMask=0077
+# 0027 permits `goshare` group members to inspect public certs/status while private keys remain 0600
+UMask=0027
 
 # Graceful file descriptor budget for concurrent LAN streams
 LimitNOFILE=65536

@@ -1,0 +1,57 @@
+# Cross-platform Docker Desktop (macOS / Windows) bridge-mode stack.
+# Exposes both HTTPS (:8443) and HTTP redirect + /trust mobile CA onboarding (:8080).
+# For native Linux host networking (with mDNS UDP 5353), use `docker-compose.lan.yml`.
+#
+# Recommended usage (set PUBLIC_BASE_URL to your host machine's real LAN IP so QR codes
+# and share links are reachable from phones on the same Wi-Fi instead of the Docker VM IP):
+#   PUBLIC_BASE_URL=https://192.168.1.50:8443 docker compose -f docker-compose.desktop.yml up -d
+
+services:
+  go-share:
+    image: ghcr.io/sambit003/go-share:latest
+    # Uncomment to build locally instead of pulling from GHCR:
+    # build: .
+    container_name: go-share-desktop
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+      - "8080:8080"
+    command:
+      - serve
+      - --auto-init
+      - --config=/var/lib/go-share/go-share.env
+      - --data-dir=/var/lib/go-share
+    environment:
+      APP_ENV: production
+      HTTP_ADDR: ":8443"
+      HTTP_REDIRECT_ADDR: ":8080"
+      BIND_MODE: lan
+      LAN_ONLY: "true"
+      TLS_MODE: auto
+      TLS_CERTS_DIR: /var/lib/go-share/certs
+      SIGNING_KEY_PATH: /var/lib/go-share/certs/signing-mldsa87.key
+      AUDIT_LOG_PATH: /var/lib/go-share/audit/audit.jsonl
+      # Set to your host's LAN IP (e.g. https://192.168.1.50:8443) so mobile devices
+      # scanning QR codes reach your host rather than the Docker Desktop bridge IP.
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      DB_DRIVER: local
+      DB_LOCAL_DIR: /var/lib/go-share/state
+      DB_LOCAL_SYNC: full
+      STORAGE_DRIVER: local
+      STORAGE_BASE_PATH: /var/lib/go-share/uploads
+      PQC_PROFILE: hybrid
+      HASH_ALGORITHM: sha384
+      JWT_ALG: MLDSA87
+      STARTUP_QR: "true"
+      LOG_FORMAT: json
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/go-share", "doctor", "--healthcheck", "--config=/var/lib/go-share/go-share.env"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    volumes:
+      - goshare_desktop_data:/var/lib/go-share
+
+volumes:
+  goshare_desktop_data:
