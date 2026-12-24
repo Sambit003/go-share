@@ -171,6 +171,9 @@ func TestFinding02_CrossNodeProxyDownloadBlocksInlineActiveXSS(t *testing.T) {
 		{"text/html; charset=utf-8", "<!doctype html><script>alert(document.domain)</script>"},
 		{"image/svg+xml", `<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>`},
 		{"application/xhtml+xml", `<html xmlns="http://www.w3.org/1999/xhtml"><script>alert(1)</script></html>`},
+		{"text/xml", `<?xml version="1.0"?><script xmlns="http://www.w3.org/1999/xhtml">alert(1)</script>`},
+		{"application/javascript", `alert(document.domain)`},
+		{"application/octet-stream", `<!doctype html><script>alert(1)</script>`},
 	} {
 		upstreamCT = attack.ct
 		upstreamPayload = attack.payload

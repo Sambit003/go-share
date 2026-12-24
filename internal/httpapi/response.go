@@ -184,29 +184,30 @@ func (s *safeProxyResponseWriter) enforceSafeHeaders(statusCode int) {
 	h.Set("Content-Security-Policy", proxyDownloadSandboxCSP)
 	h.Set("Cache-Control", "no-store")
 
-	if statusCode < 200 || statusCode >= 300 {
+	rawCT := h.Get("Content-Type")
+	if statusCode == http.StatusNotModified || statusCode == http.StatusNoContent {
+		if isActiveContentMIME(rawCT) {
+			h.Set("Content-Type", "application/octet-stream")
+		}
+		h.Del("Content-Disposition")
 		return
 	}
+
 	cleanName := domain.SanitizeFilename(s.fileName)
 	if cleanName == "" {
 		cleanName = "download.bin"
 	}
-	rawCT := h.Get("Content-Type")
-	if s.allowInline {
-		if safeCT, ok := safeInlineContentType(rawCT, cleanName); ok {
-			disp := mime.FormatMediaType("inline", map[string]string{"filename": cleanName})
-			if disp == "" {
-				disp = "inline"
-			}
-			h.Set("Content-Type", safeCT)
-			h.Set("Content-Disposition", disp)
-			return
-		}
-		disp := mime.FormatMediaType("attachment", map[string]string{"filename": cleanName})
+
+	existingDisp := strings.ToLower(strings.TrimSpace(h.Get("Content-Disposition")))
+	alreadyAttachment := strings.HasPrefix(existingDisp, "attachment")
+	safeCT, isPassive := safeProxyPassiveContentType(rawCT, cleanName)
+
+	if statusCode >= 200 && statusCode < 300 && s.allowInline && !alreadyAttachment && isPassive {
+		disp := mime.FormatMediaType("inline", map[string]string{"filename": cleanName})
 		if disp == "" {
-			disp = "attachment"
+			disp = "inline"
 		}
-		h.Set("Content-Type", "application/octet-stream")
+		h.Set("Content-Type", safeCT)
 		h.Set("Content-Disposition", disp)
 		return
 	}
@@ -216,9 +217,9 @@ func (s *safeProxyResponseWriter) enforceSafeHeaders(statusCode int) {
 		disp = "attachment"
 	}
 	h.Set("Content-Disposition", disp)
-	if isActiveContentMIME(rawCT) {
-		h.Set("Content-Type", "application/octet-stream")
-	} else if strings.TrimSpace(rawCT) == "" {
+	if statusCode >= 200 && statusCode < 300 && isPassive {
+		h.Set("Content-Type", safeCT)
+	} else {
 		h.Set("Content-Type", "application/octet-stream")
 	}
 }
@@ -228,13 +229,52 @@ func isActiveContentMIME(contentType string) bool {
 	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
 		ct = strings.TrimSpace(ct[:semi])
 	}
+	if ct == "" {
+		return false
+	}
 	switch ct {
 	case "text/html", "image/svg+xml", "application/xhtml+xml", "text/xml", "application/xml",
 		"text/javascript", "application/javascript", "application/x-javascript", "text/ecmascript",
-		"application/ecmascript", "text/xsl":
+		"application/ecmascript", "text/xsl", "application/xslt+xml",
+		"application/x-shockwave-flash", "multipart/x-mixed-replace":
 		return true
 	}
-	return strings.HasSuffix(ct, "+xml") || strings.Contains(ct, "html") || strings.Contains(ct, "script")
+	return strings.HasSuffix(ct, "+xml") || strings.HasSuffix(ct, "/xml") ||
+		strings.Contains(ct, "html") || strings.Contains(ct, "svg") || strings.Contains(ct, "script")
+}
+
+// safeProxyPassiveContentType validates an explicit passive Content-Type for cross-node proxied
+// downloads without ever inferring a passive MIME from the filename extension when Content-Type
+// is empty or application/octet-stream (preventing downgraded active responses from being
+// re-promoted to inline via a spoofed .mp4/.pdf/.png filename).
+func safeProxyPassiveContentType(contentType, fileName string) (string, bool) {
+	if isActiveContentMIME(contentType) {
+		return "", false
+	}
+	switch strings.ToLower(path.Ext(fileName)) {
+	case ".html", ".htm", ".xhtml", ".svg", ".svgz", ".xml", ".xsl", ".xslt", ".js", ".mjs":
+		return "", false
+	}
+
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+		ct = strings.TrimSpace(ct[:semi])
+	}
+	if ct == "" || ct == "application/octet-stream" {
+		return "", false
+	}
+
+	switch {
+	case ct == "image/png" || ct == "image/jpeg" || ct == "image/gif" || ct == "image/webp" || ct == "image/avif":
+		return ct, true
+	case isSafeMediaTypePrefix(ct, "video/") || isSafeMediaTypePrefix(ct, "audio/"):
+		return ct, true
+	case ct == "application/pdf":
+		return "application/pdf", true
+	case ct == "text/plain" || ct == "text/markdown" || ct == "text/csv" || ct == "application/json":
+		return "text/plain; charset=utf-8", true
+	}
+	return "", false
 }
 
 // safeInlineContentType enforces a strict allowlist of passive MIME types permitted

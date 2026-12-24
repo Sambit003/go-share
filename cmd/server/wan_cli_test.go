@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -123,11 +124,11 @@ func TestRefreshCLIPeerDirectorySkipsTOFUOverPlainHTTPAndPinsOverHTTPS(t *testin
 	if err := mesh.SignPeerDirectoryRecord(prePinnedSigner, &prePinnedRec); err != nil {
 		t.Fatalf("SignPeerDirectoryRecord prePinned: %v", err)
 	}
-	// Direct origin node matches the queried HTTPS server host (127.0.0.1).
+	// Direct origin node matches the queried server host (192.168.10.20).
 	unpinnedRec := mesh.PeerDirectoryRecord{
 		NodeID:     unpinnedSigner.KeyID(),
 		LocalAlias: "goshare-unpinned.local",
-		LANAddrs:   []string{"127.0.0.1:8443"},
+		LANAddrs:   []string{"192.168.10.20:8443"},
 		CertSHA256: strings.Repeat("22", 32),
 		IssuedAt:   now,
 		ExpiresAt:  now.Add(24 * time.Hour),
@@ -176,7 +177,14 @@ func TestRefreshCLIPeerDirectorySkipsTOFUOverPlainHTTPAndPinsOverHTTPS(t *testin
 	httpSrv := httptest.NewServer(dirHandler)
 	t.Cleanup(httpSrv.Close)
 
-	if err := refreshCLIPeerDirectory(context.Background(), httpSrv.Client(), httpSrv.URL, "test-token"); err != nil {
+	httpTransport := httpSrv.Client().Transport.(*http.Transport).Clone()
+	httpTransport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, httpSrv.Listener.Addr().String())
+	}
+	httpClient := &http.Client{Transport: httpTransport}
+
+	if err := refreshCLIPeerDirectory(context.Background(), httpClient, "http://192.168.10.20:8080", "test-token"); err != nil {
 		t.Fatalf("refreshCLIPeerDirectory over http: %v", err)
 	}
 	keysAfterHTTP := loadCLIPinnedKeys(keysPath)
@@ -196,7 +204,16 @@ func TestRefreshCLIPeerDirectorySkipsTOFUOverPlainHTTPAndPinsOverHTTPS(t *testin
 	httpsSrv := httptest.NewTLSServer(dirHandler)
 	t.Cleanup(httpsSrv.Close)
 
-	if err := refreshCLIPeerDirectory(context.Background(), httpsSrv.Client(), httpsSrv.URL, "test-token"); err != nil {
+	httpsTransport := httpsSrv.Client().Transport.(*http.Transport).Clone()
+	httpsTransport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, httpsSrv.Listener.Addr().String())
+	}
+	httpsTransport.TLSClientConfig = httpsTransport.TLSClientConfig.Clone()
+	httpsTransport.TLSClientConfig.ServerName = "example.com"
+	httpsClient := &http.Client{Transport: httpsTransport}
+
+	if err := refreshCLIPeerDirectory(context.Background(), httpsClient, "https://192.168.10.20:8443", "test-token"); err != nil {
 		t.Fatalf("refreshCLIPeerDirectory over https: %v", err)
 	}
 	keysAfterHTTPS := loadCLIPinnedKeys(keysPath)

@@ -158,10 +158,9 @@ func safePassiveProxyMIME(upstreamCT, catalogCT, safeName string) (string, bool)
 		return "", false
 	}
 
+	// Require an explicit allowlisted passive MIME from the upstream peer response itself;
+	// never fall back to catalog metadata when upstream omits Content-Type or serves octet-stream.
 	ct := parseBaseMIMEType(upstreamCT)
-	if ct == "" || ct == "application/octet-stream" {
-		ct = parseBaseMIMEType(catalogCT)
-	}
 
 	switch ct {
 	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif":
@@ -172,7 +171,7 @@ func safePassiveProxyMIME(upstreamCT, catalogCT, safeName string) (string, bool)
 		return ct, true
 	case "application/pdf":
 		return "application/pdf", true
-	case "text/plain", "text/markdown", "text/csv":
+	case "text/plain", "text/markdown", "text/csv", "application/json":
 		return "text/plain; charset=utf-8", true
 	}
 	return "", false
@@ -628,7 +627,7 @@ func (s *CatalogService) ProxyDownload(ctx context.Context, w http.ResponseWrite
 			safeName = "download.bin"
 		}
 	}
-	wantsInline := r != nil && r.URL != nil &&
+	wantsInline := r != nil && r.URL != nil && r.URL.Query().Get("download") != "1" &&
 		(strings.HasPrefix(r.URL.Path, "/api/v1/stream/") || r.URL.Query().Get("preview") == "1")
 
 	for _, repNodeID := range file.Replicas {
