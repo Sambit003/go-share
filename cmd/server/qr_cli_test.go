@@ -67,6 +67,7 @@ func TestDeriveTrustURLAndURLSelection(t *testing.T) {
 func TestRunQRAndStatusWithQRFlag(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("TERM_PROGRAM", "")
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/mesh/self" {
 			http.NotFound(w, r)
@@ -94,8 +95,11 @@ func TestRunQRAndStatusWithQRFlag(t *testing.T) {
 		t.Fatalf("runQR compact failed: %v", err)
 	}
 	got := out.String()
-	if !strings.Contains(got, "\x1b[38;2;0;0;0;48;2;255;255;255m") {
-		t.Fatalf("expected TrueColor ANSI QR in output, got:\n%s", got)
+	if !strings.Contains(got, "\x1b[38;5;16;48;5;231m") {
+		t.Fatalf("expected 256-color ANSI QR in output, got:\n%s", got)
+	}
+	if strings.Contains(got, ";2;") {
+		t.Fatalf("QR output must not emit 24-bit TrueColor sequences:\n%s", got)
 	}
 	for _, line := range strings.Split(got, "\n") {
 		if strings.HasPrefix(line, "\x1b[") {
@@ -127,11 +131,11 @@ func TestRunQRAndStatusWithQRFlag(t *testing.T) {
 		t.Fatalf("runStatus --qr failed: %v", err)
 	}
 	statusGot := out.String()
-	if !strings.Contains(statusGot, "Go-Share Status: RUNNING") || !strings.Contains(statusGot, "\x1b[38;2;255;255;255;48;2;0;0;0m") {
-		t.Fatalf("expected status + inverted TrueColor QR, got:\n%s", statusGot)
+	if !strings.Contains(statusGot, "Go-Share Status: RUNNING") || !strings.Contains(statusGot, "\x1b[38;5;231;48;5;16m") {
+		t.Fatalf("expected status + inverted 256-color QR, got:\n%s", statusGot)
 	}
 
-	// 4. Verify renderConnectionCard large style produces stacked layout
+	// 4. Verify renderConnectionCard large style produces stacked layout with 256-color background cells
 	out.Reset()
 	err := renderConnectionCard(&out, "Go-Share LAN Portal", "https://192.168.0.129:8443", nodeRuntimeDetails{
 		PortalURL:  "https://192.168.0.129:8443",
@@ -141,24 +145,115 @@ func TestRunQRAndStatusWithQRFlag(t *testing.T) {
 	if err != nil {
 		t.Fatalf("renderConnectionCard large: %v", err)
 	}
-	if !strings.Contains(out.String(), "\x1b[48;2;0;0;0m") {
-		t.Fatalf("expected large TrueColor QR output")
+	if !strings.Contains(out.String(), "\x1b[48;5;16m") || !strings.Contains(out.String(), "\x1b[48;5;231m") {
+		t.Fatalf("expected large 256-color QR output")
+	}
+	if strings.Contains(out.String(), ";2;") {
+		t.Fatalf("large QR output must not contain TrueColor sequences")
 	}
 }
 
-func TestRenderBrandBanner(t *testing.T) {
-	colored := renderBrandBanner("v1.2.3", true)
-	if !strings.Contains(colored, "\x1b[38;2;255;255;255;48;2;0;0;0m") {
-		t.Fatalf("expected TrueColor monochrome tile cutout in colored banner, got:\n%s", colored)
-	}
-	if !strings.Contains(colored, "Zero-cloud encrypted LAN file mesh · v1.2.3") {
-		t.Fatalf("expected subtitle with version in colored banner, got:\n%s", colored)
-	}
-	for _, line := range strings.Split(colored, "\n") {
-		if strings.HasPrefix(line, "\x1b[") {
-			t.Fatalf("banner line must start with unstyled 2-space padding: %q", line)
+func TestResolveQRStyleAppleTerminalAndSupportsTrueColor(t *testing.T) {
+	t.Run("Apple_Terminal auto-selects large style", func(t *testing.T) {
+		t.Setenv("NO_COLOR", "")
+		t.Setenv("TERM", "xterm-256color")
+		t.Setenv("TERM_PROGRAM", "Apple_Terminal")
+
+		got, err := resolveQRStyle("", false, nil)
+		if err != nil || got != qr.TerminalLarge {
+			t.Fatalf("resolveQRStyle(\"\", false) on Apple_Terminal = (%q, %v), want (%q, nil)", got, err, qr.TerminalLarge)
 		}
-	}
+
+		// Explicit styles still override Apple_Terminal default.
+		for _, tc := range []struct {
+			flag string
+			want qr.TerminalStyle
+		}{
+			{"compact", qr.TerminalCompact},
+			{"large", qr.TerminalLarge},
+			{"invert", qr.TerminalInvert},
+			{"ascii", qr.TerminalASCII},
+		} {
+			got, err := resolveQRStyle(tc.flag, false, nil)
+			if err != nil || got != tc.want {
+				t.Fatalf("resolveQRStyle(%q) on Apple_Terminal = (%q, %v), want (%q, nil)", tc.flag, got, err, tc.want)
+			}
+		}
+
+		// --no-color still resolves to ASCII.
+		got, err = resolveQRStyle("", true, nil)
+		if err != nil || got != qr.TerminalASCII {
+			t.Fatalf("resolveQRStyle(\"\", noColor=true) on Apple_Terminal = (%q, %v), want (%q, nil)", got, err, qr.TerminalASCII)
+		}
+	})
+
+	t.Run("Other terminals default to compact style", func(t *testing.T) {
+		t.Setenv("NO_COLOR", "")
+		t.Setenv("TERM", "xterm-256color")
+		t.Setenv("TERM_PROGRAM", "iTerm.app")
+
+		got, err := resolveQRStyle("", false, nil)
+		if err != nil || got != qr.TerminalCompact {
+			t.Fatalf("resolveQRStyle(\"\", false) on iTerm.app = (%q, %v), want (%q, nil)", got, err, qr.TerminalCompact)
+		}
+	})
+
+	t.Run("supportsTrueColor matrix", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			colorterm   string
+			termProgram string
+			want        bool
+		}{
+			{"truecolor-generic", "truecolor", "", true},
+			{"24bit-iterm", "24bit", "iTerm.app", true},
+			{"truecolor-uppercase", "TRUECOLOR", "ghostty", true},
+			{"apple-terminal-blocks-truecolor", "truecolor", "Apple_Terminal", false},
+			{"apple-terminal-blocks-24bit", "24bit", "Apple_Terminal", false},
+			{"unset-colorterm", "", "iTerm.app", false},
+			{"other-colorterm", "256color", "", false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("COLORTERM", tc.colorterm)
+				t.Setenv("TERM_PROGRAM", tc.termProgram)
+				if got := supportsTrueColor(); got != tc.want {
+					t.Fatalf("supportsTrueColor() with COLORTERM=%q TERM_PROGRAM=%q = %v, want %v", tc.colorterm, tc.termProgram, got, tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestRenderBrandBanner(t *testing.T) {
+	t.Run("TrueColor terminal", func(t *testing.T) {
+		t.Setenv("COLORTERM", "truecolor")
+		t.Setenv("TERM_PROGRAM", "iTerm.app")
+		colored := renderBrandBanner("v1.2.3", true)
+		if !strings.Contains(colored, "\x1b[38;2;255;255;255;48;2;0;0;0m") {
+			t.Fatalf("expected TrueColor monochrome tile cutout in colored banner, got:\n%s", colored)
+		}
+		if !strings.Contains(colored, "Zero-cloud encrypted LAN file mesh · v1.2.3") {
+			t.Fatalf("expected subtitle with version in colored banner, got:\n%s", colored)
+		}
+		for _, line := range strings.Split(colored, "\n") {
+			if strings.HasPrefix(line, "\x1b[") {
+				t.Fatalf("banner line must start with unstyled 2-space padding: %q", line)
+			}
+		}
+	})
+
+	t.Run("Apple_Terminal 256-color fallback", func(t *testing.T) {
+		t.Setenv("COLORTERM", "truecolor")
+		t.Setenv("TERM_PROGRAM", "Apple_Terminal")
+		colored := renderBrandBanner("v1.2.3", true)
+		if strings.Contains(colored, ";2;") {
+			t.Fatalf("Apple_Terminal banner must not emit 24-bit TrueColor (;2;) escapes, got:\n%s", colored)
+		}
+		if !strings.Contains(colored, "\x1b[38;5;231;48;5;16m") {
+			t.Fatalf("expected 256-color monochrome tile cutout on Apple_Terminal, got:\n%s", colored)
+		}
+	})
 
 	plain := renderBrandBanner("v1.2.3", false)
 	if strings.Contains(plain, "\x1b[") {

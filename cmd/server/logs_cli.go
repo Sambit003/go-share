@@ -132,6 +132,22 @@ func shouldUseColor(w io.Writer) bool {
 	return isInteractiveTTY(w)
 }
 
+func isAppleTerminal() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("TERM_PROGRAM")), "Apple_Terminal")
+}
+
+// supportsTrueColor reports whether the active terminal safely handles 24-bit
+// TrueColor SGR escapes (38;2;... / 48;2;...). macOS Terminal.app
+// (TERM_PROGRAM=Apple_Terminal) misparses 24-bit SGR sequences and must fall
+// back to universal 256-color SGR escapes.
+func supportsTrueColor() bool {
+	if isAppleTerminal() {
+		return false
+	}
+	ct := strings.ToLower(strings.TrimSpace(os.Getenv("COLORTERM")))
+	return ct == "truecolor" || ct == "24bit"
+}
+
 func renderLogEntry(e logging.Entry, rawJSON, useColor bool, out io.Writer) {
 	if rawJSON {
 		if e.RawJSON != "" {

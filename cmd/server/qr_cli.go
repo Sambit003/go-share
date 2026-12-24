@@ -61,7 +61,7 @@ func runQR(args []string, out, errOut io.Writer) error {
 	fs.StringVar(&ifaceName, "interface", "", "Pin QR and /trust URL to a specific local network interface (e.g. en0, eth0, utun0)")
 	fs.BoolVar(&wantTrust, "trust", false, "Encode the HTTP /trust CA onboarding URL for new devices")
 	fs.BoolVar(&wantMDNS, "mdns", false, "Encode the .local mDNS URL instead of the direct LAN IP")
-	fs.StringVar(&styleStr, "style", "", "Terminal QR rendering style: compact, large, invert, or ascii (default: compact)")
+	fs.StringVar(&styleStr, "style", "", "Terminal QR rendering style: compact, large, invert, or ascii (default: large on macOS Terminal.app, compact otherwise)")
 	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI colors (falls back to ASCII QR unless --style is set)")
 	fs.BoolVar(&noBanner, "no-banner", false, "Suppress the ASCII brand banner above the QR card")
 	fs.DurationVar(&timeout, "timeout", 3*time.Second, "HTTP probe timeout")
@@ -106,6 +106,9 @@ func resolveQRStyle(styleStr string, noColor bool, out io.Writer) (qr.TerminalSt
 	if explicit == "" {
 		if noColor || os.Getenv("NO_COLOR") != "" || strings.EqualFold(os.Getenv("TERM"), "dumb") {
 			return qr.TerminalASCII, nil
+		}
+		if isAppleTerminal() {
+			return qr.TerminalLarge, nil
 		}
 		return qr.TerminalCompact, nil
 	}

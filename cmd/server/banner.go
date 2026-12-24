@@ -24,13 +24,18 @@ var brandTileGrid = [8]string{
 	".11111111.",
 }
 
-func renderBrandTileRows() [4]string {
-	const (
+func renderBrandTileRows(trueColor bool) [4]string {
+	var (
+		whiteFGDefBG = "\x1b[38;5;231;49m"
+		whiteFGBlkBG = "\x1b[38;5;231;48;5;16m"
+		blkBG        = "\x1b[48;5;16m"
+	)
+	if trueColor {
 		whiteFGDefBG = "\x1b[38;2;255;255;255;49m"
 		whiteFGBlkBG = "\x1b[38;2;255;255;255;48;2;0;0;0m"
-		blkBG        = "\x1b[48;2;0;0;0m"
-		reset        = "\x1b[0m"
-	)
+		blkBG = "\x1b[48;2;0;0;0m"
+	}
+	const reset = "\x1b[0m"
 
 	var rows [4]string
 	for pair := 0; pair < 4; pair++ {
@@ -74,6 +79,10 @@ func renderBrandTileRows() [4]string {
 // Every line is prefixed with two unstyled spaces so column 0 always keeps the
 // terminal's default background (preventing viewport-padding bleed).
 func renderBrandBanner(version string, useColor bool) string {
+	return renderBrandBannerWithPalette(version, useColor, supportsTrueColor())
+}
+
+func renderBrandBannerWithPalette(version string, useColor, trueColor bool) string {
 	ver := strings.TrimSpace(version)
 	if ver == "" {
 		ver = buildinfo.Version
@@ -91,14 +100,19 @@ func renderBrandBanner(version string, useColor bool) string {
 		return "\n" + strings.Join(lines, "\n") + "\n"
 	}
 
-	const (
-		bright = "\x1b[1;38;2;255;255;255m"
-		dash   = "\x1b[38;2;122;130;150m"
-		muted  = "\x1b[38;2;148;163;184m"
-		reset  = "\x1b[0m"
+	var (
+		bright = "\x1b[1;38;5;231m"
+		dash   = "\x1b[38;5;103m"
+		muted  = "\x1b[38;5;146m"
 	)
+	if trueColor {
+		bright = "\x1b[1;38;2;255;255;255m"
+		dash = "\x1b[38;2;122;130;150m"
+		muted = "\x1b[38;2;148;163;184m"
+	}
+	const reset = "\x1b[0m"
 
-	tile := renderBrandTileRows()
+	tile := renderBrandTileRows(trueColor)
 	lines := []string{
 		fmt.Sprintf("  %s   %s▄▀▀▀ ▄▀▀▄     ▄▀▀▀ █  █ ▄▀▀▄ █▀▀▄ █▀▀▀%s", tile[0], bright, reset),
 		fmt.Sprintf("  %s   %s█ ▀█ █  █ %s▀▀▀%s %s▀▀▀█ █▀▀█ █▀▀█ █▄▄▀ █▀▀%s", tile[1], bright, dash, reset, bright, reset),

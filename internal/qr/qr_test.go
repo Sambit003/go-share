@@ -62,13 +62,16 @@ func TestEncodeAndRenderFormats(t *testing.T) {
 				t.Fatalf("unexpected SVG output: %s", svg[:min(len(svg), 120)])
 			}
 
-			// Verify Terminal ANSI TrueColor half-block rendering & symmetric bottom half-row
+			// Verify Terminal ANSI 256-color SGR half-block rendering & symmetric bottom half-row
 			ansi := m.RenderTerminalANSI()
-			if !strings.Contains(ansi, "\x1b[38;2;0;0;0;48;2;255;255;255m") || !strings.ContainsAny(ansi, "█▀▄") {
+			if !strings.Contains(ansi, "\x1b[38;5;16;48;5;231m") || !strings.ContainsAny(ansi, "█▀▄") {
 				t.Fatal("unexpected ANSI terminal QR output")
 			}
-			if !strings.Contains(ansi, "\x1b[38;2;255;255;255;49m▀") {
-				t.Fatal("expected symmetric trailing half-row in compact TrueColor QR output")
+			if !strings.Contains(ansi, "\x1b[38;5;231;49m▀") {
+				t.Fatal("expected symmetric trailing half-row in compact 256-color QR output")
+			}
+			if strings.Contains(ansi, ";2;") {
+				t.Fatal("compact QR output must not contain 24-bit TrueColor (;2;) escapes")
 			}
 
 			// Verify alternate styles (large, invert, ascii)
@@ -76,16 +79,24 @@ func TestEncodeAndRenderFormats(t *testing.T) {
 			if len(largeLines) != m.Size+4 || largeWidth != (m.Size+4)*2 {
 				t.Fatalf("unexpected large QR geometry: lines=%d width=%d", len(largeLines), largeWidth)
 			}
-			if !strings.Contains(strings.Join(largeLines, "\n"), "\x1b[48;2;0;0;0m") {
-				t.Fatal("expected TrueColor background codes in large QR output")
+			largeJoined := strings.Join(largeLines, "\n")
+			if !strings.Contains(largeJoined, "\x1b[48;5;16m") || !strings.Contains(largeJoined, "\x1b[48;5;231m") {
+				t.Fatal("expected 256-color background codes in large QR output")
+			}
+			if strings.Contains(largeJoined, ";2;") {
+				t.Fatal("large QR output must not contain 24-bit TrueColor (;2;) escapes")
 			}
 
 			invLines, invWidth := m.RenderTerminalLines(TerminalOptions{Style: TerminalInvert})
 			if len(invLines) != (m.Size+4+1)/2 || invWidth != m.Size+4 {
 				t.Fatalf("unexpected invert QR geometry: lines=%d width=%d", len(invLines), invWidth)
 			}
-			if !strings.Contains(invLines[0], "\x1b[38;2;255;255;255;48;2;0;0;0m") {
-				t.Fatal("expected inverted TrueColor ANSI sequence")
+			invJoined := strings.Join(invLines, "\n")
+			if !strings.Contains(invLines[0], "\x1b[38;5;231;48;5;16m") {
+				t.Fatal("expected inverted 256-color ANSI sequence")
+			}
+			if strings.Contains(invJoined, ";2;") {
+				t.Fatal("invert QR output must not contain 24-bit TrueColor (;2;) escapes")
 			}
 
 			asciiOut := m.RenderTerminal(TerminalOptions{Style: TerminalASCII})

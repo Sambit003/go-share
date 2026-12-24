@@ -3,22 +3,38 @@
 package mdns
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"syscall"
 )
 
+const mdnsMulticastTTL = 255
+
 func configureMulticastSocket(conn *net.UDPConn, ip netip.Addr) {
-	if conn == nil || !ip.Is4() {
+	if conn == nil {
 		return
 	}
 	raw, err := conn.SyscallConn()
 	if err != nil {
 		return
 	}
-	b := ip.As4()
+	hasIPv4 := ip.IsValid() && ip.Unmap().Is4()
+	var b [4]byte
+	if hasIPv4 {
+		b = ip.Unmap().As4()
+	}
 	_ = raw.Control(func(fd uintptr) {
-		_ = syscall.SetsockoptInet4Addr(int(fd), syscall.IPPROTO_IP, syscall.IP_MULTICAST_IF, b)
+		if hasIPv4 {
+			_ = syscall.SetsockoptInet4Addr(int(fd), syscall.IPPROTO_IP, syscall.IP_MULTICAST_IF, b)
+		}
+		// RFC 6762 §11: mDNS packets MUST be sent with IP TTL = 255 so Apple
+		// mDNSResponder and RFC-compliant peers accept them.
+		_ = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_MULTICAST_TTL, mdnsMulticastTTL)
 		_ = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_MULTICAST_LOOP, 1)
 	})
+}
+
+func isLocalNetworkPermissionErr(err error) bool {
+	return errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EHOSTUNREACH)
 }

@@ -1,13 +1,20 @@
 package mdns
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestDNSWireEncodingAndCompressionPointers(t *testing.T) {
@@ -143,18 +150,39 @@ func TestAdvertiserQueryBrowseUpdateAndGoodbye(t *testing.T) {
 		t.Fatalf("unexpected peer URL: %s", p.URL())
 	}
 
-	// Close MUST emit RFC 6762 goodbye packet with TTL=0
-	if err := resp.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
+	// Verify serveLoop also sent a multicast response to target (sinkConn) alongside QU=1 unicast.
 	_ = sinkConn.SetReadDeadline(time.Now().Add(time.Second))
 	n, _, err = sinkConn.ReadFrom(buf)
 	if err != nil {
-		t.Fatalf("expected TTL=0 goodbye packet on Close: %v", err)
+		t.Fatalf("expected multicast query reply at target alongside QU=1 unicast: %v", err)
 	}
-	bye, err := decodeDNSMessage(buf[:n])
-	if err != nil || len(bye.Answers) == 0 {
-		t.Fatalf("failed to decode goodbye packet: %v", err)
+	mcastReply, err := decodeDNSMessage(buf[:n])
+	if err != nil || !mcastReply.IsResponse() || len(mcastReply.Answers) < 5 {
+		t.Fatalf("unexpected multicast reply: %+v err=%v", mcastReply, err)
+	}
+
+	// Close MUST emit RFC 6762 goodbye packet with TTL=0.
+	if err := resp.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	var bye dnsMessage
+	foundGoodbye := false
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		_ = sinkConn.SetReadDeadline(deadline)
+		n, _, err = sinkConn.ReadFrom(buf)
+		if err != nil {
+			break
+		}
+		decoded, decErr := decodeDNSMessage(buf[:n])
+		if decErr == nil && len(decoded.Answers) > 0 && decoded.Answers[0].TTL == 0 {
+			bye = decoded
+			foundGoodbye = true
+			break
+		}
+	}
+	if !foundGoodbye {
+		t.Fatal("expected TTL=0 goodbye packet on Close")
 	}
 	for _, a := range bye.Answers {
 		if a.TTL != 0 {
@@ -230,5 +258,500 @@ func TestDecodeDNSNameRejectsCompressedNameExceeding255Bytes(t *testing.T) {
 	}
 	if len(strings.Split(name, ".")) != 4 {
 		t.Fatalf("expected 4 labels, got %q", name)
+	}
+}
+
+func TestSanitizeInstanceLabelUTF8Safe(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+	}{
+		{"ascii-long", strings.Repeat("a", 80)},
+		{"dots-replaced", "MacBook.Pro.local"},
+		{"japanese-3byte-runes", strings.Repeat("日", 30)}, // 90 bytes -> 21 runes = 63 bytes
+		{"emoji-4byte-runes", strings.Repeat("🚀", 20)},   // 80 bytes -> 15 runes = 60 bytes
+		{"mixed-utf8-boundary", strings.Repeat("x", 61) + "éé"},
+		{"empty-fallback", "   "},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizeInstanceLabel(tc.in)
+			if got == "" {
+				t.Fatal("sanitizeInstanceLabel returned empty string")
+			}
+			if len(got) > 63 {
+				t.Fatalf("sanitizeInstanceLabel(%q) length %d > 63: %q", tc.in, len(got), got)
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("sanitizeInstanceLabel(%q) produced invalid UTF-8: %x", tc.in, []byte(got))
+			}
+			if strings.Contains(got, ".") {
+				t.Fatalf("sanitizeInstanceLabel(%q) still contains '.': %q", tc.in, got)
+			}
+		})
+	}
+
+	if got := sanitizeInstanceLabel("   "); got != "Go-Share" {
+		t.Fatalf("expected empty fallback Go-Share, got %q", got)
+	}
+	if got := sanitizeInstanceLabel(strings.Repeat("🚀", 20)); len(got) != 60 {
+		t.Fatalf("expected 15 4-byte emoji (60 bytes), got %d bytes", len(got))
+	}
+	if got := sanitizeInstanceLabel(strings.Repeat("日", 30)); len(got) != 63 {
+		t.Fatalf("expected 21 3-byte runes (63 bytes), got %d bytes", len(got))
+	}
+}
+
+func TestStartupMultipleAnnouncementsRFC6762(t *testing.T) {
+	srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen server udp: %v", err)
+	}
+	sinkConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		_ = srvConn.Close()
+		t.Fatalf("listen sink udp: %v", err)
+	}
+	defer sinkConn.Close()
+
+	resp, err := newResponder(ServiceConfig{
+		InstanceName: "MultiAnnounce",
+		Hostname:     "goshare-multi",
+		Port:         8443,
+		IPs:          []netip.Addr{netip.MustParseAddr("192.168.1.10")},
+		TTL:          120,
+	}, srvConn, sinkConn.LocalAddr())
+	if err != nil {
+		t.Fatalf("newResponder: %v", err)
+	}
+	resp.startupAnnounceDelays = []time.Duration{15 * time.Millisecond, 25 * time.Millisecond}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := resp.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer resp.Close()
+
+	buf := make([]byte, 4096)
+	received := 0
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for received < 3 && time.Now().Before(deadline) {
+		_ = sinkConn.SetReadDeadline(deadline)
+		n, _, err := sinkConn.ReadFrom(buf)
+		if err != nil {
+			break
+		}
+		msg, err := decodeDNSMessage(buf[:n])
+		if err == nil && msg.IsResponse() && len(msg.Answers) > 0 && msg.Answers[0].TTL == 120 {
+			received++
+		}
+	}
+	if received != 3 {
+		t.Fatalf("expected 3 RFC 6762 §8.3 startup announcements, got %d", received)
+	}
+}
+
+type failingPacketConn struct {
+	net.PacketConn
+	writeErr atomic.Pointer[error]
+	writes   atomic.Int32
+}
+
+func (f *failingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	f.writes.Add(1)
+	if errPtr := f.writeErr.Load(); errPtr != nil && *errPtr != nil {
+		return 0, *errPtr
+	}
+	return f.PacketConn.WriteTo(p, addr)
+}
+
+func TestDiscoveryStatusAndWriteErrorLogging(t *testing.T) {
+	baseConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	sinkConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		_ = baseConn.Close()
+		t.Fatalf("listen sink udp: %v", err)
+	}
+	defer sinkConn.Close()
+
+	fConn := &failingPacketConn{PacketConn: baseConn}
+	sendErr := errors.New("operation not permitted")
+	fConn.writeErr.Store(&sendErr)
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	resp, err := newResponder(ServiceConfig{
+		InstanceName: "StatusBox",
+		Hostname:     "goshare-status",
+		Port:         8443,
+		IPs:          []netip.Addr{netip.MustParseAddr("192.168.1.99")},
+		Logger:       logger,
+	}, fConn, sinkConn.LocalAddr())
+	if err != nil {
+		t.Fatalf("newResponder: %v", err)
+	}
+	resp.startupAnnounceDelays = nil
+
+	// Before Start: backend off, inactive.
+	st := resp.Status()
+	if st.MDNSActive || st.Backend != "off" || st.Hostname != "goshare-status.local" {
+		t.Fatalf("unexpected pre-start status: %+v", st)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := resp.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Startup announce failed -> LastError populated, MDNSActive=false, warning logged.
+	st = resp.Status()
+	if st.MDNSActive || st.Backend != "multicast" || !strings.Contains(st.LastError, "operation not permitted") {
+		t.Fatalf("expected failed send status, got %+v", st)
+	}
+	if !strings.Contains(logBuf.String(), "mDNS packet send failed") {
+		t.Fatalf("expected warning log on WriteTo error, got %q", logBuf.String())
+	}
+
+	// Clear write error and re-announce -> MDNSActive=true, LastError cleared.
+	var nilErr error
+	fConn.writeErr.Store(&nilErr)
+	resp.UpdateIPs([]netip.Addr{netip.MustParseAddr("192.168.1.99")})
+	st = resp.Status()
+	if !st.MDNSActive || st.LastError != "" || st.IP != "192.168.1.99" {
+		t.Fatalf("expected recovered active status, got %+v", st)
+	}
+
+	// Close -> backend off, inactive.
+	if err := resp.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	st = resp.Status()
+	if st.MDNSActive || st.Backend != "off" {
+		t.Fatalf("expected closed status off, got %+v", st)
+	}
+}
+
+func TestUpdateIPsNoOpAvoidsSocketChurn(t *testing.T) {
+	sinkConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen sink: %v", err)
+	}
+	defer sinkConn.Close()
+
+	var (
+		openCalls atomic.Int32
+		opened    []*net.UDPConn
+		openMu    sync.Mutex
+	)
+	resp, err := newResponder(ServiceConfig{
+		InstanceName: "NoChurn",
+		Hostname:     "goshare-nochurn",
+		Port:         8443,
+		IPs:          []netip.Addr{netip.MustParseAddr("192.168.1.10"), netip.MustParseAddr("10.0.0.2")},
+	}, nil, sinkConn.LocalAddr())
+	if err != nil {
+		t.Fatalf("newResponder: %v", err)
+	}
+	resp.bonjourStarter = nil
+	resp.startupAnnounceDelays = nil
+	resp.socketOpener = func(preferredIPs []netip.Addr) []boundSocket {
+		openCalls.Add(1)
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			return nil
+		}
+		openMu.Lock()
+		opened = append(opened, c)
+		openMu.Unlock()
+		return []boundSocket{{conn: c, ifaceName: "en0", ip: firstIPv4(preferredIPs)}}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := resp.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer resp.Close()
+
+	if openCalls.Load() != 1 {
+		t.Fatalf("expected 1 socket open on Start, got %d", openCalls.Load())
+	}
+
+	// Same IP set (different order + duplicate) MUST NOT close/reopen sockets.
+	resp.UpdateIPs([]netip.Addr{
+		netip.MustParseAddr("10.0.0.2"),
+		netip.MustParseAddr("192.168.1.10"),
+		netip.MustParseAddr("10.0.0.2"),
+	})
+	if openCalls.Load() != 1 {
+		t.Fatalf("UpdateIPs with unchanged IP set must NOT rebind sockets; openCalls=%d", openCalls.Load())
+	}
+
+	// Actually changing the IP set MUST rebind sockets once.
+	resp.UpdateIPs([]netip.Addr{netip.MustParseAddr("192.168.1.55")})
+	if openCalls.Load() != 2 {
+		t.Fatalf("UpdateIPs with changed IP set should rebind sockets; openCalls=%d", openCalls.Load())
+	}
+	if st := resp.Status(); st.IP != "192.168.1.55" || st.Interface != "en0" {
+		t.Fatalf("unexpected status after IP change: %+v", st)
+	}
+}
+
+type fakeBonjourHandle struct {
+	closed atomic.Bool
+}
+
+func (h *fakeBonjourHandle) Close() error {
+	h.closed.Store(true)
+	return nil
+}
+
+func TestBonjourArgsAndBackendFallback(t *testing.T) {
+	args := buildBonjourArgs(ServiceConfig{
+		InstanceName: "Sambit.Mac",
+		ServiceType:  "_goshare._tcp.local.",
+		Port:         8443,
+		TXT: map[string]string{
+			"tls":     "true",
+			"api":     "/api/v1",
+			"version": "0.4.0",
+		},
+	})
+	want := []string{"-R", "Sambit-Mac", "_goshare._tcp", "local", "8443", "api=/api/v1", "tls=true", "version=0.4.0"}
+	if !slices.Equal(args, want) {
+		t.Fatalf("buildBonjourArgs() = %v, want %v", args, want)
+	}
+
+	t.Run("bonjour active and fallback on unexpected exit", func(t *testing.T) {
+		sinkConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("listen sink: %v", err)
+		}
+		defer sinkConn.Close()
+
+		resp, err := newResponder(ServiceConfig{
+			InstanceName: "MacNode",
+			Hostname:     "goshare-mac",
+			Port:         8443,
+			IPs:          []netip.Addr{netip.MustParseAddr("192.168.1.25")},
+		}, nil, sinkConn.LocalAddr())
+		if err != nil {
+			t.Fatalf("newResponder: %v", err)
+		}
+		resp.startupAnnounceDelays = nil
+		var (
+			exitFn   func(error)
+			handle   = &fakeBonjourHandle{}
+			sockOpen atomic.Int32
+		)
+		resp.bonjourStarter = func(ctx context.Context, cfg ServiceConfig, onExit func(error)) (bonjourHandle, error) {
+			exitFn = onExit
+			return handle, nil
+		}
+		resp.socketOpener = func(preferredIPs []netip.Addr) []boundSocket {
+			sockOpen.Add(1)
+			c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+			if err != nil {
+				return nil
+			}
+			return []boundSocket{{conn: c, ifaceName: "en0", ip: firstIPv4(preferredIPs)}}
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if err := resp.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer resp.Close()
+
+		st := resp.Status()
+		if !st.MDNSActive || st.Backend != "bonjour" {
+			t.Fatalf("expected bonjour active status, got %+v", st)
+		}
+		if sockOpen.Load() != 0 {
+			t.Fatalf("expected 0 multicast sockets opened while bonjour is active, got %d", sockOpen.Load())
+		}
+
+		// UpdateIPs under Bonjour should not open multicast sockets.
+		resp.UpdateIPs([]netip.Addr{netip.MustParseAddr("192.168.1.26")})
+		if sockOpen.Load() != 0 {
+			t.Fatalf("expected UpdateIPs under bonjour not to open multicast sockets, got %d", sockOpen.Load())
+		}
+
+		// Simulate unexpected dns-sd exit -> automatic fallback to pure-Go multicast.
+		exitFn(errors.New("dns-sd terminated unexpectedly"))
+		st = resp.Status()
+		if !st.MDNSActive || st.Backend != "multicast" || sockOpen.Load() != 1 {
+			t.Fatalf("expected fallback to multicast after bonjour exit, status=%+v sockOpen=%d", st, sockOpen.Load())
+		}
+	})
+
+	t.Run("bonjour startup error falls back immediately to multicast", func(t *testing.T) {
+		sinkConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("listen sink: %v", err)
+		}
+		defer sinkConn.Close()
+
+		resp, err := newResponder(ServiceConfig{
+			InstanceName: "MacFallback",
+			Hostname:     "goshare-mac-fb",
+			Port:         8443,
+			IPs:          []netip.Addr{netip.MustParseAddr("192.168.1.30")},
+		}, nil, sinkConn.LocalAddr())
+		if err != nil {
+			t.Fatalf("newResponder: %v", err)
+		}
+		resp.startupAnnounceDelays = nil
+		resp.bonjourStarter = func(ctx context.Context, cfg ServiceConfig, onExit func(error)) (bonjourHandle, error) {
+			return nil, errors.New("dns-sd missing")
+		}
+		resp.socketOpener = func(preferredIPs []netip.Addr) []boundSocket {
+			c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+			if err != nil {
+				return nil
+			}
+			return []boundSocket{{conn: c, ifaceName: "en0", ip: firstIPv4(preferredIPs)}}
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if err := resp.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer resp.Close()
+
+		if st := resp.Status(); !st.MDNSActive || st.Backend != "multicast" {
+			t.Fatalf("expected multicast fallback status, got %+v", st)
+		}
+	})
+}
+
+func TestBrowseFollowUpSRVTXTAAndMulticastReceive(t *testing.T) {
+	// Simulate an mDNSResponder/Avahi peer that replies in 3 separate stages:
+	//   1) PTR query -> PTR-only answer (no SRV, TXT, or A)
+	//   2) Follow-up SRV/TXT query -> SRV + TXT (no A)
+	//   3) Follow-up A/AAAA query -> A record
+	// Also deliver responses ONLY to a separate multicast-listener socket (not the
+	// ephemeral query socket) to prove browseMultiConn hears multicast replies even
+	// when a stateful firewall drops unicast replies to ephemeral ports.
+	mockServer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen mock server: %v", err)
+	}
+	defer mockServer.Close()
+
+	sendSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen send sock: %v", err)
+	}
+	defer sendSock.Close()
+
+	mcastRecvSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen mcast recv sock: %v", err)
+	}
+	defer mcastRecvSock.Close()
+
+	const (
+		svcFQDN  = "_goshare._tcp.local"
+		instFQDN = "MacBook-Air._goshare._tcp.local"
+		hostFQDN = "MacBook-Air.local"
+	)
+
+	var (
+		sawPTR atomic.Bool
+		sawSRV atomic.Bool
+		sawA   atomic.Bool
+	)
+	doneServer := make(chan struct{})
+	go func() {
+		defer close(doneServer)
+		buf := make([]byte, 4096)
+		for {
+			_ = mockServer.SetReadDeadline(time.Now().Add(600 * time.Millisecond))
+			n, _, err := mockServer.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			qMsg, err := decodeDNSMessage(buf[:n])
+			if err != nil || qMsg.IsResponse() {
+				continue
+			}
+			var answers []dnsRecord
+			for _, q := range qMsg.Questions {
+				qName := normalizeDNSName(q.Name)
+				switch {
+				case qName == svcFQDN && q.Type == typePTR:
+					sawPTR.Store(true)
+					ptrRData, _ := encodeDNSName(instFQDN)
+					answers = append(answers, dnsRecord{
+						Name: svcFQDN, Type: typePTR, Class: classIN, TTL: 120, RData: ptrRData,
+					})
+				case qName == normalizeDNSName(instFQDN) && q.Type == typeSRV:
+					sawSRV.Store(true)
+					srvRData, _ := encodeSRVRData(0, 0, 8443, hostFQDN)
+					answers = append(answers, dnsRecord{
+						Name: instFQDN, Type: typeSRV, Class: classIN, CacheFlush: true, TTL: 120, RData: srvRData,
+					})
+				case qName == normalizeDNSName(instFQDN) && q.Type == typeTXT:
+					txtRData := encodeTXTRData(map[string]string{"tls": "true", "node_id": "abc123", "os": "darwin"})
+					answers = append(answers, dnsRecord{
+						Name: instFQDN, Type: typeTXT, Class: classIN, CacheFlush: true, TTL: 120, RData: txtRData,
+					})
+				case qName == normalizeDNSName(hostFQDN) && q.Type == typeA:
+					sawA.Store(true)
+					rt, aRData := encodeAddrRData(netip.MustParseAddr("192.168.1.77"))
+					answers = append(answers, dnsRecord{
+						Name: hostFQDN, Type: rt, Class: classIN, CacheFlush: true, TTL: 120, RData: aRData,
+					})
+				}
+			}
+			if len(answers) > 0 {
+				wire, err := encodeDNSMessage(dnsMessage{Flags: flagResponseAA, Answers: answers})
+				if err == nil {
+					// Deliver exclusively to the multicast receive socket.
+					_, _ = mockServer.WriteTo(wire, mcastRecvSock.LocalAddr())
+				}
+			}
+		}
+	}()
+
+	peers, err := browseMultiConn(
+		context.Background(),
+		[]net.PacketConn{sendSock},
+		[]net.PacketConn{mcastRecvSock},
+		mockServer.LocalAddr(),
+		DefaultServiceType,
+		350*time.Millisecond,
+	)
+	_ = mockServer.Close()
+	<-doneServer
+
+	if err != nil {
+		t.Fatalf("browseMultiConn: %v", err)
+	}
+	if !sawPTR.Load() || !sawSRV.Load() || !sawA.Load() {
+		t.Fatalf("expected PTR + follow-up SRV + follow-up A queries, got ptr=%v srv=%v a=%v", sawPTR.Load(), sawSRV.Load(), sawA.Load())
+	}
+	if len(peers) != 1 {
+		t.Fatalf("expected 1 resolved peer from PTR-only initial response, got %d (%+v)", len(peers), peers)
+	}
+	p := peers[0]
+	if p.InstanceName != "MacBook-Air" || p.Hostname != "MacBook-Air.local" || p.Port != 8443 {
+		t.Fatalf("unexpected resolved peer metadata: %+v", p)
+	}
+	if p.TXT["os"] != "darwin" || p.TXT["node_id"] != "abc123" || p.TXT["tls"] != "true" {
+		t.Fatalf("unexpected resolved peer TXT: %+v", p.TXT)
+	}
+	if len(p.Addrs) != 1 || p.Addrs[0] != netip.MustParseAddr("192.168.1.77") {
+		t.Fatalf("expected resolved peer IP 192.168.1.77, got %v", p.Addrs)
 	}
 }

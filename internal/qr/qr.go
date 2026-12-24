@@ -649,13 +649,13 @@ func (m *Matrix) RenderSVG(modulePx, quietZone int) string {
 type TerminalStyle string
 
 const (
-	// TerminalCompact uses Unicode half-blocks with 24-bit TrueColor (#000000 on #FFFFFF)
+	// TerminalCompact uses Unicode half-blocks with universal 256-color SGR (#000000 on #FFFFFF)
 	// and a symmetric bottom half-row quiet zone.
 	TerminalCompact TerminalStyle = "compact"
 	// TerminalLarge renders each module as a double-width colored cell ("  ") with zero
-	// Unicode glyph seam lines on terminals with custom line-height.
+	// Unicode glyph seam lines on terminals with custom line-height (e.g. macOS Terminal.app).
 	TerminalLarge TerminalStyle = "large"
-	// TerminalInvert uses Unicode half-blocks with crisp TrueColor #FFFFFF modules on #000000.
+	// TerminalInvert uses Unicode half-blocks with universal 256-color SGR #FFFFFF modules on #000000.
 	TerminalInvert TerminalStyle = "invert"
 	// TerminalASCII renders plain ASCII ("##" / "  ") with no ANSI escape codes.
 	TerminalASCII TerminalStyle = "ascii"
@@ -722,9 +722,12 @@ func (m *Matrix) RenderTerminalLines(opts TerminalOptions) ([]string, int) {
 		return lines, total * 2
 
 	case TerminalLarge:
+		// 256-color SGR indices 16 (#000000) and 231 (#FFFFFF) avoid theme palette
+		// remapping and render cleanly on terminals without 24-bit TrueColor (such as
+		// macOS Terminal.app, which misparses ";2;" sequences).
 		const (
-			bgDark  = "\x1b[48;2;0;0;0m"
-			bgLight = "\x1b[48;2;255;255;255m"
+			bgDark  = "\x1b[48;5;16m"
+			bgLight = "\x1b[48;5;231m"
 		)
 		lines := make([]string, 0, total)
 		for y := 0; y < total; y++ {
@@ -749,12 +752,14 @@ func (m *Matrix) RenderTerminalLines(opts TerminalOptions) ([]string, int) {
 		return lines, total * 2
 
 	default:
-		// Half-block TrueColor rendering (compact or invert) with symmetric bottom half-row.
+		// Half-block 256-color SGR rendering (compact or invert) with symmetric bottom half-row.
+		// Indices 16 (#000000) and 231 (#FFFFFF) work reliably across Apple Terminal, iTerm2,
+		// Ghostty, Windows Terminal, tmux, screen, and SSH.
 		const (
-			pairNormal   = "\x1b[38;2;0;0;0;48;2;255;255;255m"
-			pairInvert   = "\x1b[38;2;255;255;255;48;2;0;0;0m"
-			fgDarkDefBG  = "\x1b[38;2;0;0;0;49m"
-			fgLightDefBG = "\x1b[38;2;255;255;255;49m"
+			pairNormal   = "\x1b[38;5;16;48;5;231m"
+			pairInvert   = "\x1b[38;5;231;48;5;16m"
+			fgDarkDefBG  = "\x1b[38;5;16;49m"
+			fgLightDefBG = "\x1b[38;5;231;49m"
 		)
 		inverted := style == TerminalInvert
 		pairSeq := pairNormal
@@ -818,7 +823,7 @@ func (m *Matrix) RenderTerminal(opts TerminalOptions) string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
-// RenderTerminalANSI renders the QR code using compact TrueColor UTF-8 half-block characters
+// RenderTerminalANSI renders the QR code using compact 256-color SGR UTF-8 half-block characters
 // with a symmetric white quiet zone so phones can scan directly from any terminal theme.
 func (m *Matrix) RenderTerminalANSI() string {
 	return m.RenderTerminal(TerminalOptions{Style: TerminalCompact, QuietZone: 2})

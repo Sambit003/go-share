@@ -90,13 +90,23 @@ func MDNSHostnameForHost(host string) string {
 	return prefix + label
 }
 
-// DefaultNodeName returns a human-friendly node display name derived from os.Hostname().
+func nodeNameFromHost(host string) string {
+	trimmed := strings.TrimSpace(host)
+	trimmed = strings.TrimSuffix(trimmed, ".")
+	if len(trimmed) >= len(".local") && strings.EqualFold(trimmed[len(trimmed)-len(".local"):], ".local") {
+		trimmed = strings.TrimSpace(trimmed[:len(trimmed)-len(".local")])
+	}
+	if trimmed != "" && !strings.EqualFold(trimmed, "localhost") {
+		return trimmed
+	}
+	return "Go-Share"
+}
+
+// DefaultNodeName returns a human-friendly node display name derived from os.Hostname(),
+// stripping any trailing ".local" suffix commonly appended on macOS.
 func DefaultNodeName() string {
 	if host, err := os.Hostname(); err == nil {
-		trimmed := strings.TrimSpace(host)
-		if trimmed != "" && !strings.EqualFold(trimmed, "localhost") {
-			return trimmed
-		}
+		return nodeNameFromHost(host)
 	}
 	return "Go-Share"
 }
