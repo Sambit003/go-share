@@ -390,9 +390,11 @@ See [`.env.example`](../.env.example) for the complete reference. Environment va
 | `HTTP_ADDR` | `:8443` *(TLS)* / `:8080` | Primary server bind port |
 | `HTTP_REDIRECT_ADDR` | `:8080` | Plain HTTP → HTTPS redirect & `/trust` phone onboarding port |
 | `BIND_MODE` | `lan` | `lan`, `loopback`, `all`, or `interface:<name>` |
+| `PREFERRED_INTERFACE` | *(auto)* | Pin a specific interface (e.g. `en0`, `eth0`, `utun0`) as the primary advertised URL/QR while still listening on all LAN/loopback addresses |
+| `PUBLIC_BASE_URL` | *(auto)* | Pin an explicit primary advertised/QR base URL (e.g. `https://10.0.0.5:8443` or `https://goshare-mac.local:8443`) |
 | `LAN_ONLY` | `true` | Enforce private LAN / VPN / loopback CIDR allowlist |
 | `TLS_MODE` | `auto` | `auto` (Dual-CA PQC LAN PKI), `custom`, or `off` |
-| `TLS_ALLOW_CGNAT` | `false` | Opt-in to include `100.64.0.0/10` (Tailscale/CGNAT) in Sub-CA Name Constraints |
+| `TLS_ALLOW_CGNAT` | `false` | Opt-in to include `100.64.0.0/10` & VPN/tailnet interfaces (`utun*`, `tailscale*`, `wg*`) in reachable URLs, TLS SANs, and Sub-CA Name Constraints |
 | `PQC_PROFILE` | `hybrid` | `hybrid` (`X25519MLKEM768` / `SecP384r1MLKEM1024`) or `cnsa2` (strict) |
 | `CLIPBOARD_SYNC` | `false` | Start built-in native OS clipboard bridge active on boot (`--clip-sync`) |
 | `DB_DRIVER` | `local` | `local` (embedded CRC32C WAL), `postgres` (`-tags postgres`), or `memory` |
@@ -403,5 +405,5 @@ See [`.env.example`](../.env.example) for the complete reference. Environment va
 * **`tls: unknown certificate` in server logs when opening from phone/browser:** Your device hasn't trusted the local Root CA yet. Run `go-share trust-ca` on desktop or open `http://<lan-ip>:8080/trust` on your phone (and on iOS, remember **Settings → General → About → Certificate Trust Settings**).
 * **`.local` mDNS URL doesn't resolve on Windows/Android:** Use the direct LAN IP printed in the startup banner (`https://192.168.x.x:8443`) or `https://127.0.0.1:8443` locally.
 * **Windows Firewall blocking phone access:** Allow inbound TCP `8443` and `8080` (and UDP `5353` for mDNS) on Private networks for `go-share.exe`.
-* **Using Tailscale / ZeroTier across subnets:** Set `TLS_ALLOW_CGNAT=true` in `go-share.env`, restart, and rotate Sub-CA/Root CA so `100.64.0.0/10` is permitted by Name Constraints.
+* **Using Tailscale / ZeroTier across subnets:** Set `TLS_ALLOW_CGNAT=true` in `go-share.env`, restart, and rotate Sub-CA/Root CA so `100.64.0.0/10` is permitted by Name Constraints and VPN/tailnet interfaces (`utun*`, `tailscale*`, `wg*`) are included in reachable URLs and TLS SANs. On multi-homed machines, you can also set `PREFERRED_INTERFACE=<name>` or `PUBLIC_BASE_URL=<url>`, or run `go-share qr --interface <name>`.
 * **Windows 11 right-click menu:** Classic HKCU Explorer verbs appear under **Show more options** (or `Shift + Right-Click`).

@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
+	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/qr"
 )
@@ -170,5 +173,98 @@ func TestRenderBrandBanner(t *testing.T) {
 	printBrandBanner(&nonTTY, false, false)
 	if nonTTY.Len() != 0 {
 		t.Fatalf("expected printBrandBanner to stay silent on non-TTY writer, got %q", nonTTY.String())
+	}
+}
+
+func TestPublicBaseURLAndInterfaceOverride(t *testing.T) {
+	// 1. Explicitly configured PUBLIC_BASE_URL (even a .local mDNS hostname) must be honored by QR/trust derivation.
+	details := nodeRuntimeDetails{
+		PublicBaseURL: "https://goshare-mac.local:8443",
+		RedirectAddr:  ":8080",
+	}
+	populateDerivedURLs(&details, []string{
+		"https://goshare-mac.local:8443",
+		"https://10.171.5.20:8443",
+		"https://127.0.0.1:8443",
+	})
+	if details.PortalURL != "https://goshare-mac.local:8443" {
+		t.Fatalf("expected pinned PUBLIC_BASE_URL to win over LAN IP, got %q", details.PortalURL)
+	}
+	if details.TrustURL != "http://goshare-mac.local:8080/trust" {
+		t.Fatalf("expected TrustURL derived from pinned PUBLIC_BASE_URL, got %q", details.TrustURL)
+	}
+
+	// 2. --interface override selects the pinned interface IP (preferring IPv4) and updates TrustURL.
+	eps := []lan.Endpoint{
+		{InterfaceName: "en0", Addr: netip.MustParseAddr("10.171.5.20"), Class: lan.ClassLAN, DefaultRoute: true},
+		{InterfaceName: "utun0", Addr: netip.MustParseAddr("fd7a:115c:a1e0::42"), Class: lan.ClassVPN},
+		{InterfaceName: "utun0", Addr: netip.MustParseAddr("100.92.1.5"), Class: lan.ClassVPN},
+	}
+	if err := applyInterfaceOverride(&details, "utun0", eps); err != nil {
+		t.Fatalf("applyInterfaceOverride(utun0): %v", err)
+	}
+	if details.PortalURL != "https://100.92.1.5:8443" {
+		t.Fatalf("expected utun0 IPv4 PortalURL, got %q", details.PortalURL)
+	}
+	if details.TrustURL != "http://100.92.1.5:8080/trust" {
+		t.Fatalf("expected utun0 TrustURL, got %q", details.TrustURL)
+	}
+	if err := applyInterfaceOverride(&details, "missing9", eps); err == nil || !strings.Contains(err.Error(), "en0") {
+		t.Fatalf("expected descriptive error listing available interfaces, got %v", err)
+	}
+
+	// 3. Reject conflicting --interface and --mdns flags on both qr and status.
+	var out, errOut bytes.Buffer
+	if err := runQR([]string{"--interface", "en0", "--mdns"}, &out, &errOut); err == nil {
+		t.Fatal("expected runQR to reject --interface combined with --mdns")
+	}
+	if err := runStatus([]string{"--interface", "en0", "--mdns"}, &out, &errOut); err == nil {
+		t.Fatal("expected runStatus to reject --interface combined with --mdns")
+	}
+}
+
+func TestSelectTLSAndMDNSIPsExcludesBridgeAndTailnetByDefault(t *testing.T) {
+	eps := []lan.Endpoint{
+		{InterfaceName: "bridge100", Addr: netip.MustParseAddr("192.168.64.1"), Class: lan.ClassifyInterface("bridge100", netip.MustParseAddr("192.168.64.1"))},
+		{InterfaceName: "vmenet0", Addr: netip.MustParseAddr("192.168.64.2"), Class: lan.ClassifyInterface("vmenet0", netip.MustParseAddr("192.168.64.2"))},
+		{InterfaceName: "en0", Addr: netip.MustParseAddr("10.171.5.20"), Class: lan.ClassifyInterface("en0", netip.MustParseAddr("10.171.5.20")), DefaultRoute: true},
+		{InterfaceName: "utun0", Addr: netip.MustParseAddr("100.92.1.5"), Class: lan.ClassifyInterface("utun0", netip.MustParseAddr("100.92.1.5"))},
+		{InterfaceName: "utun0", Addr: netip.MustParseAddr("fd7a:115c:a1e0::42"), Class: lan.ClassifyInterface("utun0", netip.MustParseAddr("fd7a:115c:a1e0::42"))},
+		{InterfaceName: "lo0", Addr: netip.MustParseAddr("127.0.0.1"), Class: lan.ClassLoopback},
+	}
+
+	// Default (TLS_ALLOW_CGNAT=false): only en0 + loopback in TLS SANs, only en0 in mDNS.
+	tlsIPs := selectTLSIPs(eps, ":8443", "", lan.AdvertiseOptions{})
+	if !slices.Contains(tlsIPs, netip.MustParseAddr("10.171.5.20")) || !slices.Contains(tlsIPs, netip.MustParseAddr("127.0.0.1")) {
+		t.Fatalf("expected en0 and loopback in TLS IPs, got %v", tlsIPs)
+	}
+	for _, excluded := range []string{"192.168.64.1", "192.168.64.2", "100.92.1.5", "fd7a:115c:a1e0::42"} {
+		if slices.Contains(tlsIPs, netip.MustParseAddr(excluded)) {
+			t.Fatalf("unexpected non-LAN IP %s in default TLS IPs: %v", excluded, tlsIPs)
+		}
+	}
+
+	mdnsIPs := selectMDNSIPs(eps, ":8443", lan.AdvertiseOptions{})
+	if len(mdnsIPs) != 1 || mdnsIPs[0] != netip.MustParseAddr("10.171.5.20") {
+		t.Fatalf("expected only en0 in mDNS IPs, got %v", mdnsIPs)
+	}
+
+	// With TLS_ALLOW_CGNAT=true: utun0 IPv4+IPv6 added to TLS SANs, bridge100 still excluded, mDNS stays physical LAN only.
+	cgnatTLS := selectTLSIPs(eps, ":8443", "", lan.AdvertiseOptions{IncludeVPN: true})
+	if !slices.Contains(cgnatTLS, netip.MustParseAddr("100.92.1.5")) || !slices.Contains(cgnatTLS, netip.MustParseAddr("fd7a:115c:a1e0::42")) {
+		t.Fatalf("expected tailnet IPs in TLS IPs when IncludeVPN=true, got %v", cgnatTLS)
+	}
+	if slices.Contains(cgnatTLS, netip.MustParseAddr("192.168.64.1")) {
+		t.Fatalf("bridge100 must stay excluded even when IncludeVPN=true: %v", cgnatTLS)
+	}
+	cgnatMDNS := selectMDNSIPs(eps, ":8443", lan.AdvertiseOptions{IncludeVPN: true})
+	if len(cgnatMDNS) != 1 || cgnatMDNS[0] != netip.MustParseAddr("10.171.5.20") {
+		t.Fatalf("mDNS should stay physical LAN only even with IncludeVPN=true, got %v", cgnatMDNS)
+	}
+
+	// Explicit IP in PUBLIC_BASE_URL is also included in TLS IPs (e.g. Docker Desktop port-publishing).
+	pubTLS := selectTLSIPs(eps, ":8443", "https://192.168.1.50:8443", lan.AdvertiseOptions{})
+	if !slices.Contains(pubTLS, netip.MustParseAddr("192.168.1.50")) {
+		t.Fatalf("expected PUBLIC_BASE_URL IP in TLS IPs, got %v", pubTLS)
 	}
 }

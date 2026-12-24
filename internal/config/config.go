@@ -37,11 +37,12 @@ type Config struct {
 	RateLimitRPS       float64
 	RateLimitBurst     int
 
-	BindMode        string
-	LANOnly         bool
-	LANAllowedCIDRs []netip.Prefix
-	TrustedProxies  []netip.Prefix
-	PublicBaseURL   string
+	BindMode           string
+	PreferredInterface string
+	LANOnly            bool
+	LANAllowedCIDRs    []netip.Prefix
+	TrustedProxies     []netip.Prefix
+	PublicBaseURL      string
 
 	NodeName         string
 	MDNSEnabled      bool
@@ -144,8 +145,9 @@ func Load(envFiles ...string) (Config, error) {
 		LogLevel:         getEnv("LOG_LEVEL", "info"),
 		LogFormat:        getEnv("LOG_FORMAT", "text"),
 		LogFile:          getEnv("LOG_FILE", ""),
-		BindMode:         getEnv("BIND_MODE", "lan"),
-		PublicBaseURL:    getEnv("PUBLIC_BASE_URL", ""),
+		BindMode:           getEnv("BIND_MODE", "lan"),
+		PreferredInterface: getEnv("PREFERRED_INTERFACE", ""),
+		PublicBaseURL:      getEnv("PUBLIC_BASE_URL", ""),
 		NodeName:         nodeName,
 		MDNSHostname:     getEnv("MDNS_HOSTNAME", mesh.DefaultMDNSHostname()),
 		MDNSInstanceName: getEnv("MDNS_INSTANCE_NAME", defaultInstance),

@@ -18,25 +18,27 @@ import (
 	"time"
 
 	"go-share/internal/config"
+	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/qr"
 	"go-share/internal/tlsutil"
 )
 
 type nodeRuntimeDetails struct {
-	Info         *mesh.NodeInfo
-	TargetURL    string
-	ConfigPath   string
-	TLSMode      string
-	PQCProfile   string
-	CASHA256     string
-	RedirectAddr string
-	PortalURL    string
-	MDNSURL      string
-	LocalURL     string
-	TrustURL     string
-	PID          int
-	LogFile      string
+	Info          *mesh.NodeInfo
+	TargetURL     string
+	PublicBaseURL string
+	ConfigPath    string
+	TLSMode       string
+	PQCProfile    string
+	CASHA256      string
+	RedirectAddr  string
+	PortalURL     string
+	MDNSURL       string
+	LocalURL      string
+	TrustURL      string
+	PID           int
+	LogFile       string
 }
 
 func runQR(args []string, out, errOut io.Writer) error {
@@ -46,6 +48,7 @@ func runQR(args []string, out, errOut io.Writer) error {
 	var (
 		baseURL    string
 		configPath string
+		ifaceName  string
 		wantTrust  bool
 		wantMDNS   bool
 		styleStr   string
@@ -55,6 +58,7 @@ func runQR(args []string, out, errOut io.Writer) error {
 	)
 	fs.StringVar(&baseURL, "url", "", "Target server base URL (auto-detected from config if omitted)")
 	fs.StringVar(&configPath, "config", "", "Path to configuration file")
+	fs.StringVar(&ifaceName, "interface", "", "Pin QR and /trust URL to a specific local network interface (e.g. en0, eth0, utun0)")
 	fs.BoolVar(&wantTrust, "trust", false, "Encode the HTTP /trust CA onboarding URL for new devices")
 	fs.BoolVar(&wantMDNS, "mdns", false, "Encode the .local mDNS URL instead of the direct LAN IP")
 	fs.StringVar(&styleStr, "style", "", "Terminal QR rendering style: compact, large, invert, or ascii (default: compact)")
@@ -63,6 +67,9 @@ func runQR(args []string, out, errOut io.Writer) error {
 	fs.DurationVar(&timeout, "timeout", 3*time.Second, "HTTP probe timeout")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if strings.TrimSpace(ifaceName) != "" && wantMDNS {
+		return errors.New("cannot combine --interface and --mdns")
 	}
 
 	style, err := resolveQRStyle(styleStr, noColor, out)
@@ -73,6 +80,15 @@ func runQR(args []string, out, errOut io.Writer) error {
 	details, err := inspectRunningNode(baseURL, configPath, timeout)
 	if err != nil {
 		return fmt.Errorf("could not reach running go-share server (%v); start it with `go-share start` or `go-share serve`", err)
+	}
+	if strings.TrimSpace(ifaceName) != "" {
+		eps, dErr := lan.DiscoverEndpoints()
+		if dErr != nil {
+			return fmt.Errorf("discover network interfaces: %w", dErr)
+		}
+		if err := applyInterfaceOverride(&details, ifaceName, eps); err != nil {
+			return err
+		}
 	}
 
 	title, qrURL, err := pickQRTargetURL(details, wantTrust, wantMDNS)
@@ -109,6 +125,7 @@ func inspectRunningNode(baseURL, configPath string, timeout time.Duration) (node
 	var caPEM []byte
 	if cfgUsed != "" {
 		if cfg, err := config.Load(cfgUsed); err == nil {
+			details.PublicBaseURL = strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/")
 			details.TLSMode = string(cfg.TLSMode)
 			details.PQCProfile = string(cfg.PQCProfile)
 			details.RedirectAddr = cfg.HTTPRedirectAddr
@@ -142,12 +159,15 @@ func inspectRunningNode(baseURL, configPath string, timeout time.Duration) (node
 }
 
 func populateDerivedURLs(details *nodeRuntimeDetails, urls []string) {
+	pinnedPublic := strings.TrimRight(strings.TrimSpace(details.PublicBaseURL), "/")
+	if pinnedPublic != "" {
+		details.PortalURL = pinnedPublic
+	}
 	for _, raw := range urls {
 		u := strings.TrimSpace(raw)
 		if u == "" {
 			continue
 		}
-		lower := strings.ToLower(u)
 		parsed, err := url.Parse(u)
 		host := ""
 		if err == nil {
@@ -165,15 +185,14 @@ func populateDerivedURLs(details *nodeRuntimeDetails, urls []string) {
 			if details.MDNSURL == "" {
 				details.MDNSURL = u
 			}
-			if details.PortalURL == "" {
+			if pinnedPublic == "" && details.PortalURL == "" {
 				details.PortalURL = u
 			}
 			continue
 		}
-		if details.PortalURL == "" || strings.HasSuffix(strings.ToLower(details.PortalURL), ".local") || strings.Contains(strings.ToLower(details.PortalURL), ".local:") {
+		if pinnedPublic == "" && (details.PortalURL == "" || strings.HasSuffix(strings.ToLower(details.PortalURL), ".local") || strings.Contains(strings.ToLower(details.PortalURL), ".local:")) {
 			details.PortalURL = u
 		}
-		_ = lower
 	}
 	if details.PortalURL == "" {
 		if len(urls) > 0 {
@@ -185,6 +204,61 @@ func populateDerivedURLs(details *nodeRuntimeDetails, urls []string) {
 	if details.TrustURL == "" && strings.HasPrefix(strings.ToLower(details.PortalURL), "https://") {
 		details.TrustURL = deriveTrustURL(details.PortalURL, details.RedirectAddr)
 	}
+}
+
+func applyInterfaceOverride(details *nodeRuntimeDetails, ifaceName string, endpoints []lan.Endpoint) error {
+	target := strings.TrimSpace(ifaceName)
+	if target == "" {
+		return nil
+	}
+	var chosen *lan.Endpoint
+	seenIfaces := make(map[string]struct{}, len(endpoints))
+	avail := make([]string, 0, len(endpoints))
+	for i := range endpoints {
+		ep := endpoints[i]
+		if _, ok := seenIfaces[ep.InterfaceName]; !ok {
+			seenIfaces[ep.InterfaceName] = struct{}{}
+			avail = append(avail, ep.InterfaceName)
+		}
+		if strings.EqualFold(ep.InterfaceName, target) {
+			if chosen == nil || (!chosen.Addr.Is4() && ep.Addr.Is4()) {
+				c := ep
+				chosen = &c
+			}
+		}
+	}
+	if chosen == nil {
+		if len(avail) == 0 {
+			return fmt.Errorf("interface %q not found among active network interfaces", target)
+		}
+		return fmt.Errorf("interface %q not found (active interfaces: %s)", target, strings.Join(avail, ", "))
+	}
+
+	baseRef := details.PortalURL
+	if baseRef == "" {
+		baseRef = details.TargetURL
+	}
+	parsed, err := url.Parse(strings.TrimSpace(baseRef))
+	if err != nil || parsed.Scheme == "" {
+		return fmt.Errorf("cannot derive scheme/port from server URL %q", baseRef)
+	}
+	host := chosen.Addr.String()
+	var hostPort string
+	if p := parsed.Port(); p != "" {
+		hostPort = net.JoinHostPort(host, p)
+	} else if strings.Contains(host, ":") {
+		hostPort = "[" + host + "]"
+	} else {
+		hostPort = host
+	}
+
+	details.PortalURL = fmt.Sprintf("%s://%s", parsed.Scheme, hostPort)
+	if strings.EqualFold(parsed.Scheme, "https") {
+		details.TrustURL = deriveTrustURL(details.PortalURL, details.RedirectAddr)
+	} else {
+		details.TrustURL = ""
+	}
+	return nil
 }
 
 func deriveTrustURL(portalURL, redirectAddr string) string {

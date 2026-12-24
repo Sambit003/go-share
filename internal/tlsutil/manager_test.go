@@ -138,6 +138,28 @@ func TestManagerHybridPQCTLS13AndCAPersistence(t *testing.T) {
 	if mgr2.Info().CAFingerprintSHA256 != info.CAFingerprintSHA256 {
 		t.Fatal("Root CA must remain unchanged when leaf SANs rotate")
 	}
+
+	// Removing stale IPs (e.g. a previously-included bridge/tailnet IP after upgrade) MUST prune them from the leaf SANs.
+	reissuedPrune, err := mgr2.RefreshSANs([]string{"localhost", "goshare.local"}, []netip.Addr{
+		netip.MustParseAddr("10.0.0.77"),
+		netip.MustParseAddr("192.168.64.1"),
+		netip.MustParseAddr("fd7a:115c:a1e0::42"),
+	})
+	if err != nil || !reissuedPrune {
+		t.Fatalf("expected reissue when adding bridge/tailnet IPs: reissued=%v err=%v", reissuedPrune, err)
+	}
+	reissuedClean, err := mgr2.RefreshSANs([]string{"localhost", "goshare.local"}, []netip.Addr{netip.MustParseAddr("10.0.0.77")})
+	if err != nil || !reissuedClean {
+		t.Fatalf("expected leaf reissue to prune removed SAN IPs: reissued=%v err=%v", reissuedClean, err)
+	}
+	for _, sanIP := range mgr2.Info().SANIPs {
+		if sanIP == "192.168.64.1" || sanIP == "fd7a:115c:a1e0::42" {
+			t.Fatalf("stale SAN IP %q was not pruned: %v", sanIP, mgr2.Info().SANIPs)
+		}
+	}
+	if mgr2.Info().CAFingerprintSHA256 != info.CAFingerprintSHA256 {
+		t.Fatal("Root CA must remain unchanged when pruning stale leaf SANs")
+	}
 }
 
 func TestManagerCNSA2StrictMLKEM1024AndAutoRenewal(t *testing.T) {

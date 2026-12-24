@@ -29,6 +29,20 @@ type Endpoint struct {
 	Prefix        netip.Prefix   `json:"prefix"`
 	Class         InterfaceClass `json:"class"`
 	Preferred     bool           `json:"preferred"`
+	DefaultRoute  bool           `json:"default_route,omitempty"`
+}
+
+// AdvertiseOptions controls how discovered endpoints are filtered and prioritized
+// when building reachable URLs, TLS certificate SANs, and mDNS records.
+type AdvertiseOptions struct {
+	// IncludeVPN includes ClassVPN endpoints (e.g. Tailscale/WireGuard/utun/CGNAT).
+	// Disabled by default so private LAN URLs and TLS SANs exclude tunnel interfaces
+	// unless explicitly opted in (for example via TLS_ALLOW_CGNAT=true).
+	IncludeVPN bool
+
+	// PreferredInterface optionally pins a specific OS interface name (case-insensitive,
+	// e.g. "en0", "eth0", "utun0") as the primary advertised interface.
+	PreferredInterface string
 }
 
 var (
@@ -36,11 +50,15 @@ var (
 	prefixRFC1918_172 = netip.MustParsePrefix("172.16.0.0/12")
 	prefixRFC1918_192 = netip.MustParsePrefix("192.168.0.0/16")
 	prefixCGNAT       = netip.MustParsePrefix("100.64.0.0/10")
+	prefixTailscale6  = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 	prefixLoopback4   = netip.MustParsePrefix("127.0.0.0/8")
 	prefixLinkLocal4  = netip.MustParsePrefix("169.254.0.0/16")
 	prefixLoopback6   = netip.MustParsePrefix("::1/128")
 	prefixULA6        = netip.MustParsePrefix("fc00::/7")
 	prefixLinkLocal6  = netip.MustParsePrefix("fe80::/10")
+
+	// detectDefaultRouteIPFn is overridable in tests to avoid depending on host routing tables.
+	detectDefaultRouteIPFn = detectDefaultRouteIP
 )
 
 // DefaultPrivateCIDRs returns RFC 1918, RFC 4193 ULA, RFC 6598 CGNAT/Tailscale,
@@ -94,7 +112,7 @@ func ClassifyInterface(ifaceName string, addr netip.Addr) InterfaceClass {
 	if isVirtualInterfaceName(ifaceName) {
 		return ClassVirtual
 	}
-	if prefixCGNAT.Contains(addr) || isVPNInterfaceName(ifaceName) {
+	if prefixCGNAT.Contains(addr) || prefixTailscale6.Contains(addr) || isVPNInterfaceName(ifaceName) {
 		return ClassVPN
 	}
 	if isPrivateLANAddr(addr) {
@@ -112,9 +130,20 @@ func isPrivateLANAddr(addr netip.Addr) bool {
 
 func isVirtualInterfaceName(name string) bool {
 	n := strings.ToLower(strings.TrimSpace(name))
+	virtualPrefixes := []string{
+		"bridge", "awdl", "llw", "anpi", "feth", "gif", "stf",
+		"cali", "kube", "dummy",
+	}
+	for _, pfx := range virtualPrefixes {
+		if strings.HasPrefix(n, pfx) {
+			return true
+		}
+	}
 	virtualTokens := []string{
-		"docker", "veth", "br-", "virbr", "vmnet", "vboxnet",
-		"vethernet", "wsl", "hyper-v", "cni", "flannel", "podman",
+		"docker", "veth", "br-", "virbr", "lxcbr", "lxdbr", "incusbr", "mpqemubr",
+		"vmenet", "vmnet", "vboxnet", "virtualbox", "vmware",
+		"vethernet", "wsl", "hyper-v", "cni", "flannel", "cilium", "calico",
+		"podman", "waydroid", "anbox",
 	}
 	for _, tok := range virtualTokens {
 		if strings.Contains(n, tok) {
@@ -126,13 +155,47 @@ func isVirtualInterfaceName(name string) bool {
 
 func isVPNInterfaceName(name string) bool {
 	n := strings.ToLower(strings.TrimSpace(name))
-	vpnTokens := []string{"tailscale", "wg", "wireguard", "utun", "tun", "tap", "zt"}
+	vpnPrefixes := []string{
+		"tailscale", "wg", "wireguard", "utun", "tun", "tap", "zt",
+		"zerotier", "ppp", "ipsec", "nordlynx", "mullvad", "proton",
+	}
+	for _, pfx := range vpnPrefixes {
+		if strings.HasPrefix(n, pfx) {
+			return true
+		}
+	}
+	vpnTokens := []string{
+		"tailscale", "wireguard", "zerotier", "openvpn", "wintun", "tap-windows", "nordlynx",
+	}
 	for _, tok := range vpnTokens {
-		if strings.HasPrefix(n, tok) {
+		if strings.Contains(n, tok) {
 			return true
 		}
 	}
 	return false
+}
+
+// detectDefaultRouteIP asks the OS routing table for the local IPv4 address used to reach
+// an external destination. UDP Dial only performs a local route lookup and sends no packets.
+func detectDefaultRouteIP() (netip.Addr, bool) {
+	conn, err := net.Dial("udp4", "1.1.1.1:80")
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	defer conn.Close()
+	udpAddr, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok || udpAddr == nil {
+		return netip.Addr{}, false
+	}
+	addr, ok := netip.AddrFromSlice(udpAddr.IP)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	addr = addr.Unmap()
+	if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() {
+		return netip.Addr{}, false
+	}
+	return addr, true
 }
 
 // DiscoverEndpoints enumerates active network interfaces and ranks preferred LAN addresses first.
@@ -141,6 +204,8 @@ func DiscoverEndpoints() ([]Endpoint, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list network interfaces: %w", err)
 	}
+
+	defaultIP, hasDefaultIP := detectDefaultRouteIPFn()
 
 	endpoints := make([]Endpoint, 0)
 	for _, iface := range ifaces {
@@ -171,6 +236,7 @@ func DiscoverEndpoints() ([]Endpoint, error) {
 				Addr:          addr,
 				Prefix:        prefix,
 				Class:         ClassifyInterface(iface.Name, addr),
+				DefaultRoute:  hasDefaultIP && addr == defaultIP,
 			})
 		}
 	}
@@ -179,8 +245,9 @@ func DiscoverEndpoints() ([]Endpoint, error) {
 	return endpoints, nil
 }
 
-// RankEndpoints sorts endpoints by LAN suitability (physical IPv4 LAN > VPN IPv4 > LAN IPv6 > virtual > loopback)
-// and marks the highest-ranked private LAN/VPN endpoint as Preferred.
+// RankEndpoints sorts endpoints by LAN suitability (default-route IPv4 LAN > other IPv4 LAN >
+// IPv6 LAN > VPN > public > virtual > loopback) and marks the highest-ranked private LAN/VPN
+// endpoint as Preferred.
 func RankEndpoints(endpoints []Endpoint) {
 	sort.SliceStable(endpoints, func(i, j int) bool {
 		ri, rj := endpointRank(endpoints[i]), endpointRank(endpoints[j])
@@ -206,22 +273,101 @@ func RankEndpoints(endpoints []Endpoint) {
 func endpointRank(e Endpoint) int {
 	v4Bonus := 0
 	if !e.Addr.Is4() {
-		v4Bonus = 1
+		v4Bonus = 2
+	}
+	routeBonus := 1
+	if e.DefaultRoute {
+		routeBonus = 0
 	}
 	switch e.Class {
 	case ClassLAN:
-		return 0 + v4Bonus
+		return 0 + v4Bonus + routeBonus
 	case ClassVPN:
-		return 10 + v4Bonus
+		return 10 + v4Bonus + routeBonus
 	case ClassPublic:
-		return 20 + v4Bonus
+		return 20 + v4Bonus + routeBonus
 	case ClassVirtual:
-		return 30 + v4Bonus
+		return 30 + v4Bonus + routeBonus
 	case ClassLoopback:
-		return 40 + v4Bonus
+		return 40 + v4Bonus + routeBonus
 	default:
-		return 50 + v4Bonus
+		return 50 + v4Bonus + routeBonus
 	}
+}
+
+// PrioritizeEndpoints returns a ranked copy of endpoints with any endpoints matching
+// preferredInterface (case-insensitive) promoted to the front (IPv4 before IPv6).
+func PrioritizeEndpoints(endpoints []Endpoint, preferredInterface string) []Endpoint {
+	out := append([]Endpoint(nil), endpoints...)
+	RankEndpoints(out)
+
+	pref := strings.TrimSpace(preferredInterface)
+	if pref == "" {
+		return out
+	}
+
+	var matched, rest []Endpoint
+	for _, ep := range out {
+		if strings.EqualFold(ep.InterfaceName, pref) {
+			matched = append(matched, ep)
+		} else {
+			rest = append(rest, ep)
+		}
+	}
+	if len(matched) == 0 {
+		return out
+	}
+	// Keep IPv4 ahead of IPv6 within the pinned interface.
+	sort.SliceStable(matched, func(i, j int) bool {
+		if matched[i].Addr.Is4() != matched[j].Addr.Is4() {
+			return matched[i].Addr.Is4()
+		}
+		return matched[i].Addr.Less(matched[j].Addr)
+	})
+	combined := append(matched, rest...)
+	for i := range combined {
+		combined[i].Preferred = i == 0
+	}
+	return combined
+}
+
+// SelectAdvertisedEndpoints filters and orders endpoints eligible for advertisement in
+// reachable URLs and TLS SANs. Physical LAN endpoints are always included; VPN/tunnel
+// endpoints are included only when opts.IncludeVPN is true; an explicitly pinned
+// opts.PreferredInterface is always included first regardless of class.
+func SelectAdvertisedEndpoints(endpoints []Endpoint, opts AdvertiseOptions) []Endpoint {
+	ordered := PrioritizeEndpoints(endpoints, opts.PreferredInterface)
+	pref := strings.TrimSpace(opts.PreferredInterface)
+
+	out := make([]Endpoint, 0, len(ordered))
+	for _, ep := range ordered {
+		if pref != "" && strings.EqualFold(ep.InterfaceName, pref) {
+			out = append(out, ep)
+			continue
+		}
+		if ep.Class == ClassLAN {
+			out = append(out, ep)
+			continue
+		}
+		if opts.IncludeVPN && ep.Class == ClassVPN {
+			out = append(out, ep)
+		}
+	}
+	return out
+}
+
+// HasInterface reports whether any endpoint matches ifaceName (case-insensitive).
+func HasInterface(endpoints []Endpoint, ifaceName string) bool {
+	target := strings.TrimSpace(ifaceName)
+	if target == "" {
+		return false
+	}
+	for _, ep := range endpoints {
+		if strings.EqualFold(ep.InterfaceName, target) {
+			return true
+		}
+	}
+	return false
 }
 
 // ResolveBindAddr maps HTTP_ADDR + BIND_MODE onto a concrete net.Listen address.
@@ -263,8 +409,15 @@ func ResolveBindAddr(httpAddr, bindMode string, endpoints []Endpoint) (string, e
 	}
 }
 
-// ReachableURLs computes user-friendly URLs for startup banners and system diagnostics.
+// ReachableURLs computes user-friendly URLs for startup banners and system diagnostics,
+// excluding virtual bridges and VPN/tunnel interfaces by default.
 func ReachableURLs(scheme, listenAddr string, endpoints []Endpoint, publicBaseURL string) []string {
+	return ReachableURLsWithOptions(scheme, listenAddr, endpoints, publicBaseURL, AdvertiseOptions{})
+}
+
+// ReachableURLsWithOptions computes user-friendly URLs for startup banners, QR codes,
+// and system diagnostics according to opts.
+func ReachableURLsWithOptions(scheme, listenAddr string, endpoints []Endpoint, publicBaseURL string, opts AdvertiseOptions) []string {
 	if scheme == "" {
 		scheme = "http"
 	}
@@ -291,10 +444,8 @@ func ReachableURLs(scheme, listenAddr string, endpoints []Endpoint, publicBaseUR
 		return urls
 	}
 
-	for _, ep := range endpoints {
-		if ep.Class == ClassLAN || ep.Class == ClassVPN {
-			add(fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(ep.Addr.String(), port)))
-		}
+	for _, ep := range SelectAdvertisedEndpoints(endpoints, opts) {
+		add(fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(ep.Addr.String(), port)))
 	}
 	add(fmt.Sprintf("%s://%s", scheme, net.JoinHostPort("127.0.0.1", port)))
 	return urls

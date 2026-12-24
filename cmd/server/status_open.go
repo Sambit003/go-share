@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"go-share/internal/config"
+	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/qr"
 )
@@ -28,6 +30,7 @@ func runStatus(args []string, out, errOut io.Writer) error {
 	var (
 		baseURL    string
 		configPath string
+		ifaceName  string
 		timeout    time.Duration
 		showQR     bool
 		wantTrust  bool
@@ -37,6 +40,7 @@ func runStatus(args []string, out, errOut io.Writer) error {
 	)
 	fs.StringVar(&baseURL, "url", "", "Target server base URL (auto-detected from config if omitted)")
 	fs.StringVar(&configPath, "config", "", "Path to configuration file")
+	fs.StringVar(&ifaceName, "interface", "", "Pin QR and /trust URL to a specific local network interface (e.g. en0, eth0, utun0)")
 	fs.DurationVar(&timeout, "timeout", 3*time.Second, "HTTP probe timeout")
 	fs.BoolVar(&showQR, "qr", false, "Render the scannable terminal QR code and connection card")
 	fs.BoolVar(&wantTrust, "trust", false, "With --qr, encode the HTTP /trust CA onboarding URL")
@@ -45,6 +49,9 @@ func runStatus(args []string, out, errOut io.Writer) error {
 	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI colors")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if strings.TrimSpace(ifaceName) != "" && wantMDNS {
+		return errors.New("cannot combine --interface and --mdns")
 	}
 
 	var style qr.TerminalStyle
@@ -63,6 +70,15 @@ func runStatus(args []string, out, errOut io.Writer) error {
 			fmt.Fprintf(out, "Config:          %s\n", details.ConfigPath)
 		}
 		return fmt.Errorf("server unreachable at %s: %w", details.TargetURL, err)
+	}
+	if strings.TrimSpace(ifaceName) != "" {
+		eps, dErr := lan.DiscoverEndpoints()
+		if dErr != nil {
+			return fmt.Errorf("discover network interfaces: %w", dErr)
+		}
+		if err := applyInterfaceOverride(&details, ifaceName, eps); err != nil {
+			return err
+		}
 	}
 
 	info := details.Info
@@ -143,6 +159,7 @@ func resolveLocalServerURL(explicitURL, configPath string) (string, string) {
 	}
 	resolvedCfg := resolveExistingConfigPath(configPath)
 	scheme := "http"
+	host := "127.0.0.1"
 	port := "8080"
 	if resolvedCfg != "" {
 		if cfg, err := config.Load(resolvedCfg); err == nil {
@@ -152,9 +169,21 @@ func resolveLocalServerURL(explicitURL, configPath string) (string, string) {
 			if p, ok := parsePortUint16(cfg.HTTPAddr); ok {
 				port = fmt.Sprintf("%d", p)
 			}
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.BindMode)), "interface:") {
+				if eps, err := lan.DiscoverEndpoints(); err == nil {
+					if bound, err := lan.ResolveBindAddr(cfg.HTTPAddr, cfg.BindMode, eps); err == nil {
+						if h, p, err := net.SplitHostPort(bound); err == nil && h != "" {
+							host = h
+							if p != "" {
+								port = p
+							}
+						}
+					}
+				}
+			}
 		}
 	}
-	return fmt.Sprintf("%s://127.0.0.1:%s", scheme, port), resolvedCfg
+	return fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, port)), resolvedCfg
 }
 
 func fetchNodeSelf(ctx context.Context, baseURL string, caPEM []byte, timeout time.Duration) (*mesh.NodeInfo, error) {
