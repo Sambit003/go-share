@@ -830,12 +830,11 @@ func runServe(args []string, out, errOut io.Writer) error {
 
 	// Configure transport security (TLS_MODE=off|auto|custom) with hybrid PQC TLS 1.3
 	var (
-		tlsConfig    *tls.Config
-		tlsMgr       *tlsutil.Manager
-		tlsHostnames []string
-		caCertPEM    []byte
-		tlsCertInfo  *tlsutil.CertInfo
-		scheme       = "http"
+		tlsConfig   *tls.Config
+		tlsMgr      *tlsutil.Manager
+		caCertPEM   []byte
+		tlsCertInfo *tlsutil.CertInfo
+		scheme      = "http"
 	)
 	switch cfg.TLSMode {
 	case tlsutil.ModeAuto:
@@ -851,12 +850,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 				}
 			}
 		}
-		hostnames := []string{"localhost", strings.TrimSuffix(cfg.MDNSHostname, ".local") + ".local"}
-		if osHost, err := os.Hostname(); err == nil {
-			if cleanLabel := mesh.SanitizeDNSLabel(osHost); cleanLabel != "" {
-				hostnames = append(hostnames, cleanLabel+".local")
-			}
-		}
+		hostnames := selectTLSHostnames(cfg, cfg.MDNSHostname)
 		mgr, err := tlsutil.NewManager(tlsutil.ManagerOptions{
 			CertsDir:       cfg.TLSCertsDir,
 			NodeID:         pqcSigner.KeyID(),
@@ -871,7 +865,6 @@ func runServe(args []string, out, errOut io.Writer) error {
 			return fmt.Errorf("initialize local TLS manager: %w", err)
 		}
 		tlsMgr = mgr
-		tlsHostnames = append([]string(nil), hostnames...)
 		tlsConfig = mgr.TLSConfig()
 		caCertPEM = mgr.CACertPEM()
 		info := mgr.Info()
@@ -1097,22 +1090,22 @@ func runServe(args []string, out, errOut io.Writer) error {
 	// Built-in native OS clipboard bridge (0% CPU while paused; toggleable live from Web UI or --clip-sync).
 	clipBridge := clipbridge.NewBridge(nil, 0, nil)
 	clipBridge.SetPaused(!clipSync)
-	if users, err := userRepo.ListAll(ctx); err == nil && len(users) == 1 {
+	if users, err := userRepo.ListAll(ctx); err == nil && len(users) == 1 && users[0].IsAdmin() {
 		clipBridge.SetOwner(users[0].ID)
 		if clipSync {
 			logger.Info("enabled built-in native OS clipboard bridge", "adapter", clipBridge.Status().Adapter, "owner", users[0].Email)
 		}
 	} else if clipSync {
-		logger.Info("built-in native OS clipboard bridge ready (will auto-bind on first user signup or toggle in Web UI /clipboard)", "adapter", clipBridge.Status().Adapter)
+		logger.Info("built-in native OS clipboard bridge ready (will auto-bind on first admin signup or toggle in Web UI /clipboard)", "adapter", clipBridge.Status().Adapter)
 	}
 	go func() {
 		_ = clipBridge.Run(ctx)
 	}()
 
 	authSvc.SetOnUserRegistered(func(u domain.User) {
-		if clipBridge != nil && clipBridge.OwnerID() == "" {
+		if clipBridge != nil && clipBridge.OwnerID() == "" && u.IsAdmin() {
 			clipBridge.SetOwner(u.ID)
-			logger.Info("auto-bound native OS clipboard bridge to first user", "user_id", u.ID, "email", u.Email)
+			logger.Info("auto-bound native OS clipboard bridge to admin user", "user_id", u.ID, "email", u.Email)
 		}
 		go meshIdentitySync.BroadcastUser(context.Background(), u)
 	})
@@ -1175,8 +1168,9 @@ func runServe(args []string, out, errOut io.Writer) error {
 				eps = lan.PrioritizeEndpoints(eps, cfg.PreferredInterface)
 				if tlsMgr != nil {
 					tlsIPs := selectTLSIPs(eps, listenAddr, cfg.PublicBaseURL, advOpts)
-					if rotated, rErr := tlsMgr.RefreshSANs(tlsHostnames, tlsIPs); rErr == nil && rotated {
-						logger.Info("hot-reloaded LAN TLS leaf certificate after IP/SAN change", "san_ips", tlsMgr.Info().SANIPs)
+					refreshHosts := selectTLSHostnames(cfg, cfg.MDNSHostname)
+					if rotated, rErr := tlsMgr.RefreshSANs(refreshHosts, tlsIPs); rErr == nil && rotated {
+						logger.Info("hot-reloaded LAN TLS leaf certificate after IP/SAN change", "san_hosts", tlsMgr.Info().SANHostnames, "san_ips", tlsMgr.Info().SANIPs)
 					}
 				}
 				if mdnsAdv != nil {
@@ -1767,6 +1761,61 @@ func insertMDNSReachableURL(urls []string, mdnsURL string) []string {
 	out = append(out, urls[:insertIdx]...)
 	out = append(out, mdnsURL)
 	out = append(out, urls[insertIdx:]...)
+	return out
+}
+
+// selectTLSHostnames builds the candidate DNS SAN list for automatic TLS leaf certificates:
+// localhost, mDNS .local hostnames, any non-IP DNS hostname parsed from PUBLIC_BASE_URL,
+// and concrete multi-label overlay hostnames from TLS_OVERLAY_DOMAINS.
+// tlsutil.Manager.RefreshSANs filters these strictly against the signing CA's PermittedDNSDomains.
+func selectTLSHostnames(cfg config.Config, mdnsHostname string) []string {
+	seen := make(map[string]struct{}, 8)
+	out := make([]string, 0, 8)
+	add := func(raw string) {
+		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+		if h == "" {
+			return
+		}
+		if _, err := netip.ParseAddr(h); err == nil {
+			return
+		}
+		if _, ok := seen[h]; !ok {
+			seen[h] = struct{}{}
+			out = append(out, h)
+		}
+	}
+
+	add("localhost")
+	mdns := strings.TrimSpace(mdnsHostname)
+	if mdns == "" {
+		mdns = strings.TrimSpace(cfg.MDNSHostname)
+	}
+	if mdns != "" {
+		add(strings.TrimSuffix(mdns, ".local") + ".local")
+	}
+	if osHost, err := os.Hostname(); err == nil {
+		if cleanLabel := mesh.SanitizeDNSLabel(osHost); cleanLabel != "" {
+			add(cleanLabel + ".local")
+		}
+	}
+	if trimmed := strings.TrimSpace(cfg.PublicBaseURL); trimmed != "" {
+		if parsed, err := url.Parse(trimmed); err == nil && parsed.Hostname() != "" {
+			add(parsed.Hostname())
+		}
+	}
+	for _, raw := range cfg.TLSOverlayDomains {
+		d := strings.TrimSpace(raw)
+		if d == "" || strings.HasPrefix(d, ".") || strings.HasPrefix(d, "*.") {
+			continue
+		}
+		h := strings.ToLower(strings.TrimSuffix(d, "."))
+		// Append only concrete multi-label overlay hostnames, skipping single-label TLDs
+		// and bare two-label base registry suffixes ("ts.net", "home.arpa").
+		if !strings.Contains(h, ".") || h == "ts.net" || h == "home.arpa" {
+			continue
+		}
+		add(h)
+	}
 	return out
 }
 

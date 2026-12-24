@@ -109,13 +109,31 @@ func (h *deviceHandler) revoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	userID := UserIDFromContext(r.Context())
-	if owner, ok := h.knownOwner(deviceID); ok && owner != userID && UserRoleFromContext(r.Context()) != domain.RoleAdmin {
-		writeError(w, r, http.StatusForbidden, "forbidden", "cannot revoke another user's device", "")
+	callerRole := UserRoleFromContext(r.Context())
+	callerDeviceID := DeviceIDFromContext(r.Context())
+
+	owner, ok := h.knownOwner(deviceID)
+	if !ok && h.presence != nil {
+		if _, found := h.presence.Get(userID, deviceID); found {
+			owner, ok = userID, true
+		}
+	}
+	if ok {
+		if owner != userID && callerRole != domain.RoleAdmin {
+			writeError(w, r, http.StatusForbidden, "forbidden", "cannot revoke another user's device", "")
+			return
+		}
+	} else if callerRole != domain.RoleAdmin && callerDeviceID != deviceID {
+		writeError(w, r, http.StatusNotFound, "not_found", "device not found", "deviceId")
 		return
 	}
 
+	targetUserID := userID
+	if ok && owner != "" {
+		targetUserID = owner
+	}
 	if h.presence != nil {
-		h.presence.ForceDisconnect(userID, deviceID)
+		h.presence.ForceDisconnect(targetUserID, deviceID)
 	}
 	if h.tokens != nil {
 		h.tokens.RevokeDevice(deviceID)
@@ -210,18 +228,18 @@ func (h *deviceHandler) beamFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.broker != nil {
-		h.broker.Publish(events.Event{
-			Type:   events.TypeDeviceFileOffer,
-			UserID: userID,
+		h.broker.PublishToDevice(userID, dev.DeviceID, events.Event{
+			Type: events.TypeDeviceFileOffer,
 			Data: map[string]any{
-				"device_id":    dev.DeviceID,
-				"file_id":      file.ID,
-				"filename":     file.Name,
-				"size_bytes":   file.Size,
-				"mime_type":    file.ContentType,
-				"download_url": downloadURL,
-				"from_device":  fromDevice,
-				"expires_at":   exp,
+				"device_id":        dev.DeviceID,
+				"file_id":          file.ID,
+				"filename":         file.Name,
+				"size_bytes":       file.Size,
+				"mime_type":        file.ContentType,
+				"download_url":     downloadURL,
+				"from_device":      fromDevice,
+				"from_device_name": fromDevice,
+				"expires_at":       exp,
 			},
 		})
 	}

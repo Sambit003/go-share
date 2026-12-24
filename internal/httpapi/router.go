@@ -524,7 +524,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodDelete, "/api/v1/clipboard/items/{id}", limitMW(requireClipAuth(http.HandlerFunc(clipH.deleteItem))))
 	rt.handle(http.MethodDelete, "/api/v1/clipboard", limitMW(requireClipAuth(http.HandlerFunc(clipH.delete))))
 	rt.handle(http.MethodGet, "/api/v1/clipboard/bridge", limitMW(requireAuth(http.HandlerFunc(clipH.bridgeStatus))))
-	rt.handle(http.MethodPost, "/api/v1/clipboard/bridge", limitMW(requireAuth(http.HandlerFunc(clipH.toggleBridge))))
+	rt.handle(http.MethodPost, "/api/v1/clipboard/bridge", limitMW(requireAdmin(http.HandlerFunc(clipH.toggleBridge))))
 	rt.handle(http.MethodGet, "/api/v1/clipboard/shortcut-tokens", limitMW(requireAuth(http.HandlerFunc(clipH.listShortcutTokens))))
 	rt.handle(http.MethodPost, "/api/v1/clipboard/shortcut-tokens", limitMW(requireAuth(http.HandlerFunc(clipH.createShortcutToken))))
 	rt.handle(http.MethodDelete, "/api/v1/clipboard/shortcut-tokens/{id}", limitMW(requireAuth(http.HandlerFunc(clipH.revokeShortcutToken))))
@@ -618,6 +618,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodPost, "/api/v1/drop/{pin}/uploads", limitMW(http.HandlerFunc(dropH.createDropUpload)))
 	rt.handle(http.MethodPatch, "/api/v1/drop/{pin}/uploads/{uploadId}", limitMW(http.HandlerFunc(dropH.appendDropUploadChunk)))
 	rt.handle(http.MethodPost, "/api/v1/drop/{pin}/uploads/{uploadId}/complete", limitMW(http.HandlerFunc(dropH.completeDropUpload)))
+	rt.handle(http.MethodDelete, "/api/v1/drop/{pin}/uploads/{uploadId}", limitMW(http.HandlerFunc(dropH.abortDropUpload)))
 	rt.handle(http.MethodPost, "/api/v1/drop/{pin}/text", dropLimitMW(http.HandlerFunc(dropH.dropText)))
 
 	// Zero-CA Quick Drop (--quick TOFU PIN mode; strictly scoped quick tokens ONLY)

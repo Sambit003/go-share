@@ -172,12 +172,17 @@ func TestAuthServiceBootstrapAdminAndCreateUserByAdmin(t *testing.T) {
 		t.Fatalf("BootstrapAdmin(non-empty): admin=%+v created=%v err=%v", admin2, created2, err)
 	}
 
-	// CreateUserByAdmin bypasses RegistrationModeFirstUser
-	member, err := svc.CreateUserByAdmin(ctx, "team@lan.local", "StrongPassword123!", domain.RoleMember)
-	if err != nil || member.Role != domain.RoleMember {
+	// CreateUserByAdmin bypasses RegistrationModeFirstUser and preserves explicit Name
+	member, err := svc.CreateUserByAdmin(ctx, "team@lan.local", "  Team Member  ", "StrongPassword123!", domain.RoleMember)
+	if err != nil || member.Role != domain.RoleMember || member.Name != "Team Member" {
 		t.Fatalf("CreateUserByAdmin(member): user=%+v err=%v", member, err)
 	}
-	if _, err := svc.CreateUserByAdmin(ctx, "bad@lan.local", "StrongPassword123!", "root"); !errors.Is(err, domain.ErrValidation) {
+	// Empty/whitespace Name falls back to email prefix
+	fallbackUser, err := svc.CreateUserByAdmin(ctx, "designer@lan.local", "   ", "StrongPassword123!", domain.RoleMember)
+	if err != nil || fallbackUser.Name != "designer" {
+		t.Fatalf("CreateUserByAdmin(empty name fallback): user=%+v err=%v", fallbackUser, err)
+	}
+	if _, err := svc.CreateUserByAdmin(ctx, "bad@lan.local", "Bad", "StrongPassword123!", "root"); !errors.Is(err, domain.ErrValidation) {
 		t.Fatalf("expected ErrValidation for invalid role, got %v", err)
 	}
 }

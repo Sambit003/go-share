@@ -12,7 +12,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -489,9 +492,11 @@ func TestPhase1MobileQRPresenceDevicesBeamAndNearby(t *testing.T) {
 		t.Fatalf("expected 403 beaming to another user's device, got %d", rCross.StatusCode)
 	}
 
-	// Subscribe to broker to verify device.file_offer event.
-	subCh, unsub := env.broker.Subscribe(aliceID)
+	// Subscribe both target device and a non-target sender device to verify PublishToDevice isolation.
+	subCh, unsub := env.broker.SubscribeDevice(aliceID, "iphone-15-pro")
 	defer unsub()
+	senderCh, senderUnsub := env.broker.SubscribeDevice(aliceID, "macbook-sender")
+	defer senderUnsub()
 
 	beamResp, beamData := p1JSON(t, http.MethodPost, env.server.URL+"/api/v1/devices/iphone-15-pro/beam-file", aliceTok, map[string]string{
 		"file_id": uploaded.ID,
@@ -506,8 +511,17 @@ func TestPhase1MobileQRPresenceDevicesBeamAndNearby(t *testing.T) {
 		if ev.Type != events.TypeDeviceFileOffer {
 			t.Fatalf("expected device.file_offer event, got %s", ev.Type)
 		}
+		evData, _ := ev.Data.(map[string]any)
+		if evData["from_device"] == "" || evData["from_device_name"] == "" || evData["from_device"] != evData["from_device_name"] {
+			t.Fatalf("expected both from_device and from_device_name populated, got %v", evData)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for device.file_offer SSE event")
+	}
+	select {
+	case leaked := <-senderCh:
+		t.Fatalf("non-target device unexpectedly received device.file_offer: %+v", leaked)
+	default:
 	}
 
 	// Single-use download grant: 1st GET succeeds, 2nd GET returns 401!
@@ -808,5 +822,255 @@ func TestPhase1DropOverhaulSharePreviewAndClipboardOrigin(t *testing.T) {
 	})
 	if clipOut["origin_device_name"] != "iPhone · Safari" {
 		t.Fatalf("expected origin_device_name preserved, got %v", clipOut)
+	}
+}
+
+func TestPhase1AuditFixesClipboardBridgeAdminNameDevicesAndDropQuotas(t *testing.T) {
+	env := newPhase1Env(t, false, nil, "off")
+
+	// Setup admin + named member + unnamed member (Finding #7).
+	_, reg := p1JSON(t, http.MethodPost, env.server.URL+"/api/v1/auth/register", "", map[string]string{
+		"email":    "admin@lan.local",
+		"name":     "Host Admin",
+		"password": "AdminPassword123!",
+	})
+	adminTok := reg["tokens"].(map[string]any)["access_token"].(string)
+	adminID := reg["user"].(map[string]any)["id"].(string)
+
+	resp, namedMember := p1JSON(t, http.MethodPost, env.server.URL+"/api/v1/admin/users", adminTok, map[string]string{
+		"email":    "bob@lan.local",
+		"name":     "Bob Designer",
+		"password": "MemberPassword123!",
+		"role":     "member",
+	})
+	if resp.StatusCode != http.StatusCreated || namedMember["name"] != "Bob Designer" {
+		t.Fatalf("expected POST /api/v1/admin/users to preserve name, got status=%d body=%v", resp.StatusCode, namedMember)
+	}
+	if uObj, _ := namedMember["user"].(map[string]any); uObj["name"] != "Bob Designer" {
+		t.Fatalf("expected nested user.name='Bob Designer', got %v", uObj)
+	}
+
+	resp, fallbackMember := p1JSON(t, http.MethodPost, env.server.URL+"/api/v1/admin/users", adminTok, map[string]string{
+		"email":    "carol@lan.local",
+		"password": "MemberPassword123!",
+		"role":     "member",
+	})
+	if resp.StatusCode != http.StatusCreated || fallbackMember["name"] != "carol" {
+		t.Fatalf("expected email prefix fallback when name omitted, got status=%d body=%v", resp.StatusCode, fallbackMember)
+	}
+
+	_, loginBob := p1JSON(t, http.MethodPost, env.server.URL+"/api/v1/auth/login", "", map[string]string{
+		"email":    "bob@lan.local",
+		"password": "MemberPassword123!",
+	})
+	bobTok := loginBob["tokens"].(map[string]any)["access_token"].(string)
+
+	// Finding #1: Member cannot toggle host OS clipboard bridge (403) and GET hides host bridge status.
+	resp, bridgeErr := p1JSON(t, http.MethodPost, env.server.URL+"/api/v1/clipboard/bridge", bobTok, map[string]any{"enabled": true})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for member POST /api/v1/clipboard/bridge, got %d (%v)", resp.StatusCode, bridgeErr)
+	}
+	if env.clipBridge.OwnerID() != adminID {
+		t.Fatalf("member must not hijack clipBridge owner: got %q, want %q", env.clipBridge.OwnerID(), adminID)
+	}
+	resp, memberBridgeSt := p1JSON(t, http.MethodGet, env.server.URL+"/api/v1/clipboard/bridge", bobTok, nil)
+	if resp.StatusCode != http.StatusOK || memberBridgeSt["available"] != false || memberBridgeSt["running"] != false || memberBridgeSt["paused"] != true {
+		t.Fatalf("expected redacted bridge status for member, got %d %v", resp.StatusCode, memberBridgeSt)
+	}
+	if _, leakedOwner := memberBridgeSt["owner_id"]; leakedOwner && memberBridgeSt["owner_id"] != "" {
+		t.Fatalf("member GET /api/v1/clipboard/bridge leaked owner_id: %v", memberBridgeSt)
+	}
+	// Admin can still toggle bridge.
+	resp, adminBridgeSt := p1JSON(t, http.MethodPost, env.server.URL+"/api/v1/clipboard/bridge", adminTok, map[string]any{"enabled": false})
+	if resp.StatusCode != http.StatusOK || adminBridgeSt["paused"] != true {
+		t.Fatalf("expected admin POST /api/v1/clipboard/bridge to succeed, got %d %v", resp.StatusCode, adminBridgeSt)
+	}
+
+	// Finding #6: Member revoking unknown unowned deviceId gets 404 and does NOT pollute RevokeDevice list.
+	resp, _ = p1JSON(t, http.MethodDelete, env.server.URL+"/api/v1/devices/arbitrary-unowned-dev-999", bobTok, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for non-admin revoking unknown deviceId, got %d", resp.StatusCode)
+	}
+	if env.tokens.IsDeviceRevoked("arbitrary-unowned-dev-999") {
+		t.Fatal("non-admin unknown deviceId must not be added to DeviceRevocationList")
+	}
+
+	// Finding #6: Admin revoking another user's live SSE device disconnects THAT owner's stream!
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, env.server.URL+"/api/v1/events?device_id=bob-pixel-9&device_name=Pixel+9&platform=android", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+bobTok)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil || sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("bob SSE connect failed: resp=%v err=%v", sseResp, err)
+	}
+	defer sseResp.Body.Close()
+	sseReader := bufio.NewReader(sseResp.Body)
+	// Read initial connected handshake.
+	for i := 0; i < 3; i++ {
+		if _, err := sseReader.ReadString('\n'); err != nil {
+			t.Fatalf("read initial bob SSE handshake: %v", err)
+		}
+	}
+
+	// Drain SSE stream in background to observe disconnect when admin revokes bob-pixel-9.
+	streamClosed := make(chan struct{})
+	go func() {
+		defer close(streamClosed)
+		_, _ = io.Copy(io.Discard, sseReader)
+	}()
+
+	resp, _ = p1JSON(t, http.MethodDelete, env.server.URL+"/api/v1/devices/bob-pixel-9", adminTok, nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 for admin revoking member device, got %d", resp.StatusCode)
+	}
+	select {
+	case <-streamClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected admin DELETE /api/v1/devices/{id} to force-disconnect owner's SSE stream")
+	}
+	if !env.tokens.IsDeviceRevoked("bob-pixel-9") {
+		t.Fatal("expected bob-pixel-9 to be marked revoked")
+	}
+
+	// Finding #2: Concurrent chunked drop uploads strictly bounded by MaxFiles & MaxBytes,
+	// DELETE releases reservation, and mid-flight close deletes orphaned file.
+	_, dropSess := p1JSON(t, http.MethodPost, env.server.URL+"/api/v1/drop-sessions", adminTok, map[string]any{
+		"max_files": 1,
+		"max_bytes": 1024,
+	})
+	pin := dropSess["pin"].(string)
+	_, info := p1JSON(t, http.MethodGet, env.server.URL+"/api/v1/drop/"+pin+"/info", "", nil)
+	dropTok := info["drop_token"].(string)
+
+	const concurrentCreates = 16
+	var createdCount atomic.Int32
+	var createdIDMu sync.Mutex
+	var createdUploadID string
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < concurrentCreates; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			payload, _ := json.Marshal(map[string]any{
+				"file_name":    "race.bin",
+				"content_type": "application/octet-stream",
+				"total_size":   512,
+			})
+			req, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/drop/"+pin+"/uploads", bytes.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-GoShare-Drop-Token", dropTok)
+			r, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return
+			}
+			defer r.Body.Close()
+			if r.StatusCode == http.StatusCreated {
+				createdCount.Add(1)
+				var out map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&out)
+				createdIDMu.Lock()
+				createdUploadID, _ = out["id"].(string)
+				createdIDMu.Unlock()
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if createdCount.Load() != 1 || createdUploadID == "" {
+		t.Fatalf("expected strictly 1 concurrent chunked drop upload for MaxFiles=1, got %d (id=%q)", createdCount.Load(), createdUploadID)
+	}
+
+	// Abort via DELETE releases reservation so a new upload of size 600 can succeed!
+	abortReq, _ := http.NewRequest(http.MethodDelete, env.server.URL+"/api/v1/drop/"+pin+"/uploads/"+createdUploadID, nil)
+	abortReq.Header.Set("X-GoShare-Drop-Token", dropTok)
+	abortResp, err := http.DefaultClient.Do(abortReq)
+	if err != nil || abortResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("abort drop upload failed: resp=%v err=%v", abortResp, err)
+	}
+	abortResp.Body.Close()
+
+	// Create + chunk + complete 1 upload cleanly (consuming the full MaxFiles=1 slot).
+	bodyBytes := bytes.Repeat([]byte("Q"), 600)
+	initPayload, _ := json.Marshal(map[string]any{
+		"file_name":    "valid.bin",
+		"content_type": "application/octet-stream",
+		"total_size":   len(bodyBytes),
+	})
+	initReq, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/drop/"+pin+"/uploads", bytes.NewReader(initPayload))
+	initReq.Header.Set("Content-Type", "application/json")
+	initReq.Header.Set("X-GoShare-Drop-Token", dropTok)
+	initResp, err := http.DefaultClient.Do(initReq)
+	if err != nil || initResp.StatusCode != http.StatusCreated {
+		t.Fatalf("re-create after abort failed: resp=%v err=%v", initResp, err)
+	}
+	var upMeta map[string]any
+	_ = json.NewDecoder(initResp.Body).Decode(&upMeta)
+	initResp.Body.Close()
+	upID := upMeta["id"].(string)
+
+	patchReq, _ := http.NewRequest(http.MethodPatch, env.server.URL+"/api/v1/drop/"+pin+"/uploads/"+upID, bytes.NewReader(bodyBytes))
+	patchReq.Header.Set("X-GoShare-Drop-Token", dropTok)
+	patchReq.Header.Set("Upload-Offset", "0")
+	patchResp, err := http.DefaultClient.Do(patchReq)
+	if err != nil || patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH drop chunk failed: resp=%v err=%v", patchResp, err)
+	}
+	patchResp.Body.Close()
+
+	compReq, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/drop/"+pin+"/uploads/"+upID+"/complete", nil)
+	compReq.Header.Set("X-GoShare-Drop-Token", dropTok)
+	compResp, err := http.DefaultClient.Do(compReq)
+	if err != nil || compResp.StatusCode != http.StatusCreated {
+		t.Fatalf("complete drop upload failed: resp=%v err=%v", compResp, err)
+	}
+	compResp.Body.Close()
+
+	// Next upload after completion must be rejected (MaxFiles=1 reached).
+	extraReq, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/drop/"+pin+"/uploads", bytes.NewReader(initPayload))
+	extraReq.Header.Set("Content-Type", "application/json")
+	extraReq.Header.Set("X-GoShare-Drop-Token", dropTok)
+	extraResp, err := http.DefaultClient.Do(extraReq)
+	if err != nil {
+		t.Fatalf("extra drop upload err: %v", err)
+	}
+	extraResp.Body.Close()
+	if extraResp.StatusCode == http.StatusCreated {
+		t.Fatal("expected upload beyond MaxFiles=1 to be rejected")
+	}
+
+	// Finding #2 (MaxBytes across concurrent uploads): MaxFiles=5, MaxBytes=100 -> two 60-byte uploads only allow 1.
+	_, byteDropSess := p1JSON(t, http.MethodPost, env.server.URL+"/api/v1/drop-sessions", adminTok, map[string]any{
+		"max_files": 5,
+		"max_bytes": 100,
+	})
+	bytePin := byteDropSess["pin"].(string)
+	_, byteInfo := p1JSON(t, http.MethodGet, env.server.URL+"/api/v1/drop/"+bytePin+"/info", "", nil)
+	byteDropTok := byteInfo["drop_token"].(string)
+	sixtyPayload, _ := json.Marshal(map[string]any{
+		"file_name":    "sixty.bin",
+		"content_type": "application/octet-stream",
+		"total_size":   60,
+	})
+	r1Req, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/drop/"+bytePin+"/uploads", bytes.NewReader(sixtyPayload))
+	r1Req.Header.Set("Content-Type", "application/json")
+	r1Req.Header.Set("X-GoShare-Drop-Token", byteDropTok)
+	r1, err := http.DefaultClient.Do(r1Req)
+	if err != nil || r1.StatusCode != http.StatusCreated {
+		t.Fatalf("first 60-byte reservation failed: resp=%v err=%v", r1, err)
+	}
+	r1.Body.Close()
+	r2Req, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/drop/"+bytePin+"/uploads", bytes.NewReader(sixtyPayload))
+	r2Req.Header.Set("Content-Type", "application/json")
+	r2Req.Header.Set("X-GoShare-Drop-Token", byteDropTok)
+	r2, err := http.DefaultClient.Do(r2Req)
+	if err != nil {
+		t.Fatalf("second 60-byte reservation err: %v", err)
+	}
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for second 60-byte reservation exceeding MaxBytes=100, got %d (Header=%s)", r2.StatusCode, strconv.Itoa(r2.StatusCode))
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/x509"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -237,5 +238,69 @@ func TestPhase1SmartStartupQRAndQuickDropCard(t *testing.T) {
 	args := buildDetachedServeArgsWithWAN("/etc/go-share.env", "", true, true, false, "", "overlay")
 	if !slices.Contains(args, "--wan") || !slices.Contains(args, "overlay") {
 		t.Fatalf("expected --wan overlay in detached serve args, got %v", args)
+	}
+}
+
+func TestSelectTLSHostnamesOverlayPublicBaseURLAndLeafSANs(t *testing.T) {
+	cfg := config.Config{
+		MDNSHostname:      "goshare-studio",
+		PublicBaseURL:     "https://goshare-box.tail1234.ts.net:8443",
+		TLSOverlayDomains: []string{".internal", "ts.net", "home.arpa", "nas.home.arpa", "studio.mesh.internal"},
+	}
+	hosts := selectTLSHostnames(cfg, cfg.MDNSHostname)
+	for _, want := range []string{"localhost", "goshare-studio.local", "goshare-box.tail1234.ts.net", "nas.home.arpa", "studio.mesh.internal"} {
+		if !slices.Contains(hosts, want) {
+			t.Fatalf("selectTLSHostnames missing %q in %v", want, hosts)
+		}
+	}
+	for _, forbid := range []string{".internal", "ts.net", "home.arpa"} {
+		if slices.Contains(hosts, forbid) {
+			t.Fatalf("selectTLSHostnames should not include bare suffix %q in %v", forbid, hosts)
+		}
+	}
+
+	// IP-literal PUBLIC_BASE_URL must NOT be added as a DNS hostname.
+	ipHosts := selectTLSHostnames(config.Config{
+		MDNSHostname:  "goshare-studio",
+		PublicBaseURL: "https://100.64.1.25:8443",
+	}, "goshare-studio")
+	if slices.Contains(ipHosts, "100.64.1.25") {
+		t.Fatalf("selectTLSHostnames must not include IP literal in DNS hostnames: %v", ipHosts)
+	}
+
+	// End-to-end --wan=overlay leaf cert includes PUBLIC_BASE_URL (.ts.net / .internal) DNS SAN,
+	// while public ICANN domains are still strictly filtered out by CA Name Constraints.
+	certsDir := t.TempDir()
+	mgr, err := tlsutil.NewManager(tlsutil.ManagerOptions{
+		CertsDir:       certsDir,
+		Hostnames:      append(hosts, "evil.example.com"),
+		AllowCGNAT:     true,
+		AllowOverlay:   true,
+		OverlayDomains: cfg.TLSOverlayDomains,
+	})
+	if err != nil {
+		t.Fatalf("NewManager(--wan=overlay): %v", err)
+	}
+	info := mgr.Info()
+	for _, want := range []string{"localhost", "goshare-studio.local", "goshare-box.tail1234.ts.net", "nas.home.arpa", "studio.mesh.internal"} {
+		if !slices.Contains(info.SANHostnames, want) {
+			t.Fatalf("overlay leaf cert SANHostnames missing %q: %v", want, info.SANHostnames)
+		}
+	}
+	if slices.Contains(info.SANHostnames, "evil.example.com") {
+		t.Fatalf("overlay leaf cert must not sign public ICANN domain: %v", info.SANHostnames)
+	}
+
+	// Verify actual X.509 leaf certificate DNSNames matches too.
+	tlsCert, err := mgr.TLSConfig().GetCertificate(nil)
+	if err != nil || tlsCert == nil || len(tlsCert.Certificate) == 0 {
+		t.Fatalf("GetCertificate failed: cert=%v err=%v", tlsCert, err)
+	}
+	leaf, err := x509.ParseCertificate(tlsCert.Certificate[0])
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	if !slices.Contains(leaf.DNSNames, "goshare-box.tail1234.ts.net") || !slices.Contains(leaf.DNSNames, "studio.mesh.internal") {
+		t.Fatalf("leaf X.509 DNSNames missing overlay hostnames: %v", leaf.DNSNames)
 	}
 }

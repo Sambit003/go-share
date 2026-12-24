@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -465,5 +467,117 @@ func TestDropServiceDefaultsVerifyPINDropTokenAutoFolderAndDropText(t *testing.T
 	}
 	if _, err := dropSvc.ValidateDropToken(labeledSess.PIN, verifyRes.DropToken); !errors.Is(err, domain.ErrInvalidToken) {
 		t.Fatalf("expected DropToken invalid after session Close, got %v", err)
+	}
+}
+
+func TestDropServiceReservationQuotaBoundsOrphanCleanupAndSessionPINPruning(t *testing.T) {
+	store, err := storage.NewLocalStorage(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	mem := memory.NewStore()
+	envCipher, err := crypto.NewEnvelopeCipher(bytes.Repeat([]byte{0x33}, 32), 1000)
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher: %v", err)
+	}
+	fileSvc := NewFileService(mem.Files(), mem.Shares(), store, envCipher)
+	dropSvc := NewDropService(fileSvc, 10<<20)
+
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	dropSvc.SetClock(func() time.Time { return now })
+
+	ctx := context.Background()
+	sess, err := dropSvc.Create(ctx, "owner-1", CreateDropSessionInput{
+		TTLSeconds: 600,
+		MaxFiles:   2,
+		MaxBytes:   100,
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// SessionPIN is owner-only.
+	if pin, ok := dropSvc.SessionPIN("owner-1", sess.ID); !ok || pin != sess.PIN {
+		t.Fatalf("expected owner SessionPIN=%q, got %q ok=%v", sess.PIN, pin, ok)
+	}
+	if _, ok := dropSvc.SessionPIN("other-user", sess.ID); ok {
+		t.Fatal("other user must not be able to read owner SessionPIN")
+	}
+
+	vr, err := dropSvc.VerifyPIN("192.168.1.5", sess.PIN)
+	if err != nil {
+		t.Fatalf("VerifyPIN: %v", err)
+	}
+
+	// Concurrent reservations for 60 bytes each against MaxBytes=100: strictly 1 succeeds!
+	const workers = 12
+	var okCount atomic.Int32
+	var winnersMu sync.Mutex
+	var winnerResID string
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, resID, rErr := dropSvc.ReserveDropUpload(sess.PIN, vr.DropToken, 60, time.Minute)
+			if rErr == nil {
+				okCount.Add(1)
+				winnersMu.Lock()
+				winnerResID = resID
+				winnersMu.Unlock()
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if okCount.Load() != 1 {
+		t.Fatalf("expected strictly 1 reservation of 60 bytes against MaxBytes=100, got %d", okCount.Load())
+	}
+
+	// ValidateReservedUpload succeeds for the active reservation even when remaining bytes < 60.
+	if _, err := dropSvc.ValidateReservedUpload(sess.PIN, vr.DropToken, sess.ID, winnerResID); err != nil {
+		t.Fatalf("ValidateReservedUpload failed: %v", err)
+	}
+
+	// Release frees the slot & bytes immediately.
+	dropSvc.ReleaseDropUpload(sess.ID, winnerResID)
+	_, resA, err := dropSvc.ReserveDropUpload(sess.PIN, vr.DropToken, 50, time.Minute)
+	if err != nil {
+		t.Fatalf("ReserveDropUpload after release: %v", err)
+	}
+	_, resB, err := dropSvc.ReserveDropUpload(sess.PIN, vr.DropToken, 50, time.Minute)
+	if err != nil {
+		t.Fatalf("second ReserveDropUpload filling 100 bytes: %v", err)
+	}
+	// Third reservation must be rejected (MaxFiles=2 and MaxBytes=100 both full).
+	if _, _, err := dropSvc.ReserveDropUpload(sess.PIN, vr.DropToken, 1, time.Minute); !errors.Is(err, domain.ErrDownloadLimitReached) {
+		t.Fatalf("expected ErrDownloadLimitReached when MaxFiles slots reserved, got %v", err)
+	}
+	_ = resA
+
+	// Upload a file into FileService, then expire the drop session mid-flight:
+	// CommitReservedDropUpload must fail with ErrNotFound AND delete the orphaned file!
+	orphan, err := fileSvc.Upload(ctx, UploadInput{
+		OwnerID:        "owner-1",
+		FileName:       "orphan.bin",
+		ContentType:    "application/octet-stream",
+		EncryptionMode: domain.EncryptionManaged,
+		Content:        bytes.NewReader(bytes.Repeat([]byte("z"), 50)),
+	})
+	if err != nil {
+		t.Fatalf("fileSvc.Upload orphan: %v", err)
+	}
+	now = now.Add(601 * time.Second) // expire drop session
+	if _, err := dropSvc.CommitReservedDropUpload(sess.ID, resB, orphan, "Guest", ""); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound committing to expired drop session, got %v", err)
+	}
+	if _, err := fileSvc.GetMetadata(ctx, "owner-1", orphan.ID); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected orphaned file deleted from vault, got err=%v", err)
+	}
+	// SessionPIN is auto-pruned once session expires.
+	if _, ok := dropSvc.SessionPIN("owner-1", sess.ID); ok {
+		t.Fatal("expected expired session PIN to be pruned")
 	}
 }

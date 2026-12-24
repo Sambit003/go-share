@@ -123,3 +123,67 @@ func TestBrokerPresenceAndMeshEventTypes(t *testing.T) {
 		}
 	}
 }
+
+func TestBrokerPublishToDeviceTargetsOnlyMatchingDeviceStream(t *testing.T) {
+	b := NewBroker()
+	defer b.Close()
+
+	phoneCh, phoneCancel := b.SubscribeDevice("alice", "iphone-15")
+	defer phoneCancel()
+	laptopCh, laptopCancel := b.SubscribeDevice("alice", "macbook-pro")
+	defer laptopCancel()
+	untaggedCh, untaggedCancel := b.Subscribe("alice")
+	defer untaggedCancel()
+	bobPhoneCh, bobPhoneCancel := b.SubscribeDevice("bob", "iphone-15")
+	defer bobPhoneCancel()
+
+	b.PublishToDevice("alice", "iphone-15", Event{
+		Type: TypeDeviceFileOffer,
+		Data: map[string]any{"download_url": "/api/v1/stream/single-use-tok"},
+	})
+
+	// Target device receives the event.
+	select {
+	case ev := <-phoneCh:
+		if ev.Type != TypeDeviceFileOffer {
+			t.Fatalf("unexpected event type on target device: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for PublishToDevice on target device")
+	}
+
+	// Non-target devices of the same user, untagged subscribers, and other users with the same deviceID MUST NOT receive it.
+	for name, ch := range map[string]<-chan Event{
+		"alice-laptop":   laptopCh,
+		"alice-untagged": untaggedCh,
+		"bob-same-devid": bobPhoneCh,
+	} {
+		select {
+		case ev := <-ch:
+			t.Fatalf("%s unexpectedly received targeted device event: %+v", name, ev)
+		default:
+		}
+	}
+
+	// Non-targeted Publish for alice still reaches all of alice's devices (including untagged).
+	b.Publish(Event{Type: TypeClipboardUpdated, UserID: "alice"})
+	for name, ch := range map[string]<-chan Event{
+		"alice-phone":    phoneCh,
+		"alice-laptop":   laptopCh,
+		"alice-untagged": untaggedCh,
+	} {
+		select {
+		case ev := <-ch:
+			if ev.Type != TypeClipboardUpdated {
+				t.Fatalf("%s got %q, want %q", name, ev.Type, TypeClipboardUpdated)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for user-wide event on %s", name)
+		}
+	}
+	select {
+	case ev := <-bobPhoneCh:
+		t.Fatalf("bob unexpectedly received alice's user-wide event: %+v", ev)
+	default:
+	}
+}

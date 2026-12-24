@@ -393,7 +393,8 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
 });
 
 function ClipboardWorkspace() {
-  const { setupStatus } = useAuth();
+  const { user, setupStatus } = useAuth();
+  const isAdmin = user?.role === "admin";
   const { peers, peerDisplayName } = useMesh();
   const { eventTick } = useSSE();
   const { privacyMode } = useSecurityUX();
@@ -476,21 +477,29 @@ function ClipboardWorkspace() {
   }, []);
 
   const loadBridge = React.useCallback(async (signal?: AbortSignal) => {
+    if (!isAdmin) {
+      setBridge(null);
+      return;
+    }
     try {
       const st = await api.getClipboardBridge(signal);
       if (!signal?.aborted) setBridge(st);
     } catch {
       // ignore if unavailable
     }
-  }, []);
+  }, [isAdmin]);
 
   const clipTick = eventTick["clipboard.updated"] || 0;
   React.useEffect(() => {
     const controller = new AbortController();
     void loadHistory(controller.signal);
-    void loadBridge(controller.signal);
+    if (isAdmin) {
+      void loadBridge(controller.signal);
+    } else {
+      setBridge(null);
+    }
     return () => controller.abort();
-  }, [loadHistory, loadBridge, clipTick]);
+  }, [loadHistory, loadBridge, isAdmin, clipTick]);
 
   const nextExpiryMs = React.useMemo(() => {
     let soonest = Number.POSITIVE_INFINITY;
@@ -785,8 +794,8 @@ function ClipboardWorkspace() {
         />
       )}
 
-      {/* Native OS Clipboard Bridge Strip & Actionable Error Callout */}
-      {bridge?.available ? (
+      {/* Native OS Clipboard Bridge Strip & Actionable Error Callout (admin-only) */}
+      {isAdmin && bridge?.available ? (
         <div className="space-y-2 rounded-xl border border-border/80 bg-card px-4 py-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex min-w-0 items-center gap-2.5">
@@ -827,7 +836,7 @@ function ClipboardWorkspace() {
             </div>
           )}
         </div>
-      ) : bridge?.last_error ? (
+      ) : isAdmin && bridge?.last_error ? (
         <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-300">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="min-w-0 space-y-0.5">

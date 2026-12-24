@@ -91,11 +91,19 @@ type DropUploadMeta struct {
 	SubFolder  string
 }
 
+type dropUploadReservation struct {
+	bytes     int64
+	expiresAt time.Time
+}
+
 type storedDropSession struct {
-	meta        DropSession
-	salt        [16]byte
-	pinHash     [32]byte
-	tokenHashes [][32]byte
+	meta          DropSession
+	plainPIN      string // owner-only plaintext PIN for drop_url reconstruction; auto-pruned on expiry/close
+	salt          [16]byte
+	pinHash       [32]byte
+	tokenHashes   [][32]byte
+	reservations  map[string]dropUploadReservation
+	reservedBytes int64
 }
 
 // DropService manages time-boxed 6-digit PIN guest upload sessions with per-IP brute-force defense.
@@ -257,14 +265,30 @@ func (s *DropService) Create(ctx context.Context, ownerID string, in CreateDropS
 		CreatedAt:   now,
 	}
 	s.sessions[id] = &storedDropSession{
-		meta:    meta,
-		salt:    salt,
-		pinHash: pinHash,
+		meta:         meta,
+		plainPIN:     pin,
+		salt:         salt,
+		pinHash:      pinHash,
+		reservations: make(map[string]dropUploadReservation),
 	}
 
 	out := cloneDropSession(meta)
-	out.PIN = pin // Returned once on creation; never stored in plaintext.
+	out.PIN = pin // Returned on creation; stored owner-only inside storedDropSession and auto-pruned on expiry/close.
 	return &out, nil
+}
+
+// SessionPIN returns the plaintext 6-digit PIN for an active drop session strictly when owned by ownerID.
+// Automatically prunes expired sessions so no stale PIN entries linger in memory.
+func (s *DropService) SessionPIN(ownerID, sessionID string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.pruneExpiredLocked(s.now().UTC())
+	st, ok := s.sessions[sessionID]
+	if !ok || st.meta.OwnerID != ownerID || st.plainPIN == "" {
+		return "", false
+	}
+	return st.plainPIN, true
 }
 
 // ListByOwner returns all active drop sessions owned by ownerID (without PINs).
@@ -328,7 +352,7 @@ func (s *DropService) VerifyPIN(clientIP, pin string) (DropVerifyResult, error) 
 		matched.tokenHashes = append(matched.tokenHashes, tokenHash)
 	}
 
-	remFiles := matched.meta.MaxFiles - matched.meta.Uploaded
+	remFiles := matched.meta.MaxFiles - (matched.meta.Uploaded + len(matched.reservations))
 	if remFiles < 0 {
 		remFiles = 0
 	}
@@ -364,8 +388,160 @@ func (s *DropService) ValidateDropToken(pin, dropToken string) (*DropSession, er
 	return &cp, nil
 }
 
+// AuthorizeDropToken performs pre-flight validation of a scoped DropToken (and optional PIN binding)
+// and returns the remaining byte budget (accounting for committed and in-flight reserved bytes).
+func (s *DropService) AuthorizeDropToken(pin, dropToken string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, remainingBytes, _, err := s.authorizeDropTokenLocked(s.now().UTC(), strings.TrimSpace(pin), strings.TrimSpace(dropToken))
+	if err != nil {
+		return 0, err
+	}
+	return remainingBytes, nil
+}
+
+// ReserveDropUpload validates pin + dropToken, checks remaining file-count and byte quotas
+// (accounting for both committed files and active in-flight reservations), and atomically
+// reserves +1 file slot and totalSize bytes under DropService.mu.
+func (s *DropService) ReserveDropUpload(pin, dropToken string, totalSize int64, reservationTTL time.Duration) (*DropSession, string, error) {
+	if totalSize < 0 {
+		return nil, "", domain.NewValidationError("total_size", "must be non-negative")
+	}
+	resID, err := domain.NewUUID()
+	if err != nil {
+		return nil, "", err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.now().UTC()
+	matched, remainingBytes, enforceLimit, err := s.authorizeDropTokenLocked(now, strings.TrimSpace(pin), strings.TrimSpace(dropToken))
+	if err != nil {
+		return nil, "", err
+	}
+	if enforceLimit && totalSize > remainingBytes {
+		return nil, "", domain.ErrTooLarge
+	}
+
+	exp := matched.meta.ExpiresAt
+	if reservationTTL > 0 {
+		if cand := now.Add(reservationTTL); cand.Before(exp) {
+			exp = cand
+		}
+	}
+	if matched.reservations == nil {
+		matched.reservations = make(map[string]dropUploadReservation)
+	}
+	matched.reservations[resID] = dropUploadReservation{
+		bytes:     totalSize,
+		expiresAt: exp,
+	}
+	matched.reservedBytes += totalSize
+
+	cp := cloneDropSession(matched.meta)
+	return &cp, resID, nil
+}
+
+// ValidateReservedUpload verifies that pin + dropToken match an active drop session that still
+// holds reservationID (without failing due to the reservation itself consuming the last slot/bytes).
+func (s *DropService) ValidateReservedUpload(pin, dropToken, sessionID, reservationID string) (*DropSession, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.now().UTC()
+	matched, err := s.authorizeDropTokenIdentityLocked(now, strings.TrimSpace(pin), strings.TrimSpace(dropToken))
+	if err != nil {
+		return nil, err
+	}
+	if matched.meta.ID != sessionID {
+		return nil, domain.ErrNotFound
+	}
+	if _, ok := matched.reservations[reservationID]; !ok {
+		return nil, domain.ErrNotFound
+	}
+	cp := cloneDropSession(matched.meta)
+	return &cp, nil
+}
+
+// ReleaseDropUpload releases an in-flight upload reservation on error, abort, or expiry.
+func (s *DropService) ReleaseDropUpload(sessionID, reservationID string) {
+	if sessionID == "" || reservationID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cur, ok := s.sessions[sessionID]
+	if !ok {
+		return
+	}
+	if res, exists := cur.reservations[reservationID]; exists {
+		cur.reservedBytes -= res.bytes
+		if cur.reservedBytes < 0 {
+			cur.reservedBytes = 0
+		}
+		delete(cur.reservations, reservationID)
+	}
+}
+
+// CommitReservedDropUpload atomically converts an in-flight upload reservation into a committed
+// drop file under DropService.mu. If the drop session expired/closed mid-flight or the final file
+// exceeds session quotas, any orphaned file already committed to FileService is deleted cleanly.
+func (s *DropService) CommitReservedDropUpload(sessionID, reservationID string, file *domain.File, senderName, note string) (*DropSession, error) {
+	if file == nil {
+		return nil, domain.ErrValidation
+	}
+	s.mu.Lock()
+	now := s.now().UTC()
+	s.pruneExpiredLocked(now)
+
+	cur, ok := s.sessions[sessionID]
+	if !ok {
+		s.mu.Unlock()
+		s.deleteOrphanedFile(file)
+		return nil, domain.ErrNotFound
+	}
+	res, ok := cur.reservations[reservationID]
+	if !ok {
+		s.mu.Unlock()
+		s.deleteOrphanedFile(file)
+		return nil, domain.ErrNotFound
+	}
+	// Release reservation before verifying final committed budget.
+	delete(cur.reservations, reservationID)
+	cur.reservedBytes -= res.bytes
+	if cur.reservedBytes < 0 {
+		cur.reservedBytes = 0
+	}
+
+	if cur.meta.Uploaded >= cur.meta.MaxFiles {
+		s.mu.Unlock()
+		s.deleteOrphanedFile(file)
+		return nil, domain.ErrDownloadLimitReached
+	}
+	if cur.meta.MaxBytes > 0 && cur.meta.UsedBytes+cur.reservedBytes+file.Size > cur.meta.MaxBytes {
+		s.mu.Unlock()
+		s.deleteOrphanedFile(file)
+		return nil, domain.ErrTooLarge
+	}
+
+	s.appendReceivedFileLocked(cur, file, senderName, note)
+	cp := cloneDropSession(cur.meta)
+	s.mu.Unlock()
+	return &cp, nil
+}
+
+func (s *DropService) deleteOrphanedFile(file *domain.File) {
+	if s.fileSvc == nil || file == nil || file.ID == "" || file.OwnerID == "" {
+		return
+	}
+	_ = s.fileSvc.Delete(context.Background(), file.OwnerID, file.ID)
+}
+
 // RecordReceivedFile updates an active drop session's file count, used bytes, and live received-files feed
-// (intended for chunked/resumable drop uploads orchestrated outside UploadByPIN).
+// while enforcing MaxFiles and MaxBytes quotas under DropService.mu.
 func (s *DropService) RecordReceivedFile(sessionID string, file *domain.File, senderName, note string) (*DropSession, error) {
 	if file == nil {
 		return nil, domain.ErrValidation
@@ -379,6 +555,12 @@ func (s *DropService) RecordReceivedFile(sessionID string, file *domain.File, se
 	cur, ok := s.sessions[sessionID]
 	if !ok {
 		return nil, domain.ErrNotFound
+	}
+	if cur.meta.Uploaded+len(cur.reservations) >= cur.meta.MaxFiles {
+		return nil, domain.ErrDownloadLimitReached
+	}
+	if cur.meta.MaxBytes > 0 && cur.meta.UsedBytes+cur.reservedBytes+file.Size > cur.meta.MaxBytes {
+		return nil, domain.ErrTooLarge
 	}
 	s.appendReceivedFileLocked(cur, file, senderName, note)
 	cp := cloneDropSession(cur.meta)
@@ -449,14 +631,15 @@ func (s *DropService) authorizePINLocked(now time.Time, clientIP, pin string) (m
 	return s.checkSessionBudgetLocked(matched)
 }
 
-func (s *DropService) authorizeDropTokenLocked(now time.Time, pin, dropToken string) (matched *storedDropSession, remainingBytes int64, enforceLimit bool, err error) {
+func (s *DropService) authorizeDropTokenIdentityLocked(now time.Time, pin, dropToken string) (*storedDropSession, error) {
 	s.pruneExpiredLocked(now)
 
 	if dropToken == "" {
-		return nil, 0, false, domain.ErrInvalidToken
+		return nil, domain.ErrInvalidToken
 	}
 	tokenHash := sha256.Sum256([]byte(dropToken))
 
+	var matched *storedDropSession
 	for _, cand := range s.sessions {
 		for i := range cand.tokenHashes {
 			if subtle.ConstantTimeCompare(tokenHash[:], cand.tokenHashes[i][:]) == 1 {
@@ -465,28 +648,36 @@ func (s *DropService) authorizeDropTokenLocked(now time.Time, pin, dropToken str
 		}
 	}
 	if matched == nil {
-		return nil, 0, false, domain.ErrInvalidToken
+		return nil, domain.ErrInvalidToken
 	}
 	if pin != "" {
 		if !isSixDigits(pin) {
-			return nil, 0, false, domain.ErrInvalidPassphrase
+			return nil, domain.ErrInvalidPassphrase
 		}
 		h := hashDropPIN(pin, matched.salt[:])
 		if subtle.ConstantTimeCompare(h[:], matched.pinHash[:]) != 1 {
-			return nil, 0, false, domain.ErrInvalidPassphrase
+			return nil, domain.ErrInvalidPassphrase
 		}
+	}
+	return matched, nil
+}
+
+func (s *DropService) authorizeDropTokenLocked(now time.Time, pin, dropToken string) (matched *storedDropSession, remainingBytes int64, enforceLimit bool, err error) {
+	matched, err = s.authorizeDropTokenIdentityLocked(now, pin, dropToken)
+	if err != nil {
+		return nil, 0, false, err
 	}
 	return s.checkSessionBudgetLocked(matched)
 }
 
 func (s *DropService) checkSessionBudgetLocked(matched *storedDropSession) (*storedDropSession, int64, bool, error) {
-	if matched.meta.Uploaded >= matched.meta.MaxFiles {
+	if matched.meta.Uploaded+len(matched.reservations) >= matched.meta.MaxFiles {
 		return nil, 0, false, domain.ErrDownloadLimitReached
 	}
 	enforceLimit := matched.meta.MaxBytes > 0
 	var remainingBytes int64
 	if enforceLimit {
-		remainingBytes = matched.meta.MaxBytes - matched.meta.UsedBytes
+		remainingBytes = matched.meta.MaxBytes - (matched.meta.UsedBytes + matched.reservedBytes)
 		if remainingBytes <= 0 {
 			return nil, 0, false, domain.ErrTooLarge
 		}
@@ -529,6 +720,11 @@ func (s *DropService) UploadByPINWithMeta(
 	senderName := sanitizeSenderName(meta.SenderName)
 	note := sanitizeDropNote(meta.Note)
 
+	resID, idErr := domain.NewUUID()
+	if idErr != nil {
+		return nil, nil, idErr
+	}
+
 	s.mu.Lock()
 	now := s.now().UTC()
 	var (
@@ -547,11 +743,26 @@ func (s *DropService) UploadByPINWithMeta(
 		return nil, nil, err
 	}
 
+	if matched.reservations == nil {
+		matched.reservations = make(map[string]dropUploadReservation)
+	}
+	matched.reservations[resID] = dropUploadReservation{
+		bytes:     0,
+		expiresAt: matched.meta.ExpiresAt,
+	}
+
 	ownerID := matched.meta.OwnerID
 	sessionID := matched.meta.ID
 	folderPath := matched.meta.FolderPath
 	desc := buildDropDescription(matched.meta.Description, senderName, note)
 	s.mu.Unlock()
+
+	committed := false
+	defer func() {
+		if !committed {
+			s.ReleaseDropUpload(sessionID, resID)
+		}
+	}()
 
 	if sub := strings.TrimSpace(meta.SubFolder); sub != "" {
 		cleanSub, sErr := domain.SanitizeFolderPath(sub)
@@ -599,14 +810,11 @@ func (s *DropService) UploadByPINWithMeta(
 		return nil, nil, err
 	}
 
-	s.mu.Lock()
-	var snap *DropSession
-	if cur, ok := s.sessions[sessionID]; ok {
-		s.appendReceivedFileLocked(cur, file, senderName, note)
-		cp := cloneDropSession(cur.meta)
-		snap = &cp
+	snap, cErr := s.CommitReservedDropUpload(sessionID, resID, file, senderName, note)
+	committed = true
+	if cErr != nil {
+		return nil, nil, cErr
 	}
-	s.mu.Unlock()
 
 	return file, snap, nil
 }
@@ -799,6 +1007,16 @@ func (s *DropService) pruneExpiredLocked(now time.Time) {
 	for id, st := range s.sessions {
 		if !now.Before(st.meta.ExpiresAt) {
 			delete(s.sessions, id)
+			continue
+		}
+		for resID, res := range st.reservations {
+			if !res.expiresAt.IsZero() && !now.Before(res.expiresAt) {
+				st.reservedBytes -= res.bytes
+				delete(st.reservations, resID)
+			}
+		}
+		if st.reservedBytes < 0 {
+			st.reservedBytes = 0
 		}
 	}
 	for ip, st := range s.ipFailures {

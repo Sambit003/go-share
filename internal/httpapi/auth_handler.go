@@ -637,7 +637,7 @@ func (h *authHandler) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
-	user, err := h.svc.CreateUserByAdmin(r.Context(), in.Email, in.Password, in.Role)
+	user, err := h.svc.CreateUserByAdmin(r.Context(), in.Email, in.Name, in.Password, in.Role)
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return

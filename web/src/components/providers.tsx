@@ -590,6 +590,11 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
       } else if (msg.type === "clipboard.updated") {
         toast.info("LAN Clipboard updated");
       } else if (msg.type === "device.file_offer") {
+        const targetDeviceId = typeof msg.data?.device_id === "string" ? msg.data.device_id : "";
+        const myDeviceId = typeof window !== "undefined" ? getOrCreateClientDeviceInfo().deviceId : "";
+        if (targetDeviceId && myDeviceId && targetDeviceId !== myDeviceId) {
+          return;
+        }
         const fileName =
           typeof msg.data?.file_name === "string"
             ? msg.data.file_name
@@ -604,9 +609,9 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
             : "";
         const safeOfferURL = isSafeHTTPURL(downloadUrl) || isSafeRelativePath(downloadUrl) ? downloadUrl : "";
         const from =
-          typeof msg.data?.from_device_name === "string" && msg.data.from_device_name
-            ? msg.data.from_device_name
-            : "Your computer";
+          (typeof msg.data?.from_device === "string" && msg.data.from_device) ||
+          (typeof msg.data?.from_device_name === "string" && msg.data.from_device_name) ||
+          "Your computer";
         if (safeOfferURL) {
           toast(`Incoming file from ${from}`, {
             description: isPrivate ? "Filename hidden in Privacy Mode" : fileName,

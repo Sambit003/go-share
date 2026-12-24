@@ -281,3 +281,114 @@ func TestQuickSessionConcurrentRaceSafety(t *testing.T) {
 		t.Fatalf("expected 8 total adopted files across concurrent adopters, got %d", totalAdopted)
 	}
 }
+
+func TestQuickSessionInboxQuotasFileCountCumulativeBytesAndErrorRelease(t *testing.T) {
+	if MaxQuickInboxFiles != 100 || MaxQuickInboxTotalBytes != 10<<30 {
+		t.Fatalf("unexpected default quick inbox quota constants: files=%d bytes=%d", MaxQuickInboxFiles, MaxQuickInboxTotalBytes)
+	}
+
+	store, err := storage.NewLocalStorage(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	mem := memory.NewStore()
+	envCipher, err := crypto.NewEnvelopeCipher(bytes.Repeat([]byte{0x8C}, 32), 1000)
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher: %v", err)
+	}
+	fileSvc := NewFileService(mem.Files(), mem.Shares(), store, envCipher)
+
+	// 1. File count cap (MaxInboxFiles = 3).
+	countSvc, err := NewQuickSessionService(QuickSessionConfig{
+		Storage:            store,
+		Envelope:           envCipher,
+		FileService:        fileSvc,
+		MaxInboxFiles:      3,
+		MaxInboxTotalBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("NewQuickSessionService(count): %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := countSvc.StoreQuickInboxFile(context.Background(), "ok.txt", "text/plain", bytes.NewReader([]byte("hi"))); err != nil {
+			t.Fatalf("upload %d failed: %v", i+1, err)
+		}
+	}
+	if _, err := countSvc.StoreQuickInboxFile(context.Background(), "fourth.txt", "text/plain", bytes.NewReader([]byte("nope"))); !errors.Is(err, domain.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded on 4th file, got %v", err)
+	}
+	// Adopting files frees inbox quota for subsequent uploads.
+	if adopted, err := countSvc.AdoptQuickInboxFiles(context.Background(), "admin-1"); err != nil || len(adopted) != 3 {
+		t.Fatalf("AdoptQuickInboxFiles: adopted=%d err=%v", len(adopted), err)
+	}
+	if _, err := countSvc.StoreQuickInboxFile(context.Background(), "after-adopt.txt", "text/plain", bytes.NewReader([]byte("ok"))); err != nil {
+		t.Fatalf("expected upload after adoption to succeed, got %v", err)
+	}
+
+	// 2. Cumulative byte cap (MaxInboxTotalBytes = 100) + in-flight reservation release on error.
+	byteStore, err := storage.NewLocalStorage(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalStorage(bytes): %v", err)
+	}
+	byteSvc, err := NewQuickSessionService(QuickSessionConfig{
+		Storage:            byteStore,
+		Envelope:           envCipher,
+		FileService:        fileSvc,
+		MaxUploadBytes:     0, // unlimited per-file; cumulative inbox cap must still enforce!
+		MaxInboxFiles:      50,
+		MaxInboxTotalBytes: 100,
+	})
+	if err != nil {
+		t.Fatalf("NewQuickSessionService(bytes): %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := byteSvc.StoreQuickInboxFile(context.Background(), "chunk.bin", "application/octet-stream", bytes.NewReader(bytes.Repeat([]byte("a"), 40))); err != nil {
+			t.Fatalf("40-byte upload %d failed: %v", i+1, err)
+		}
+	}
+	// 30-byte upload pushes total to 110 > 100 -> rejected with ErrQuotaExceeded and releases in-flight bytes!
+	if _, err := byteSvc.StoreQuickInboxFile(context.Background(), "over.bin", "application/octet-stream", bytes.NewReader(bytes.Repeat([]byte("b"), 30))); !errors.Is(err, domain.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded exceeding cumulative byte cap, got %v", err)
+	}
+	// Exact remaining 20 bytes MUST still succeed (proving failed upload released its in-flight reservation).
+	if _, err := byteSvc.StoreQuickInboxFile(context.Background(), "exact.bin", "application/octet-stream", bytes.NewReader(bytes.Repeat([]byte("c"), 20))); err != nil {
+		t.Fatalf("expected 20-byte upload to fit remaining budget after failed upload release, got %v", err)
+	}
+	// Any further upload fails immediately with ErrQuotaExceeded.
+	if _, err := byteSvc.StoreQuickInboxFile(context.Background(), "extra.bin", "application/octet-stream", bytes.NewReader([]byte("x"))); !errors.Is(err, domain.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded at 100/100 bytes, got %v", err)
+	}
+
+	// 3. Concurrent race against cumulative byte cap must never exceed MaxInboxTotalBytes.
+	raceStore, err := storage.NewLocalStorage(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalStorage(race): %v", err)
+	}
+	raceSvc, err := NewQuickSessionService(QuickSessionConfig{
+		Storage:            raceStore,
+		Envelope:           envCipher,
+		FileService:        fileSvc,
+		MaxInboxFiles:      20,
+		MaxInboxTotalBytes: 150,
+	})
+	if err != nil {
+		t.Fatalf("NewQuickSessionService(race): %v", err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = raceSvc.StoreQuickInboxFile(context.Background(), "r.bin", "application/octet-stream", bytes.NewReader(bytes.Repeat([]byte("r"), 50)))
+		}()
+	}
+	wg.Wait()
+	items := raceSvc.ListQuickInboxFiles()
+	var totalBytes int64
+	for _, it := range items {
+		totalBytes += it.Size
+	}
+	if totalBytes > 150 || len(items) > 3 {
+		t.Fatalf("concurrent quick-inbox uploads exceeded quota: files=%d bytes=%d (max 150)", len(items), totalBytes)
+	}
+}

@@ -1,6 +1,7 @@
 package events
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -30,13 +31,15 @@ type Event struct {
 	ID        string    `json:"id"`
 	Type      string    `json:"type"`
 	UserID    string    `json:"-"` // empty broadcasts to all connected users
+	DeviceID  string    `json:"-"` // non-empty restricts delivery strictly to matching device streams
 	Timestamp time.Time `json:"timestamp"`
 	Data      any       `json:"data,omitempty"`
 }
 
 type subscriber struct {
-	userID string
-	ch     chan Event
+	userID   string
+	deviceID string
+	ch       chan Event
 }
 
 // Broker is a concurrency-safe in-memory pub/sub hub for Server-Sent Events (SSE).
@@ -59,6 +62,12 @@ func NewBroker() *Broker {
 // Subscribe registers a listener for events visible to userID.
 // Calling the returned unsubscribe function removes the listener and closes its channel.
 func (b *Broker) Subscribe(userID string) (<-chan Event, func()) {
+	return b.SubscribeDevice(userID, "")
+}
+
+// SubscribeDevice registers a listener for events visible to userID bound to a specific deviceID.
+// Events published with a non-empty DeviceID are delivered strictly to subscribers whose deviceID matches.
+func (b *Broker) SubscribeDevice(userID, deviceID string) (<-chan Event, func()) {
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
@@ -69,8 +78,9 @@ func (b *Broker) Subscribe(userID string) (<-chan Event, func()) {
 	b.seq++
 	id := b.seq
 	sub := &subscriber{
-		userID: userID,
-		ch:     make(chan Event, 32),
+		userID:   userID,
+		deviceID: strings.TrimSpace(deviceID),
+		ch:       make(chan Event, 32),
 	}
 	b.subs[id] = sub
 	b.mu.Unlock()
@@ -114,6 +124,14 @@ func (b *Broker) Close() {
 	}
 }
 
+// PublishToDevice delivers an event strictly to active SSE streams belonging to (userID, targetDeviceID).
+// Non-target tabs and devices never receive the event payload.
+func (b *Broker) PublishToDevice(userID, targetDeviceID string, ev Event) {
+	ev.UserID = userID
+	ev.DeviceID = strings.TrimSpace(targetDeviceID)
+	b.Publish(ev)
+}
+
 // Publish delivers an event to all matching subscribers without ever blocking slow consumers.
 func (b *Broker) Publish(ev Event) {
 	if b == nil {
@@ -127,6 +145,7 @@ func (b *Broker) Publish(ev Event) {
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = b.now().UTC()
 	}
+	targetDeviceID := strings.TrimSpace(ev.DeviceID)
 
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -135,6 +154,9 @@ func (b *Broker) Publish(ev Event) {
 	}
 	for _, sub := range b.subs {
 		if ev.UserID != "" && sub.userID != "" && ev.UserID != sub.userID {
+			continue
+		}
+		if targetDeviceID != "" && sub.deviceID != targetDeviceID {
 			continue
 		}
 		select {

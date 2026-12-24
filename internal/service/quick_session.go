@@ -36,6 +36,8 @@ const (
 	QuickInboxStoragePrefix   = "quick-inbox"
 	QuickInboxManifestKey     = "quick-inbox/_manifest.json"
 	QuickDropDefaultFolder    = "Quick Drop"
+	MaxQuickInboxFiles        = 100
+	MaxQuickInboxTotalBytes   = 10 << 30 // 10 GiB cumulative storage cap for 0-user ephemeral quick-inbox
 )
 
 var (
@@ -80,38 +82,45 @@ type QuickSessionInfo struct {
 
 // QuickSessionConfig configures a Zero-CA Quick Drop TOFU PIN session.
 type QuickSessionConfig struct {
-	TTL            time.Duration
-	StagedFiles    []string
-	Storage        storage.Backend
-	Envelope       *crypto.EnvelopeCipher
-	FileService    *FileService
-	MaxUploadBytes int64
-	StreamSuite    crypto.SuiteID
+	TTL                time.Duration
+	StagedFiles        []string
+	Storage            storage.Backend
+	Envelope           *crypto.EnvelopeCipher
+	FileService        *FileService
+	MaxUploadBytes     int64
+	MaxInboxFiles      int   // optional override; defaults to MaxQuickInboxFiles (100)
+	MaxInboxTotalBytes int64 // optional override; defaults to MaxQuickInboxTotalBytes (10 GiB)
+	StreamSuite        crypto.SuiteID
 }
 
 // QuickSessionService manages an ephemeral Zero-CA Quick Drop TOFU PIN session,
 // scoped quick tokens, pre-staged fetch files, and a 0-user encrypted quick-inbox.
 type QuickSessionService struct {
-	mu           sync.Mutex
-	adoptMu      sync.Mutex
-	nonce        string
-	pin          string
-	pinSalt      [16]byte
-	pinHash      [32]byte
-	verifyCode   string
-	tokenKey     [32]byte
-	createdAt    time.Time
-	expiresAt    time.Time
-	stagedFiles  []StagedQuickFile
-	tokens       map[[32]byte]time.Time // sha256(token) -> expiresAt
-	ipFailTimes  map[string][]time.Time
-	inbox        []QuickInboxFile
-	storage      storage.Backend
-	envelope     *crypto.EnvelopeCipher
-	fileSvc      *FileService
-	maxUpload    int64
-	streamSuite  crypto.SuiteID
-	now          func() time.Time
+	mu                 sync.Mutex
+	adoptMu            sync.Mutex
+	nonce              string
+	pin                string
+	pinSalt            [16]byte
+	pinHash            [32]byte
+	verifyCode         string
+	tokenKey           [32]byte
+	createdAt          time.Time
+	expiresAt          time.Time
+	stagedFiles        []StagedQuickFile
+	tokens             map[[32]byte]time.Time // sha256(token) -> expiresAt
+	ipFailTimes        map[string][]time.Time
+	inbox              []QuickInboxFile
+	inboxUsedBytes     int64
+	inboxInFlightFiles int
+	inboxInFlightBytes int64
+	maxInboxFiles      int
+	maxInboxTotalBytes int64
+	storage            storage.Backend
+	envelope           *crypto.EnvelopeCipher
+	fileSvc            *FileService
+	maxUpload          int64
+	streamSuite        crypto.SuiteID
+	now                func() time.Time
 }
 
 // NewQuickSessionService initializes a QuickSessionService with a fresh 6-digit CSPRNG PIN,
@@ -135,16 +144,27 @@ func NewQuickSessionService(cfg QuickSessionConfig) (*QuickSessionService, error
 		return nil, err
 	}
 
+	maxInboxFiles := cfg.MaxInboxFiles
+	if maxInboxFiles <= 0 {
+		maxInboxFiles = MaxQuickInboxFiles
+	}
+	maxInboxBytes := cfg.MaxInboxTotalBytes
+	if maxInboxBytes <= 0 {
+		maxInboxBytes = MaxQuickInboxTotalBytes
+	}
+
 	svc := &QuickSessionService{
-		stagedFiles: staged,
-		tokens:      make(map[[32]byte]time.Time),
-		ipFailTimes: make(map[string][]time.Time),
-		storage:     cfg.Storage,
-		envelope:    cfg.Envelope,
-		fileSvc:     cfg.FileService,
-		maxUpload:   cfg.MaxUploadBytes,
-		streamSuite: suite,
-		now:         time.Now,
+		stagedFiles:        staged,
+		tokens:             make(map[[32]byte]time.Time),
+		ipFailTimes:        make(map[string][]time.Time),
+		maxInboxFiles:      maxInboxFiles,
+		maxInboxTotalBytes: maxInboxBytes,
+		storage:            cfg.Storage,
+		envelope:           cfg.Envelope,
+		fileSvc:            cfg.FileService,
+		maxUpload:          cfg.MaxUploadBytes,
+		streamSuite:        suite,
+		now:                time.Now,
 	}
 	if err := svc.initCredentialsLocked(ttl); err != nil {
 		return nil, err
@@ -465,6 +485,37 @@ func (s *QuickSessionService) StoreQuickInboxFile(
 	}
 	storageKey := QuickInboxStoragePrefix + "/" + id
 
+	// Reserve an in-flight quick-inbox file slot and verify cumulative byte budget under s.mu
+	// before performing any disk/crypto work.
+	s.mu.Lock()
+	if len(s.inbox)+s.inboxInFlightFiles >= s.maxInboxFiles {
+		s.mu.Unlock()
+		return nil, domain.ErrQuotaExceeded
+	}
+	if s.inboxUsedBytes+s.inboxInFlightBytes >= s.maxInboxTotalBytes {
+		s.mu.Unlock()
+		return nil, domain.ErrQuotaExceeded
+	}
+	s.inboxInFlightFiles++
+	s.mu.Unlock()
+
+	quotaReader := &quickInboxQuotaReader{r: content, svc: s}
+	committed := false
+	defer func() {
+		if !committed {
+			s.mu.Lock()
+			s.inboxInFlightFiles--
+			if s.inboxInFlightFiles < 0 {
+				s.inboxInFlightFiles = 0
+			}
+			s.inboxInFlightBytes -= quotaReader.accounted
+			if s.inboxInFlightBytes < 0 {
+				s.inboxInFlightBytes = 0
+			}
+			s.mu.Unlock()
+		}
+	}()
+
 	var (
 		dek        []byte
 		wrappedDEK []byte
@@ -486,10 +537,10 @@ func (s *QuickSessionService) StoreQuickInboxFile(
 
 	hash256 := sha256.New()
 	hash384 := sha512.New384()
-	uploadReader := content
+	uploadReader := io.Reader(quotaReader)
 	var capReader *limitCheckingReader
 	if s.maxUpload > 0 {
-		capReader = &limitCheckingReader{r: content, limit: s.maxUpload}
+		capReader = &limitCheckingReader{r: uploadReader, limit: s.maxUpload}
 		uploadReader = capReader
 	}
 	counter := &countingReader{r: io.TeeReader(uploadReader, io.MultiWriter(hash256, hash384))}
@@ -497,6 +548,9 @@ func (s *QuickSessionService) StoreQuickInboxFile(
 	if encrypted {
 		if err := s.putEncryptedStream(ctx, storageKey, counter, dek); err != nil {
 			_ = s.storage.Delete(context.Background(), storageKey)
+			if quotaReader.exceeded {
+				return nil, domain.ErrQuotaExceeded
+			}
 			if capReader != nil && capReader.exceeded {
 				return nil, domain.ErrTooLarge
 			}
@@ -505,6 +559,9 @@ func (s *QuickSessionService) StoreQuickInboxFile(
 	} else {
 		if _, err := s.storage.Put(ctx, storageKey, counter); err != nil {
 			_ = s.storage.Delete(context.Background(), storageKey)
+			if quotaReader.exceeded {
+				return nil, domain.ErrQuotaExceeded
+			}
 			if capReader != nil && capReader.exceeded {
 				return nil, domain.ErrTooLarge
 			}
@@ -525,7 +582,17 @@ func (s *QuickSessionService) StoreQuickInboxFile(
 		Encrypted:   encrypted,
 		CreatedAt:   s.now().UTC(),
 	}
+	s.inboxInFlightFiles--
+	if s.inboxInFlightFiles < 0 {
+		s.inboxInFlightFiles = 0
+	}
+	s.inboxInFlightBytes -= quotaReader.accounted
+	if s.inboxInFlightBytes < 0 {
+		s.inboxInFlightBytes = 0
+	}
 	s.inbox = append(s.inbox, item)
+	s.inboxUsedBytes += item.Size
+	committed = true
 	snapshot := cloneQuickInboxSlice(s.inbox)
 	s.mu.Unlock()
 
@@ -533,6 +600,38 @@ func (s *QuickSessionService) StoreQuickInboxFile(
 	cp := item
 	cp.WrappedDEK = append([]byte(nil), item.WrappedDEK...)
 	return &cp, nil
+}
+
+func (s *QuickSessionService) tryAddInboxInFlightBytes(delta int64) bool {
+	if delta <= 0 {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inboxUsedBytes+s.inboxInFlightBytes+delta > s.maxInboxTotalBytes {
+		return false
+	}
+	s.inboxInFlightBytes += delta
+	return true
+}
+
+type quickInboxQuotaReader struct {
+	r         io.Reader
+	svc       *QuickSessionService
+	accounted int64
+	exceeded  bool
+}
+
+func (q *quickInboxQuotaReader) Read(p []byte) (int, error) {
+	n, err := q.r.Read(p)
+	if n > 0 {
+		if !q.svc.tryAddInboxInFlightBytes(int64(n)) {
+			q.exceeded = true
+			return 0, domain.ErrQuotaExceeded
+		}
+		q.accounted += int64(n)
+	}
+	return n, err
 }
 
 func (s *QuickSessionService) putEncryptedStream(ctx context.Context, key string, src io.Reader, dek []byte) error {
@@ -687,12 +786,15 @@ func (s *QuickSessionService) AdoptQuickInboxFiles(ctx context.Context, ownerID 
 		_ = s.storage.Delete(context.Background(), item.StorageKey)
 		s.mu.Lock()
 		kept := s.inbox[:0]
+		var totalUsed int64
 		for _, cur := range s.inbox {
 			if cur.ID != item.ID {
 				kept = append(kept, cur)
+				totalUsed += cur.Size
 			}
 		}
 		s.inbox = kept
+		s.inboxUsedBytes = totalUsed
 		remaining := cloneQuickInboxSlice(s.inbox)
 		s.mu.Unlock()
 
@@ -744,5 +846,10 @@ func (s *QuickSessionService) loadManifestBestEffort(ctx context.Context) {
 	}
 	s.mu.Lock()
 	s.inbox = items
+	var totalUsed int64
+	for _, it := range items {
+		totalUsed += it.Size
+	}
+	s.inboxUsedBytes = totalUsed
 	s.mu.Unlock()
 }

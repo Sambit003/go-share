@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -25,11 +26,13 @@ import (
 const headerDropToken = "X-GoShare-Drop-Token"
 
 type guestDropUploadMeta struct {
-	sessionID  string
-	ownerID    string
-	senderName string
-	note       string
-	fileName   string
+	sessionID     string
+	reservationID string
+	ownerID       string
+	senderName    string
+	note          string
+	fileName      string
+	expiresAt     time.Time
 }
 
 type dropReceivedFileDTO struct {
@@ -57,28 +60,35 @@ type dropHandler struct {
 	wanMode        string
 
 	mu           sync.Mutex
-	sessionPINs  map[string]string              // sessionID -> plaintext PIN (owner-only drop_url reconstruction)
 	guestUploads map[string]guestDropUploadMeta // uploadID -> drop session binding
 }
 
-func (h *dropHandler) recordSessionPIN(sessionID, pin string) {
+func (h *dropHandler) sweepStaleGuestUploads(now time.Time) {
+	var stale []guestDropUploadMeta
 	h.mu.Lock()
-	if h.sessionPINs == nil {
-		h.sessionPINs = make(map[string]string)
+	for upID, meta := range h.guestUploads {
+		if !meta.expiresAt.IsZero() && !now.Before(meta.expiresAt) {
+			stale = append(stale, meta)
+			delete(h.guestUploads, upID)
+		}
 	}
-	h.sessionPINs[sessionID] = pin
 	h.mu.Unlock()
+	if h.dropSvc != nil {
+		for _, meta := range stale {
+			if meta.reservationID != "" {
+				h.dropSvc.ReleaseDropUpload(meta.sessionID, meta.reservationID)
+			}
+		}
+	}
 }
 
-func (h *dropHandler) lookupSessionPIN(sessionID string) string {
+func (h *dropHandler) removeGuestUploadsForSession(sessionID string) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.sessionPINs[sessionID]
-}
-
-func (h *dropHandler) deleteSessionPIN(sessionID string) {
-	h.mu.Lock()
-	delete(h.sessionPINs, sessionID)
+	for upID, meta := range h.guestUploads {
+		if meta.sessionID == sessionID {
+			delete(h.guestUploads, upID)
+		}
+	}
 	h.mu.Unlock()
 }
 
@@ -146,7 +156,6 @@ func (h *dropHandler) createSession(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
-	h.recordSessionPIN(sess.ID, sess.PIN)
 	dropURL := preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies) + "/drop?pin=" + sess.PIN
 	qrSVG := ""
 	if sym, qErr := qr.Encode(dropURL, qr.Medium); qErr == nil {
@@ -176,7 +185,8 @@ func (h *dropHandler) listSessions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotImplemented, "quick_drop_unavailable", "quick-drop service is not configured", "")
 		return
 	}
-	items, err := h.dropSvc.ListByOwner(r.Context(), UserIDFromContext(r.Context()))
+	ownerID := UserIDFromContext(r.Context())
+	items, err := h.dropSvc.ListByOwner(r.Context(), ownerID)
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return
@@ -186,7 +196,7 @@ func (h *dropHandler) listSessions(w http.ResponseWriter, r *http.Request) {
 	enriched := make([]map[string]any, 0, len(items))
 	for _, s := range items {
 		dropURL := baseURL + "/drop"
-		if pin := h.lookupSessionPIN(s.ID); pin != "" {
+		if pin, ok := h.dropSvc.SessionPIN(ownerID, s.ID); ok && pin != "" {
 			dropURL = baseURL + "/drop?pin=" + pin
 		}
 		enriched = append(enriched, map[string]any{
@@ -222,7 +232,7 @@ func (h *dropHandler) closeSession(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
-	h.deleteSessionPIN(id)
+	h.removeGuestUploadsForSession(id)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -263,13 +273,11 @@ func (h *dropHandler) uploadByPIN(w http.ResponseWriter, r *http.Request) {
 	clientIP := lan.ClientIPString(r, h.trustedProxies)
 	var remainingBytes int64
 	if dropToken != "" {
-		sess, err := h.dropSvc.ValidateDropToken(pin, dropToken)
+		var err error
+		remainingBytes, err = h.dropSvc.AuthorizeDropToken(pin, dropToken)
 		if err != nil {
 			writeDomainError(w, r, h.logger, err)
 			return
-		}
-		if sess.MaxBytes > 0 {
-			remainingBytes = sess.MaxBytes - sess.UsedBytes
 		}
 	} else {
 		var err error
@@ -440,10 +448,11 @@ func (h *dropHandler) createDropUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotImplemented, "quick_drop_unavailable", "resumable quick-drop uploads are not configured", "")
 		return
 	}
+	h.sweepStaleGuestUploads(time.Now().UTC())
+
 	pin := PathParam(r, "pin")
 	dropToken := strings.TrimSpace(r.Header.Get(headerDropToken))
-	sess, err := h.dropSvc.ValidateDropToken(pin, dropToken)
-	if err != nil {
+	if _, err := h.dropSvc.ValidateDropToken(pin, dropToken); err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
@@ -470,10 +479,19 @@ func (h *dropHandler) createDropUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "validation_error", "total_size must be non-negative", "total_size")
 		return
 	}
-	if sess.MaxBytes > 0 && in.TotalSize > sess.MaxBytes-sess.UsedBytes {
-		writeDomainError(w, r, h.logger, domain.ErrTooLarge)
+
+	// Atomically reserve +1 file slot and TotalSize bytes under DropService.mu before creating staging session.
+	sess, resID, err := h.dropSvc.ReserveDropUpload(pin, dropToken, in.TotalSize, 0)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
 		return
 	}
+	reserved := true
+	defer func() {
+		if reserved {
+			h.dropSvc.ReleaseDropUpload(sess.ID, resID)
+		}
+	}()
 
 	folderPath := sess.FolderPath
 	sub := strings.TrimSpace(in.SubFolder)
@@ -523,18 +541,26 @@ func (h *dropHandler) createDropUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	metaExp := sess.ExpiresAt
+	if !upSess.ExpiresAt.IsZero() && (metaExp.IsZero() || upSess.ExpiresAt.Before(metaExp)) {
+		metaExp = upSess.ExpiresAt
+	}
+
 	h.mu.Lock()
 	if h.guestUploads == nil {
 		h.guestUploads = make(map[string]guestDropUploadMeta)
 	}
 	h.guestUploads[upSess.ID] = guestDropUploadMeta{
-		sessionID:  sess.ID,
-		ownerID:    sess.OwnerID,
-		senderName: strings.TrimSpace(in.SenderName),
-		note:       strings.TrimSpace(in.Note),
-		fileName:   upSess.FileName,
+		sessionID:     sess.ID,
+		reservationID: resID,
+		ownerID:       sess.OwnerID,
+		senderName:    strings.TrimSpace(in.SenderName),
+		note:          strings.TrimSpace(in.Note),
+		fileName:      upSess.FileName,
+		expiresAt:     metaExp,
 	}
 	h.mu.Unlock()
+	reserved = false
 
 	if h.broker != nil {
 		h.broker.Publish(events.Event{
@@ -563,13 +589,10 @@ func (h *dropHandler) appendDropUploadChunk(w http.ResponseWriter, r *http.Reque
 		writeError(w, r, http.StatusNotImplemented, "quick_drop_unavailable", "resumable quick-drop uploads are not configured", "")
 		return
 	}
+	h.sweepStaleGuestUploads(time.Now().UTC())
+
 	pin := PathParam(r, "pin")
 	dropToken := strings.TrimSpace(r.Header.Get(headerDropToken))
-	sess, err := h.dropSvc.ValidateDropToken(pin, dropToken)
-	if err != nil {
-		writeDomainError(w, r, h.logger, err)
-		return
-	}
 	uploadID := PathParam(r, "uploadId")
 	if !domain.IsValidUUID(uploadID) {
 		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid upload session id", "uploadId")
@@ -578,7 +601,21 @@ func (h *dropHandler) appendDropUploadChunk(w http.ResponseWriter, r *http.Reque
 	h.mu.Lock()
 	meta, ok := h.guestUploads[uploadID]
 	h.mu.Unlock()
-	if !ok || meta.sessionID != sess.ID || meta.ownerID != sess.OwnerID {
+	if !ok {
+		writeError(w, r, http.StatusNotFound, "not_found", "drop upload session not found", "uploadId")
+		return
+	}
+	sess, err := h.dropSvc.ValidateReservedUpload(pin, dropToken, meta.sessionID, meta.reservationID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			h.mu.Lock()
+			delete(h.guestUploads, uploadID)
+			h.mu.Unlock()
+		}
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if meta.sessionID != sess.ID || meta.ownerID != sess.OwnerID {
 		writeError(w, r, http.StatusNotFound, "not_found", "drop upload session not found", "uploadId")
 		return
 	}
@@ -605,6 +642,12 @@ func (h *dropHandler) appendDropUploadChunk(w http.ResponseWriter, r *http.Reque
 			w.Header().Set("Upload-Offset", strconv.FormatInt(mismatch.Expected, 10))
 			writeError(w, r, http.StatusConflict, "offset_mismatch", mismatch.Error(), "Upload-Offset")
 			return
+		}
+		if errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrExpired) {
+			h.mu.Lock()
+			delete(h.guestUploads, uploadID)
+			h.mu.Unlock()
+			h.dropSvc.ReleaseDropUpload(meta.sessionID, meta.reservationID)
 		}
 		writeDomainError(w, r, h.logger, err)
 		return
@@ -634,13 +677,10 @@ func (h *dropHandler) completeDropUpload(w http.ResponseWriter, r *http.Request)
 		writeError(w, r, http.StatusNotImplemented, "quick_drop_unavailable", "resumable quick-drop uploads are not configured", "")
 		return
 	}
+	h.sweepStaleGuestUploads(time.Now().UTC())
+
 	pin := PathParam(r, "pin")
 	dropToken := strings.TrimSpace(r.Header.Get(headerDropToken))
-	sess, err := h.dropSvc.ValidateDropToken(pin, dropToken)
-	if err != nil {
-		writeDomainError(w, r, h.logger, err)
-		return
-	}
 	uploadID := PathParam(r, "uploadId")
 	if !domain.IsValidUUID(uploadID) {
 		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid upload session id", "uploadId")
@@ -649,7 +689,22 @@ func (h *dropHandler) completeDropUpload(w http.ResponseWriter, r *http.Request)
 	h.mu.Lock()
 	meta, ok := h.guestUploads[uploadID]
 	h.mu.Unlock()
-	if !ok || meta.sessionID != sess.ID || meta.ownerID != sess.OwnerID {
+	if !ok {
+		writeError(w, r, http.StatusNotFound, "not_found", "drop upload session not found", "uploadId")
+		return
+	}
+	sess, err := h.dropSvc.ValidateReservedUpload(pin, dropToken, meta.sessionID, meta.reservationID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			h.mu.Lock()
+			delete(h.guestUploads, uploadID)
+			h.mu.Unlock()
+			_ = h.uploadSvc.Abort(context.Background(), meta.ownerID, uploadID)
+		}
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if meta.sessionID != sess.ID || meta.ownerID != sess.OwnerID {
 		writeError(w, r, http.StatusNotFound, "not_found", "drop upload session not found", "uploadId")
 		return
 	}
@@ -657,6 +712,12 @@ func (h *dropHandler) completeDropUpload(w http.ResponseWriter, r *http.Request)
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	file, err := h.uploadSvc.Complete(r.Context(), sess.OwnerID, uploadID, "")
 	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrExpired) {
+			h.mu.Lock()
+			delete(h.guestUploads, uploadID)
+			h.mu.Unlock()
+			h.dropSvc.ReleaseDropUpload(meta.sessionID, meta.reservationID)
+		}
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
@@ -665,7 +726,11 @@ func (h *dropHandler) completeDropUpload(w http.ResponseWriter, r *http.Request)
 	delete(h.guestUploads, uploadID)
 	h.mu.Unlock()
 
-	snap, _ := h.dropSvc.RecordReceivedFile(sess.ID, file, meta.senderName, meta.note)
+	snap, commitErr := h.dropSvc.CommitReservedDropUpload(sess.ID, meta.reservationID, file, meta.senderName, meta.note)
+	if commitErr != nil {
+		writeDomainError(w, r, h.logger, commitErr)
+		return
+	}
 	if h.auditLog != nil && file != nil {
 		_, _ = h.auditLog.Record(audit.RecordInput{
 			ActorID:  file.OwnerID,
@@ -677,6 +742,47 @@ func (h *dropHandler) completeDropUpload(w http.ResponseWriter, r *http.Request)
 	}
 	h.publishDropReceived(file, snap, meta.senderName, meta.note)
 	writeJSON(w, http.StatusCreated, file)
+}
+
+// abortDropUpload serves DELETE /api/v1/drop/{pin}/uploads/{uploadId}, aborting staged chunks
+// and immediately releasing the in-flight drop session quota reservation.
+func (h *dropHandler) abortDropUpload(w http.ResponseWriter, r *http.Request) {
+	if h.dropSvc == nil || h.uploadSvc == nil {
+		writeError(w, r, http.StatusNotImplemented, "quick_drop_unavailable", "resumable quick-drop uploads are not configured", "")
+		return
+	}
+	h.sweepStaleGuestUploads(time.Now().UTC())
+
+	pin := PathParam(r, "pin")
+	dropToken := strings.TrimSpace(r.Header.Get(headerDropToken))
+	uploadID := PathParam(r, "uploadId")
+	if !domain.IsValidUUID(uploadID) {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid upload session id", "uploadId")
+		return
+	}
+	h.mu.Lock()
+	meta, ok := h.guestUploads[uploadID]
+	h.mu.Unlock()
+	if !ok {
+		writeError(w, r, http.StatusNotFound, "not_found", "drop upload session not found", "uploadId")
+		return
+	}
+	sess, err := h.dropSvc.ValidateReservedUpload(pin, dropToken, meta.sessionID, meta.reservationID)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if meta.sessionID != sess.ID || meta.ownerID != sess.OwnerID {
+		writeError(w, r, http.StatusNotFound, "not_found", "drop upload session not found", "uploadId")
+		return
+	}
+
+	h.mu.Lock()
+	delete(h.guestUploads, uploadID)
+	h.mu.Unlock()
+	h.dropSvc.ReleaseDropUpload(meta.sessionID, meta.reservationID)
+	_ = h.uploadSvc.Abort(r.Context(), meta.ownerID, uploadID)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // dropText serves POST /api/v1/drop/{pin}/text for guest text/link drops.

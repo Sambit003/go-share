@@ -304,12 +304,16 @@ func (s *AuthService) BootstrapAdmin(ctx context.Context, email, password string
 }
 
 // CreateUserByAdmin creates a new user with the requested role, bypassing public RegistrationMode restrictions.
-func (s *AuthService) CreateUserByAdmin(ctx context.Context, email, password, role string) (*domain.User, error) {
+func (s *AuthService) CreateUserByAdmin(ctx context.Context, email, name, password, role string) (*domain.User, error) {
 	if err := domain.ValidateEmail(email); err != nil {
 		return nil, err
 	}
 	if err := domain.ValidatePassword(password); err != nil {
 		return nil, err
+	}
+	cleanName := strings.TrimSpace(name)
+	if len(cleanName) > 100 {
+		return nil, domain.NewValidationError("name", "must be at most 100 characters")
 	}
 	role = strings.ToLower(strings.TrimSpace(role))
 	if role == "" {
@@ -331,10 +335,13 @@ func (s *AuthService) CreateUserByAdmin(ctx context.Context, email, password, ro
 	s.regMu.Lock()
 	now := s.now().UTC()
 	normEmail := domain.NormalizeEmail(email)
+	if cleanName == "" {
+		cleanName = defaultNameFromEmail(normEmail)
+	}
 	user := &domain.User{
 		ID:           id,
 		Email:        normEmail,
-		Name:         defaultNameFromEmail(normEmail),
+		Name:         cleanName,
 		Role:         role,
 		PasswordHash: hash,
 		CreatedAt:    now,

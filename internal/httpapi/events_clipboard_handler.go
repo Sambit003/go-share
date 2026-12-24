@@ -110,7 +110,7 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 		defer h.presence.Disconnect(claims.Subject, dev.DeviceID, connID)
 	}
 
-	ch, cancel := h.broker.Subscribe(claims.Subject)
+	ch, cancel := h.broker.SubscribeDevice(claims.Subject, effectiveDeviceID)
 	defer cancel()
 
 	// Emit initial handshake event immediately so clients know stream is live.
@@ -592,8 +592,12 @@ func (h *clipboardHandler) delete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *clipboardHandler) bridgeStatus(w http.ResponseWriter, r *http.Request) {
+	if UserRoleFromContext(r.Context()) != domain.RoleAdmin {
+		writeJSON(w, http.StatusOK, clipbridge.Status{Available: false, Running: false, Paused: true})
+		return
+	}
 	if h.bridge == nil {
-		writeJSON(w, http.StatusOK, clipbridge.Status{Available: false})
+		writeJSON(w, http.StatusOK, clipbridge.Status{Available: false, Running: false, Paused: true})
 		return
 	}
 	st := h.bridge.Status()
@@ -607,6 +611,10 @@ func (h *clipboardHandler) bridgeStatus(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *clipboardHandler) toggleBridge(w http.ResponseWriter, r *http.Request) {
+	if UserRoleFromContext(r.Context()) != domain.RoleAdmin {
+		writeError(w, r, http.StatusForbidden, "forbidden", "administrator role required to control the host OS clipboard bridge", "")
+		return
+	}
 	if h.bridge == nil {
 		writeError(w, r, http.StatusNotImplemented, "bridge_unavailable", "native OS clipboard bridge is not running on this node", "")
 		return
