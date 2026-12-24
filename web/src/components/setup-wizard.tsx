@@ -5,7 +5,12 @@ import { ArrowRight, Check, CheckCircle2, Loader2, Lock, ShieldCheck, Smartphone
 import { toast } from "sonner";
 import { BrandLogo } from "@/components/brand-logo";
 import { ConnectPhonePanel } from "@/components/connect-phone-dialog";
-import { TOUR_DONE_KEY, TOUR_PENDING_KEY, TOUR_SKIPPED_KEY } from "@/components/product-tour";
+import {
+  clearSavedTourStep,
+  TOUR_DONE_KEY,
+  TOUR_PENDING_KEY,
+  TOUR_SKIPPED_KEY,
+} from "@/components/product-tour";
 import { useAuth, useDevices, useMesh, useSecurityUX } from "@/components/providers";
 import { PasswordInput } from "@/components/security-dialogs";
 import { Button } from "@/components/ui/button";
@@ -13,6 +18,30 @@ import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import { friendlyErrorMessage } from "@/lib/friendly-error";
 import { cn } from "@/lib/utils";
+
+export const SETUP_CHECKPOINT_KEY = "goshare.setup.v2.checkpoint";
+export type SetupCheckpoint = "phone" | "ready" | "done";
+
+export function readSetupCheckpoint(): SetupCheckpoint | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const v = window.localStorage.getItem(SETUP_CHECKPOINT_KEY);
+    if (v === "phone" || v === "ready" || v === "done") return v;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeSetupCheckpoint(cp: SetupCheckpoint): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(SETUP_CHECKPOINT_KEY, cp);
+    window.dispatchEvent(new Event("goshare:setup-checkpoint-changed"));
+  } catch {
+    // ignore storage errors in private browsing
+  }
+}
 
 export interface SetupWizardFinishOptions {
   startTour?: boolean;
@@ -57,15 +86,21 @@ const STEP_LABELS: Record<1 | 2 | 3, string> = {
 
 export function SetupWizard({
   onFinished,
+  initialStep = 1,
+  resumeMode = false,
+  onPause,
 }: {
   onFinished: (opts?: SetupWizardFinishOptions) => void;
+  initialStep?: 1 | 2 | 3;
+  resumeMode?: boolean;
+  onPause?: () => void;
 }) {
   const { loginWithTokens, setupStatus } = useAuth();
   const { otherDevices, lastDeviceConnected, selfDeviceId } = useDevices();
   const { selfNode } = useMesh();
   const { privacyMode } = useSecurityUX();
 
-  const [step, setStep] = React.useState<1 | 2 | 3>(1);
+  const [step, setStep] = React.useState<1 | 2 | 3>(initialStep);
   const [name, setName] = React.useState("");
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
@@ -73,6 +108,7 @@ export function SetupWizard({
   const [formError, setFormError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [pairedPhoneName, setPairedPhoneName] = React.useState("");
+  const [phonePersisted, setPhonePersisted] = React.useState(false);
   const [isCoarsePointer, setIsCoarsePointer] = React.useState(false);
 
   const headingRef = React.useRef<HTMLHeadingElement | null>(null);
@@ -83,6 +119,14 @@ export function SetupWizard({
   const emailErr = touched.email ? validateEmail(email) : "";
   const passwordErr = touched.password ? validatePassword(password) : "";
   const strength = getPasswordStrength(password);
+
+  React.useEffect(() => {
+    try {
+      setPhonePersisted(localStorage.getItem("goshare.onboard.v1.phone") === "1");
+    } catch {
+      setPhonePersisted(false);
+    }
+  }, []);
 
   React.useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
@@ -104,16 +148,16 @@ export function SetupWizard({
   React.useEffect(() => {
     if (step === 2) {
       step2EnteredAtRef.current = Date.now();
-      initialOtherIdsRef.current = new Set(
-        otherDevices.map((d) => d.device_id || d.id || "").filter(Boolean)
-      );
+      initialOtherIdsRef.current = resumeMode
+        ? new Set()
+        : new Set(otherDevices.map((d) => d.device_id || d.id || "").filter(Boolean));
     }
     if (step > 1) {
       const t = window.setTimeout(() => headingRef.current?.focus(), 40);
       return () => window.clearTimeout(t);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step]);
+  }, [step, resumeMode]);
 
   // Automatically celebrate & advance from Step 2 -> Step 3 when a phone connects via SSE
   React.useEffect(() => {
@@ -139,11 +183,14 @@ export function SetupWizard({
     if (!detectedName || advanceTimerRef.current !== null) return;
 
     setPairedPhoneName(detectedName);
+    setPhonePersisted(true);
     try {
       localStorage.setItem("goshare.onboard.v1.phone", "1");
     } catch {
       // ignore storage errors
     }
+    // Persist Step 3 checkpoint immediately so closing mid-celebration never repeats Step 2
+    writeSetupCheckpoint("ready");
     toast.success(privacyMode ? "Phone paired — you're ready to share" : `${detectedName} paired!`);
     advanceTimerRef.current = window.setTimeout(() => {
       advanceTimerRef.current = null;
@@ -163,6 +210,8 @@ export function SetupWizard({
     try {
       const displayName = name.trim() || email.split("@")[0] || "Owner";
       const res = await api.register(email.trim(), displayName, password);
+      // Save Step 2 checkpoint BEFORE transitioning so tab close or reload picks up at Step 2
+      writeSetupCheckpoint("phone");
       loginWithTokens(res.user, res.tokens, res.sudo_token);
       toast.success("Your private space is ready");
       setStep(2);
@@ -181,6 +230,7 @@ export function SetupWizard({
       advanceTimerRef.current = null;
     }
     setPairedPhoneName("");
+    writeSetupCheckpoint("ready");
     setStep(3);
   };
 
@@ -189,10 +239,30 @@ export function SetupWizard({
       window.clearTimeout(advanceTimerRef.current);
       advanceTimerRef.current = null;
     }
+    writeSetupCheckpoint("ready");
     setStep(3);
   };
 
+  const handlePauseStep2 = () => {
+    if (advanceTimerRef.current !== null) {
+      window.clearTimeout(advanceTimerRef.current);
+      advanceTimerRef.current = null;
+    }
+    writeSetupCheckpoint(pairedPhoneName || otherDevices.length > 0 ? "ready" : "phone");
+    toast.info("Setup paused — resume anytime from the top bar");
+    if (onPause) {
+      onPause();
+    } else {
+      onFinished({ startTour: false, phonePaired: Boolean(pairedPhoneName || otherDevices.length > 0) });
+    }
+  };
+
+  const hasPairedPhone = Boolean(pairedPhoneName) || otherDevices.length > 0 || phonePersisted;
+  const resolvedPairedName =
+    pairedPhoneName || (otherDevices.length > 0 ? otherDevices[0].device_name || "Your phone" : "");
+
   const finishWithOptions = (startTour: boolean) => {
+    writeSetupCheckpoint("done");
     if (startTour) {
       try {
         localStorage.setItem(TOUR_PENDING_KEY, "1");
@@ -201,8 +271,9 @@ export function SetupWizard({
       } catch {
         // ignore storage errors
       }
+      clearSavedTourStep();
     }
-    onFinished({ startTour, phonePaired: Boolean(pairedPhoneName) });
+    onFinished({ startTour, phonePaired: hasPairedPhone });
   };
 
   const firstName = privacyMode ? "" : name.trim().split(/\s+/)[0] || "";
@@ -220,16 +291,38 @@ export function SetupWizard({
           <div className="mt-4 inline-flex items-center gap-2 rounded-md border border-border bg-card px-2.5 py-1 font-mono text-[11px] text-muted-foreground tabular-nums">
             <span className="font-medium text-foreground">0{step} / 03</span>
             <span aria-hidden="true">·</span>
-            <span>{STEP_LABELS[step]}</span>
+            <span>{resumeMode ? `Resuming · ${STEP_LABELS[step]}` : STEP_LABELS[step]}</span>
           </div>
 
-          <div className="mt-3 grid w-full max-w-[220px] grid-cols-3 gap-1.5" aria-hidden="true">
-            {[1, 2, 3].map((n) => (
-              <div
-                key={n}
-                className={cn("h-[2px] rounded-sm", n <= step ? "bg-foreground" : "bg-secondary")}
-              />
-            ))}
+          <div className="mt-3 grid w-full max-w-[300px] grid-cols-3 gap-2" aria-label="Setup progress">
+            {([1, 2, 3] as const).map((n) => {
+              const isDone = n < step;
+              const isCurrent = n === step;
+              return (
+                <div key={n} className="flex flex-col items-center gap-1.5">
+                  <div
+                    aria-hidden="true"
+                    className={cn(
+                      "h-[2px] w-full rounded-sm",
+                      isDone ? "bg-signal" : isCurrent ? "bg-foreground" : "bg-secondary"
+                    )}
+                  />
+                  <span
+                    className={cn(
+                      "inline-flex max-w-full items-center gap-1 text-[10px] font-medium",
+                      isDone
+                        ? "text-signal-ink"
+                        : isCurrent
+                        ? "text-foreground"
+                        : "text-muted-foreground"
+                    )}
+                  >
+                    {isDone && <Check className="h-3 w-3 shrink-0 stroke-[2.5]" aria-hidden="true" />}
+                    <span className="truncate">{STEP_LABELS[n]}</span>
+                  </span>
+                </div>
+              );
+            })}
           </div>
 
           <h1
@@ -251,8 +344,8 @@ export function SetupWizard({
               ? "Private file sharing on your Wi-Fi — nothing ever goes to the cloud."
               : step === 2
               ? "Scan this code once with your phone's camera — no typing or app store needed."
-              : pairedPhoneName
-              ? `${privacyMode ? "Your phone" : pairedPhoneName} is paired and ready to send files.`
+              : hasPairedPhone
+              ? `${privacyMode || !resolvedPairedName ? "Your phone" : resolvedPairedName} is paired and ready to send files.`
               : "Your private space is ready. Pair your phone anytime from the sidebar or menu."}
           </p>
 
@@ -411,28 +504,41 @@ export function SetupWizard({
 
                 <ConnectPhonePanel active={step === 2} compact onDone={handlePhoneDone} />
 
-                <div className="flex flex-col-reverse items-stretch justify-between gap-2 border-t border-border/60 pt-4 sm:flex-row sm:items-center">
-                  {setupStatus?.quick_mode && setupStatus.quick_drop_url ? (
-                    <a
-                      href={setupStatus.quick_drop_url}
-                      className="inline-flex min-h-[44px] items-center justify-center gap-1.5 text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline sm:min-h-0 sm:justify-start"
+                <div className="space-y-3 border-t border-border/60 pt-4">
+                  <div className="flex flex-col-reverse items-stretch justify-between gap-2 sm:flex-row sm:items-center">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="min-h-[44px] text-xs text-muted-foreground hover:text-foreground sm:min-h-[34px]"
+                      onClick={handlePauseStep2}
                     >
-                      <Smartphone className="h-3.5 w-3.5 shrink-0" /> Instant Drop (No Setup)
-                    </a>
-                  ) : (
-                    <span className="text-center text-[11px] text-muted-foreground sm:text-left">
-                      Optional · takes about 20 seconds.
-                    </span>
-                  )}
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="min-h-[44px] shrink-0 sm:min-h-[34px]"
-                    onClick={handleSkipPhone}
-                  >
-                    Skip for now <ArrowRight className="h-3.5 w-3.5" />
-                  </Button>
+                      Pause &amp; finish later
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="min-h-[44px] shrink-0 sm:min-h-[34px]"
+                      onClick={handleSkipPhone}
+                    >
+                      Skip for now <ArrowRight className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                  <div className="flex items-center justify-center sm:justify-start">
+                    {setupStatus?.quick_mode && setupStatus.quick_drop_url ? (
+                      <a
+                        href={setupStatus.quick_drop_url}
+                        className="inline-flex min-h-[44px] items-center justify-center gap-1.5 text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline sm:min-h-0"
+                      >
+                        <Smartphone className="h-3.5 w-3.5 shrink-0" /> Instant Drop (No Setup)
+                      </a>
+                    ) : (
+                      <span className="text-center text-[11px] text-muted-foreground sm:text-left">
+                        Optional · safe to close and resume anytime.
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
             ) : (
@@ -449,13 +555,13 @@ export function SetupWizard({
                     <span className="text-foreground">Private space created on this device</span>
                   </div>
                   <div className="flex items-center gap-2.5 py-2.5">
-                    {pairedPhoneName ? (
+                    {hasPairedPhone ? (
                       <Check className="h-3.5 w-3.5 shrink-0 text-signal-ink" />
                     ) : (
                       <Smartphone className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                     )}
-                    <span className={pairedPhoneName ? "text-foreground" : "text-muted-foreground"}>
-                      {pairedPhoneName
+                    <span className={hasPairedPhone ? "text-foreground" : "text-muted-foreground"}>
+                      {hasPairedPhone
                         ? "Phone paired for one-tap sending"
                         : "Phone pairing skipped (available anytime)"}
                     </span>

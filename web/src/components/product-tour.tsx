@@ -4,11 +4,50 @@ import * as React from "react";
 import { createPortal } from "react-dom";
 import { usePathname, useRouter } from "next/navigation";
 import { ArrowLeft, ArrowRight, X } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 
 export const TOUR_DONE_KEY = "goshare.tour.v1.done";
 export const TOUR_PENDING_KEY = "goshare.tour.v1.pending";
 export const TOUR_SKIPPED_KEY = "goshare.tour.v1.skipped";
+export const TOUR_STEP_KEY = "goshare.tour.v1.step";
+export const TOUR_STEPS_COUNT = 5;
+
+export function readSavedTourStep(): number | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(TOUR_STEP_KEY);
+    if (raw === null) return null;
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed >= TOUR_STEPS_COUNT) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function writeSavedTourStep(stepIndex: number): void {
+  if (typeof window === "undefined") return;
+  const clamped = Math.max(0, Math.min(TOUR_STEPS_COUNT - 1, Math.trunc(stepIndex)));
+  try {
+    window.localStorage.setItem(TOUR_STEP_KEY, String(clamped));
+    window.dispatchEvent(new Event("goshare:tour-state-changed"));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearSavedTourStep(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(TOUR_STEP_KEY);
+    window.dispatchEvent(new Event("goshare:tour-state-changed"));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface TourStepDef {
   id: string;
@@ -225,6 +264,7 @@ export function ProductTour({ enabled }: { enabled: boolean }) {
   const cardRef = React.useRef<HTMLDivElement | null>(null);
   const nextBtnRef = React.useRef<HTMLButtonElement | null>(null);
   const previousFocusRef = React.useRef<HTMLElement | null>(null);
+  const pendingStepRef = React.useRef<number>(0);
   const maskId = React.useId().replace(/:/g, "");
 
   React.useEffect(() => {
@@ -242,36 +282,64 @@ export function ProductTour({ enabled }: { enabled: boolean }) {
     return () => obs.disconnect();
   }, [open]);
 
-  const startTour = React.useCallback(() => {
-    if (!enabled) return;
-    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
-      previousFocusRef.current = document.activeElement;
-    }
-    if (pathname !== "/" && pathname !== "/app") {
-      setWaitingForHome(true);
-      router.push("/");
-      return;
-    }
-    setWaitingForHome(false);
-    setStepIdx(0);
-    setOpen(true);
-  }, [enabled, pathname, router]);
+  const launchTourAt = React.useCallback(
+    (targetStep: number, resetProgress: boolean) => {
+      if (!enabled) return;
+      const clamped = Math.max(0, Math.min(TOUR_STEPS.length - 1, Math.trunc(targetStep)));
+      if (resetProgress) {
+        try {
+          localStorage.removeItem(TOUR_DONE_KEY);
+          localStorage.removeItem(TOUR_SKIPPED_KEY);
+        } catch {
+          // ignore storage errors
+        }
+      }
+      writeSavedTourStep(clamped);
+      if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+        previousFocusRef.current = document.activeElement;
+      }
+      if (pathname !== "/" && pathname !== "/app") {
+        pendingStepRef.current = clamped;
+        setWaitingForHome(true);
+        router.push("/");
+        return;
+      }
+      setWaitingForHome(false);
+      setStepIdx(clamped);
+      setOpen(true);
+    },
+    [enabled, pathname, router]
+  );
 
-  // Listen for global replay event
+  const startTour = React.useCallback(() => {
+    launchTourAt(0, true);
+  }, [launchTourAt]);
+
+  const resumeTour = React.useCallback(() => {
+    const saved = readSavedTourStep() ?? 0;
+    launchTourAt(saved, false);
+  }, [launchTourAt]);
+
+  // Listen for global replay & resume events
   React.useEffect(() => {
     if (typeof window === "undefined") return;
     const onStart = () => startTour();
+    const onResume = () => resumeTour();
     window.addEventListener("goshare:start-tour", onStart);
-    return () => window.removeEventListener("goshare:start-tour", onStart);
-  }, [startTour]);
+    window.addEventListener("goshare:resume-tour", onResume);
+    return () => {
+      window.removeEventListener("goshare:start-tour", onStart);
+      window.removeEventListener("goshare:resume-tour", onResume);
+    };
+  }, [startTour, resumeTour]);
 
-  // Complete deferred start after navigating back to /
+  // Complete deferred start/resume after navigating back to /
   React.useEffect(() => {
     if (!waitingForHome || !enabled) return;
     if (pathname === "/" || pathname === "/app") {
       const timer = window.setTimeout(() => {
         setWaitingForHome(false);
-        setStepIdx(0);
+        setStepIdx(pendingStepRef.current);
         setOpen(true);
       }, 160);
       return () => window.clearTimeout(timer);
@@ -295,6 +363,7 @@ export function ProductTour({ enabled }: { enabled: boolean }) {
       } catch {
         // ignore
       }
+      writeSavedTourStep(0);
       if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
         previousFocusRef.current = document.activeElement;
       }
@@ -304,27 +373,49 @@ export function ProductTour({ enabled }: { enabled: boolean }) {
     return () => window.clearTimeout(timer);
   }, [enabled, open, pathname]);
 
-  const finishTour = React.useCallback((skipped: boolean) => {
-    try {
-      localStorage.setItem(TOUR_DONE_KEY, "1");
-      localStorage.removeItem(TOUR_PENDING_KEY);
-      if (skipped) {
-        localStorage.setItem(TOUR_SKIPPED_KEY, "1");
-      } else {
-        localStorage.removeItem(TOUR_SKIPPED_KEY);
+  // Persist current step on tab close / reload while tour is open
+  React.useEffect(() => {
+    if (!open || typeof window === "undefined") return;
+    const persistCurrent = () => {
+      writeSavedTourStep(stepIdx);
+    };
+    window.addEventListener("pagehide", persistCurrent);
+    window.addEventListener("beforeunload", persistCurrent);
+    return () => {
+      window.removeEventListener("pagehide", persistCurrent);
+      window.removeEventListener("beforeunload", persistCurrent);
+    };
+  }, [open, stepIdx]);
+
+  const finishTour = React.useCallback(
+    (skipped: boolean) => {
+      try {
+        localStorage.removeItem(TOUR_PENDING_KEY);
+        if (skipped) {
+          writeSavedTourStep(stepIdx);
+          localStorage.setItem(TOUR_SKIPPED_KEY, "1");
+          toast.info(
+            `Tour paused at Step ${stepIdx + 1} of ${TOUR_STEPS.length} — resume anytime from Quick Tour & Help`
+          );
+        } else {
+          localStorage.setItem(TOUR_DONE_KEY, "1");
+          localStorage.removeItem(TOUR_SKIPPED_KEY);
+          clearSavedTourStep();
+        }
+      } catch {
+        // ignore storage failures
       }
-    } catch {
-      // ignore storage failures
-    }
-    setOpen(false);
-    setTargetRect(null);
-    setMatchedSelector("");
-    const prev = previousFocusRef.current;
-    previousFocusRef.current = null;
-    if (prev && typeof prev.focus === "function") {
-      window.setTimeout(() => prev.focus(), 0);
-    }
-  }, []);
+      setOpen(false);
+      setTargetRect(null);
+      setMatchedSelector("");
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && typeof prev.focus === "function") {
+        window.setTimeout(() => prev.focus(), 0);
+      }
+    },
+    [stepIdx]
+  );
 
   const currentStep = TOUR_STEPS[stepIdx];
 
@@ -332,13 +423,17 @@ export function ProductTour({ enabled }: { enabled: boolean }) {
     if (stepIdx >= TOUR_STEPS.length - 1) {
       finishTour(false);
     } else {
-      setStepIdx((i) => Math.min(TOUR_STEPS.length - 1, i + 1));
+      const nextIdx = Math.min(TOUR_STEPS.length - 1, stepIdx + 1);
+      writeSavedTourStep(nextIdx);
+      setStepIdx(nextIdx);
     }
   }, [stepIdx, finishTour]);
 
   const handleBack = React.useCallback(() => {
-    setStepIdx((i) => Math.max(0, i - 1));
-  }, []);
+    const prevIdx = Math.max(0, stepIdx - 1);
+    writeSavedTourStep(prevIdx);
+    setStepIdx(prevIdx);
+  }, [stepIdx]);
 
   // Measure target rect & keep synced with layout/scroll/resize
   React.useEffect(() => {

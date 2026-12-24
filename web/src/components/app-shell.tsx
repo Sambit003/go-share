@@ -34,10 +34,15 @@ import { BrandLogo, BrandWordmark } from "@/components/brand-logo";
 import { ConnectPhoneDialog } from "@/components/connect-phone-dialog";
 import { ConnectedDevicesPopover } from "@/components/connected-devices-popover";
 import { ProductTour } from "@/components/product-tour";
-import { useAuth, useMesh, useSecurityUX, useSSE, useUploads } from "@/components/providers";
+import { useAuth, useDevices, useMesh, useSecurityUX, useSSE, useUploads } from "@/components/providers";
 import { QuickGuideDialog } from "@/components/quick-guide-dialog";
 import { PasswordInput, VaultLockScreen } from "@/components/security-dialogs";
-import { SetupWizard } from "@/components/setup-wizard";
+import {
+  readSetupCheckpoint,
+  SetupCheckpoint,
+  SetupWizard,
+  writeSetupCheckpoint,
+} from "@/components/setup-wizard";
 import { SidebarPhoneSection } from "@/components/sidebar-phone-card";
 import { UploadDock } from "@/components/upload-dock";
 import { Button } from "@/components/ui/button";
@@ -807,17 +812,22 @@ export function AppShell({
   allowGuest?: boolean;
 }) {
   const { user, isAdmin, authLoading, setupStatus, logout } = useAuth();
+  const { otherDevices } = useDevices();
   const { selfNode, refreshPeers } = useMesh();
   const { sseStatus, eventTick } = useSSE();
   const { privacyMode, togglePrivacyMode, vaultLocked, lockVault, unlockVaultWithPassword } = useSecurityUX();
   const { uploads } = useUploads();
   const pathname = usePathname();
+  const router = useRouter();
   const { resolvedTheme, setTheme } = useTheme();
   const [cmdOpen, setCmdOpen] = React.useState(false);
   const [adminOpen, setAdminOpen] = React.useState(false);
   const [connectPhoneOpen, setConnectPhoneOpen] = React.useState(false);
   const [helpOpen, setHelpOpen] = React.useState(false);
   const [wizardActive, setWizardActive] = React.useState(false);
+  const [wizardInitialStep, setWizardInitialStep] = React.useState<1 | 2 | 3>(1);
+  const [wizardResumeMode, setWizardResumeMode] = React.useState(false);
+  const [setupCheckpoint, setSetupCheckpoint] = React.useState<SetupCheckpoint | null>(null);
   const [storage, setStorage] = React.useState<StorageSummary | null>(null);
   const [isOnline, setIsOnline] = React.useState(true);
   const [showConnectionStrip, setShowConnectionStrip] = React.useState(false);
@@ -853,25 +863,89 @@ export function AppShell({
 
   React.useEffect(() => {
     if (!user && setupStatus?.needs_setup) {
+      setWizardInitialStep(1);
+      setWizardResumeMode(false);
       setWizardActive(true);
     }
   }, [user, setupStatus?.needs_setup]);
 
-  // Allow any child page/component (e.g. Empty Vault or NearbyDevicesStrip) to open Connect Phone, Admin Drawer, or Quick Help
+  // Sync resumable first-time setup checkpoint for authenticated users
+  React.useEffect(() => {
+    if (!user) {
+      setSetupCheckpoint(null);
+      return;
+    }
+    const syncCheckpoint = () => {
+      setSetupCheckpoint(readSetupCheckpoint());
+    };
+    syncCheckpoint();
+    window.addEventListener("storage", syncCheckpoint);
+    window.addEventListener("focus", syncCheckpoint);
+    window.addEventListener("goshare:setup-checkpoint-changed", syncCheckpoint);
+    return () => {
+      window.removeEventListener("storage", syncCheckpoint);
+      window.removeEventListener("focus", syncCheckpoint);
+      window.removeEventListener("goshare:setup-checkpoint-changed", syncCheckpoint);
+    };
+  }, [user]);
+
+  // Auto-advance paused Step 2 -> Step 3 if user already paired a phone from another session/device
+  React.useEffect(() => {
+    if (!user) return;
+    if (setupCheckpoint === "phone" && otherDevices.length > 0) {
+      try {
+        localStorage.setItem("goshare.onboard.v1.phone", "1");
+      } catch {
+        // ignore storage errors
+      }
+      writeSetupCheckpoint("ready");
+      setSetupCheckpoint("ready");
+    }
+  }, [user, setupCheckpoint, otherDevices.length]);
+
+  const openResumeWizard = React.useCallback(
+    (cp?: SetupCheckpoint | null) => {
+      const current = cp ?? readSetupCheckpoint();
+      if (current === "phone" && otherDevices.length === 0) {
+        setWizardInitialStep(2);
+        setWizardResumeMode(true);
+        setWizardActive(true);
+      } else if (current === "phone" || current === "ready") {
+        if (current === "phone" && otherDevices.length > 0) {
+          writeSetupCheckpoint("ready");
+          setSetupCheckpoint("ready");
+        }
+        setWizardInitialStep(3);
+        setWizardResumeMode(true);
+        setWizardActive(true);
+      }
+    },
+    [otherDevices.length]
+  );
+
+  const handleDismissSetupResume = React.useCallback(() => {
+    writeSetupCheckpoint("done");
+    setSetupCheckpoint("done");
+  }, []);
+
+  // Allow any child page/component (e.g. Empty Vault, NearbyDevicesStrip, or QuickGuideDialog) to open dialogs or resume setup
   React.useEffect(() => {
     if (typeof window === "undefined") return;
     const onOpenPhone = () => setConnectPhoneOpen(true);
     const onOpenAdmin = () => setAdminOpen(true);
     const onOpenHelp = () => setHelpOpen(true);
+    const onResumeSetup = () => openResumeWizard();
     window.addEventListener("goshare:open-connect-phone", onOpenPhone);
     window.addEventListener("goshare:open-admin-drawer", onOpenAdmin);
     window.addEventListener("goshare:open-help", onOpenHelp);
+    window.addEventListener("goshare:resume-setup", onResumeSetup);
     return () => {
       window.removeEventListener("goshare:open-connect-phone", onOpenPhone);
       window.removeEventListener("goshare:open-admin-drawer", onOpenAdmin);
       window.removeEventListener("goshare:open-help", onOpenHelp);
+      window.removeEventListener("goshare:resume-setup", onResumeSetup);
     };
-  }, []);
+  }, [openResumeWizard]);
 
   React.useEffect(() => {
     if (!user) {
@@ -942,9 +1016,29 @@ export function AppShell({
     );
   }
 
-  // First-run Setup Wizard (keeps Step 2 Connect Phone open right after Step 1 creates admin user)
+  // First-run Setup Wizard (keeps Step 2 Connect Phone open right after Step 1 creates admin user, or resumes at saved step)
   if (!allowGuest && (wizardActive || (!user && setupStatus?.needs_setup))) {
-    return <SetupWizard onFinished={() => setWizardActive(false)} />;
+    return (
+      <SetupWizard
+        initialStep={wizardInitialStep}
+        resumeMode={wizardResumeMode}
+        onPause={() => {
+          setWizardActive(false);
+          setWizardResumeMode(false);
+          setWizardInitialStep(1);
+          setSetupCheckpoint(readSetupCheckpoint());
+        }}
+        onFinished={(opts) => {
+          setWizardActive(false);
+          setWizardResumeMode(false);
+          setWizardInitialStep(1);
+          setSetupCheckpoint(readSetupCheckpoint());
+          if (opts?.startTour && pathname !== "/" && pathname !== "/app") {
+            router.push("/");
+          }
+        }}
+      />
+    );
   }
 
   if (!user && !allowGuest) {
@@ -1277,6 +1371,51 @@ export function AppShell({
         )}
 
         <main className="mx-auto w-full max-w-5xl flex-1 py-6 pb-[calc(5.5rem+env(safe-area-inset-bottom,0px))] pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] lg:px-8 lg:py-8 lg:pb-8">
+          {user && !wizardActive && (setupCheckpoint === "phone" || setupCheckpoint === "ready") && (
+            <section
+              aria-label="Resume first-time setup"
+              className="gs-bar-enter mb-5 flex flex-col gap-3 rounded-xl border border-border bg-card px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div className="flex min-w-0 items-center gap-3">
+                <span
+                  aria-hidden="true"
+                  className="inline-flex h-7 shrink-0 items-center rounded-md border border-signal/30 bg-signal/10 px-2 font-mono text-[11px] font-medium text-signal-ink tabular-nums"
+                >
+                  {setupCheckpoint === "phone" ? "02 / 03" : "03 / 03"}
+                </span>
+                <p className="min-w-0 text-xs text-foreground sm:text-[13px]">
+                  <span className="font-medium">First-time setup paused</span>
+                  <span className="mx-1.5 text-muted-foreground" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="text-muted-foreground">
+                    {setupCheckpoint === "phone"
+                      ? "Step 2 of 3: Pair your phone"
+                      : "Step 3 of 3: Take the 45-second tour"}
+                  </span>
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  className="min-h-[44px] flex-1 sm:min-h-[34px] sm:flex-none"
+                  onClick={() => openResumeWizard(setupCheckpoint)}
+                >
+                  Resume setup
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="min-h-[44px] text-muted-foreground hover:text-foreground sm:min-h-[34px]"
+                  onClick={handleDismissSetupResume}
+                >
+                  Dismiss
+                </Button>
+              </div>
+            </section>
+          )}
           {children}
         </main>
       </div>
