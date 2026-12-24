@@ -13,46 +13,410 @@ import (
 	"html"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
+
+	"go-share/internal/qr"
 )
 
+// TrustPlatform identifies the client OS/browser detected from the HTTP User-Agent header
+// for tailoring the /trust CA onboarding page.
+type TrustPlatform string
+
+const (
+	PlatformIOSSafari    TrustPlatform = "ios-safari"
+	PlatformIOSNonSafari TrustPlatform = "ios-non-safari"
+	PlatformAndroid      TrustPlatform = "android"
+	PlatformMacOS        TrustPlatform = "macos"
+	PlatformWindows      TrustPlatform = "windows"
+	PlatformLinux        TrustPlatform = "linux"
+	PlatformDesktop      TrustPlatform = "desktop"
+)
+
+// TrustOnboardingOptions configures the redesigned OS/browser-aware /trust onboarding page.
+type TrustOnboardingOptions struct {
+	// NodeName is the human-readable display name of this Go-Share node.
+	NodeName string
+
+	// HTTPSURL is the target HTTPS portal base URL (e.g. "https://192.168.1.50:8443/" or "/").
+	HTTPSURL string
+
+	// TrustURL is an optional plain-HTTP /trust URL encoded as a scannable QR SVG on desktop cards.
+	// When empty and HTTPSURL starts with https://, the desktop QR falls back to HTTPSURL.
+	TrustURL string
+
+	// QuickDropURL is an optional Quick Drop URL (e.g. "/quick?s=..." or "http://192.168.1.50:8080/quick")
+	// rendered as a subtle escape hatch when --quick mode is enabled.
+	QuickDropURL string
+
+	// UserAgent is the client User-Agent string (populated automatically from r.UserAgent()
+	// by WriteTrustOnboardingResponseWithOptions).
+	UserAgent string
+
+	// Next controls post-verification redirect behavior:
+	//   - "mobile_login": redirects to "<httpsURL>/?mobile_login=1<window.location.hash>"
+	//   - "portal" (or ""): redirects to "<httpsURL>/"
+	Next string
+
+	// CertInfo provides Root CA SHA-256 / SHA-384 fingerprints for out-of-band verification.
+	CertInfo *CertInfo
+}
+
+// trustOnboardingScript is a strictly static inline script (reading all dynamic values from
+// HTML data-* attributes) so its SHA-256 hash in TrustPageCSP is exact and deterministic with
+// zero risk of JavaScript injection.
+const trustOnboardingScript = `(function(){
+var app=document.getElementById("trust-app");
+if(!app){return;}
+var httpsUrl=app.getAttribute("data-https-url")||"/";
+var nextMode=app.getAttribute("data-next")||"";
+if(!nextMode&&window.location&&window.location.search){
+  try{nextMode=new URLSearchParams(window.location.search).get("next")||"";}catch(_e){}
+}
+var activeTab=app.getAttribute("data-active-tab")||"macos";
+var tabs=app.querySelectorAll("[data-tab]");
+var panels=app.querySelectorAll("[data-panel]");
+function setTab(id){
+  activeTab=id;
+  for(var i=0;i<tabs.length;i++){
+    var on=tabs[i].getAttribute("data-tab")===id;
+    tabs[i].classList.toggle("active",on);
+    tabs[i].setAttribute("aria-selected",on?"true":"false");
+  }
+  for(var j=0;j<panels.length;j++){
+    var show=panels[j].getAttribute("data-panel")===id;
+    if(show){panels[j].removeAttribute("hidden");}else{panels[j].setAttribute("hidden","");}
+  }
+}
+for(var t=0;t<tabs.length;t++){
+  (function(btn){
+    btn.addEventListener("click",function(){setTab(btn.getAttribute("data-tab"));});
+  })(tabs[t]);
+}
+function copyText(text,btn,okLabel){
+  var orig=btn.textContent;
+  function done(){
+    btn.textContent=okLabel;
+    setTimeout(function(){btn.textContent=orig;},2200);
+  }
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(done,function(){fallbackCopy(text,done);});
+  }else{
+    fallbackCopy(text,done);
+  }
+}
+function fallbackCopy(text,cb){
+  var ta=document.createElement("textarea");
+  ta.value=text;
+  ta.setAttribute("readonly","");
+  ta.style.position="fixed";
+  ta.style.opacity="0";
+  document.body.appendChild(ta);
+  ta.select();
+  try{document.execCommand("copy");cb();}catch(_e){}
+  document.body.removeChild(ta);
+}
+var copyUrlBtns=app.querySelectorAll("[data-copy-current-url]");
+for(var u=0;u<copyUrlBtns.length;u++){
+  (function(btn){
+    btn.addEventListener("click",function(){copyText(window.location.href,btn,"\u2713 Copied \u2014 paste in Safari");});
+  })(copyUrlBtns[u]);
+}
+var copyCmdBtns=app.querySelectorAll("[data-copy-text]");
+for(var c=0;c<copyCmdBtns.length;c++){
+  (function(btn){
+    btn.addEventListener("click",function(){copyText(btn.getAttribute("data-copy-text")||"",btn,"\u2713 Copied");});
+  })(copyCmdBtns[c]);
+}
+function basePortal(){
+  if(!httpsUrl||httpsUrl==="/"){return "";}
+  return httpsUrl.replace(/\/+$/,"");
+}
+function probeUrl(){
+  return basePortal()+"/healthz";
+}
+function redirectUrl(){
+  var b=basePortal();
+  if(nextMode==="mobile_login"){
+    return b+"/?mobile_login=1"+(window.location.hash||"");
+  }
+  return b+"/";
+}
+var directLink=document.getElementById("open-direct-link");
+if(directLink&&nextMode==="mobile_login"){
+  directLink.setAttribute("href",redirectUrl());
+}
+var verifyBtn=document.getElementById("verify-btn");
+var statusEl=document.getElementById("probe-status");
+var probing=false;
+function setStatus(kind,msg){
+  if(!statusEl){return;}
+  statusEl.className="probe-status "+kind;
+  statusEl.textContent=msg;
+}
+function failHint(){
+  if(activeTab==="ios"){
+    return "Not trusted yet \u2014 on iOS, check Settings \u2192 General \u2192 About \u2192 Certificate Trust Settings (Step 3) and enable Full Trust.";
+  }
+  if(activeTab==="android"){
+    return "Not trusted yet \u2014 search Android Settings for \u2018CA certificate\u2019 and install go-share-ca.cer (Step 2), then tap Verify again.";
+  }
+  return "Not trusted yet \u2014 run go-share trust-ca in your terminal (restart your browser if needed), then tap Verify again.";
+}
+function runProbe(manual){
+  if(probing){return;}
+  probing=true;
+  if(manual){
+    if(verifyBtn){verifyBtn.disabled=true;}
+    setStatus("pending","Checking HTTPS trust\u2026");
+  }
+  var target=probeUrl();
+  var sameOrigin=target.charAt(0)==="/";
+  var opts=sameOrigin?{cache:"no-store"}:{mode:"no-cors",cache:"no-store"};
+  fetch(target,opts).then(function(resp){
+    if(sameOrigin&&!resp.ok){throw new Error("http_"+resp.status);}
+    setStatus("ok","\u2713 Trusted! Opening Go-Share\u2026");
+    var dest=redirectUrl();
+    setTimeout(function(){window.location.assign(dest);},manual?420:240);
+  }).catch(function(){
+    probing=false;
+    if(verifyBtn){verifyBtn.disabled=false;}
+    if(manual){setStatus("err",failHint());}
+  });
+}
+if(verifyBtn){
+  verifyBtn.addEventListener("click",function(){runProbe(true);});
+}
+if(httpsUrl.indexOf("https://")===0){
+  runProbe(false);
+  document.addEventListener("visibilitychange",function(){
+    if(document.visibilityState==="visible"){runProbe(false);}
+  });
+}
+})();`
+
+// TrustProbeScriptSHA256 returns the CSP source hash ("sha256-<base64>") of the inline
+// verification & OS-switcher script embedded in the /trust onboarding page.
+func TrustProbeScriptSHA256() string {
+	sum := sha256.Sum256([]byte(trustOnboardingScript))
+	return "sha256-" + base64.StdEncoding.EncodeToString(sum[:])
+}
+
+func buildTrustPageCSP() string {
+	return fmt.Sprintf(
+		"default-src 'none'; script-src '%s'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https:; frame-ancestors 'none'",
+		TrustProbeScriptSHA256(),
+	)
+}
+
 // TrustPageCSP is the strict Content-Security-Policy applied to /trust onboarding HTML.
-const TrustPageCSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
+// It pins the exact SHA-256 hash of the inline verification probe script (no 'unsafe-inline'
+// for scripts) and permits HTTPS trust-verification probes via connect-src.
+var TrustPageCSP = buildTrustPageCSP()
+
+// DetectTrustPlatform classifies a client User-Agent into iOS Safari, iOS non-Safari
+// (Chrome/Firefox/Edge/in-app WebView), Android, macOS, Windows, Linux, or generic Desktop.
+func DetectTrustPlatform(userAgent string) TrustPlatform {
+	ua := strings.ToLower(strings.TrimSpace(userAgent))
+	if ua == "" {
+		return PlatformDesktop
+	}
+
+	isIOS := strings.Contains(ua, "iphone") ||
+		strings.Contains(ua, "ipad") ||
+		strings.Contains(ua, "ipod") ||
+		(strings.Contains(ua, "macintosh") && strings.Contains(ua, "mobile/"))
+	if isIOS {
+		nonSafariTokens := []string{
+			"crios", "fxios", "edgios", "opios", "duckduckgo", "brave",
+			"gsa/", "fban", "fbav", "instagram", "line/", "micromessenger",
+			"whatsapp", "snapchat", "tiktok", "twitter", "linkedinapp",
+		}
+		for _, tok := range nonSafariTokens {
+			if strings.Contains(ua, tok) {
+				return PlatformIOSNonSafari
+			}
+		}
+		if !strings.Contains(ua, "safari/") || !strings.Contains(ua, "version/") {
+			return PlatformIOSNonSafari
+		}
+		return PlatformIOSSafari
+	}
+
+	if strings.Contains(ua, "android") {
+		return PlatformAndroid
+	}
+	if strings.Contains(ua, "macintosh") || strings.Contains(ua, "mac os x") {
+		return PlatformMacOS
+	}
+	if strings.Contains(ua, "windows") {
+		return PlatformWindows
+	}
+	if strings.Contains(ua, "linux") || strings.Contains(ua, "x11") || strings.Contains(ua, "cros") {
+		return PlatformLinux
+	}
+	return PlatformDesktop
+}
+
+func platformTabID(p TrustPlatform) string {
+	switch p {
+	case PlatformIOSSafari, PlatformIOSNonSafari:
+		return "ios"
+	case PlatformAndroid:
+		return "android"
+	case PlatformWindows:
+		return "windows"
+	case PlatformLinux:
+		return "linux"
+	case PlatformMacOS, PlatformDesktop:
+		return "macos"
+	default:
+		return "macos"
+	}
+}
+
+func sanitizeSafeLinkURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//") {
+		return trimmed
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme == "http" || scheme == "https") && u.Host != "" {
+		return u.String()
+	}
+	return ""
+}
+
+func sanitizeNextParam(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "mobile_login":
+		return "mobile_login"
+	case "portal":
+		return "portal"
+	default:
+		return ""
+	}
+}
+
+func renderDesktopQRBlock(trustURL, httpsURL string) string {
+	target := sanitizeSafeLinkURL(trustURL)
+	if target == "" {
+		cand := sanitizeSafeLinkURL(httpsURL)
+		if strings.HasPrefix(cand, "http://") || strings.HasPrefix(cand, "https://") {
+			target = cand
+		}
+	}
+	if target == "" {
+		return ""
+	}
+	mat, err := qr.Encode(target, qr.Medium)
+	if err != nil {
+		return ""
+	}
+	svg := mat.RenderSVG(4, 2)
+	return fmt.Sprintf(`<div class="qr-box">
+      <div class="qr-svg">%s</div>
+      <div class="qr-meta">
+        <strong>Setting up a phone?</strong>
+        <span>Scan this QR code with your iPhone or Android camera to open this page on mobile.</span>
+        <code>%s</code>
+      </div>
+    </div>`, svg, html.EscapeString(target))
+}
 
 // RenderTrustOnboardingHTML renders the mobile-friendly Root CA onboarding page served
 // on both plain-HTTP (:8080/trust) and HTTPS (:8443/trust) listeners.
 func RenderTrustOnboardingHTML(nodeName, httpsURL string, info *CertInfo) string {
-	cleanName := strings.TrimSpace(nodeName)
+	return RenderTrustOnboardingHTMLWithOptions(TrustOnboardingOptions{
+		NodeName: nodeName,
+		HTTPSURL: httpsURL,
+		CertInfo: info,
+	})
+}
+
+// RenderTrustOnboardingHTMLWithOptions renders the OS/browser-aware Root CA onboarding page
+// with tailored instructions, manual OS switcher pills, Step 4 live HTTPS verification probe,
+// desktop QR SVG, and optional Quick Drop escape hatch.
+func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
+	cleanName := strings.TrimSpace(opts.NodeName)
 	if cleanName == "" {
 		cleanName = "Go-Share"
 	}
-	if strings.TrimSpace(httpsURL) == "" {
+	httpsURL := sanitizeSafeLinkURL(opts.HTTPSURL)
+	if httpsURL == "" {
 		httpsURL = "/"
 	}
+	nextMode := sanitizeNextParam(opts.Next)
+	platform := DetectTrustPlatform(opts.UserAgent)
+	activeTab := platformTabID(platform)
 
 	sha256FP := "auto-managed"
 	shortFP := ""
 	sha384FP := ""
-	if info != nil {
-		if info.CAFingerprintSHA256 != "" {
-			sha256FP = info.CAFingerprintSHA256
-			shortFP = FormatShortFingerprint(info.CAFingerprintSHA256)
+	if opts.CertInfo != nil {
+		if opts.CertInfo.CAFingerprintSHA256 != "" {
+			sha256FP = opts.CertInfo.CAFingerprintSHA256
+			shortFP = FormatShortFingerprint(opts.CertInfo.CAFingerprintSHA256)
 		}
-		sha384FP = info.CAFingerprintSHA384
+		sha384FP = opts.CertInfo.CAFingerprintSHA384
 	}
+
 	escName := html.EscapeString(cleanName)
 	escHTTPS := html.EscapeString(httpsURL)
+	escNext := html.EscapeString(nextMode)
+	escPlatform := html.EscapeString(string(platform))
+	escActiveTab := html.EscapeString(activeTab)
 	escSHA256 := html.EscapeString(sha256FP)
 	escShortFP := html.EscapeString(shortFP)
 	escSHA384 := html.EscapeString(sha384FP)
 
-	var verifyRow string
+	verifyBanner := ""
 	if escShortFP != "" {
-		verifyRow = fmt.Sprintf(`<div class="row"><span>Verify (OS)</span><code><strong>%s</strong></code></div>`, escShortFP)
+		verifyBanner = fmt.Sprintf(`<div class="fp-box">
+      <div class="fp-head"><span>Verify (OS) SHA-256</span><span class="fp-tag">Match on Host</span></div>
+      <code class="fp-short">%s</code>
+    </div>`, escShortFP)
 	}
+
 	var sha384Row string
 	if escSHA384 != "" {
 		sha384Row = fmt.Sprintf(`<div class="row"><span>CA SHA-384</span><code>%s…%s</code></div>`, escSHA384[:min(16, len(escSHA384))], escSHA384[max(0, len(escSHA384)-12):])
+	}
+
+	iosNonSafariBanner := ""
+	if platform == PlatformIOSNonSafari {
+		iosNonSafariBanner = `<div class="safari-banner" role="alert">
+        <div class="safari-title">Open this link in Safari</div>
+        <p>Only Apple Safari on iPhone/iPad can download and install <code>.mobileconfig</code> security profiles. Copy this URL and open it in Safari.</p>
+        <button type="button" class="btn safari-btn" data-copy-current-url="1">Copy URL for Safari</button>
+      </div>`
+	}
+
+	qrBlock := renderDesktopQRBlock(opts.TrustURL, httpsURL)
+
+	quickHatch := ""
+	if quickURL := sanitizeSafeLinkURL(opts.QuickDropURL); quickURL != "" {
+		quickHatch = fmt.Sprintf(`<div class="quick-hatch">Just sending one file? <a href="%s">Skip CA install and use Quick Drop &rarr;</a></div>`, html.EscapeString(quickURL))
+	}
+
+	tabAttr := func(id string) string {
+		if id == activeTab {
+			return `class="pill active" aria-selected="true"`
+		}
+		return `class="pill" aria-selected="false"`
+	}
+	panelAttr := func(id string) string {
+		if id == activeTab {
+			return ""
+		}
+		return " hidden"
 	}
 
 	return fmt.Sprintf(`<!doctype html>
@@ -62,55 +426,193 @@ func RenderTrustOnboardingHTML(nodeName, httpsURL string, info *CertInfo) string
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Trust %s — Go-Share HTTPS</title>
 <style>
-  :root{color-scheme:light dark;--bg:#fcfcfc;--fg:#09090b;--card:#fff;--muted:#71717a;--bd:#e4e4e7;--btn-bg:#09090b;--btn-fg:#fafafa;--soft:#f4f4f5}
-  @media(prefers-color-scheme:dark){:root{--bg:#09090b;--fg:#fafafa;--card:#101012;--muted:#a1a1aa;--bd:#27272a;--btn-bg:#fafafa;--btn-fg:#09090b;--soft:#18181b}}
+  :root{color-scheme:light dark;--bg:#fcfcfc;--fg:#09090b;--card:#fff;--muted:#6b7280;--bd:#e4e4e7;--btn-bg:#09090b;--btn-fg:#fafafa;--soft:#f4f4f5;--amber-bg:#fffbeb;--amber-bd:#f59e0b;--amber-fg:#92400e;--ok-bg:#ecfdf5;--ok-bd:#10b981;--ok-fg:#065f46;--err-bg:#fef2f2;--err-bd:#ef4444;--err-fg:#991b1b}
+  @media(prefers-color-scheme:dark){:root{--bg:#09090b;--fg:#fafafa;--card:#101012;--muted:#a1a1aa;--bd:#27272a;--btn-bg:#fafafa;--btn-fg:#09090b;--soft:#18181b;--amber-bg:#2a1d05;--amber-bd:#d97706;--amber-fg:#fde68a;--ok-bg:#052e1e;--ok-bd:#10b981;--ok-fg:#a7f3d0;--err-bg:#2c0b0e;--err-bd:#f87171;--err-fg:#fecaca}}
   *{box-sizing:border-box}
-  body{margin:0;min-height:100svh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--fg);font:14px/1.55 system-ui,-apple-system,sans-serif;padding:24px}
-  .wrap{width:100%%;max-width:460px}
-  .brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px;margin-bottom:20px;letter-spacing:-.02em}
-  .card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:24px}
+  body{margin:0;min-height:100svh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--fg);font:14px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:20px}
+  .wrap{width:100%%;max-width:500px}
+  .brand{display:flex;align-items:center;justify-content:space-between;gap:10px;font-weight:600;font-size:15px;margin-bottom:16px;letter-spacing:-.02em}
+  .brand-left{display:flex;align-items:center;gap:10px}
+  .badge{font-size:11px;font-weight:600;padding:3px 8px;border-radius:999px;background:var(--soft);border:1px solid var(--bd);color:var(--muted)}
+  .card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:22px}
   h1{margin:0 0 6px;font-size:20px;letter-spacing:-.03em}
-  p{margin:0 0 16px;color:var(--muted);font-size:13px}
-  .btn{display:flex;align-items:center;justify-content:center;width:100%%;padding:11px 16px;border-radius:8px;text-decoration:none;font-weight:500;font-size:14px;margin-bottom:10px;text-align:center}
+  .sub{margin:0 0 16px;color:var(--muted);font-size:13px}
+  .pills{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 16px}
+  .pill{appearance:none;border:1px solid var(--bd);background:var(--soft);color:var(--muted);padding:6px 11px;border-radius:999px;font:600 12px/1 system-ui,-apple-system,sans-serif;cursor:pointer}
+  .pill.active{background:var(--btn-bg);color:var(--btn-fg);border-color:var(--btn-bg)}
+  .fp-box{background:var(--soft);border:1px solid var(--bd);border-radius:10px;padding:10px 12px;margin:0 0 16px}
+  .fp-head{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:4px}
+  .fp-tag{font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+  .fp-short{display:block;font-size:15px;font-weight:700;letter-spacing:.04em;color:var(--fg)}
+  .safari-banner{background:var(--amber-bg);border:2px solid var(--amber-bd);color:var(--amber-fg);border-radius:12px;padding:14px;margin:0 0 16px}
+  .safari-title{font-weight:700;font-size:15px;margin-bottom:4px}
+  .safari-banner p{margin:0 0 10px;font-size:13px;color:inherit}
+  .safari-btn{background:var(--amber-bd);color:#111;border:none;font-weight:700}
+  .steps{display:flex;flex-direction:column;gap:10px;margin:0 0 16px}
+  .step{border:1px solid var(--bd);border-radius:12px;padding:12px 14px;background:var(--card)}
+  .step-head{display:flex;align-items:center;gap:8px;font-weight:600;font-size:13px;margin-bottom:6px}
+  .num{width:20px;height:20px;border-radius:999px;background:var(--btn-bg);color:var(--btn-fg);display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;flex-shrink:0}
+  .step p{margin:0 0 8px;color:var(--muted);font-size:12.5px}
+  .step p:last-child{margin-bottom:0}
+  .callout-amber{background:var(--amber-bg);border:1.5px solid var(--amber-bd);color:var(--amber-fg)}
+  .callout-amber p{color:inherit}
+  .callout-amber .num{background:var(--amber-bd);color:#111}
+  .note{font-size:12px;color:var(--muted);margin-top:8px}
+  .btn{display:flex;align-items:center;justify-content:center;width:100%%;padding:11px 16px;border-radius:9px;text-decoration:none;font-weight:600;font-size:14px;cursor:pointer;border:1px solid transparent;text-align:center}
   .primary{background:var(--btn-bg);color:var(--btn-fg)}
-  .secondary{background:var(--soft);color:var(--fg);border:1px solid var(--bd)}
-  .outline{border:1px solid var(--bd);color:var(--fg);background:transparent}
-  .meta{border-top:1px solid var(--bd);border-bottom:1px solid var(--bd);margin:18px 0;padding:10px 0;font-size:12px}
+  .secondary{background:var(--soft);color:var(--fg);border-color:var(--bd);margin-top:8px;font-size:13px;padding:9px 14px}
+  .verify-box{border-top:1px solid var(--bd);padding-top:16px;margin-top:16px}
+  .verify-btn{background:#10b981;color:#052e16;border:none;font-weight:700}
+  .verify-btn:disabled{opacity:.65;cursor:wait}
+  .probe-status{margin-top:10px;font-size:12.5px;border-radius:9px;padding:0;transition:all .15s}
+  .probe-status.pending{padding:9px 12px;background:var(--soft);border:1px solid var(--bd);color:var(--muted)}
+  .probe-status.ok{padding:10px 12px;background:var(--ok-bg);border:1px solid var(--ok-bd);color:var(--ok-fg);font-weight:600}
+  .probe-status.err{padding:10px 12px;background:var(--err-bg);border:1px solid var(--err-bd);color:var(--err-fg)}
+  .direct-link{display:block;text-align:center;margin-top:10px;font-size:12.5px;color:var(--muted);text-decoration:underline}
+  .cmd-row{display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--soft);border:1px solid var(--bd);border-radius:8px;padding:9px 10px;margin:6px 0}
+  .cmd-row code{font-size:12.5px;color:var(--fg)}
+  .copy-mini{appearance:none;border:1px solid var(--bd);background:var(--card);color:var(--fg);border-radius:6px;padding:5px 9px;font-size:11.5px;font-weight:600;cursor:pointer;flex-shrink:0}
+  .qr-box{display:flex;align-items:center;gap:14px;background:var(--soft);border:1px solid var(--bd);border-radius:12px;padding:12px;margin-top:12px}
+  .qr-svg{background:#fff;padding:6px;border-radius:8px;line-height:0;flex-shrink:0}
+  .qr-svg svg{width:96px;height:96px;display:block}
+  .qr-meta{font-size:12px;color:var(--muted);min-width:0}
+  .qr-meta strong{display:block;color:var(--fg);margin-bottom:3px;font-size:12.5px}
+  .qr-meta code{display:block;margin-top:5px;font-size:11px;word-break:break-all}
+  details.meta{border-top:1px solid var(--bd);margin-top:14px;padding-top:10px;font-size:12px}
+  details.meta summary{cursor:pointer;color:var(--muted);font-weight:500}
   .row{display:flex;justify-content:space-between;gap:12px;padding:4px 0}
   .row span{color:var(--muted);flex-shrink:0}
-  code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;word-break:break-all}
-  ol{margin:12px 0 0;padding-left:18px;color:var(--muted);font-size:12px}
-  li{margin:7px 0}
-  strong{color:var(--fg)}
+  code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;word-break:break-all}
+  .quick-hatch{text-align:center;margin-top:14px;font-size:12.5px;color:var(--muted)}
+  .quick-hatch a{color:var(--fg);font-weight:600}
+  [hidden]{display:none !important}
 </style>
 </head>
 <body>
-<div class="wrap">
+<main id="trust-app" class="wrap" data-https-url="%s" data-next="%s" data-platform="%s" data-active-tab="%s">
   <div class="brand">
-    <svg width="24" height="24" viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="currentColor"/><path d="M11.5 11.5H20.5V20.5" stroke="var(--bg)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M20.5 11.5L11.5 20.5" stroke="var(--bg)" stroke-width="2.5" stroke-linecap="round"/><circle cx="11.5" cy="20.5" r="2" fill="var(--bg)"/></svg>
-    <span>Go-Share</span>
+    <div class="brand-left">
+      <svg width="24" height="24" viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="currentColor"/><path d="M11.5 11.5H20.5V20.5" stroke="var(--bg)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M20.5 11.5L11.5 20.5" stroke="var(--bg)" stroke-width="2.5" stroke-linecap="round"/><circle cx="11.5" cy="20.5" r="2" fill="var(--bg)"/></svg>
+      <span>Go-Share</span>
+    </div>
+    <span class="badge">Hybrid PQC TLS 1.3</span>
   </div>
   <div class="card">
     <h1>Trust %s on HTTPS</h1>
-    <p>Install this node's local Root CA once for padlock-trusted Hybrid Post-Quantum TLS 1.3 (and camera QR / clipboard APIs on mobile).</p>
-    <a class="btn primary" href="/ca.crt">1a. Download Root CA — Android / Desktop (.crt)</a>
-    <a class="btn secondary" href="/ca.mobileconfig">1b. Install Profile — iPhone / iPad (.mobileconfig)</a>
-    <a class="btn outline" href="%s">2. Open HTTPS Portal &rarr;</a>
-    <div class="meta">
+    <p class="sub">Install this node's local Name-Constrained Root CA once for padlock-trusted HTTPS, camera QR scanning, and clipboard APIs.</p>
+
+    <div class="pills" role="tablist" aria-label="Choose your operating system">
+      <button type="button" role="tab" data-tab="ios" %s>iOS / iPadOS</button>
+      <button type="button" role="tab" data-tab="android" %s>Android</button>
+      <button type="button" role="tab" data-tab="macos" %s>macOS</button>
+      <button type="button" role="tab" data-tab="windows" %s>Windows</button>
+      <button type="button" role="tab" data-tab="linux" %s>Linux</button>
+    </div>
+
+    %s
+
+    <section data-panel="ios"%s>
       %s
+      <div class="steps">
+        <div class="step">
+          <div class="step-head"><span class="num">1</span>Download Apple Security Profile</div>
+          <a class="btn primary" href="/ca.mobileconfig">Download Security Profile (.mobileconfig)</a>
+          <p class="note"><strong>About "Unsigned Profile":</strong> iOS shows an "Unsigned" label because this Root CA was generated privately on your own host rather than a cloud vendor. Verify the <em>Verify (OS)</em> SHA-256 fingerprint above matches your computer.</p>
+        </div>
+        <div class="step">
+          <div class="step-head"><span class="num">2</span>Install the Downloaded Profile</div>
+          <p>Tap <strong>Allow</strong>, then open <strong>Settings &rarr; Profile Downloaded</strong> (or <em>General &rarr; VPN &amp; Device Management</em>) and tap <strong>Install</strong>.</p>
+        </div>
+        <div class="step callout-amber">
+          <div class="step-head"><span class="num">3</span>Enable Full Trust (Required on iOS)</div>
+          <p>Open <strong>Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings</strong> and toggle <strong>Enable Full Trust for Root Certificates</strong> ON for Go-Share.</p>
+        </div>
+      </div>
+    </section>
+
+    <section data-panel="android"%s>
+      <div class="steps">
+        <div class="step">
+          <div class="step-head"><span class="num">1</span>Download Local Root CA</div>
+          <a class="btn primary" href="/ca.der">Download CA Certificate (.cer)</a>
+          <a class="btn secondary" href="/ca.crt">Fallback: Download PEM Certificate (.crt)</a>
+        </div>
+        <div class="step">
+          <div class="step-head"><span class="num">2</span>Install CA Certificate in Android Settings</div>
+          <p>Open <strong>Settings</strong> and search for <strong>"CA certificate"</strong> (Pixel / Samsung: <em>Security &amp; privacy &rarr; More security settings &rarr; Encryption &amp; credentials &rarr; Install a certificate &rarr; CA certificate</em>), then pick <code>go-share-ca.cer</code>.</p>
+        </div>
+      </div>
+    </section>
+
+    <section data-panel="macos"%s>
+      <div class="steps">
+        <div class="step">
+          <div class="step-head"><span class="num">1</span>Trust Automatically (Zero-Sudo Login Keychain)</div>
+          <div class="cmd-row"><code>go-share trust-ca</code><button type="button" class="copy-mini" data-copy-text="go-share trust-ca">Copy</button></div>
+          <p>Installs into your macOS login keychain with Touch ID / password (no <code>sudo</code>). Use <code>go-share trust-ca --system</code> for machine-wide trust. Firefox users: enable <code>security.enterprise_roots.enabled</code> in <code>about:config</code>.</p>
+          <a class="btn secondary" href="/ca.crt">Manual Download (.crt)</a>
+        </div>
+      </div>
+      %s
+    </section>
+
+    <section data-panel="windows"%s>
+      <div class="steps">
+        <div class="step">
+          <div class="step-head"><span class="num">1</span>Trust Automatically (Current User Store)</div>
+          <div class="cmd-row"><code>go-share trust-ca</code><button type="button" class="copy-mini" data-copy-text="go-share trust-ca">Copy</button></div>
+          <p>Installs into your Windows Current User Root Certificate store with no Administrator prompt required.</p>
+          <a class="btn secondary" href="/ca.der">Manual Download (.cer)</a>
+        </div>
+      </div>
+      %s
+    </section>
+
+    <section data-panel="linux"%s>
+      <div class="steps">
+        <div class="step">
+          <div class="step-head"><span class="num">1</span>Trust Automatically via CLI</div>
+          <div class="cmd-row"><code>go-share trust-ca</code><button type="button" class="copy-mini" data-copy-text="go-share trust-ca">Copy</button></div>
+          <p>Updates the system trust store (<code>update-ca-certificates</code> / <code>update-ca-trust</code>) and NSS databases where present.</p>
+          <a class="btn secondary" href="/ca.crt">Manual Download (.crt)</a>
+        </div>
+      </div>
+      %s
+    </section>
+
+    <div class="verify-box">
+      <div class="step-head"><span class="num">4</span>Verify Trust &amp; Open Portal</div>
+      <button id="verify-btn" type="button" class="btn verify-btn">Verify Padlock &amp; Open Go-Share &rarr;</button>
+      <div id="probe-status" class="probe-status" role="status" aria-live="polite"></div>
+      <a id="open-direct-link" class="direct-link" href="%s">Open HTTPS Portal directly &rarr;</a>
+    </div>
+
+    <details class="meta">
+      <summary>Certificate Fingerprint Details (SHA-256 / SHA-384)</summary>
       <div class="row"><span>CA SHA-256</span><code>%s</code></div>
       %s
-    </div>
-    <ol>
-      <li><strong>Verify on shared Wi-Fi:</strong> Match the <em>Verify (OS)</em> prefix &amp; suffix above against the <strong>OS-computed SHA-256</strong> shown in iOS Settings &rarr; Profile &rarr; More Details or Android's cert prompt (and against <code>go-share qr</code> on your trusted computer).</li>
-      <li><strong>iPhone / iPad (Safari):</strong> Tap <em>Install Profile (.mobileconfig)</em> &rarr; Allow &rarr; Settings &rarr; Profile Downloaded &rarr; Install &rarr; General &rarr; About &rarr; Certificate Trust Settings &rarr; enable full trust.</li>
-      <li><strong>Android:</strong> Tap <em>Download Root CA (.crt)</em> &rarr; Settings &rarr; Security &rarr; Encryption &amp; credentials &rarr; Install a certificate &rarr; CA certificate.</li>
-      <li><strong>Windows / Linux / macOS:</strong> Run <code>go-share trust-ca</code> in a terminal.</li>
-    </ol>
+    </details>
   </div>
-</div>
+  %s
+</main>
+<script>%s</script>
 </body>
-</html>`, escName, escName, escHTTPS, verifyRow, escSHA256, sha384Row)
+</html>`,
+		escName,
+		escHTTPS, escNext, escPlatform, escActiveTab,
+		escName,
+		tabAttr("ios"), tabAttr("android"), tabAttr("macos"), tabAttr("windows"), tabAttr("linux"),
+		verifyBanner,
+		panelAttr("ios"), iosNonSafariBanner,
+		panelAttr("android"),
+		panelAttr("macos"), qrBlock,
+		panelAttr("windows"), qrBlock,
+		panelAttr("linux"), qrBlock,
+		escHTTPS,
+		escSHA256, sha384Row,
+		quickHatch,
+		trustOnboardingScript,
+	)
 }
 
 // BuildMobileConfig wraps a PEM-encoded local Root CA into a signed-safe Apple Configuration
@@ -200,7 +702,27 @@ func BuildMobileConfig(nodeName string, caCertPEM []byte, info *CertInfo) ([]byt
 }
 
 // WriteTrustOnboardingResponse writes the /trust onboarding HTML with strict security headers.
+// Preserved for backward compatibility with callers that do not pass *http.Request or options;
+// request-aware handlers should call WriteTrustOnboardingResponseWithOptions.
 func WriteTrustOnboardingResponse(w http.ResponseWriter, nodeName, httpsURL string, info *CertInfo) {
+	WriteTrustOnboardingResponseWithOptions(w, nil, TrustOnboardingOptions{
+		NodeName: nodeName,
+		HTTPSURL: httpsURL,
+		CertInfo: info,
+	})
+}
+
+// WriteTrustOnboardingResponseWithOptions writes the OS/browser-aware /trust onboarding HTML
+// with strict security headers, parsing r.UserAgent() and ?next= when r is non-nil.
+func WriteTrustOnboardingResponseWithOptions(w http.ResponseWriter, r *http.Request, opts TrustOnboardingOptions) {
+	if r != nil {
+		if strings.TrimSpace(opts.UserAgent) == "" {
+			opts.UserAgent = r.UserAgent()
+		}
+		if strings.TrimSpace(opts.Next) == "" && r.URL != nil {
+			opts.Next = r.URL.Query().Get("next")
+		}
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -208,7 +730,7 @@ func WriteTrustOnboardingResponse(w http.ResponseWriter, nodeName, httpsURL stri
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy", TrustPageCSP)
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, RenderTrustOnboardingHTML(nodeName, httpsURL, info))
+	_, _ = io.WriteString(w, RenderTrustOnboardingHTMLWithOptions(opts))
 }
 
 // WriteCACertResponse serves the PEM Root CA certificate download with safe headers.

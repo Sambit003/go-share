@@ -60,6 +60,8 @@ type ManagerOptions struct {
 	Hostnames        []string               // e.g. ["localhost", "goshare.local"]
 	IPs              []netip.Addr           // Discovered LAN IPs + loopback
 	AllowCGNAT       bool                   // opt-in RFC 6598 100.64.0.0/10 Name Constraint (default false)
+	AllowOverlay     bool                   // opt-in --wan=overlay: enables CGNAT 100.64.0.0/10 + .internal/.ts.net DNS constraints (default false)
+	OverlayDomains   []string               // optional extra validated non-public overlay DNS suffixes (used when AllowOverlay is true)
 	PQCProfile       crypto.SecurityProfile // hybrid (default) | cnsa2 (strict TLS 1.3 + SecP384r1MLKEM1024)
 	CAValidFor       time.Duration          // default 10 years
 	SubCAValidFor    time.Duration          // default 30 days
@@ -81,6 +83,8 @@ type CertInfo struct {
 	HasCrossCert        bool       `json:"has_cross_cert,omitempty"`
 	CrossCertNotAfter   *time.Time `json:"cross_cert_not_after,omitempty"`
 	AllowCGNAT          bool       `json:"allow_cgnat,omitempty"`
+	AllowOverlay        bool       `json:"allow_overlay,omitempty"`
+	OverlayDomains      []string   `json:"overlay_domains,omitempty"`
 	SANHostnames        []string   `json:"san_hostnames"`
 	SANIPs              []string   `json:"san_ips"`
 	PreferredGroups     []string   `json:"preferred_groups"`
@@ -96,6 +100,8 @@ type Manager struct {
 	nodeID           string
 	meshID           string
 	allowCGNAT       bool
+	allowOverlay     bool
+	overlayDomains   []string
 	profile          crypto.SecurityProfile
 	caValidFor       time.Duration
 	subCAValidFor    time.Duration
@@ -192,6 +198,8 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		nodeID:           nodeID,
 		meshID:           meshID,
 		allowCGNAT:       opts.AllowCGNAT,
+		allowOverlay:     opts.AllowOverlay,
+		overlayDomains:   append([]string(nil), opts.OverlayDomains...),
 		profile:          profile,
 		caValidFor:       caValid,
 		subCAValidFor:    subCAValid,
@@ -385,6 +393,30 @@ func (m *Manager) SubCANeedsRenewal() bool {
 	return !now.Before(m.subCACert.NotAfter.Add(-m.subCARenewBefore))
 }
 
+// NeedsOverlayRootRotation reports whether the active Mesh Root CA lacks overlay Name Constraints
+// (RFC 6598 CGNAT 100.64.0.0/10 or .internal/.ts.net/extra overlay DNS suffixes) and must be
+// rotated (e.g. via `go-share tls rotate-root --overlay`) before issuing overlay leaf SANs.
+func (m *Manager) NeedsOverlayRootRotation() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return certLacksOverlayConstraints(m.meshRootCert, m.overlayDomains)
+}
+
+func (m *Manager) effectiveAllowCGNAT() bool {
+	return m.allowCGNAT || m.allowOverlay
+}
+
+func (m *Manager) permittedDNSDomains() []string {
+	if m.allowOverlay {
+		return OverlayPermittedDNSDomains(m.overlayDomains)
+	}
+	return LANPermittedDNSDomains()
+}
+
+func (m *Manager) permittedIPRanges() []*net.IPNet {
+	return LANPermittedIPRanges(m.effectiveAllowCGNAT())
+}
+
 // Info returns non-sensitive certificate, PKI hierarchy, and TLS policy metadata.
 func (m *Manager) Info() CertInfo {
 	m.mu.Lock()
@@ -393,6 +425,9 @@ func (m *Manager) Info() CertInfo {
 	cp.SANHostnames = append([]string(nil), m.info.SANHostnames...)
 	cp.SANIPs = append([]string(nil), m.info.SANIPs...)
 	cp.PreferredGroups = append([]string(nil), m.info.PreferredGroups...)
+	if len(m.info.OverlayDomains) > 0 {
+		cp.OverlayDomains = append([]string(nil), m.info.OverlayDomains...)
+	}
 	if m.info.SubCANotAfter != nil {
 		t := *m.info.SubCANotAfter
 		cp.SubCANotAfter = &t
@@ -572,8 +607,8 @@ func (m *Manager) SignStandbyCrossCert(standbyRootPEM, proofCSRDER []byte, ttl t
 		SubjectKeyId:                ski,
 		AuthorityKeyId:              append([]byte(nil), m.localCACert.SubjectKeyId...),
 		PermittedDNSDomainsCritical: true,
-		PermittedDNSDomains:         LANPermittedDNSDomains(),
-		PermittedIPRanges:           LANPermittedIPRanges(m.allowCGNAT),
+		PermittedDNSDomains:         m.permittedDNSDomains(),
+		PermittedIPRanges:           m.permittedIPRanges(),
 		SignatureAlgorithm:          x509.ECDSAWithSHA384,
 	}
 
@@ -712,6 +747,7 @@ type RotateRootResult struct {
 	NewFingerprintShort  string `json:"new_fingerprint_short"`
 	HasTransitionCross   bool   `json:"has_transition_cross_cert"`
 	UpgradedFromV1       bool   `json:"upgraded_from_v1"`
+	BackupDir            string `json:"backup_dir,omitempty"`
 }
 
 // RotateRootCA generates a brand-new v2 ECDSA P-384 Mesh Root CA (CA_next, MaxPathLen: 2)
@@ -782,8 +818,8 @@ func (m *Manager) RotateRootCA(newMeshID string, transitionTTL time.Duration) (*
 			SubjectKeyId:                append([]byte(nil), newRoot.SubjectKeyId...),
 			AuthorityKeyId:              append([]byte(nil), aki...),
 			PermittedDNSDomainsCritical: true,
-			PermittedDNSDomains:         LANPermittedDNSDomains(),
-			PermittedIPRanges:           LANPermittedIPRanges(m.allowCGNAT),
+			PermittedDNSDomains:         m.permittedDNSDomains(),
+			PermittedIPRanges:           m.permittedIPRanges(),
 			SignatureAlgorithm:          x509.ECDSAWithSHA384,
 		}
 		cDER, cErr := x509.CreateCertificate(rand.Reader, crossTmpl, oldRoot, &newKey.PublicKey, oldKey)
@@ -796,6 +832,13 @@ func (m *Manager) RotateRootCA(newMeshID string, transitionTTL time.Duration) (*
 		}
 		transitionCross = parsedCross
 		transitionCrossPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cDER})
+	}
+
+	// Back up prior PKI artifacts before overwriting so rotations (including --wan=overlay migrations)
+	// remain cleanly recoverable if needed.
+	backupDir, err := m.backupExistingCertsLocked(now)
+	if err != nil {
+		return nil, fmt.Errorf("backup existing certs before root rotation: %w", err)
 	}
 
 	// Persist new Root CA keys & certs atomically.
@@ -857,7 +900,61 @@ func (m *Manager) RotateRootCA(newMeshID string, transitionTTL time.Duration) (*
 		NewFingerprintShort:  FormatShortFingerprint(newFP),
 		HasTransitionCross:   transitionCross != nil,
 		UpgradedFromV1:       wasV1,
+		BackupDir:            backupDir,
 	}, nil
+}
+
+func (m *Manager) backupExistingCertsLocked(now time.Time) (string, error) {
+	files := []struct {
+		name string
+		perm os.FileMode
+	}{
+		{"ca.crt", 0o644},
+		{"ca.key", 0o600},
+		{"local_ca.crt", 0o644},
+		{"local_ca.key", 0o600},
+		{"subca.crt", 0o644},
+		{"subca.key", 0o600},
+		{"crosscert.crt", 0o644},
+		{"server.crt", 0o644},
+		{"server.key", 0o600},
+	}
+
+	type pendingCopy struct {
+		name string
+		perm os.FileMode
+		data []byte
+	}
+	var existing []pendingCopy
+	for _, f := range files {
+		raw, err := os.ReadFile(filepath.Join(m.certsDir, f.name))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return "", err
+		}
+		existing = append(existing, pendingCopy{name: f.name, perm: f.perm, data: raw})
+	}
+	if len(existing) == 0 {
+		return "", nil
+	}
+
+	backupDir := filepath.Join(m.certsDir, "backup-"+now.UTC().Format("20060102T150405Z"))
+	if _, err := os.Stat(backupDir); err == nil {
+		if suffix, rErr := randomHexID(3); rErr == nil {
+			backupDir = backupDir + "-" + suffix
+		}
+	}
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		return "", err
+	}
+	for _, f := range existing {
+		if err := writeAtomic(filepath.Join(backupDir, f.name), f.data, f.perm); err != nil {
+			return "", err
+		}
+	}
+	return backupDir, nil
 }
 
 // loadOrCreateRoots loads or provisions the persistent Root CA pair.
@@ -969,8 +1066,8 @@ func (m *Manager) generateV2RootCA(now time.Time) (*x509.Certificate, *ecdsa.Pri
 		MaxPathLenZero:              false,
 		SubjectKeyId:                ski,
 		PermittedDNSDomainsCritical: true,
-		PermittedDNSDomains:         LANPermittedDNSDomains(),
-		PermittedIPRanges:           LANPermittedIPRanges(m.allowCGNAT),
+		PermittedDNSDomains:         m.permittedDNSDomains(),
+		PermittedIPRanges:           m.permittedIPRanges(),
 		SignatureAlgorithm:          x509.ECDSAWithSHA384,
 	}
 
@@ -1017,8 +1114,10 @@ func (m *Manager) loadOrCreateSubCA() error {
 		if subCert, subKey, err := parseECDSACertAndKey(certPEM, keyPEM); err == nil && subCert.IsCA {
 			if err := verifySubCAChain(subCert, crossCert, m.meshRootCert, now); err == nil {
 				// Reuse existing valid Sub-CA (for enrolled nodes keep using even inside renewal window
-				// until background renewal contacts CA1/CA2; for local founders renew if nearing expiry).
-				if !m.canSelfRenewSubCALocked() || now.Before(subCert.NotAfter.Add(-m.subCARenewBefore)) {
+				// until background renewal contacts CA1/CA2; for local founders renew if nearing expiry
+				// or if Root CA already has overlay constraints while Sub-CA does not).
+				subCANeedsOverlay := m.allowOverlay && !certLacksOverlayConstraints(m.meshRootCert, m.overlayDomains) && certLacksOverlayConstraints(subCert, m.overlayDomains)
+				if !subCANeedsOverlay && (!m.canSelfRenewSubCALocked() || now.Before(subCert.NotAfter.Add(-m.subCARenewBefore))) {
 					m.subCACert = subCert
 					m.subCAKey = subKey
 					m.subCAPEM = certPEM
@@ -1141,8 +1240,8 @@ func (m *Manager) signSubCAPublicKeyLocked(pub *ecdsa.PublicKey, nodeID string, 
 		SubjectKeyId:                ski,
 		AuthorityKeyId:              append([]byte(nil), aki...),
 		PermittedDNSDomainsCritical: true,
-		PermittedDNSDomains:         LANPermittedDNSDomains(),
-		PermittedIPRanges:           LANPermittedIPRanges(m.allowCGNAT),
+		PermittedDNSDomains:         m.permittedDNSDomains(),
+		PermittedIPRanges:           m.permittedIPRanges(),
 		SignatureAlgorithm:          x509.ECDSAWithSHA384,
 	}
 
@@ -1272,12 +1371,20 @@ func (m *Manager) issueLeafLocked(hosts []string, ips []netip.Addr, now time.Tim
 		netIPs = append(netIPs, net.IP(a.AsSlice()))
 	}
 
-	// Choose a clean DNS CN inside .local or localhost (never a raw IP).
+	// Choose a clean DNS CN (.local preferred, then overlay domain, fallback localhost — never a raw IP).
 	cn := "localhost"
 	for _, h := range hosts {
 		if strings.HasSuffix(h, ".local") {
 			cn = h
 			break
+		}
+	}
+	if cn == "localhost" {
+		for _, h := range hosts {
+			if h != "localhost" {
+				cn = h
+				break
+			}
 		}
 	}
 
@@ -1369,11 +1476,15 @@ func (m *Manager) updateInfoLocked(leaf *x509.Certificate) {
 		CAFingerprintShort:  FormatShortFingerprint(fp256),
 		HierarchyVersion:    hierarchyVer,
 		LegacyV1Root:        m.legacyV1Root,
-		AllowCGNAT:          m.allowCGNAT,
+		AllowCGNAT:          m.effectiveAllowCGNAT(),
+		AllowOverlay:        m.allowOverlay,
 		SANHostnames:        sanHosts,
 		SANIPs:              sanIPs,
 		PreferredGroups:     preferredGroupNames(m.profile),
 		NotAfter:            leaf.NotAfter.UTC(),
+	}
+	if m.allowOverlay {
+		info.OverlayDomains = OverlayPermittedDNSDomains(m.overlayDomains)
 	}
 	if m.subCACert != nil {
 		info.SubCASubjectCN = m.subCACert.Subject.CommonName

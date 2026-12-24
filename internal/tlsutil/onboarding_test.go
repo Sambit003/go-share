@@ -1,6 +1,9 @@
 package tlsutil
 
 import (
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
@@ -54,21 +57,53 @@ func TestBuildMobileConfigAndTrustOnboarding(t *testing.T) {
 		t.Fatal("expected deterministic mobileconfig output")
 	}
 
-	// 2. WriteTrustOnboardingResponse sets strict CSP, escapes HTML, and links both /ca.crt & /ca.mobileconfig
+	// 2. WriteTrustOnboardingResponse sets strict CSP with exact script SHA-256 hash,
+	// escapes HTML, and links /ca.der, /ca.crt, and /ca.mobileconfig.
 	rec := httptest.NewRecorder()
 	WriteTrustOnboardingResponse(rec, `<script>alert(1)</script>`, "https://192.168.0.129:8443/", &info)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rec.Code)
 	}
-	if rec.Header().Get("Content-Security-Policy") != TrustPageCSP {
-		t.Fatalf("unexpected CSP: %q", rec.Header().Get("Content-Security-Policy"))
+	csp := rec.Header().Get("Content-Security-Policy")
+	if csp != TrustPageCSP {
+		t.Fatalf("unexpected CSP: got %q want %q", csp, TrustPageCSP)
 	}
+	if strings.Contains(csp, "script-src 'unsafe-inline'") {
+		t.Fatalf("SECURITY FAILURE: script-src must not allow 'unsafe-inline': %q", csp)
+	}
+	if !strings.Contains(csp, "connect-src") || !strings.Contains(csp, "https:") {
+		t.Fatalf("CSP must allow HTTPS probe via connect-src https:: %q", csp)
+	}
+
 	body := rec.Body.String()
-	if strings.Contains(body, "<script>") {
+	if strings.Contains(body, "<script>alert(1)</script>") {
 		t.Fatal("XSS vulnerability: unescaped script tag in trust HTML")
 	}
-	if !strings.Contains(body, `href="/ca.crt"`) || !strings.Contains(body, `href="/ca.mobileconfig"`) {
-		t.Fatal("expected both /ca.crt and /ca.mobileconfig links in trust HTML")
+	if !strings.Contains(body, "&lt;script&gt;alert(1)&lt;/script&gt;") {
+		t.Fatal("expected HTML-escaped node name in trust HTML")
+	}
+	if !strings.Contains(body, `href="/ca.crt"`) || !strings.Contains(body, `href="/ca.der"`) || !strings.Contains(body, `href="/ca.mobileconfig"`) {
+		t.Fatal("expected /ca.crt, /ca.der, and /ca.mobileconfig links in trust HTML")
+	}
+
+	// Verify exact SHA-256 hash of the embedded <script> block matches TrustPageCSP!
+	startIdx := strings.Index(body, "<script>")
+	endIdx := strings.Index(body, "</script>")
+	if startIdx < 0 || endIdx <= startIdx {
+		t.Fatal("expected single inline <script> probe block in trust HTML")
+	}
+	// Ensure there is ONLY ONE <script> tag in the entire rendered page.
+	if strings.Count(body, "<script>") != 1 || strings.Count(body, "</script>") != 1 {
+		t.Fatalf("expected exactly 1 <script> tag, got open=%d close=%d", strings.Count(body, "<script>"), strings.Count(body, "</script>"))
+	}
+	scriptContent := body[startIdx+len("<script>") : endIdx]
+	sum := sha256.Sum256([]byte(scriptContent))
+	wantHash := "sha256-" + base64.StdEncoding.EncodeToString(sum[:])
+	if wantHash != TrustProbeScriptSHA256() {
+		t.Fatalf("TrustProbeScriptSHA256 mismatch: got %q computed %q", TrustProbeScriptSHA256(), wantHash)
+	}
+	if !strings.Contains(csp, "script-src '"+wantHash+"'") {
+		t.Fatalf("CSP does not pin exact inline script SHA-256 hash %q: %q", wantHash, csp)
 	}
 
 	// 3. WriteMobileConfigResponse sets Apple Aspen profile MIME type
@@ -76,5 +111,184 @@ func TestBuildMobileConfigAndTrustOnboarding(t *testing.T) {
 	WriteMobileConfigResponse(recMC, "Node", mgr.CACertPEM(), &info)
 	if recMC.Code != http.StatusOK || recMC.Header().Get("Content-Type") != "application/x-apple-aspen-config" {
 		t.Fatalf("unexpected mobileconfig response: code=%d ct=%q", recMC.Code, recMC.Header().Get("Content-Type"))
+	}
+
+	// 4. WriteCADERResponse returns valid DER CA cert with application/pkix-cert
+	recDER := httptest.NewRecorder()
+	WriteCADERResponse(recDER, mgr.CACertPEM())
+	if recDER.Code != http.StatusOK || recDER.Header().Get("Content-Type") != "application/pkix-cert" {
+		t.Fatalf("unexpected /ca.der response: code=%d ct=%q", recDER.Code, recDER.Header().Get("Content-Type"))
+	}
+	if cert, err := x509.ParseCertificate(recDER.Body.Bytes()); err != nil || !cert.IsCA {
+		t.Fatalf("expected valid DER CA cert, err=%v", err)
+	}
+}
+
+func TestTrustOnboardingUserAgentAndOptions(t *testing.T) {
+	info := &CertInfo{
+		CAFingerprintSHA256: "6f304503d74d40196a774244abcdef0123456789abcdef01234567899a1c8e2b",
+		CAFingerprintSHA384: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	}
+
+	// 1. User-Agent classification unit matrix
+	uaCases := []struct {
+		name string
+		ua   string
+		want TrustPlatform
+	}{
+		{
+			name: "iOS Safari",
+			ua:   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+			want: PlatformIOSSafari,
+		},
+		{
+			name: "iOS Chrome (CriOS)",
+			ua:   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/130.0.6723.90 Mobile/15E148 Safari/604.1",
+			want: PlatformIOSNonSafari,
+		},
+		{
+			name: "iOS Firefox (FxiOS)",
+			ua:   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/131.0 Mobile/15E148 Safari/605.1.15",
+			want: PlatformIOSNonSafari,
+		},
+		{
+			name: "iOS in-app WKWebView",
+			ua:   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+			want: PlatformIOSNonSafari,
+		},
+		{
+			name: "Android Chrome",
+			ua:   "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36",
+			want: PlatformAndroid,
+		},
+		{
+			name: "macOS Desktop",
+			ua:   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
+			want: PlatformMacOS,
+		},
+		{
+			name: "Windows Desktop",
+			ua:   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
+			want: PlatformWindows,
+		},
+		{
+			name: "Linux Desktop",
+			ua:   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
+			want: PlatformLinux,
+		},
+	}
+	for _, tc := range uaCases {
+		if got := DetectTrustPlatform(tc.ua); got != tc.want {
+			t.Errorf("DetectTrustPlatform(%s) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// 2. iOS Safari renders active iOS 3-step card with short fingerprint, Unsigned Profile reassurance,
+	// .mobileconfig primary CTA, highlighted amber Step 3 callout, and NO "Open this link in Safari" banner.
+	reqIOS := httptest.NewRequest(http.MethodGet, "http://192.168.1.20:8080/trust?next=mobile_login", nil)
+	reqIOS.Header.Set("User-Agent", uaCases[0].ua)
+	recIOS := httptest.NewRecorder()
+	WriteTrustOnboardingResponseWithOptions(recIOS, reqIOS, TrustOnboardingOptions{
+		NodeName:     "Studio-Mac",
+		HTTPSURL:     "https://192.168.1.20:8443/",
+		TrustURL:     "http://192.168.1.20:8080/trust",
+		QuickDropURL: "http://192.168.1.20:8080/quick?s=abc123",
+		CertInfo:     info,
+	})
+	bodyIOS := recIOS.Body.String()
+	for _, want := range []string{
+		`data-platform="ios-safari"`,
+		`data-active-tab="ios"`,
+		`data-next="mobile_login"`,
+		`<section data-panel="ios">`,
+		`<section data-panel="android" hidden>`,
+		"6F30 4503 … 9A1C 8E2B",
+		"Unsigned Profile",
+		"Download Security Profile (.mobileconfig)",
+		"callout-amber",
+		"Certificate Trust Settings",
+		"Verify Padlock &amp; Open Go-Share",
+		"/?mobile_login=1",
+		"window.location.hash",
+		"Just sending one file? <a href=\"http://192.168.1.20:8080/quick?s=abc123\">Skip CA install and use Quick Drop &rarr;</a>",
+	} {
+		if !strings.Contains(bodyIOS, want) {
+			t.Errorf("iOS Safari /trust missing expected snippet %q", want)
+		}
+	}
+	if strings.Contains(bodyIOS, "Open this link in Safari") {
+		t.Error("iOS Safari should not render non-Safari warning banner")
+	}
+
+	// 3. iOS CriOS renders bold "Open this link in Safari" banner + Copy URL button
+	reqCriOS := httptest.NewRequest(http.MethodGet, "http://192.168.1.20:8080/trust?next=portal", nil)
+	reqCriOS.Header.Set("User-Agent", uaCases[1].ua)
+	recCriOS := httptest.NewRecorder()
+	WriteTrustOnboardingResponseWithOptions(recCriOS, reqCriOS, TrustOnboardingOptions{
+		NodeName: "Studio-Mac",
+		HTTPSURL: "https://192.168.1.20:8443/",
+		CertInfo: info,
+	})
+	bodyCriOS := recCriOS.Body.String()
+	for _, want := range []string{
+		`data-platform="ios-non-safari"`,
+		`data-next="portal"`,
+		"Open this link in Safari",
+		`data-copy-current-url="1"`,
+	} {
+		if !strings.Contains(bodyCriOS, want) {
+			t.Errorf("iOS CriOS /trust missing expected snippet %q", want)
+		}
+	}
+
+	// 4. Android renders active Android 2-step card with primary /ca.der, fallback /ca.crt, and Settings search hint
+	reqAndroid := httptest.NewRequest(http.MethodGet, "http://192.168.1.20:8080/trust", nil)
+	reqAndroid.Header.Set("User-Agent", uaCases[4].ua)
+	recAndroid := httptest.NewRecorder()
+	WriteTrustOnboardingResponseWithOptions(recAndroid, reqAndroid, TrustOnboardingOptions{
+		NodeName: "Studio-Mac",
+		HTTPSURL: "https://192.168.1.20:8443/",
+		CertInfo: info,
+	})
+	bodyAndroid := recAndroid.Body.String()
+	for _, want := range []string{
+		`data-platform="android"`,
+		`data-active-tab="android"`,
+		`<section data-panel="android">`,
+		`<section data-panel="ios" hidden>`,
+		`href="/ca.der"`,
+		`href="/ca.crt"`,
+		"CA certificate",
+	} {
+		if !strings.Contains(bodyAndroid, want) {
+			t.Errorf("Android /trust missing expected snippet %q", want)
+		}
+	}
+
+	// 5. Desktop (macOS) renders go-share trust-ca snippet + scannable /trust QR SVG, and blocks unsafe QuickDropURL
+	reqMac := httptest.NewRequest(http.MethodGet, "http://192.168.1.20:8080/trust", nil)
+	reqMac.Header.Set("User-Agent", uaCases[5].ua)
+	recMac := httptest.NewRecorder()
+	WriteTrustOnboardingResponseWithOptions(recMac, reqMac, TrustOnboardingOptions{
+		NodeName:     "Studio-Mac",
+		HTTPSURL:     "https://192.168.1.20:8443/",
+		TrustURL:     "http://192.168.1.20:8080/trust",
+		QuickDropURL: "javascript:alert(1)",
+		CertInfo:     info,
+	})
+	bodyMac := recMac.Body.String()
+	for _, want := range []string{
+		`data-platform="macos"`,
+		`<section data-panel="macos">`,
+		"go-share trust-ca",
+		`<div class="qr-svg"><svg`,
+		"http://192.168.1.20:8080/trust",
+	} {
+		if !strings.Contains(bodyMac, want) {
+			t.Errorf("macOS /trust missing expected snippet %q", want)
+		}
+	}
+	if strings.Contains(bodyMac, "javascript:alert(1)") || strings.Contains(bodyMac, `<div class="quick-hatch">`) {
+		t.Error("SECURITY FAILURE: unsafe javascript: QuickDropURL was not rejected")
 	}
 }

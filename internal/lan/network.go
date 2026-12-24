@@ -61,20 +61,43 @@ var (
 	detectDefaultRouteIPFn = detectDefaultRouteIP
 )
 
-// DefaultPrivateCIDRs returns RFC 1918, RFC 4193 ULA, RFC 6598 CGNAT/Tailscale,
-// loopback, and link-local prefixes permitted in LAN-only mode.
+// DefaultPrivateCIDRs returns pure-LAN private prefixes (RFC 1918, RFC 4193 ULA,
+// loopback, and link-local) permitted in --wan=off LAN-only mode.
+// RFC 6598 CGNAT (100.64.0.0/10) is intentionally excluded by default so ISP/shared NAT
+// traffic cannot access a pure-LAN node; opt into --wan=overlay (OverlayPrivateCIDRs)
+// to allow Tailscale/Headscale/NetBird overlay subnets.
 func DefaultPrivateCIDRs() []netip.Prefix {
 	return []netip.Prefix{
 		prefixRFC1918_10,
 		prefixRFC1918_172,
 		prefixRFC1918_192,
-		prefixCGNAT,
 		prefixLoopback4,
 		prefixLinkLocal4,
 		prefixLoopback6,
 		prefixULA6,
 		prefixLinkLocal6,
 	}
+}
+
+// OverlayCIDRs returns the private WAN overlay prefixes (RFC 6598 CGNAT 100.64.0.0/10
+// used by Tailscale/Headscale/NetBird and Tailscale IPv6 ULA fd7a:115c:a1e0::/48)
+// enabled when opting into --wan=overlay.
+func OverlayCIDRs() []netip.Prefix {
+	return []netip.Prefix{
+		prefixCGNAT,
+		prefixTailscale6,
+	}
+}
+
+// OverlayPrivateCIDRs returns the combined pure-LAN and WAN overlay prefixes
+// (DefaultPrivateCIDRs + OverlayCIDRs), while continuing to reject all public internet IPs.
+func OverlayPrivateCIDRs() []netip.Prefix {
+	base := DefaultPrivateCIDRs()
+	overlay := OverlayCIDRs()
+	out := make([]netip.Prefix, 0, len(base)+len(overlay))
+	out = append(out, base...)
+	out = append(out, overlay...)
+	return out
 }
 
 // ParseCIDRs parses CIDR strings (or bare IP addresses) into validated netip.Prefix values.

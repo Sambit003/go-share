@@ -58,6 +58,126 @@ func LANPermittedDNSDomains() []string {
 	return []string{"local", "localhost"}
 }
 
+// allowedOverlayBaseSuffixes enumerates private / special-use / overlay DNS roots that may be
+// permitted under --wan=overlay. Arbitrary public ICANN TLDs (e.g., .com, .org, .net, .io)
+// are strictly excluded so overlay Name Constraints can never sign public internet domains.
+var allowedOverlayBaseSuffixes = []string{
+	"local",
+	"localhost",
+	"internal", // RFC 9476 private-use TLD
+	"ts.net",   // Tailscale MagicDNS
+	"home.arpa",
+	"lan",
+	"localdomain",
+	"home",
+	"corp",
+	"intranet",
+	"private",
+	"tailnet",
+	"headscale",
+	"netbird",
+	"selfhosted",
+	"mesh",
+	"wg",
+}
+
+func isAllowedOverlaySuffix(suffix string) bool {
+	if !isValidRFC1035DNSName(suffix) {
+		return false
+	}
+	for _, base := range allowedOverlayBaseSuffixes {
+		if suffix == base || strings.HasSuffix(suffix, "."+base) {
+			return true
+		}
+	}
+	return false
+}
+
+// OverlayPermittedDNSDomains returns the RFC 5280 PermittedDNSDomains allowlist for --wan=overlay
+// mode: ["local", "localhost", "internal", "ts.net"] plus any validated non-public extra overlay
+// suffixes. Arbitrary public domains such as "example.com" or "evil.com" are always rejected.
+func OverlayPermittedDNSDomains(extra []string) []string {
+	out := []string{"local", "localhost", "internal", "ts.net"}
+	seen := map[string]struct{}{
+		"local":     {},
+		"localhost": {},
+		"internal":  {},
+		"ts.net":    {},
+	}
+	for _, raw := range extra {
+		s := strings.ToLower(strings.Trim(strings.TrimSpace(raw), "."))
+		if s == "" || !isAllowedOverlaySuffix(s) {
+			continue
+		}
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// IsPermittedOverlayDNS reports whether name is a valid RFC 1035 LDH hostname permitted under
+// --wan=overlay DNS Name Constraints (OverlayPermittedDNSDomains(extra)). Arbitrary public
+// domains like "example.com" or "evil.com" always return false, even if passed in extra.
+func IsPermittedOverlayDNS(name string, extra []string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
+	if !isValidRFC1035DNSName(h) {
+		return false
+	}
+	for _, d := range OverlayPermittedDNSDomains(extra) {
+		if h == d || strings.HasSuffix(h, "."+d) {
+			return true
+		}
+	}
+	return false
+}
+
+// certCoversCGNAT reports whether cert's PermittedIPRanges cover the full 100.64.0.0/10 block.
+func certCoversCGNAT(cert *x509.Certificate) bool {
+	if cert == nil || len(cert.PermittedIPRanges) == 0 {
+		return true
+	}
+	first := net.IPv4(100, 64, 0, 0)
+	last := net.IPv4(100, 127, 255, 255)
+	for _, ipNet := range cert.PermittedIPRanges {
+		if ipNet != nil && ipNet.Contains(first) && ipNet.Contains(last) {
+			return true
+		}
+	}
+	return false
+}
+
+// certLacksOverlayConstraints reports whether a Name-Constrained CA certificate is missing
+// RFC 6598 CGNAT (100.64.0.0/10) or any required overlay DNS suffix (.internal, .ts.net, or extra).
+func certLacksOverlayConstraints(cert *x509.Certificate, extra []string) bool {
+	if cert == nil {
+		return false
+	}
+	if len(cert.PermittedIPRanges) > 0 && !certCoversCGNAT(cert) {
+		return true
+	}
+	if len(cert.PermittedDNSDomains) > 0 {
+		for _, want := range OverlayPermittedDNSDomains(extra) {
+			covered := false
+			for _, constraint := range cert.PermittedDNSDomains {
+				c := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(constraint), "."))
+				if c == "" {
+					continue
+				}
+				if want == c || strings.HasSuffix(want, "."+c) {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // LANPermittedIPRanges returns the RFC 5280 PermittedIPRanges allowlist for LAN Name Constraints.
 // RFC 6598 ISP CGNAT (100.64.0.0/10) is excluded by default to prevent shared cellular/hostel NAT
 // exposure, and is included only when allowCGNAT is explicitly opted in (e.g. Tailscale VPNs).

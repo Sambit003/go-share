@@ -14,6 +14,9 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -451,5 +454,283 @@ func TestFormatShortFingerprint(t *testing.T) {
 	want := "6F30 4503 … 9A1C 8E2B"
 	if got != want {
 		t.Fatalf("FormatShortFingerprint: got %q, want %q", got, want)
+	}
+}
+
+func TestOverlayPermittedDNSDomainsAndValidation(t *testing.T) {
+	// Pure-LAN MUST remain strictly ["local", "localhost"] (Invariant #3)
+	lanDomains := LANPermittedDNSDomains()
+	if len(lanDomains) != 2 || lanDomains[0] != "local" || lanDomains[1] != "localhost" {
+		t.Fatalf("LANPermittedDNSDomains changed unexpectedly: %v", lanDomains)
+	}
+	if IsPermittedLANDNS("studio.tailnet.ts.net") || IsPermittedLANDNS("nas.internal") {
+		t.Fatal("IsPermittedLANDNS must reject .ts.net and .internal under --wan=off")
+	}
+
+	// Overlay default includes local, localhost, internal, ts.net and filters out arbitrary public domains
+	overlayDomains := OverlayPermittedDNSDomains([]string{
+		".home.arpa.",
+		"office.lan",
+		"example.com",
+		"evil.com",
+		"com",
+		"net",
+		"google.com",
+		"bad_label.internal",
+		"*.internal",
+		"ts.net", // duplicate
+	})
+	wantSet := map[string]bool{
+		"local":      true,
+		"localhost":  true,
+		"internal":   true,
+		"ts.net":     true,
+		"home.arpa":  true,
+		"office.lan": true,
+	}
+	if len(overlayDomains) != len(wantSet) {
+		t.Fatalf("unexpected OverlayPermittedDNSDomains: got %v", overlayDomains)
+	}
+	for _, d := range overlayDomains {
+		if !wantSet[d] {
+			t.Fatalf("unexpected domain %q in OverlayPermittedDNSDomains: %v", d, overlayDomains)
+		}
+	}
+
+	// Positive overlay DNS checks
+	for _, host := range []string{
+		"localhost",
+		"goshare.local",
+		"studio.internal",
+		"node.tail1234.ts.net",
+		"nas.home.arpa",
+		"box.office.lan",
+	} {
+		if !IsPermittedOverlayDNS(host, []string{"home.arpa", "office.lan"}) {
+			t.Fatalf("expected IsPermittedOverlayDNS(%q) = true", host)
+		}
+	}
+
+	// Negative checks: arbitrary public domains MUST ALWAYS be rejected even if passed in extra!
+	for _, blocked := range []string{
+		"example.com",
+		"sub.example.com",
+		"evil.com",
+		"google.com",
+		"not-ts.net",
+		"bad_host.ts.net",
+		"",
+	} {
+		if IsPermittedOverlayDNS(blocked, []string{"example.com", "evil.com", "google.com"}) {
+			t.Fatalf("SECURITY FAILURE: IsPermittedOverlayDNS allowed %q", blocked)
+		}
+	}
+}
+
+func TestOverlayPKINameConstraintsAndRootRotationDetection(t *testing.T) {
+	// 1. Fresh --wan=overlay manager embeds CGNAT + .internal/.ts.net Name Constraints
+	// and permits overlay SANs while rejecting public domains & public IPs.
+	overlayDir := t.TempDir()
+	overlayMgr, err := NewManager(ManagerOptions{
+		CertsDir:       overlayDir,
+		NodeID:         "overlay-node-01",
+		AllowOverlay:   true,
+		OverlayDomains: []string{"home.arpa", "evil.com"},
+		Hostnames: []string{
+			"localhost",
+			"studio.local",
+			"studio.tail1234.ts.net",
+			"vault.internal",
+			"nas.home.arpa",
+			"example.com",
+			"evil.com",
+		},
+		IPs: []netip.Addr{
+			netip.MustParseAddr("192.168.1.42"),
+			netip.MustParseAddr("100.64.0.10"),
+			netip.MustParseAddr("fd7a:115c:a1e0::1"),
+			netip.MustParseAddr("203.0.113.5"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager overlay: %v", err)
+	}
+	if overlayMgr.NeedsOverlayRootRotation() {
+		t.Fatal("fresh overlay Manager should report NeedsOverlayRootRotation() == false")
+	}
+
+	info := overlayMgr.Info()
+	if !info.AllowOverlay || !info.AllowCGNAT {
+		t.Fatalf("expected AllowOverlay=true & AllowCGNAT=true in CertInfo, got %+v", info)
+	}
+
+	hasHost := func(list []string, target string) bool {
+		for _, v := range list {
+			if v == target {
+				return true
+			}
+		}
+		return false
+	}
+	for _, wantHost := range []string{"localhost", "studio.local", "studio.tail1234.ts.net", "vault.internal", "nas.home.arpa"} {
+		if !hasHost(info.SANHostnames, wantHost) {
+			t.Fatalf("missing expected overlay SAN hostname %q in %v", wantHost, info.SANHostnames)
+		}
+	}
+	for _, badHost := range []string{"example.com", "evil.com"} {
+		if hasHost(info.SANHostnames, badHost) {
+			t.Fatalf("SECURITY FAILURE: public domain %q leaked into overlay leaf SANs: %v", badHost, info.SANHostnames)
+		}
+	}
+	for _, wantIP := range []string{"192.168.1.42", "100.64.0.10", "fd7a:115c:a1e0::1"} {
+		if !hasHost(info.SANIPs, wantIP) {
+			t.Fatalf("missing expected overlay SAN IP %q in %v", wantIP, info.SANIPs)
+		}
+	}
+	if hasHost(info.SANIPs, "203.0.113.5") {
+		t.Fatalf("SECURITY FAILURE: public IP 203.0.113.5 leaked into overlay leaf SANs: %v", info.SANIPs)
+	}
+
+	// Cryptographically verify X.509 Name Constraints allow .ts.net/.internal/CGNAT and reject evil.com/203.0.113.5
+	rootCert, _, _ := parseSingleCertPEM(overlayMgr.CACertPEM())
+	roots := x509.NewCertPool()
+	roots.AddCert(rootCert)
+	intermediates := x509.NewCertPool()
+	intermediates.AddCert(overlayMgr.subCACert)
+
+	mintLeaf := func(dns []string, ips []net.IP) *x509.Certificate {
+		k, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		serial, _ := randomSerial()
+		tmpl := &x509.Certificate{
+			SerialNumber:          serial,
+			Subject:               pkix.Name{CommonName: "overlay.internal"},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(24 * time.Hour),
+			KeyUsage:              x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			BasicConstraintsValid: true,
+			DNSNames:              dns,
+			IPAddresses:           ips,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, overlayMgr.subCACert, &k.PublicKey, overlayMgr.subCAKey)
+		if err != nil {
+			t.Fatalf("mintLeaf: %v", err)
+		}
+		c, _ := x509.ParseCertificate(der)
+		return c
+	}
+
+	for _, tc := range []struct {
+		dns  []string
+		ips  []net.IP
+		host string
+	}{
+		{[]string{"studio.tail1234.ts.net"}, nil, "studio.tail1234.ts.net"},
+		{[]string{"vault.internal"}, nil, "vault.internal"},
+		{[]string{"nas.home.arpa"}, nil, "nas.home.arpa"},
+		{nil, []net.IP{net.ParseIP("100.64.0.10")}, "100.64.0.10"},
+		{nil, []net.IP{net.ParseIP("fd7a:115c:a1e0::1")}, "fd7a:115c:a1e0::1"},
+	} {
+		leaf := mintLeaf(tc.dns, tc.ips)
+		if _, err := leaf.Verify(x509.VerifyOptions{
+			DNSName:       tc.host,
+			Roots:         roots,
+			Intermediates: intermediates,
+			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}); err != nil {
+			t.Fatalf("expected overlay target %s to pass Name Constraints: %v", tc.host, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		dns  []string
+		ips  []net.IP
+		host string
+	}{
+		{[]string{"example.com"}, nil, "example.com"},
+		{[]string{"evil.com"}, nil, "evil.com"},
+		{nil, []net.IP{net.ParseIP("203.0.113.5")}, "203.0.113.5"},
+	} {
+		leaf := mintLeaf(tc.dns, tc.ips)
+		if _, err := leaf.Verify(x509.VerifyOptions{
+			DNSName:       tc.host,
+			Roots:         roots,
+			Intermediates: intermediates,
+			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}); err == nil {
+			t.Fatalf("SECURITY FAILURE: overlay Name Constraints failed to block %s", tc.host)
+		}
+	}
+
+	// 2. Existing pure-LAN Root CA migrated to --wan=overlay MUST be detected by NeedsOverlayRootRotation()
+	// and cleanly migrated via RotateRootCA with automatic cert backup!
+	migrateDir := t.TempDir()
+	lanMgr, err := NewManager(ManagerOptions{
+		CertsDir:  migrateDir,
+		NodeID:    "migrate-node",
+		Hostnames: []string{"localhost", "box.local"},
+		IPs:       []netip.Addr{netip.MustParseAddr("192.168.1.20")},
+	})
+	if err != nil {
+		t.Fatalf("NewManager pure-LAN: %v", err)
+	}
+	if !lanMgr.NeedsOverlayRootRotation() {
+		t.Fatal("pure-LAN Root CA must report NeedsOverlayRootRotation() == true")
+	}
+
+	// Re-open existing pure-LAN directory with AllowOverlay: true -> must detect rotation needed
+	reopened, err := NewManager(ManagerOptions{
+		CertsDir:     migrateDir,
+		NodeID:       "migrate-node",
+		AllowOverlay: true,
+		Hostnames:    []string{"localhost", "box.local", "box.tail1234.ts.net", "box.internal"},
+		IPs:          []netip.Addr{netip.MustParseAddr("192.168.1.20"), netip.MustParseAddr("100.88.1.5")},
+	})
+	if err != nil {
+		t.Fatalf("reopen pure-LAN dir with AllowOverlay: %v", err)
+	}
+	if !reopened.NeedsOverlayRootRotation() {
+		t.Fatal("existing pure-LAN Root CA opened with AllowOverlay=true must report NeedsOverlayRootRotation() == true")
+	}
+
+	// Rotate Root CA -> backs up prior certs, embeds overlay constraints, reissues leaf with overlay SANs!
+	rotRes, err := reopened.RotateRootCA("", DefaultCrossCertValidFor)
+	if err != nil {
+		t.Fatalf("RotateRootCA overlay migration: %v", err)
+	}
+	if rotRes.BackupDir == "" {
+		t.Fatal("expected RotateRootCA to back up prior certs and populate BackupDir")
+	}
+	if _, err := os.Stat(filepath.Join(rotRes.BackupDir, "ca.crt")); err != nil {
+		t.Fatalf("expected ca.crt in backup dir %s: %v", rotRes.BackupDir, err)
+	}
+	if fi, err := os.Stat(filepath.Join(rotRes.BackupDir, "ca.key")); err != nil {
+		t.Fatalf("expected ca.key in backup dir %s: %v", rotRes.BackupDir, err)
+	} else if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 perm on backed-up ca.key, got %04o", fi.Mode().Perm())
+	}
+	if reopened.NeedsOverlayRootRotation() {
+		t.Fatal("after RotateRootCA with AllowOverlay=true, NeedsOverlayRootRotation() must be false")
+	}
+	postInfo := reopened.Info()
+	if !hasHost(postInfo.SANHostnames, "box.tail1234.ts.net") || !hasHost(postInfo.SANHostnames, "box.internal") {
+		t.Fatalf("expected overlay hostnames in SANs after rotation, got %v", postInfo.SANHostnames)
+	}
+	if !hasHost(postInfo.SANIPs, "100.88.1.5") {
+		t.Fatalf("expected CGNAT IP 100.88.1.5 in SANs after rotation, got %v", postInfo.SANIPs)
+	}
+
+	// 3. Legacy AllowCGNAT-only Root CA (has 100.64.0.0/10 but lacks .ts.net/.internal) MUST also trigger rotation
+	cgnatOnlyDir := t.TempDir()
+	cgnatOnlyMgr, err := NewManager(ManagerOptions{
+		CertsDir:   cgnatOnlyDir,
+		NodeID:     "cgnat-only",
+		AllowCGNAT: true,
+	})
+	if err != nil {
+		t.Fatalf("NewManager cgnatOnly: %v", err)
+	}
+	if !cgnatOnlyMgr.NeedsOverlayRootRotation() {
+		t.Fatal("CGNAT-only Root CA lacking .ts.net/.internal DNS constraints must report NeedsOverlayRootRotation() == true")
 	}
 }

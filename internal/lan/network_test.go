@@ -225,4 +225,98 @@ func TestAllowlistMiddlewareAndXFFSpoofingDefense(t *testing.T) {
 	if recProxyDeny.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 from trusted proxy forwarding public client, got %d", recProxyDeny.Code)
 	}
+
+	// 7. Pure-LAN --wan=off MUST reject RFC 6598 CGNAT (100.64.0.0/10) both direct and via proxy
+	reqCGNAT := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	reqCGNAT.RemoteAddr = "100.64.0.10:51234"
+	recCGNAT := httptest.NewRecorder()
+	mw.ServeHTTP(recCGNAT, reqCGNAT)
+	if recCGNAT.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for CGNAT peer under pure-LAN DefaultPrivateCIDRs, got %d", recCGNAT.Code)
+	}
+
+	reqProxyCGNAT := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	reqProxyCGNAT.RemoteAddr = "10.0.0.1:44321"
+	reqProxyCGNAT.Header.Set("X-Forwarded-For", "100.88.1.20")
+	recProxyCGNAT := httptest.NewRecorder()
+	mw.ServeHTTP(recProxyCGNAT, reqProxyCGNAT)
+	if recProxyCGNAT.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 from trusted proxy forwarding CGNAT peer under pure-LAN mode, got %d", recProxyCGNAT.Code)
+	}
+}
+
+func TestPureLANVsOverlayCIDRs(t *testing.T) {
+	pureLAN := DefaultPrivateCIDRs()
+	overlayOnly := OverlayCIDRs()
+	overlayAll := OverlayPrivateCIDRs()
+
+	// Pure-LAN MUST exclude 100.64.0.0/10 CGNAT while retaining RFC 1918, ULA, loopback, link-local
+	if ContainsAddr(pureLAN, netip.MustParseAddr("100.64.0.10")) {
+		t.Fatal("DefaultPrivateCIDRs must exclude 100.64.0.0/10 CGNAT under --wan=off")
+	}
+	if ContainsAddr(pureLAN, netip.MustParseAddr("100.127.255.254")) {
+		t.Fatal("DefaultPrivateCIDRs must exclude entire 100.64.0.0/10 CGNAT range")
+	}
+	for _, wantLAN := range []string{"10.0.0.5", "172.16.1.2", "192.168.1.50", "127.0.0.1", "169.254.1.1", "::1", "fd12:3456::1", "fe80::1"} {
+		if !ContainsAddr(pureLAN, netip.MustParseAddr(wantLAN)) {
+			t.Fatalf("DefaultPrivateCIDRs missing pure-LAN address %s", wantLAN)
+		}
+	}
+
+	// OverlayCIDRs MUST contain CGNAT 100.64.0.0/10 and Tailscale IPv6 fd7a:115c:a1e0::/48
+	if !ContainsAddr(overlayOnly, netip.MustParseAddr("100.64.0.10")) {
+		t.Fatal("OverlayCIDRs must contain 100.64.0.0/10")
+	}
+	if !ContainsAddr(overlayOnly, netip.MustParseAddr("fd7a:115c:a1e0::1")) {
+		t.Fatal("OverlayCIDRs must contain Tailscale IPv6 fd7a:115c:a1e0::/48")
+	}
+	if ContainsAddr(overlayOnly, netip.MustParseAddr("192.168.1.50")) {
+		t.Fatal("OverlayCIDRs should not duplicate RFC 1918 LAN prefixes")
+	}
+	if ContainsAddr(overlayOnly, netip.MustParseAddr("203.0.113.5")) {
+		t.Fatal("OverlayCIDRs must never contain public IPs")
+	}
+
+	// OverlayPrivateCIDRs (--wan=overlay) MUST allow LAN + CGNAT + Tailscale IPv6 and STILL reject public IPs
+	trustedProxies, _ := ParseCIDRs([]string{"127.0.0.1/32"})
+	mw := AllowlistMiddleware(overlayAll, trustedProxies, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for _, addr := range []string{
+		"192.168.1.25:50000",
+		"100.64.0.10:50000",
+		"100.100.100.100:50000",
+		"[fd7a:115c:a1e0::1]:50000",
+		"127.0.0.1:50000",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.RemoteAddr = addr
+		rec := httptest.NewRecorder()
+		mw.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 under --wan=overlay for %s, got %d", addr, rec.Code)
+		}
+	}
+
+	// Loopback proxy (e.g., tailscale serve) forwarding tailnet CGNAT client -> allowed
+	reqTS := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	reqTS.RemoteAddr = "127.0.0.1:54321"
+	reqTS.Header.Set("X-Forwarded-For", "100.92.1.5")
+	recTS := httptest.NewRecorder()
+	mw.ServeHTTP(recTS, reqTS)
+	if recTS.Code != http.StatusOK {
+		t.Fatalf("expected 200 for tailnet client via loopback proxy under --wan=overlay, got %d", recTS.Code)
+	}
+
+	// Public internet IPs MUST STILL BE REJECTED under --wan=overlay!
+	for _, pub := range []string{"203.0.113.5:50000", "8.8.8.8:50000", "[2606:4700:4700::1111]:50000"} {
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.RemoteAddr = pub
+		rec := httptest.NewRecorder()
+		mw.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("SECURITY FAILURE: --wan=overlay allowed public IP %s (status=%d)", pub, rec.Code)
+		}
+	}
 }
