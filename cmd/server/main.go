@@ -30,6 +30,7 @@ import (
 	"go-share/internal/buildinfo"
 	"go-share/internal/clipbridge"
 	"go-share/internal/clipboard"
+	"go-share/internal/compat/localsend"
 	"go-share/internal/config"
 	"go-share/internal/crypto"
 	"go-share/internal/discovery/mdns"
@@ -147,7 +148,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, `go-share — Encrypted local-network-first file-sharing server
 
 Usage:
-  go-share [serve] [--config PATH] [--wan off|overlay] [--quick] [--quick-ttl 30m] [--quick-file PATH] [--auto-init=true|false] [--insecure-http] [-d|--detach] [--quiet] [--no-qr] [--no-banner] [--log-file PATH]
+  go-share [serve] [--config PATH] [--wan off|overlay] [--compat localsend] [--quick] [--quick-ttl 30m] [--quick-file PATH] [--auto-init=true|false] [--insecure-http] [-d|--detach] [--quiet] [--no-qr] [--no-banner] [--log-file PATH]
   go-share start    [--config PATH] [--wan off|overlay] [--auto-init=true|false] [--insecure-http] [--no-qr] [--no-banner] [--log-file PATH]
   go-share stop     [--config PATH] [--timeout 10s] [--force]
   go-share restart  [--config PATH] [--foreground] [--no-qr] [--no-banner] [--force]
@@ -433,6 +434,26 @@ func (s *stringSliceFlag) Set(val string) error {
 	return nil
 }
 
+func parseCompatFlag(raw string) (enableLocalSend bool, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false, nil
+	}
+	for _, part := range strings.Split(trimmed, ",") {
+		tok := strings.ToLower(strings.TrimSpace(part))
+		if tok == "" {
+			continue
+		}
+		switch tok {
+		case "localsend":
+			enableLocalSend = true
+		default:
+			return false, fmt.Errorf("unsupported --compat protocol %q (supported: localsend)", tok)
+		}
+	}
+	return enableLocalSend, nil
+}
+
 func validateQuickAndWANFlags(quickMode bool, wanFlag string, cfg config.Config) error {
 	if wf := strings.ToLower(strings.TrimSpace(wanFlag)); wf != "" {
 		if quickMode && wf != config.WANModeOff {
@@ -471,6 +492,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		clipSync        bool
 		logFileOverride string
 		wanFlag         string
+		compatFlag      string
 		quickMode       bool
 		quickTTL        time.Duration
 		quickFiles      stringSliceFlag
@@ -489,6 +511,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 	fs.BoolVar(&clipSync, "clip-sync", strings.EqualFold(strings.TrimSpace(os.Getenv("CLIPBOARD_SYNC")), "true"), "Enable live native OS clipboard sync in-process (can also be toggled in Web UI)")
 	fs.StringVar(&logFileOverride, "log-file", "", "Override rotating JSONL log file path (use 'off' to disable)")
 	fs.StringVar(&wanFlag, "wan", "", "WAN exposure mode: off (pure-LAN default) or overlay (Tailscale/Headscale/NetBird 100.64.0.0/10 + .internal/.ts.net)")
+	fs.StringVar(&compatFlag, "compat", "", "Opt-in LAN compatibility bridges (comma-separated, e.g. localsend)")
 	fs.BoolVar(&quickMode, "quick", false, "Enable Zero-CA Quick Drop TOFU PIN mode on the local LAN (strictly LAN-only)")
 	fs.DurationVar(&quickTTL, "quick-ttl", service.DefaultQuickTTL, "Lifetime of the ephemeral --quick TOFU PIN session (default 30m)")
 	fs.Var(&quickFiles, "quick-file", "Pre-stage a local file for instant download during --quick mode (repeatable)")
@@ -498,6 +521,10 @@ func runServe(args []string, out, errOut io.Writer) error {
 
 	// Early invariant & flag check before touching config/disk.
 	if err := validateQuickAndWANFlags(quickMode, wanFlag, config.Config{LANOnly: true}); err != nil {
+		return err
+	}
+	compatLocalSendFlag, err := parseCompatFlag(compatFlag)
+	if err != nil {
 		return err
 	}
 
@@ -538,6 +565,9 @@ func runServe(args []string, out, errOut io.Writer) error {
 	}
 	if err := validateQuickAndWANFlags(quickMode, wanFlag, cfg); err != nil {
 		return err
+	}
+	if compatLocalSendFlag {
+		cfg.CompatLocalSend = true
 	}
 	if insecureHTTP {
 		cfg.TLSMode = tlsutil.ModeOff
@@ -1216,6 +1246,32 @@ func runServe(args []string, out, errOut io.Writer) error {
 	defer presenceReg.Close()
 	mobileQRSvc := service.NewMobileQRService()
 
+	localSendBridge := localsend.NewBridge(ctx, localsend.BridgeConfig{
+		Enabled:        cfg.CompatLocalSend,
+		Port:           cfg.LocalSendPort,
+		Alias:          cfg.LocalSendAlias,
+		PIN:            cfg.LocalSendPIN,
+		AutoAccept:     cfg.LocalSendAutoAccept,
+		TargetFolder:   cfg.LocalSendTargetFolder,
+		MaxUploadBytes: cfg.MaxUploadBytes,
+	}, localsend.BridgeDeps{
+		FileService: fileSvc,
+		UserRepo:    userRepo,
+		EventBroker: eventBroker,
+		AuditLog:    auditLog,
+		Logger:      logger,
+	})
+	defer func() {
+		if err := localSendBridge.Close(); err != nil {
+			logger.Warn("error closing LocalSend compatibility bridge", "error", err)
+		}
+	}()
+	if cfg.CompatLocalSend {
+		if lsErr := localSendBridge.Start(); lsErr != nil {
+			logger.Warn("failed to start opt-in LocalSend compatibility bridge; continuing without LocalSend", "error", lsErr)
+		}
+	}
+
 	// Wire HTTP API
 	handler := httpapi.NewHandler(httpapi.Dependencies{
 		Logger:             logger,
@@ -1288,6 +1344,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		ClipboardBridge:    clipBridge,
 		ClipboardTokens:    clipTokens,
 		Rooms:              roomManager,
+		LocalSend:          localSendBridge,
 		AuditLog:           auditLog,
 		LogHub:             logHub,
 	})
@@ -1454,6 +1511,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		// Close active SSE streams first so srv.Shutdown drains immediately instead of timing out.
 		eventBroker.Close()
 		roomManager.Close()
+		_ = localSendBridge.Close()
 		logHub.Close()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()

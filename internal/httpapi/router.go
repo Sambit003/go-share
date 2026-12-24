@@ -13,6 +13,7 @@ import (
 	"go-share/internal/auth"
 	"go-share/internal/clipbridge"
 	"go-share/internal/clipboard"
+	"go-share/internal/compat/localsend"
 	"go-share/internal/crypto"
 	"go-share/internal/discovery/mdns"
 	"go-share/internal/events"
@@ -81,6 +82,7 @@ type Dependencies struct {
 	ClipboardBridge    *clipbridge.Bridge
 	ClipboardTokens    *clipboard.ShortcutTokenStore
 	Rooms              *rooms.Manager
+	LocalSend          *localsend.Bridge
 	AuditLog           *audit.Logger
 	LogHub             *logging.Hub
 }
@@ -370,8 +372,16 @@ func NewHandler(deps Dependencies) http.Handler {
 	nearbyH := &nearbyHandler{
 		meshRegistry:    deps.MeshRegistry,
 		presence:        presReg,
+		localSend:       deps.LocalSend,
 		discoveryStatus: deps.DiscoveryStatusProvider,
 		logger:          deps.Logger,
+	}
+	compatH := &compatHandler{
+		localSend:      deps.LocalSend,
+		fileSvc:        deps.FileService,
+		auditLog:       deps.AuditLog,
+		trustedProxies: deps.TrustedProxies,
+		logger:         deps.Logger,
 	}
 	quickH := &quickHandler{
 		quickSvc:       deps.QuickService,
@@ -408,6 +418,8 @@ func NewHandler(deps Dependencies) http.Handler {
 	dropLimitMW := dropLimiter.Middleware(deps.TrustedProxies)
 	scanLimiter := NewRateLimiter(0.5, 5)
 	scanLimitMW := scanLimiter.Middleware(deps.TrustedProxies)
+	compatSendLimiter := NewRateLimiter(2, 15)
+	compatSendLimitMW := compatSendLimiter.Middleware(deps.TrustedProxies)
 
 	if deps.AuthService != nil && deps.FileService != nil {
 		davH := webdav.NewHandler(webdav.Options{
@@ -470,6 +482,10 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/system/storage", limitMW(requireAuth(http.HandlerFunc(fileH.storageSummary))))
 	rt.handle(http.MethodGet, "/api/v1/system/logs", limitMW(requireAdmin(http.HandlerFunc(logsH.listLogs))))
 	rt.handle(http.MethodGet, "/api/v1/system/logs/stream", limitMW(requireAdmin(http.HandlerFunc(logsH.streamLogs))))
+	rt.handle(http.MethodGet, "/api/v1/system/compat/localsend", limitMW(requireAdmin(http.HandlerFunc(compatH.getLocalSendStatus))))
+	rt.handle(http.MethodPatch, "/api/v1/system/compat/localsend", limitMW(requireAdmin(http.HandlerFunc(compatH.updateLocalSendConfig))))
+	rt.handle(http.MethodPost, "/api/v1/compat/localsend/sessions/{id}/decision", limitMW(requireAdmin(http.HandlerFunc(compatH.decideLocalSendSession))))
+	rt.handle(http.MethodPost, "/api/v1/compat/localsend/send", compatSendLimitMW(requireAuth(http.HandlerFunc(compatH.sendToLocalSendPeer))))
 
 	// Admin user management (admin-only)
 	rt.handle(http.MethodGet, "/api/v1/admin/users", limitMW(requireAdmin(http.HandlerFunc(authH.adminListUsers))))

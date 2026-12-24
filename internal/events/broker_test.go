@@ -83,22 +83,28 @@ func TestBrokerCloseDrainsSubscribersSafely(t *testing.T) {
 
 func TestBrokerPresenceAndMeshEventTypes(t *testing.T) {
 	wantTypes := map[string]string{
-		"TypeDeviceConnected":    TypeDeviceConnected,
-		"TypeDeviceDisconnected": TypeDeviceDisconnected,
-		"TypeDeviceUpdated":      TypeDeviceUpdated,
-		"TypeDeviceFileOffer":    TypeDeviceFileOffer,
-		"TypeMeshPeerOffline":    TypeMeshPeerOffline,
-		"TypeMeshPeerUpdated":    TypeMeshPeerUpdated,
-		"TypeDropUploading":      TypeDropUploading,
+		"TypeDeviceConnected":       TypeDeviceConnected,
+		"TypeDeviceDisconnected":    TypeDeviceDisconnected,
+		"TypeDeviceUpdated":         TypeDeviceUpdated,
+		"TypeDeviceFileOffer":       TypeDeviceFileOffer,
+		"TypeMeshPeerOffline":       TypeMeshPeerOffline,
+		"TypeMeshPeerUpdated":       TypeMeshPeerUpdated,
+		"TypeDropUploading":         TypeDropUploading,
+		"TypeLocalSendIncoming":     TypeLocalSendIncoming,
+		"TypeLocalSendCompleted":    TypeLocalSendCompleted,
+		"TypeLocalSendPeersUpdated": TypeLocalSendPeersUpdated,
 	}
 	expected := map[string]string{
-		"TypeDeviceConnected":    "device.connected",
-		"TypeDeviceDisconnected": "device.disconnected",
-		"TypeDeviceUpdated":      "device.updated",
-		"TypeDeviceFileOffer":    "device.file_offer",
-		"TypeMeshPeerOffline":    "mesh.peer_offline",
-		"TypeMeshPeerUpdated":    "mesh.peer_updated",
-		"TypeDropUploading":      "drop.uploading",
+		"TypeDeviceConnected":       "device.connected",
+		"TypeDeviceDisconnected":    "device.disconnected",
+		"TypeDeviceUpdated":         "device.updated",
+		"TypeDeviceFileOffer":       "device.file_offer",
+		"TypeMeshPeerOffline":       "mesh.peer_offline",
+		"TypeMeshPeerUpdated":       "mesh.peer_updated",
+		"TypeDropUploading":         "drop.uploading",
+		"TypeLocalSendIncoming":     "localsend.incoming",
+		"TypeLocalSendCompleted":    "localsend.completed",
+		"TypeLocalSendPeersUpdated": "localsend.peers_updated",
 	}
 	for k, want := range expected {
 		if got := wantTypes[k]; got != want {

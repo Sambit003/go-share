@@ -250,3 +250,67 @@ func TestWANModeOverlayCIDRsAndRegistrationConfig(t *testing.T) {
 		t.Fatal("expected unsupported REGISTRATION_MODE=anyone to fail validation")
 	}
 }
+
+func TestLocalSendConfigDefaultsAndValidation(t *testing.T) {
+	for _, k := range []string{
+		"APP_ENV", "JWT_ALG", "JWT_SECRET", "NODE_NAME",
+		"COMPAT_LOCALSEND", "LOCALSEND_PORT", "LOCALSEND_ALIAS",
+		"LOCALSEND_PIN", "LOCALSEND_AUTO_ACCEPT", "LOCALSEND_TARGET_FOLDER",
+	} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+	t.Setenv("NODE_NAME", "StudioMac")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if cfg.CompatLocalSend {
+		t.Fatal("COMPAT_LOCALSEND must default to false (opt-in only)")
+	}
+	if cfg.LocalSendPort != DefaultLocalSendPort {
+		t.Fatalf("expected LOCALSEND_PORT=%d, got %d", DefaultLocalSendPort, cfg.LocalSendPort)
+	}
+	if cfg.LocalSendAlias != "Go-Share (StudioMac)" {
+		t.Fatalf("expected default alias 'Go-Share (StudioMac)', got %q", cfg.LocalSendAlias)
+	}
+	if cfg.LocalSendPIN != "" {
+		t.Fatalf("expected empty default PIN, got %q", cfg.LocalSendPIN)
+	}
+	if cfg.LocalSendAutoAccept {
+		t.Fatal("LOCALSEND_AUTO_ACCEPT must default to false (ask-first)")
+	}
+	if cfg.LocalSendTargetFolder != DefaultLocalSendTargetFolder {
+		t.Fatalf("expected default target folder %q, got %q", DefaultLocalSendTargetFolder, cfg.LocalSendTargetFolder)
+	}
+
+	// Custom valid overrides
+	t.Setenv("COMPAT_LOCALSEND", "true")
+	t.Setenv("LOCALSEND_PORT", "54000")
+	t.Setenv("LOCALSEND_ALIAS", "My Vault")
+	t.Setenv("LOCALSEND_PIN", "123456")
+	t.Setenv("LOCALSEND_AUTO_ACCEPT", "true")
+	t.Setenv("LOCALSEND_TARGET_FOLDER", "Drops/LocalSend")
+	cfgCustom, err := Load()
+	if err != nil {
+		t.Fatalf("Load custom LocalSend config: %v", err)
+	}
+	if !cfgCustom.CompatLocalSend || cfgCustom.LocalSendPort != 54000 || cfgCustom.LocalSendAlias != "My Vault" ||
+		cfgCustom.LocalSendPIN != "123456" || !cfgCustom.LocalSendAutoAccept || cfgCustom.LocalSendTargetFolder != "Drops/LocalSend" {
+		t.Fatalf("unexpected custom LocalSend config: %+v", cfgCustom)
+	}
+
+	// Invalid port fails validation
+	t.Setenv("LOCALSEND_PORT", "70000")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected invalid LOCALSEND_PORT=70000 to fail validation")
+	}
+	t.Setenv("LOCALSEND_PORT", "53317")
+
+	// Traversal in target folder fails validation
+	t.Setenv("LOCALSEND_TARGET_FOLDER", "../escape")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected traversal LOCALSEND_TARGET_FOLDER to fail validation")
+	}
+}

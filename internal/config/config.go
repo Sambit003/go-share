@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"go-share/internal/crypto"
+	"go-share/internal/domain"
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/tlsutil"
@@ -23,6 +24,11 @@ import (
 // DefaultMaxUploadBytes is the default per-upload size ceiling (10 GiB) for LAN appliance workloads.
 // Setting MAX_UPLOAD_BYTES=0 disables the upload size cap.
 const DefaultMaxUploadBytes int64 = 10 << 30
+
+const (
+	DefaultLocalSendPort         = 53317
+	DefaultLocalSendTargetFolder = "LocalSend Inbox"
+)
 
 const (
 	WANModeOff     = "off"
@@ -81,6 +87,13 @@ type Config struct {
 	MDNSHostname     string
 	MDNSInstanceName string
 	StartupQR        bool
+
+	CompatLocalSend       bool
+	LocalSendPort         int
+	LocalSendAlias        string
+	LocalSendPIN          string
+	LocalSendAutoAccept   bool
+	LocalSendTargetFolder string
 
 	TLSMode           tlsutil.Mode
 	TLSCertsDir       string
@@ -171,6 +184,10 @@ func Load(envFiles ...string) (Config, error) {
 	if nodeName != "" && nodeName != "Go-Share" {
 		defaultInstance = "Go-Share (" + nodeName + ")"
 	}
+	defaultLocalSendAlias := "Go-Share (" + nodeName + ")"
+	if strings.TrimSpace(nodeName) == "" {
+		defaultLocalSendAlias = "Go-Share"
+	}
 	tlsCertsDir := getEnv("TLS_CERTS_DIR", "./data/certs")
 	dbLocalDir := getEnv("DB_LOCAL_DIR", "./data/state")
 	defaultSigningKeyPath := "./data/certs/signing-mldsa87.key"
@@ -196,9 +213,12 @@ func Load(envFiles ...string) (Config, error) {
 		RegistrationMode:       strings.ToLower(getEnv("REGISTRATION_MODE", RegistrationModeFirstUser)),
 		BootstrapAdminEmail:    getEnv("BOOTSTRAP_ADMIN_EMAIL", ""),
 		BootstrapAdminPassword: os.Getenv("BOOTSTRAP_ADMIN_PASSWORD"),
-		NodeName:               nodeName,
-		MDNSHostname:     getEnv("MDNS_HOSTNAME", mesh.DefaultMDNSHostname()),
-		MDNSInstanceName: getEnv("MDNS_INSTANCE_NAME", defaultInstance),
+		NodeName:              nodeName,
+		MDNSHostname:          getEnv("MDNS_HOSTNAME", mesh.DefaultMDNSHostname()),
+		MDNSInstanceName:      getEnv("MDNS_INSTANCE_NAME", defaultInstance),
+		LocalSendAlias:        getEnv("LOCALSEND_ALIAS", defaultLocalSendAlias),
+		LocalSendPIN:          strings.TrimSpace(os.Getenv("LOCALSEND_PIN")),
+		LocalSendTargetFolder: getEnv("LOCALSEND_TARGET_FOLDER", DefaultLocalSendTargetFolder),
 		TLSCertsDir:      tlsCertsDir,
 		TLSCertFile:      getEnv("TLS_CERT_FILE", ""),
 		TLSKeyFile:       getEnv("TLS_KEY_FILE", ""),
@@ -279,6 +299,15 @@ func Load(envFiles ...string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.StartupQR, err = getEnvBool("STARTUP_QR", true); err != nil {
+		return Config{}, err
+	}
+	if cfg.CompatLocalSend, err = getEnvBool("COMPAT_LOCALSEND", false); err != nil {
+		return Config{}, err
+	}
+	if cfg.LocalSendPort, err = getEnvInt("LOCALSEND_PORT", DefaultLocalSendPort); err != nil {
+		return Config{}, err
+	}
+	if cfg.LocalSendAutoAccept, err = getEnvBool("LOCALSEND_AUTO_ACCEPT", false); err != nil {
 		return Config{}, err
 	}
 	if cfg.TLSAllowCGNAT, err = getEnvBool("TLS_ALLOW_CGNAT", false); err != nil {
@@ -431,6 +460,14 @@ func (c Config) Validate() error {
 	rm := strings.ToLower(strings.TrimSpace(c.RegistrationMode))
 	if rm != "" && rm != RegistrationModeFirstUser && rm != RegistrationModeOpen && rm != RegistrationModeClosed {
 		return fmt.Errorf("unsupported REGISTRATION_MODE %q (expected first-user, open, or closed)", c.RegistrationMode)
+	}
+	if c.LocalSendPort < 0 || c.LocalSendPort > 65535 {
+		return fmt.Errorf("LOCALSEND_PORT must be between 1 and 65535 (got %d)", c.LocalSendPort)
+	}
+	if strings.TrimSpace(c.LocalSendTargetFolder) != "" {
+		if _, err := domain.SanitizeFolderPath(c.LocalSendTargetFolder); err != nil {
+			return fmt.Errorf("LOCALSEND_TARGET_FOLDER: %w", err)
+		}
 	}
 	return nil
 }

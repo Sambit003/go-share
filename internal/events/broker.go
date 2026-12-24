@@ -20,10 +20,13 @@ const (
 	TypeMeshTransferProgress = "mesh.transfer_progress"
 	TypeMeshBeam             = "mesh.beam"
 	TypeClipboardUpdated     = "clipboard.updated"
-	TypeDeviceConnected      = "device.connected"
-	TypeDeviceDisconnected   = "device.disconnected"
-	TypeDeviceUpdated        = "device.updated"
-	TypeDeviceFileOffer      = "device.file_offer"
+	TypeDeviceConnected       = "device.connected"
+	TypeDeviceDisconnected    = "device.disconnected"
+	TypeDeviceUpdated         = "device.updated"
+	TypeDeviceFileOffer       = "device.file_offer"
+	TypeLocalSendIncoming     = "localsend.incoming"
+	TypeLocalSendCompleted    = "localsend.completed"
+	TypeLocalSendPeersUpdated = "localsend.peers_updated"
 )
 
 // Event represents a real-time notification pushed to connected SSE clients.

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"go-share/internal/compat/localsend"
 	"go-share/internal/discovery/mdns"
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
@@ -32,6 +33,7 @@ type nearbyDevice struct {
 type nearbyHandler struct {
 	meshRegistry    *mesh.PeerRegistry
 	presence        *presence.Registry
+	localSend       *localsend.Bridge
 	discoveryStatus func() mdns.DiscoveryStatus
 	logger          *slog.Logger
 }
@@ -93,9 +95,23 @@ func (h *nearbyHandler) buildPayload(userID string) map[string]any {
 		}
 	}
 
-	// Stage B placeholder: discovered LocalSend v2 devices ("localsend_device") will be merged here.
-	var localSendPlaceholder []nearbyDevice
-	devices = append(devices, localSendPlaceholder...)
+	if h.localSend != nil && h.localSend.IsRunning() {
+		for _, peer := range h.localSend.ListPeers() {
+			devices = append(devices, nearbyDevice{
+				ID:        peer.ID,
+				Kind:      "localsend_device",
+				Name:      peer.Alias,
+				Platform:  peer.DeviceModel,
+				OS:        peer.DeviceType,
+				Paired:    false,
+				Online:    true,
+				URL:       peer.URL(),
+				IP:        peer.IP,
+				Transport: "lan",
+				LastSeen:  peer.LastSeenAt,
+			})
+		}
+	}
 
 	return map[string]any{
 		"discovery": h.currentDiscovery(),
@@ -112,9 +128,12 @@ func (h *nearbyHandler) list(w http.ResponseWriter, r *http.Request) {
 // scan serves POST /api/v1/nearby/scan (Bearer, rate-limited), triggering an immediate mDNS/peer discovery pass
 // and returning the updated /api/v1/nearby snapshot.
 func (h *nearbyHandler) scan(w http.ResponseWriter, r *http.Request) {
+	scanCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	if h.localSend != nil && h.localSend.IsRunning() {
+		h.localSend.TriggerScan(scanCtx)
+	}
 	if h.meshRegistry != nil {
-		scanCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		defer cancel()
 		_ = h.meshRegistry.ScanNow(scanCtx)
 	}
 	userID := UserIDFromContext(r.Context())
