@@ -3,6 +3,9 @@ package clipboard
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -175,5 +178,53 @@ func TestClipboardOriginDeviceNamePreservedAcrossOperations(t *testing.T) {
 	})
 	if err != nil || !deduped || promoted.OriginDeviceName != "iPhone · Safari" {
 		t.Fatalf("dedup promotion did not update OriginDeviceName: promoted=%+v deduped=%v err=%v", promoted, deduped, err)
+	}
+}
+
+func TestFinding11_ShortcutTokenStoreAtomicPersistIgnoresPredictableTmpSymlink(t *testing.T) {
+	dir := t.TempDir()
+	canary := filepath.Join(dir, "canary.txt")
+	if err := os.WriteFile(canary, []byte("UNTOUCHED"), 0o600); err != nil {
+		t.Fatalf("write canary: %v", err)
+	}
+
+	tokenFile := filepath.Join(dir, "clip-tokens.json")
+	predictableTmp := tokenFile + ".tmp"
+	if err := os.Symlink(canary, predictableTmp); err != nil && runtime.GOOS != "windows" {
+		t.Fatalf("symlink predictable .tmp: %v", err)
+	}
+
+	store := NewShortcutTokenStore(tokenFile)
+	meta, rawTok, err := store.Create("owner-1", "iPhone Action", time.Hour)
+	if err != nil {
+		t.Fatalf("Create shortcut token: %v", err)
+	}
+
+	gotCanary, err := os.ReadFile(canary)
+	if err != nil || string(gotCanary) != "UNTOUCHED" {
+		t.Fatalf("canary clobbered via predictable .tmp symlink: err=%v got=%q", err, gotCanary)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Lstat(tokenFile)
+		if err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 on %s, got err=%v mode=%v", tokenFile, err, fi.Mode())
+		}
+	}
+
+	reloaded := NewShortcutTokenStore(tokenFile)
+	ownerID, tokID, ok := reloaded.Verify(rawTok)
+	if !ok || ownerID != "owner-1" || tokID != meta.ID {
+		t.Fatalf("Verify after reload failed: ok=%v owner=%q id=%q", ok, ownerID, tokID)
+	}
+	if !reloaded.Revoke("owner-1", meta.ID) {
+		t.Fatal("expected Revoke to succeed")
+	}
+
+	_ = os.Remove(predictableTmp)
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".tmp-") {
+			t.Fatalf("leftover temp file %s", e.Name())
+		}
 	}
 }

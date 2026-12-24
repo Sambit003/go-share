@@ -117,20 +117,20 @@ func (s *cliTokenSession) Refresh(ctx context.Context) (string, error) {
 
 func printClipUsage(w io.Writer) {
 	ui := termui.New(w)
-	ui.Header("Clipboard", "Sync, read, or push LAN clipboard snippets")
+	ui.Header("Clipboard", "Copy on one device, paste on another")
 	fmt.Fprintf(w, "\n  %s\n", ui.Bold("Usage"))
 	fmt.Fprintf(w, "    go-share clip <sync|get|set> [flags]\n\n")
 	fmt.Fprintf(w, "  %s\n", ui.Bold("Subcommands"))
 	ui.KV([]termui.KVRow{
-		{Key: "  sync", Value: "Live two-way OS clipboard bridge over LAN SSE (--interval, --ttl)"},
+		{Key: "  sync", Value: "Keep clipboards synced live across your devices (--interval, --ttl)"},
 		{Key: "  get", Value: "Write raw LAN clipboard bytes to stdout (pipe-safe)"},
-		{Key: "  set", Value: "Push text from arguments or stdin to LAN clipboard (--ttl, --gossip)"},
+		{Key: "  set", Value: "Push text from arguments or stdin to your shared clipboard (--ttl, --gossip)"},
 	})
 	fmt.Fprintf(w, "\n  %s\n", ui.Bold("Common Flags"))
 	ui.KV([]termui.KVRow{
 		{Key: "  --url URL", Value: "Target Go-Share server URL (auto-detected from config if omitted)"},
-		{Key: "  --token JWT", Value: "Bearer JWT access token (or GOSHARE_TOKEN / saved login)"},
-		{Key: "  --ttl SECONDS", Value: "Snippet expiration TTL (set: 900s, sync: 1800s)"},
+		{Key: "  --token JWT", Value: "Saved login token (omit to use `go-share login`)"},
+		{Key: "  --ttl SECONDS", Value: "How long copied items stay available (set: 900s, sync: 1800s)"},
 	})
 	fmt.Fprintln(w)
 	ui.Hint("run `go-share clip <subcommand> --help` for full flag details")
@@ -474,9 +474,9 @@ func runClipboardBridgeWithUI(
 	}
 	outMu.Lock()
 	if ui.Caps.IsTTY {
-		sub := "Live two-way OS clipboard bridge · Ctrl+C to stop"
+		sub := "Syncing your clipboard across devices · Ctrl+C to stop"
 		if !ui.Caps.Unicode {
-			sub = "Live two-way OS clipboard bridge - Ctrl+C to stop"
+			sub = "Syncing your clipboard across devices - Ctrl+C to stop"
 		}
 		ui.Header("Clipboard Sync", sub)
 		ui.KV([]termui.KVRow{
@@ -486,7 +486,7 @@ func runClipboardBridgeWithUI(
 		})
 		fmt.Fprintln(ui.Out)
 	} else {
-		fmt.Fprintf(ui.Out, "Live OS clipboard bridge active (%s · %s, interval=%s). Press Ctrl+C to stop.\n",
+		fmt.Fprintf(ui.Out, "Clipboard sync active (%s · %s, interval=%s). Press Ctrl+C to stop.\n",
 			termui.Sanitize(baseURL), adapterName, interval)
 	}
 	outMu.Unlock()

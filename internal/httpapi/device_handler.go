@@ -17,7 +17,11 @@ import (
 	"go-share/internal/service"
 )
 
-const beamFileOfferTTL = 5 * time.Minute
+const (
+	beamFileOfferTTL   = 5 * time.Minute
+	maxDevicesPerUser  = 64
+	maxTotalDeviceKeys = 8192
+)
 
 type deviceHandler struct {
 	presence       *presence.Registry
@@ -31,7 +35,8 @@ type deviceHandler struct {
 	logger         *slog.Logger
 
 	ownerMu      sync.RWMutex
-	deviceOwners map[string]string // deviceID -> userID
+	deviceOwners map[string]string               // deviceID -> primary owner userID (never overwritten across users)
+	userDevices  map[string]map[string]time.Time // userID -> deviceID -> lastSeen (per-user bounded)
 }
 
 func newDeviceHandler(
@@ -56,27 +61,69 @@ func newDeviceHandler(
 		nodeName:       nodeName,
 		logger:         logger,
 		deviceOwners:   make(map[string]string),
+		userDevices:    make(map[string]map[string]time.Time),
 	}
 }
 
-func (h *deviceHandler) recordOwner(deviceID, userID string) {
+func sanitizeClientDeviceID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 128 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c >= 0x7f || c == ':' || c == '/' || c == '\\' {
+			return ""
+		}
+	}
+	return s
+}
+
+// claimOwner binds deviceID to userID if unowned or already owned by userID.
+// Returns false without mutating ownership if deviceID is already bound to a different user,
+// defeating cross-user device hijack & revocation attacks (F-03).
+func (h *deviceHandler) claimOwner(deviceID, userID string) bool {
 	did := strings.TrimSpace(deviceID)
 	uid := strings.TrimSpace(userID)
 	if did == "" || uid == "" {
-		return
+		return false
 	}
+	now := time.Now().UTC()
+
 	h.ownerMu.Lock()
-	if len(h.deviceOwners) > 8192 {
-		// Bounded eviction if ever saturated.
-		for k := range h.deviceOwners {
-			delete(h.deviceOwners, k)
-			if len(h.deviceOwners) <= 4096 {
-				break
+	defer h.ownerMu.Unlock()
+
+	if existing, ok := h.deviceOwners[did]; ok && existing != uid {
+		return false
+	}
+	uMap := h.userDevices[uid]
+	if uMap == nil {
+		if len(h.deviceOwners) >= maxTotalDeviceKeys {
+			return false
+		}
+		uMap = make(map[string]time.Time)
+		h.userDevices[uid] = uMap
+	}
+	if _, alreadyTracked := uMap[did]; !alreadyTracked && len(uMap) >= maxDevicesPerUser {
+		// Evict only the caller's own oldest device entry so one user can never evict another user's devices.
+		var oldestDID string
+		var oldestSeen time.Time
+		for candDID, seen := range uMap {
+			if oldestDID == "" || seen.Before(oldestSeen) {
+				oldestDID = candDID
+				oldestSeen = seen
+			}
+		}
+		if oldestDID != "" {
+			delete(uMap, oldestDID)
+			if h.deviceOwners[oldestDID] == uid {
+				delete(h.deviceOwners, oldestDID)
 			}
 		}
 	}
+	uMap[did] = now
 	h.deviceOwners[did] = uid
-	h.ownerMu.Unlock()
+	return true
 }
 
 func (h *deviceHandler) knownOwner(deviceID string) (string, bool) {
@@ -88,6 +135,12 @@ func (h *deviceHandler) knownOwner(deviceID string) (string, bool) {
 	uid, ok := h.deviceOwners[did]
 	h.ownerMu.RUnlock()
 	return uid, ok
+}
+
+func (h *deviceHandler) disconnectUserDevice(userID, deviceID string) {
+	if h.presence != nil && userID != "" && deviceID != "" {
+		h.presence.ForceDisconnect(userID, deviceID)
+	}
 }
 
 // list serves GET /api/v1/devices (Bearer) returning caller's live connected devices.
@@ -136,7 +189,10 @@ func (h *deviceHandler) revoke(w http.ResponseWriter, r *http.Request) {
 		h.presence.ForceDisconnect(targetUserID, deviceID)
 	}
 	if h.tokens != nil {
-		h.tokens.RevokeDevice(deviceID)
+		h.tokens.RevokeUserDevice(targetUserID, deviceID)
+		if callerRole == domain.RoleAdmin {
+			h.tokens.RevokeDevice(deviceID)
+		}
 	}
 	if h.auditLog != nil {
 		_, _ = h.auditLog.Record(audit.RecordInput{

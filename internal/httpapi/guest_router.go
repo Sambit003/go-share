@@ -130,6 +130,7 @@ func NewGuestFunnelRouter(deps GuestRouterDeps) http.Handler {
 	guestLimitMW := guestLimiter.Middleware(deps.TrustedProxies)
 	pinLimiter := NewRateLimiter(pinRPS, pinBurst)
 	pinLimitMW := pinLimiter.Middleware(deps.TrustedProxies)
+	shareH.pwLimiter = pinLimiter
 
 	mux := http.NewServeMux()
 
@@ -159,19 +160,6 @@ func NewGuestFunnelRouter(deps GuestRouterDeps) http.Handler {
 		guestLimitMW(withMuxPathParams(http.HandlerFunc(dropH.shareLinkQR), "token")))
 
 	downloadHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Enforce stricter 5/min/IP rate limit whenever a link password or file passphrase
-		// is supplied via POST body or request headers.
-		if r.Method == http.MethodPost ||
-			strings.TrimSpace(r.Header.Get("X-Link-Password")) != "" ||
-			strings.TrimSpace(r.Header.Get("X-File-Passphrase")) != "" {
-			if !pinLimiter.Allow(lan.ClientIPString(r, deps.TrustedProxies)) {
-				w.Header().Set("Cache-Control", "no-store")
-				w.Header().Set("Retry-After", "60")
-				writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many password attempts, please retry shortly", "")
-				return
-			}
-		}
-
 		token := PathParam(r, "token")
 		var targetID, targetDetail string
 		if deps.ShareService != nil {

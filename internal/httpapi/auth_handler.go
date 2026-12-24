@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -30,38 +32,55 @@ const (
 	refreshCookieChunkSize = 3000 // Stay well under RFC 6265 / browser 4096-byte cookie limit (ML-DSA-87 JWTs are ~6.5 KB)
 	refreshCookieMaxChunks = 8
 	refreshCookiePath      = "/api/v1/auth"
+
+	accessCookieName      = "goshare_access"
+	accessCookieChunkPref = "goshare_access."
+	accessCookieChunkSize = 3000
+	accessCookieMaxChunks = 8
+	accessCookiePath      = "/api/v1/events"
+
 	headerWebClient        = "X-GoShare-Client"
 	headerSudoToken        = "X-GoShare-Sudo"
 	stepUpTTL              = 3 * time.Minute
 	stepUpMaxFailures      = 5
 	stepUpLockoutDuration  = 2 * time.Minute
+
+	loginMaxFailuresPerAcct = 5
+	loginMaxFailuresPerIP   = 15
+	loginLockoutDuration    = 2 * time.Minute
+	maxTrackedLoginBuckets  = 4096
 )
 
 type stepUpAttempt struct {
 	failures    int
+	tier        int
 	lockedUntil time.Time
 	lastSeen    time.Time
 }
 
 type authHandler struct {
-	svc               *service.AuthService
-	tokens            *auth.TokenManager
-	mobileQR          *service.MobileQRService
-	quickSvc          *service.QuickSessionService
-	clipBridge        *clipbridge.Bridge
-	auditLog          *audit.Logger
-	trustedProxies    []netip.Prefix
-	publicBaseURL     string
-	reachableURLs     func() []string
-	tlsMode           tlsutil.Mode
-	wanMode           string
-	guestFunnel       *wan.GuestFunnelController
-	httpRedirectAddr  string
-	recordDeviceOwner func(deviceID, userID string)
-	logger            *slog.Logger
+	svc                *service.AuthService
+	tokens             *auth.TokenManager
+	mobileQR           *service.MobileQRService
+	quickSvc           *service.QuickSessionService
+	clipBridge         *clipbridge.Bridge
+	auditLog           *audit.Logger
+	trustedProxies     []netip.Prefix
+	publicBaseURL      string
+	reachableURLs      func() []string
+	tlsMode            tlsutil.Mode
+	wanMode            string
+	guestFunnel        *wan.GuestFunnelController
+	httpRedirectAddr   string
+	claimDeviceOwner   func(deviceID, userID string) bool
+	disconnectUserDev  func(userID, deviceID string)
+	logger             *slog.Logger
 
 	stepUpMu    sync.Mutex
 	stepUpFails map[string]stepUpAttempt
+
+	loginMu    sync.Mutex
+	loginFails map[string]stepUpAttempt
 }
 
 func isTrustedProxyPeer(r *http.Request, trustedProxies []netip.Prefix) bool {
@@ -106,11 +125,11 @@ func isWebClient(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get(headerWebClient)), "web")
 }
 
-func writeClearedCookie(w http.ResponseWriter, r *http.Request, name string, trustedProxies []netip.Prefix) {
+func writeClearedCookieWithPath(w http.ResponseWriter, r *http.Request, name, cookiePath string, trustedProxies []netip.Prefix) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     name,
 		Value:    "",
-		Path:     refreshCookiePath,
+		Path:     cookiePath,
 		MaxAge:   -1,
 		Expires:  time.Unix(0, 0).UTC(),
 		HttpOnly: true,
@@ -119,49 +138,60 @@ func writeClearedCookie(w http.ResponseWriter, r *http.Request, name string, tru
 	})
 }
 
-func setRefreshCookie(w http.ResponseWriter, r *http.Request, refreshToken string, ttl time.Duration, trustedProxies []netip.Prefix) {
-	if refreshToken == "" {
+func writeClearedCookie(w http.ResponseWriter, r *http.Request, name string, trustedProxies []netip.Prefix) {
+	writeClearedCookieWithPath(w, r, name, refreshCookiePath, trustedProxies)
+}
+
+func setChunkedHttpOnlyCookie(
+	w http.ResponseWriter,
+	r *http.Request,
+	baseName, chunkPref, cookiePath, token string,
+	chunkSize, maxChunks int,
+	ttl, fallbackTTL time.Duration,
+	trustedProxies []netip.Prefix,
+) {
+	if token == "" {
 		return
 	}
 	maxAge := int(ttl.Seconds())
 	if maxAge <= 0 {
-		maxAge = int((7 * 24 * time.Hour).Seconds())
+		maxAge = int(fallbackTTL.Seconds())
 	}
 	secure := isRequestHTTPS(r, trustedProxies)
 
-	if len(refreshToken) <= refreshCookieChunkSize {
+	if len(token) <= chunkSize {
 		http.SetCookie(w, &http.Cookie{
-			Name:     refreshCookieName,
-			Value:    refreshToken,
-			Path:     refreshCookiePath,
+			Name:     baseName,
+			Value:    token,
+			Path:     cookiePath,
 			MaxAge:   maxAge,
 			HttpOnly: true,
 			Secure:   secure,
 			SameSite: http.SameSiteStrictMode,
 		})
 		for _, c := range r.Cookies() {
-			if strings.HasPrefix(c.Name, refreshCookieChunkPref) {
-				writeClearedCookie(w, r, c.Name, trustedProxies)
+			if strings.HasPrefix(c.Name, chunkPref) {
+				writeClearedCookieWithPath(w, r, c.Name, cookiePath, trustedProxies)
 			}
 		}
 		return
 	}
 
-	// Split oversized PQC (e.g. ML-DSA-87) refresh JWTs across multiple HttpOnly cookies so every
+	// Split oversized PQC (e.g. ML-DSA-87) JWTs across multiple HttpOnly cookies so every
 	// Set-Cookie header stays safely below the 4096-byte browser limit enforced by Chrome/Firefox/Safari.
-	if _, err := r.Cookie(refreshCookieName); err == nil {
-		writeClearedCookie(w, r, refreshCookieName, trustedProxies)
+	if _, err := r.Cookie(baseName); err == nil {
+		writeClearedCookieWithPath(w, r, baseName, cookiePath, trustedProxies)
 	}
 	numChunks := 0
-	for offset := 0; offset < len(refreshToken) && numChunks < refreshCookieMaxChunks; offset += refreshCookieChunkSize {
-		end := offset + refreshCookieChunkSize
-		if end > len(refreshToken) {
-			end = len(refreshToken)
+	for offset := 0; offset < len(token) && numChunks < maxChunks; offset += chunkSize {
+		end := offset + chunkSize
+		if end > len(token) {
+			end = len(token)
 		}
 		http.SetCookie(w, &http.Cookie{
-			Name:     refreshCookieChunkPref + strconv.Itoa(numChunks),
-			Value:    refreshToken[offset:end],
-			Path:     refreshCookiePath,
+			Name:     chunkPref + strconv.Itoa(numChunks),
+			Value:    token[offset:end],
+			Path:     cookiePath,
 			MaxAge:   maxAge,
 			HttpOnly: true,
 			Secure:   secure,
@@ -170,21 +200,21 @@ func setRefreshCookie(w http.ResponseWriter, r *http.Request, refreshToken strin
 		numChunks++
 	}
 	for _, c := range r.Cookies() {
-		if strings.HasPrefix(c.Name, refreshCookieChunkPref) {
-			idxStr := strings.TrimPrefix(c.Name, refreshCookieChunkPref)
+		if strings.HasPrefix(c.Name, chunkPref) {
+			idxStr := strings.TrimPrefix(c.Name, chunkPref)
 			if idx, err := strconv.Atoi(idxStr); err != nil || idx >= numChunks {
-				writeClearedCookie(w, r, c.Name, trustedProxies)
+				writeClearedCookieWithPath(w, r, c.Name, cookiePath, trustedProxies)
 			}
 		}
 	}
 }
 
-func readRefreshCookie(r *http.Request) (string, bool) {
-	if c0, err := r.Cookie(refreshCookieChunkPref + "0"); err == nil {
+func readChunkedCookie(r *http.Request, baseName, chunkPref string, maxChunks int) (string, bool) {
+	if c0, err := r.Cookie(chunkPref + "0"); err == nil {
 		var b strings.Builder
 		b.WriteString(c0.Value)
-		for i := 1; i < refreshCookieMaxChunks; i++ {
-			c, err := r.Cookie(refreshCookieChunkPref + strconv.Itoa(i))
+		for i := 1; i < maxChunks; i++ {
+			c, err := r.Cookie(chunkPref + strconv.Itoa(i))
 			if err != nil {
 				break
 			}
@@ -194,7 +224,7 @@ func readRefreshCookie(r *http.Request) (string, bool) {
 			return tok, true
 		}
 	}
-	if c, err := r.Cookie(refreshCookieName); err == nil {
+	if c, err := r.Cookie(baseName); err == nil {
 		if tok := strings.TrimSpace(c.Value); tok != "" {
 			return tok, true
 		}
@@ -202,14 +232,65 @@ func readRefreshCookie(r *http.Request) (string, bool) {
 	return "", false
 }
 
+func setRefreshCookie(w http.ResponseWriter, r *http.Request, refreshToken string, ttl time.Duration, trustedProxies []netip.Prefix) {
+	setChunkedHttpOnlyCookie(
+		w, r,
+		refreshCookieName, refreshCookieChunkPref, refreshCookiePath,
+		refreshToken, refreshCookieChunkSize, refreshCookieMaxChunks,
+		ttl, 7*24*time.Hour,
+		trustedProxies,
+	)
+}
+
+func readRefreshCookie(r *http.Request) (string, bool) {
+	return readChunkedCookie(r, refreshCookieName, refreshCookieChunkPref, refreshCookieMaxChunks)
+}
+
 func clearRefreshCookie(w http.ResponseWriter, r *http.Request, trustedProxies []netip.Prefix) {
-	writeClearedCookie(w, r, refreshCookieName, trustedProxies)
+	writeClearedCookieWithPath(w, r, refreshCookieName, refreshCookiePath, trustedProxies)
 	seen := make(map[string]struct{})
 	for _, c := range r.Cookies() {
 		if strings.HasPrefix(c.Name, refreshCookieChunkPref) {
 			if _, ok := seen[c.Name]; !ok {
 				seen[c.Name] = struct{}{}
-				writeClearedCookie(w, r, c.Name, trustedProxies)
+				writeClearedCookieWithPath(w, r, c.Name, refreshCookiePath, trustedProxies)
+			}
+		}
+	}
+}
+
+func setAccessCookie(w http.ResponseWriter, r *http.Request, accessToken string, ttl time.Duration, trustedProxies []netip.Prefix) {
+	setChunkedHttpOnlyCookie(
+		w, r,
+		accessCookieName, accessCookieChunkPref, accessCookiePath,
+		accessToken, accessCookieChunkSize, accessCookieMaxChunks,
+		ttl, 15*time.Minute,
+		trustedProxies,
+	)
+}
+
+func readAccessCookie(r *http.Request) (string, bool) {
+	return readChunkedCookie(r, accessCookieName, accessCookieChunkPref, accessCookieMaxChunks)
+}
+
+func clearAccessCookie(w http.ResponseWriter, r *http.Request, isChunkedAlg bool, trustedProxies []netip.Prefix) {
+	writeClearedCookieWithPath(w, r, accessCookieName, accessCookiePath, trustedProxies)
+	seen := make(map[string]struct{})
+	for _, c := range r.Cookies() {
+		if strings.HasPrefix(c.Name, accessCookieChunkPref) {
+			if _, ok := seen[c.Name]; !ok {
+				seen[c.Name] = struct{}{}
+				writeClearedCookieWithPath(w, r, c.Name, accessCookiePath, trustedProxies)
+			}
+		}
+	}
+	// Because browsers do not attach Path=/api/v1/events cookies to POST /api/v1/auth/logout,
+	// explicitly clear chunk slots 0..2 when using oversized PQC JWTs (e.g. ML-DSA-87 ~6.5 KB).
+	if isChunkedAlg {
+		for i := 0; i < 3; i++ {
+			name := accessCookieChunkPref + strconv.Itoa(i)
+			if _, ok := seen[name]; !ok {
+				writeClearedCookieWithPath(w, r, name, accessCookiePath, trustedProxies)
 			}
 		}
 	}
@@ -271,34 +352,151 @@ func (h *authHandler) register(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	setRefreshCookie(w, r, res.Tokens.RefreshToken, h.svc.RefreshTTL(), h.trustedProxies)
+	setAccessCookie(w, r, res.Tokens.AccessToken, h.svc.AccessTTL(), h.trustedProxies)
 	out := *res
 	if isWebClient(r) {
 		out.Tokens.RefreshToken = ""
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusCreated, out)
 }
 
+func (h *authHandler) isChunkedJWTAlg() bool {
+	return h.tokens != nil && h.tokens.Algorithm() == auth.AlgMLDSA87
+}
+
+func (h *authHandler) checkLoginLockout(clientIP, normEmail string, now time.Time) bool {
+	h.loginMu.Lock()
+	defer h.loginMu.Unlock()
+	if h.loginFails == nil {
+		return false
+	}
+	if ipAtt, ok := h.loginFails["ip|"+clientIP]; ok && now.Before(ipAtt.lockedUntil) {
+		return true
+	}
+	if normEmail != "" {
+		if acctAtt, ok := h.loginFails["acct|"+clientIP+"|"+normEmail]; ok && now.Before(acctAtt.lockedUntil) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *authHandler) recordLoginFailure(clientIP, normEmail string, now time.Time) bool {
+	h.loginMu.Lock()
+	defer h.loginMu.Unlock()
+	if h.loginFails == nil {
+		h.loginFails = make(map[string]stepUpAttempt)
+	}
+	lockedNow := false
+	bumpKey := func(key string, threshold int) {
+		att := h.loginFails[key]
+		if !att.lastSeen.IsZero() && now.Sub(att.lastSeen) > 15*time.Minute && now.After(att.lockedUntil) {
+			att = stepUpAttempt{}
+		}
+		att.failures++
+		att.lastSeen = now
+		if att.failures >= threshold {
+			shift := att.tier
+			if shift > 3 {
+				shift = 3
+			}
+			att.lockedUntil = now.Add(loginLockoutDuration << shift)
+			att.failures = 0
+			att.tier++
+			lockedNow = true
+		}
+		h.loginFails[key] = att
+	}
+	bumpKey("ip|"+clientIP, loginMaxFailuresPerIP)
+	if normEmail != "" {
+		bumpKey("acct|"+clientIP+"|"+normEmail, loginMaxFailuresPerAcct)
+	}
+	if len(h.loginFails) > maxTrackedLoginBuckets {
+		var oldestKey string
+		var oldestSeen time.Time
+		for k, v := range h.loginFails {
+			if now.Sub(v.lastSeen) > 15*time.Minute && now.After(v.lockedUntil) {
+				delete(h.loginFails, k)
+				continue
+			}
+			if oldestKey == "" || v.lastSeen.Before(oldestSeen) {
+				oldestKey = k
+				oldestSeen = v.lastSeen
+			}
+		}
+		if len(h.loginFails) > maxTrackedLoginBuckets && oldestKey != "" {
+			delete(h.loginFails, oldestKey)
+		}
+	}
+	return lockedNow
+}
+
+func (h *authHandler) clearLoginFailures(clientIP, normEmail string) {
+	if normEmail == "" {
+		return
+	}
+	h.loginMu.Lock()
+	if h.loginFails != nil {
+		delete(h.loginFails, "acct|"+clientIP+"|"+normEmail)
+	}
+	h.loginMu.Unlock()
+}
+
 func (h *authHandler) login(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	var in service.LoginInput
 	if err := decodeJSON(r, &in, 64<<10); err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
+	if len(in.Password) > service.MaxLoginPasswordBytes {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "password must be at most 1024 bytes", "password")
+		return
+	}
+
+	clientIP := lan.ClientIPString(r, h.trustedProxies)
+	normEmail := domain.NormalizeEmail(in.Email)
+	now := time.Now().UTC()
+	if h.checkLoginLockout(clientIP, normEmail, now) {
+		w.Header().Set("Retry-After", "120")
+		writeError(w, r, http.StatusTooManyRequests, "login_locked_out", "too many failed login attempts — please try again in 2 minutes", "password")
+		return
+	}
+
 	res, err := h.svc.Login(r.Context(), in)
 	if err != nil {
+		if errors.Is(err, domain.ErrInvalidCredentials) {
+			locked := h.recordLoginFailure(clientIP, normEmail, now)
+			if h.auditLog != nil {
+				_, _ = h.auditLog.Record(audit.RecordInput{
+					Action:   "auth.login_failed",
+					RemoteIP: clientIP,
+					Detail:   normEmail,
+				})
+			}
+			if locked {
+				w.Header().Set("Retry-After", "120")
+				writeError(w, r, http.StatusTooManyRequests, "login_locked_out", "too many failed login attempts — please try again in 2 minutes", "password")
+				return
+			}
+		}
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
+	h.clearLoginFailures(clientIP, normEmail)
+
 	if h.auditLog != nil && res != nil {
 		_, _ = h.auditLog.Record(audit.RecordInput{
 			ActorID:  res.User.ID,
 			Action:   "auth.login",
 			TargetID: res.User.ID,
-			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			RemoteIP: clientIP,
 			Detail:   res.User.Email,
 		})
 	}
 	setRefreshCookie(w, r, res.Tokens.RefreshToken, h.svc.RefreshTTL(), h.trustedProxies)
+	setAccessCookie(w, r, res.Tokens.AccessToken, h.svc.AccessTTL(), h.trustedProxies)
 	out := *res
 	if isWebClient(r) {
 		out.Tokens.RefreshToken = ""
@@ -307,6 +505,7 @@ func (h *authHandler) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *authHandler) refresh(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Add("Vary", "Cookie")
 	var in struct {
 		RefreshToken string `json:"refresh_token"`
@@ -329,20 +528,79 @@ func (h *authHandler) refresh(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if fromCookie {
 			clearRefreshCookie(w, r, h.trustedProxies)
+			clearAccessCookie(w, r, h.isChunkedJWTAlg(), h.trustedProxies)
 		}
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
 	setRefreshCookie(w, r, pair.RefreshToken, h.svc.RefreshTTL(), h.trustedProxies)
+	setAccessCookie(w, r, pair.AccessToken, h.svc.AccessTTL(), h.trustedProxies)
 	outPair := *pair
-	if isWebClient(r) {
+	// F-02: NEVER echo the raw refresh_token in JSON when authenticated via HttpOnly cookie!
+	if isWebClient(r) || fromCookie {
 		outPair.RefreshToken = ""
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tokens": outPair})
 }
 
 func (h *authHandler) logout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if h.tokens != nil {
+		var candidates []string
+		seen := make(map[string]struct{}, 4)
+		addCandidate := func(tok string) {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				return
+			}
+			if _, ok := seen[tok]; ok {
+				return
+			}
+			seen[tok] = struct{}{}
+			candidates = append(candidates, tok)
+		}
+
+		if hdr := strings.TrimSpace(r.Header.Get("Authorization")); hdr != "" {
+			parts := strings.SplitN(hdr, " ", 2)
+			if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+				addCandidate(parts[1])
+			}
+		}
+		if cookieTok, ok := readRefreshCookie(r); ok {
+			addCandidate(cookieTok)
+		}
+		if accCookieTok, ok := readAccessCookie(r); ok {
+			addCandidate(accCookieTok)
+		}
+		if r.ContentLength != 0 && r.Body != nil {
+			var body struct {
+				RefreshToken string `json:"refresh_token"`
+				AccessToken  string `json:"access_token"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err == nil {
+				addCandidate(body.RefreshToken)
+				addCandidate(body.AccessToken)
+			}
+		}
+		for _, rawTok := range candidates {
+			if claims, err := h.tokens.VerifyForRevocation(rawTok); err == nil && claims != nil {
+				if claims.TokenID != "" {
+					h.tokens.RevokeTokenID(claims.TokenID, time.Unix(claims.ExpiresAt, 0))
+				}
+				if claims.SessionID != "" {
+					h.tokens.RevokeSession(claims.SessionID)
+				}
+				if claims.DeviceID != "" {
+					h.tokens.RevokeUserDevice(claims.Subject, claims.DeviceID)
+					if h.disconnectUserDev != nil {
+						h.disconnectUserDev(claims.Subject, claims.DeviceID)
+					}
+				}
+			}
+		}
+	}
 	clearRefreshCookie(w, r, h.trustedProxies)
+	clearAccessCookie(w, r, h.isChunkedJWTAlg(), h.trustedProxies)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -560,7 +818,11 @@ func (h *authHandler) mobileClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	deviceID := strings.TrimSpace(in.DeviceID)
+	deviceID := sanitizeClientDeviceID(in.DeviceID)
+	if deviceID != "" && h.claimDeviceOwner != nil && !h.claimDeviceOwner(deviceID, userID) {
+		// Prevent cross-user device_id collision with another user's registered device.
+		deviceID = ""
+	}
 	if deviceID == "" {
 		if id, idErr := domain.NewUUID(); idErr == nil {
 			deviceID = id
@@ -575,8 +837,8 @@ func (h *authHandler) mobileClaim(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
-	if h.recordDeviceOwner != nil {
-		h.recordDeviceOwner(deviceID, userID)
+	if h.claimDeviceOwner != nil {
+		h.claimDeviceOwner(deviceID, userID)
 	}
 	if h.auditLog != nil {
 		_, _ = h.auditLog.Record(audit.RecordInput{
@@ -588,6 +850,7 @@ func (h *authHandler) mobileClaim(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	setRefreshCookie(w, r, res.Tokens.RefreshToken, h.svc.RefreshTTL(), h.trustedProxies)
+	setAccessCookie(w, r, res.Tokens.AccessToken, h.svc.AccessTTL(), h.trustedProxies)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"access_token": res.Tokens.AccessToken,

@@ -1,6 +1,7 @@
 package rooms
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -21,25 +22,30 @@ import (
 )
 
 const (
-	DefaultRoomTTL   = 1 * time.Hour
-	MaxRoomTTL       = 24 * time.Hour
-	MaxRoomItems     = 200
+	DefaultRoomTTL        = 1 * time.Hour
+	MaxRoomTTL            = 24 * time.Hour
+	MaxRoomItems          = 200
 	MaxRoomFileBytes      = 256 << 20 // 256 MiB per ephemeral room drop
+	DefaultMaxRoomBytes   = 1 << 30   // 1 GiB total ephemeral bytes per room
+	DefaultMaxTotalBytes  = 4 << 30   // 4 GiB total ephemeral bytes across all active rooms
 	MaxRoomsPerOwner      = 10
 	MaxSubscribersPerRoom = 128
 	MaxUnlockTokens       = 256
 	MaxPassphraseFails    = 10
 
-	codeAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
-	codeLength   = 6
+	maxTrackedIPsPerRoom     = 1024
+	roomPassphraseHashRounds = 16384
+	codeAlphabet             = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+	codeLength               = 6
 )
 
 var (
-	ErrRoomNotFound      = errors.New("broadcast room not found or expired")
-	ErrRoomClosed        = errors.New("broadcast room is closed")
-	ErrGuestPostDisabled = errors.New("only the room host can post in this broadcast room")
+	ErrRoomNotFound           = errors.New("broadcast room not found or expired")
+	ErrRoomClosed             = errors.New("broadcast room is closed")
+	ErrGuestPostDisabled      = errors.New("only the room host can post in this broadcast room")
 	ErrRoomLimitReached       = errors.New("maximum number of active broadcast rooms reached")
 	ErrSubscriberLimitReached = errors.New("maximum number of room SSE subscribers reached")
+	ErrRoomStorageFull        = errors.New("broadcast room ephemeral storage limit reached")
 	ErrItemNotFound           = errors.New("room item not found")
 	ErrPassphraseRequired     = errors.New("room passphrase is required")
 	ErrInvalidPassphrase      = errors.New("invalid room passphrase")
@@ -87,6 +93,13 @@ type RoomEvent struct {
 	Data any    `json:"data,omitempty"`
 }
 
+type ipPassAttempt struct {
+	failures    int
+	tier        int
+	lockedUntil time.Time
+	lastSeen    time.Time
+}
+
 type roomState struct {
 	code           string
 	name           string
@@ -95,26 +108,29 @@ type roomState struct {
 	hasPassphrase  bool
 	passSalt       [16]byte
 	passHash       [32]byte
-	failedAttempts int
-	lockedUntil    time.Time
+	ipFailures     map[string]ipPassAttempt
 	unlockTokens   map[string]time.Time
 	createdAt      time.Time
 	expiresAt      time.Time
 	dir            string
 	items          []RoomItem
+	usedBytes      int64
 	subs           map[uint64]chan RoomEvent
 	closed         bool
 }
 
 // Manager coordinates ephemeral in-memory LAN broadcast rooms and their real-time SSE subscribers.
 type Manager struct {
-	mu       sync.RWMutex
-	baseDir  string
-	rooms    map[string]*roomState
-	seq      uint64
-	now      func() time.Time
-	maxBytes int64
-	closed   bool
+	mu            sync.RWMutex
+	baseDir       string
+	rooms         map[string]*roomState
+	seq           uint64
+	now           func() time.Time
+	maxBytes      int64
+	maxRoomBytes  int64
+	maxTotalBytes int64
+	totalBytes    int64
+	closed        bool
 }
 
 // NewManager creates an ephemeral LAN Broadcast Room manager backed by a temporary directory for room file drops.
@@ -131,11 +147,35 @@ func NewManager(baseDir string) (*Manager, error) {
 		}
 	}
 	return &Manager{
-		baseDir:  baseDir,
-		rooms:    make(map[string]*roomState),
-		now:      time.Now,
-		maxBytes: MaxRoomFileBytes,
+		baseDir:       baseDir,
+		rooms:         make(map[string]*roomState),
+		now:           time.Now,
+		maxBytes:      MaxRoomFileBytes,
+		maxRoomBytes:  DefaultMaxRoomBytes,
+		maxTotalBytes: DefaultMaxTotalBytes,
 	}, nil
+}
+
+// SetStorageLimits configures per-file, per-room, and global ephemeral disk caps (intended for config & tests).
+func (m *Manager) SetStorageLimits(maxFileBytes, maxRoomBytes, maxTotalBytes int64) {
+	m.mu.Lock()
+	if maxFileBytes > 0 {
+		m.maxBytes = maxFileBytes
+	}
+	if maxRoomBytes > 0 {
+		m.maxRoomBytes = maxRoomBytes
+	}
+	if maxTotalBytes > 0 {
+		m.maxTotalBytes = maxTotalBytes
+	}
+	m.mu.Unlock()
+}
+
+// TotalUsedBytes returns the total ephemeral disk bytes currently occupied across all active rooms.
+func (m *Manager) TotalUsedBytes() int64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.totalBytes
 }
 
 // SetClock overrides the time source (for deterministic tests).
@@ -170,6 +210,7 @@ func (m *Manager) Close() {
 		}
 		delete(m.rooms, code)
 	}
+	m.totalBytes = 0
 	m.mu.Unlock()
 
 	for _, dir := range toClean {
@@ -266,6 +307,7 @@ func (m *Manager) CreateRoomWithPassphrase(ownerID, name string, ttl time.Durati
 		name:           cleanName,
 		ownerID:        ownerID,
 		allowGuestPost: allowGuestPost,
+		ipFailures:     make(map[string]ipPassAttempt),
 		unlockTokens:   make(map[string]time.Time),
 		createdAt:      now,
 		expiresAt:      now.Add(ttl),
@@ -288,6 +330,12 @@ func (m *Manager) CreateRoomWithPassphrase(ownerID, name string, ttl time.Durati
 // UnlockRoom verifies a room passphrase in constant time, issues an opaque session token
 // safe for SSE/download URLs (never exposing raw passphrases in query strings), and returns the full snapshot.
 func (m *Manager) UnlockRoom(code, passphrase string) (RoomSnapshot, string, error) {
+	return m.UnlockRoomFromIP(code, passphrase, "")
+}
+
+// UnlockRoomFromIP verifies a room passphrase with per-(roomCode, clientIP) brute-force tracking
+// and exponential temporary lockout so one attacker cannot globally lock out other participants.
+func (m *Manager) UnlockRoomFromIP(code, passphrase, clientIP string) (RoomSnapshot, string, error) {
 	norm := NormalizeCode(code)
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -300,20 +348,9 @@ func (m *Manager) UnlockRoom(code, passphrase string) (RoomSnapshot, string, err
 		return snapshotLocked(rm, true), "", nil
 	}
 	now := m.now().UTC()
-	if now.Before(rm.lockedUntil) {
-		return RoomSnapshot{}, "", ErrRoomLockedOut
+	if err := verifyRoomPassphraseLocked(rm, passphrase, clientIP, now); err != nil {
+		return RoomSnapshot{}, "", err
 	}
-	candidate := hashRoomPassphrase(strings.TrimSpace(passphrase), rm.passSalt[:])
-	if subtle.ConstantTimeCompare(candidate[:], rm.passHash[:]) != 1 {
-		rm.failedAttempts++
-		if rm.failedAttempts >= MaxPassphraseFails {
-			rm.lockedUntil = now.Add(time.Minute)
-			rm.failedAttempts = 0
-			return RoomSnapshot{}, "", ErrRoomLockedOut
-		}
-		return RoomSnapshot{}, "", ErrInvalidPassphrase
-	}
-	rm.failedAttempts = 0
 
 	var tokBuf [24]byte
 	if _, err := io.ReadFull(rand.Reader, tokBuf[:]); err != nil {
@@ -336,6 +373,12 @@ func (m *Manager) UnlockRoom(code, passphrase string) (RoomSnapshot, string, err
 
 // AuthorizeAccess checks whether a caller (host JWT, opaque room token, or passphrase) may view/interact with code.
 func (m *Manager) AuthorizeAccess(code, callerUserID, passphrase, roomToken string) (bool, error) {
+	return m.AuthorizeAccessFromIP(code, callerUserID, passphrase, roomToken, "")
+}
+
+// AuthorizeAccessFromIP checks whether a caller may view/interact with code while enforcing
+// per-(roomCode, clientIP) failed-attempt tracking & exponential lockout on X-Room-Passphrase attempts.
+func (m *Manager) AuthorizeAccessFromIP(code, callerUserID, passphrase, roomToken, clientIP string) (bool, error) {
 	norm := NormalizeCode(code)
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -357,25 +400,98 @@ func (m *Manager) AuthorizeAccess(code, callerUserID, passphrase, roomToken stri
 		}
 	}
 	if pass := strings.TrimSpace(passphrase); pass != "" {
-		if now.Before(rm.lockedUntil) {
-			return false, ErrRoomLockedOut
+		if err := verifyRoomPassphraseLocked(rm, pass, clientIP, now); err != nil {
+			return false, err
 		}
-		h := hashRoomPassphrase(pass, rm.passSalt[:])
-		if subtle.ConstantTimeCompare(h[:], rm.passHash[:]) == 1 {
-			return true, nil
-		}
+		return true, nil
 	}
 	return false, nil
 }
 
+func normalizeRoomIPKey(clientIP string) string {
+	ip := strings.TrimSpace(clientIP)
+	if ip == "" {
+		return "_default"
+	}
+	return ip
+}
+
+func verifyRoomPassphraseLocked(rm *roomState, passphrase, clientIP string, now time.Time) error {
+	if rm.ipFailures == nil {
+		rm.ipFailures = make(map[string]ipPassAttempt)
+	}
+	ipKey := normalizeRoomIPKey(clientIP)
+	att := rm.ipFailures[ipKey]
+	if now.Before(att.lockedUntil) {
+		return ErrRoomLockedOut
+	}
+	// Reset stale failure counter after 15 minutes of inactivity.
+	if !att.lastSeen.IsZero() && now.Sub(att.lastSeen) > 15*time.Minute {
+		att = ipPassAttempt{}
+	}
+
+	clean := strings.TrimSpace(passphrase)
+	matched := false
+	if clean != "" && len(clean) <= 128 {
+		candidate := hashRoomPassphrase(clean, rm.passSalt[:])
+		matched = subtle.ConstantTimeCompare(candidate[:], rm.passHash[:]) == 1
+	}
+	if matched {
+		delete(rm.ipFailures, ipKey)
+		return nil
+	}
+
+	att.failures++
+	att.lastSeen = now
+	var retErr = ErrInvalidPassphrase
+	if att.failures >= MaxPassphraseFails {
+		shift := att.tier
+		if shift > 4 {
+			shift = 4
+		}
+		att.lockedUntil = now.Add(time.Minute << shift)
+		att.failures = 0
+		att.tier++
+		retErr = ErrRoomLockedOut
+	}
+	if len(rm.ipFailures) >= maxTrackedIPsPerRoom {
+		var oldestKey string
+		var oldestSeen time.Time
+		for k, v := range rm.ipFailures {
+			if now.Sub(v.lastSeen) > 15*time.Minute && now.After(v.lockedUntil) {
+				delete(rm.ipFailures, k)
+				continue
+			}
+			if oldestKey == "" || v.lastSeen.Before(oldestSeen) {
+				oldestKey = k
+				oldestSeen = v.lastSeen
+			}
+		}
+		if len(rm.ipFailures) >= maxTrackedIPsPerRoom && oldestKey != "" {
+			delete(rm.ipFailures, oldestKey)
+		}
+	}
+	rm.ipFailures[ipKey] = att
+	return retErr
+}
+
 func hashRoomPassphrase(pass string, salt []byte) [32]byte {
-	h := sha256.New()
-	h.Write([]byte("go-share-room-pass-v1:"))
-	h.Write(salt)
-	h.Write([]byte{0})
-	h.Write([]byte(pass))
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
+	// Iterated HMAC-SHA256 key stretching defeats high-rate passphrase guessing without external deps.
+	key := []byte(pass)
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte("go-share-room-pass-v2:"))
+	mac.Write(salt)
+	var u [32]byte
+	copy(u[:], mac.Sum(nil))
+	out := u
+	for i := 1; i < roomPassphraseHashRounds; i++ {
+		mac.Reset()
+		mac.Write(u[:])
+		copy(u[:], mac.Sum(nil))
+		for j := range out {
+			out[j] ^= u[j]
+		}
+	}
 	return out
 }
 
@@ -558,6 +674,27 @@ func (m *Manager) PostFile(code, callerUserID, author, fileName, contentType str
 	}
 	dir := rm.dir
 	maxBytes := m.maxBytes
+	streamCap := maxBytes
+	if m.maxRoomBytes > 0 {
+		remRoom := m.maxRoomBytes - rm.usedBytes
+		if remRoom <= 0 {
+			m.mu.Unlock()
+			return RoomItem{}, ErrRoomStorageFull
+		}
+		if remRoom < streamCap {
+			streamCap = remRoom
+		}
+	}
+	if m.maxTotalBytes > 0 {
+		remTotal := m.maxTotalBytes - m.totalBytes
+		if remTotal <= 0 {
+			m.mu.Unlock()
+			return RoomItem{}, ErrRoomStorageFull
+		}
+		if remTotal < streamCap {
+			streamCap = remTotal
+		}
+	}
 	m.mu.Unlock()
 
 	itemID, err := domain.NewUUID()
@@ -570,7 +707,7 @@ func (m *Manager) PostFile(code, callerUserID, author, fileName, contentType str
 		return RoomItem{}, fmt.Errorf("create room blob: %w", err)
 	}
 	h384 := sha512.New384()
-	limited := io.LimitReader(r, maxBytes+1)
+	limited := io.LimitReader(r, streamCap+1)
 	written, copyErr := io.Copy(io.MultiWriter(f, h384), limited)
 	closeErr := f.Close()
 	if copyErr != nil || closeErr != nil {
@@ -584,6 +721,10 @@ func (m *Manager) PostFile(code, callerUserID, author, fileName, contentType str
 		_ = os.Remove(dstPath)
 		return RoomItem{}, domain.NewValidationError("file", fmt.Sprintf("room file exceeds %d MiB limit", maxBytes>>20))
 	}
+	if written > streamCap {
+		_ = os.Remove(dstPath)
+		return RoomItem{}, ErrRoomStorageFull
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -592,6 +733,13 @@ func (m *Manager) PostFile(code, callerUserID, author, fileName, contentType str
 		_ = os.Remove(dstPath)
 		return RoomItem{}, ErrRoomNotFound
 	}
+	if (m.maxRoomBytes > 0 && rm.usedBytes+written > m.maxRoomBytes) ||
+		(m.maxTotalBytes > 0 && m.totalBytes+written > m.maxTotalBytes) {
+		_ = os.Remove(dstPath)
+		return RoomItem{}, ErrRoomStorageFull
+	}
+	rm.usedBytes += written
+	m.totalBytes += written
 	if cleanAuthor == "" {
 		if isHost {
 			cleanAuthor = "Host"
@@ -651,6 +799,10 @@ func (m *Manager) appendItemLocked(rm *roomState, item RoomItem) {
 	if len(rm.items) > MaxRoomItems {
 		evicted := rm.items[0]
 		rm.items = rm.items[1:]
+		if evicted.Size > 0 {
+			rm.usedBytes = max(0, rm.usedBytes-evicted.Size)
+			m.totalBytes = max(0, m.totalBytes-evicted.Size)
+		}
 		if evicted.filePath != "" {
 			_ = os.Remove(evicted.filePath)
 		}
@@ -668,6 +820,10 @@ func (m *Manager) broadcastLocked(rm *roomState, ev RoomEvent) {
 
 func (m *Manager) evictRoomLocked(code string, rm *roomState) string {
 	rm.closed = true
+	if rm.usedBytes > 0 {
+		m.totalBytes = max(0, m.totalBytes-rm.usedBytes)
+		rm.usedBytes = 0
+	}
 	m.broadcastLocked(rm, RoomEvent{
 		Type: "room.closed",
 		Data: map[string]any{"code": rm.code},

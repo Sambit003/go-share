@@ -43,7 +43,7 @@ export const QRScannerDialog = React.memo(function QRScannerDialog({
   open,
   onOpenChange,
   title = "Scan QR Code",
-  description = "Point your camera at a Go-Share pairing, Quick-Drop, or Broadcast Room QR code.",
+  description = "Point your camera at a Go-Share QR code to connect, drop files, or join a room.",
   onScan,
 }: QRScannerDialogProps) {
   const videoRef = React.useRef<HTMLVideoElement | null>(null);
@@ -87,7 +87,7 @@ export const QRScannerDialog = React.memo(function QRScannerDialog({
       if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
         setStatus("insecure");
         setErrorMsg(
-          "Browsers require HTTPS to open the live camera. Install the local Root CA (/trust) or scan from a photo below."
+          "Your browser needs private HTTPS to open the live camera. Run the one-time setup, or choose a photo of the QR code below."
         );
         return;
       }
@@ -251,7 +251,7 @@ export const QRScannerDialog = React.memo(function QRScannerDialog({
           {status === "insecure" ? (
             <SecureContextPrompt
               feature="Live Camera QR Scanner"
-              description="Browsers require HTTPS to open the live camera. Enable HTTPS trust once or scan from a photo below."
+              description="Your browser needs private HTTPS for the live camera. Complete the one-time setup or pick a photo below."
             />
           ) : status === "error" ? (
             <div className="rounded-xl border border-border/80 bg-secondary/40 p-5 text-center">
@@ -269,7 +269,7 @@ export const QRScannerDialog = React.memo(function QRScannerDialog({
               />
               {/* Responsive viewfinder corner frame without oversized shadow paint */}
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/25">
-                <div className="aspect-square h-[68%] max-h-44 max-w-44 rounded-2xl border-2 border-white/90 bg-transparent" />
+                <div className="aspect-square h-[68%] max-h-44 max-w-44 rounded-xl border-2 border-white/90 bg-transparent" />
               </div>
               <div
                 className={`pointer-events-none absolute inset-0 flex items-center justify-center gap-2 bg-black/70 text-xs text-white/85 transition-opacity duration-200 ease-out-quint ${

@@ -176,7 +176,8 @@ func (h *fileHandler) download(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
-		if err := h.meshCatalog.ProxyDownload(r.Context(), w, r, userID, file); err != nil {
+		safeW := newSafeProxyResponseWriter(w, file.Name, false)
+		if err := h.meshCatalog.ProxyDownload(r.Context(), safeW, r, userID, file); err != nil {
 			writeDomainError(w, r, h.logger, err)
 		}
 		return
@@ -440,6 +441,7 @@ func (h *fileHandler) downloadFolderArchive(w http.ResponseWriter, r *http.Reque
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", disposition)
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 
 	zw := zip.NewWriter(w)
@@ -452,29 +454,18 @@ func (h *fileHandler) downloadFolderArchive(w http.ResponseWriter, r *http.Reque
 			// Skip files requiring a different secret (e.g. passphrase-protected inside mixed folder).
 			continue
 		}
-		relDir := f.FolderPath
+		safeFullDir := sanitizeZipFolderSegments(f.FolderPath)
+		relDir := safeFullDir
 		if prefix != "" {
 			if relDir == prefix {
 				relDir = ""
 			} else if strings.HasPrefix(relDir, prefix+"/") {
 				relDir = strings.TrimPrefix(relDir, prefix+"/")
-			}
-		}
-		entryPath := f.Name
-		if relDir != "" {
-			entryPath = relDir + "/" + f.Name
-		}
-		if cnt := usedNames[entryPath]; cnt > 0 {
-			ext := path.Ext(f.Name)
-			stem := strings.TrimSuffix(f.Name, ext)
-			alt := fmt.Sprintf("%s_%d%s", stem, cnt, ext)
-			if relDir != "" {
-				entryPath = relDir + "/" + alt
 			} else {
-				entryPath = alt
+				relDir = ""
 			}
 		}
-		usedNames[entryPath]++
+		entryPath := uniqueSafeZipEntryPath(relDir, f.Name, f.ID, usedNames)
 
 		hdr := &zip.FileHeader{
 			Name:     entryPath,
@@ -581,26 +572,8 @@ func (h *fileHandler) downloadSelectedArchive(w http.ResponseWriter, r *http.Req
 		if dlErr != nil {
 			continue
 		}
-		safeDir, _ := domain.SanitizeFolderPath(f.FolderPath)
-		safeName := domain.SanitizeFilename(f.Name)
-		if safeName == "" {
-			safeName = f.ID
-		}
-		entryPath := safeName
-		if safeDir != "" {
-			entryPath = safeDir + "/" + safeName
-		}
-		if cnt := usedNames[entryPath]; cnt > 0 {
-			ext := path.Ext(safeName)
-			stem := strings.TrimSuffix(safeName, ext)
-			alt := fmt.Sprintf("%s_%d%s", stem, cnt, ext)
-			if safeDir != "" {
-				entryPath = safeDir + "/" + alt
-			} else {
-				entryPath = alt
-			}
-		}
-		usedNames[entryPath]++
+		safeDir := sanitizeZipFolderSegments(f.FolderPath)
+		entryPath := uniqueSafeZipEntryPath(safeDir, f.Name, f.ID, usedNames)
 
 		hdr := &zip.FileHeader{
 			Name:     entryPath,
@@ -680,4 +653,68 @@ func (h *fileHandler) dedupCheck(w http.ResponseWriter, r *http.Request) {
 		"existing_sha256": existing256,
 		"existing_sha384": existing384,
 	})
+}
+
+// sanitizeZipFolderSegments sanitizes a folder path for ZIP archive headers, stripping
+// any traversal (".."), absolute leading slashes, backslashes, drive colons, or control chars.
+func sanitizeZipFolderSegments(raw string) string {
+	if clean, err := domain.SanitizeFolderPath(raw); err == nil {
+		return clean
+	}
+	// If mesh-synced metadata contained unsafe segments (e.g. "team/../../etc"), drop unsafe segments strictly.
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	parts := strings.Split(s, "/")
+	out := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		seg = strings.TrimSpace(seg)
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "..") || strings.ContainsRune(seg, ':') {
+			continue
+		}
+		cleanSeg := domain.SanitizeFilename(seg)
+		if cleanSeg == "" || cleanSeg == "." || cleanSeg == ".." {
+			continue
+		}
+		out = append(out, cleanSeg)
+		if len(out) >= 32 {
+			break
+		}
+	}
+	return strings.Join(out, "/")
+}
+
+func uniqueSafeZipEntryPath(safeDir, rawName, fallbackID string, usedNames map[string]int) string {
+	safeDir, err := domain.SanitizeFolderPath(safeDir)
+	if err != nil {
+		safeDir = ""
+	}
+	safeName := domain.SanitizeFilename(rawName)
+	if safeName == "" || strings.Contains(safeName, "..") || strings.ContainsAny(safeName, "/\\:") {
+		safeName = domain.SanitizeFilename(fallbackID)
+	}
+	if safeName == "" {
+		safeName = "file.bin"
+	}
+
+	entryPath := safeName
+	if safeDir != "" {
+		entryPath = safeDir + "/" + safeName
+	}
+	if cnt := usedNames[entryPath]; cnt > 0 {
+		ext := path.Ext(safeName)
+		stem := strings.TrimSuffix(safeName, ext)
+		alt := fmt.Sprintf("%s_%d%s", stem, cnt, ext)
+		if safeDir != "" {
+			entryPath = safeDir + "/" + alt
+		} else {
+			entryPath = alt
+		}
+	}
+	usedNames[entryPath]++
+
+	// Final invariant guard against Zip-Slip ("..", leading "/", or backslashes).
+	cleaned := path.Clean(strings.ReplaceAll(entryPath, "\\", "/"))
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") {
+		return "file.bin"
+	}
+	return cleaned
 }

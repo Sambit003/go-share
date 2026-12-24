@@ -115,6 +115,7 @@ func TestHTTPSPairingBootstrapsPeerCAWithoutManualPin(t *testing.T) {
 	}
 
 	regB := NewPeerRegistry(nodeBInfo, nil)
+	regB.SetAllowLoopbackForTest(true)
 	pairB, err := NewPairingService(ctx, regB, storeB.TrustedPeers(), signerB, nil)
 	if err != nil {
 		t.Fatalf("NewPairingService B: %v", err)
@@ -193,6 +194,7 @@ func TestPairedPeerAutoUpgradesToHTTPSWithMLDSA87Attestation(t *testing.T) {
 	}
 
 	regB := NewPeerRegistry(NodeInfo{NodeID: signerB.KeyID(), Name: "Linux-Peer"}, nil)
+	regB.SetAllowLoopbackForTest(true)
 	if _, err := NewPairingService(ctx, regB, storeB.TrustedPeers(), signerB, nil); err != nil {
 		t.Fatalf("NewPairingService B: %v", err)
 	}
@@ -270,6 +272,7 @@ func TestPairedPeerRejectsSpoofedMITMCAAttestation(t *testing.T) {
 	})
 
 	regB := NewPeerRegistry(NodeInfo{NodeID: signerB.KeyID(), Name: "Linux-Peer"}, nil)
+	regB.SetAllowLoopbackForTest(true)
 	if _, err := NewPairingService(ctx, regB, storeB.TrustedPeers(), signerB, nil); err != nil {
 		t.Fatalf("NewPairingService B: %v", err)
 	}

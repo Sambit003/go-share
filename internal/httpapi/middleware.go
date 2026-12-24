@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"go-share/internal/auth"
 	"go-share/internal/domain"
 	"go-share/internal/lan"
+	"go-share/internal/service"
 )
 
 type ctxKey int
@@ -36,6 +38,12 @@ func RequestIDFromContext(ctx context.Context) string {
 // UserIDFromContext extracts the authenticated user's ID.
 func UserIDFromContext(ctx context.Context) string {
 	v, _ := ctx.Value(ctxKeyUserID).(string)
+	return v
+}
+
+// UserEmailFromContext extracts the authenticated user's email.
+func UserEmailFromContext(ctx context.Context) string {
+	v, _ := ctx.Value(ctxKeyUserEmail).(string)
 	return v
 }
 
@@ -242,17 +250,22 @@ func CORSMiddleware(allowedOrigins []string) Middleware {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			origin := r.Header.Get("Origin")
 			if origin != "" {
+				matched := false
 				if allowAll {
 					w.Header().Set("Access-Control-Allow-Origin", "*")
+					matched = true
 				} else if _, ok := originSet[origin]; ok {
 					w.Header().Set("Access-Control-Allow-Origin", origin)
 					w.Header().Set("Access-Control-Allow-Credentials", "true")
 					w.Header().Add("Vary", "Origin")
+					matched = true
 				}
-				w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-ID, X-GoShare-Client, X-GoShare-Sudo, X-GoShare-Drop-Token, X-GoShare-Quick-Token, X-Clipboard-Token, X-File-Passphrase, X-Link-Password, X-PQC-Decap-Key, Upload-Offset, Upload-Length, Range, If-Range")
-				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, ETag, X-Request-ID, X-GoShare-Remaining-Downloads, Upload-Offset, Upload-Length, Content-Range, Accept-Ranges, Location")
-				w.Header().Set("Access-Control-Max-Age", "600")
+				if matched {
+					w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS")
+					w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-ID, X-GoShare-Client, X-GoShare-Sudo, X-GoShare-Drop-Token, X-GoShare-Quick-Token, X-Clipboard-Token, X-File-Passphrase, X-Link-Password, X-PQC-Decap-Key, Upload-Offset, Upload-Length, Range, If-Range")
+					w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, ETag, X-Request-ID, X-GoShare-Remaining-Downloads, Upload-Offset, Upload-Length, Content-Range, Accept-Ranges, Location")
+					w.Header().Set("Access-Control-Max-Age", "600")
+				}
 			}
 			if r.Method == http.MethodOptions && r.URL.Path != "/dav" && !strings.HasPrefix(r.URL.Path, "/dav/") {
 				w.WriteHeader(http.StatusNoContent)
@@ -265,6 +278,13 @@ func CORSMiddleware(allowedOrigins []string) Middleware {
 
 // AuthMiddleware requires a valid Bearer access JWT and injects user identity into context.
 func AuthMiddleware(tokens *auth.TokenManager) Middleware {
+	return AuthMiddlewareWithUsers(tokens, nil)
+}
+
+// AuthMiddlewareWithUsers requires a valid Bearer access JWT and, when authSvc is non-nil,
+// verifies the user still exists and stamps their live RBAC role into context so role changes
+// or account removals take effect immediately without waiting for access JWT expiry.
+func AuthMiddlewareWithUsers(tokens *auth.TokenManager, authSvc *service.AuthService) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			header := strings.TrimSpace(r.Header.Get("Authorization"))
@@ -283,14 +303,32 @@ func AuthMiddleware(tokens *auth.TokenManager) Middleware {
 				writeError(w, r, http.StatusUnauthorized, "unauthorized", "invalid or expired access token", "")
 				return
 			}
-			if claims.DeviceID != "" && tokens.IsDeviceRevoked(claims.DeviceID) {
+			if claims.DeviceID != "" && (tokens.IsDeviceRevoked(claims.DeviceID) || tokens.IsUserDeviceRevoked(claims.Subject, claims.DeviceID)) {
 				writeError(w, r, http.StatusUnauthorized, "unauthorized", "device session has been revoked", "")
 				return
 			}
 
+			role := domain.NormalizeRole(claims.Role)
+			email := claims.Email
+			if authSvc != nil {
+				user, uErr := authSvc.ResolveLiveUser(r.Context(), claims.Subject, claims.Email)
+				if uErr != nil {
+					if errors.Is(uErr, domain.ErrNotFound) {
+						writeError(w, r, http.StatusUnauthorized, "unauthorized", "account is no longer active", "")
+						return
+					}
+					writeDomainError(w, r, nil, uErr)
+					return
+				}
+				role = domain.NormalizeRole(user.Role)
+				if user.Email != "" {
+					email = user.Email
+				}
+			}
+
 			ctx := context.WithValue(r.Context(), ctxKeyUserID, claims.Subject)
-			ctx = context.WithValue(ctx, ctxKeyUserEmail, claims.Email)
-			ctx = context.WithValue(ctx, ctxKeyUserRole, domain.NormalizeRole(claims.Role))
+			ctx = context.WithValue(ctx, ctxKeyUserEmail, email)
+			ctx = context.WithValue(ctx, ctxKeyUserRole, role)
 			ctx = context.WithValue(ctx, ctxKeyDeviceID, claims.DeviceID)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
@@ -299,13 +337,40 @@ func AuthMiddleware(tokens *auth.TokenManager) Middleware {
 
 // RequireAdmin rejects authenticated callers who do not hold the "admin" role with 403 forbidden.
 func RequireAdmin(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if UserRoleFromContext(r.Context()) != domain.RoleAdmin {
-			writeError(w, r, http.StatusForbidden, "forbidden", "administrator privileges are required", "")
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+	return RequireLiveAdmin(nil)(next)
+}
+
+// RequireLiveAdmin verifies the caller currently holds the live "admin" role in authSvc (when non-nil),
+// ensuring demoted administrators lose privileges immediately instead of after JWT expiry.
+func RequireLiveAdmin(authSvc *service.AuthService) Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if authSvc != nil {
+				uid := UserIDFromContext(r.Context())
+				email := UserEmailFromContext(r.Context())
+				user, err := authSvc.ResolveLiveUser(r.Context(), uid, email)
+				if err != nil {
+					if errors.Is(err, domain.ErrNotFound) {
+						writeError(w, r, http.StatusUnauthorized, "unauthorized", "account is no longer active", "")
+						return
+					}
+					writeError(w, r, http.StatusForbidden, "forbidden", "administrator privileges are required", "")
+					return
+				}
+				if domain.NormalizeRole(user.Role) != domain.RoleAdmin {
+					writeError(w, r, http.StatusForbidden, "forbidden", "administrator privileges are required", "")
+					return
+				}
+				next.ServeHTTP(w, r)
+				return
+			}
+			if UserRoleFromContext(r.Context()) != domain.RoleAdmin {
+				writeError(w, r, http.StatusForbidden, "forbidden", "administrator privileges are required", "")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 // RateLimiter implements a per-IP token-bucket rate limiter with automatic stale bucket cleanup.

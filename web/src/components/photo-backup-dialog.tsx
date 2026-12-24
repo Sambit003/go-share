@@ -270,18 +270,18 @@ export function PhotoBackupDialog({
       >
         <DialogHeader className="min-w-0 pr-6">
           <DialogTitle className="flex items-center gap-2 py-0.5">
-            <ImageUp className="h-4 w-4 text-foreground" /> Camera Roll LAN Backup
+            <ImageUp className="h-4 w-4 text-foreground" /> Photo Backup
           </DialogTitle>
           <DialogDescription>
-            Hashes photos &amp; videos locally with SHA-384, skips already-backed-up items, and streams only new media over your LAN.
+            Skips duplicate photos automatically and only copies new photos &amp; videos over your Wi-Fi.
           </DialogDescription>
         </DialogHeader>
 
         <div className="space-y-4">
           {insecureContext && (
             <SecureContextPrompt
-              feature="SHA-384 Photo Backup Dedup"
-              description="Local SHA-384 hashing uses Web Crypto (crypto.subtle), which browsers enable only over HTTPS."
+              feature="Skip-Duplicate Photo Backup"
+              description="Checking photos for duplicates on your device needs a private HTTPS connection."
             />
           )}
 
@@ -305,8 +305,8 @@ export function PhotoBackupDialog({
           {hasPairedPeers && (
             <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-secondary/30 px-3 py-2.5">
               <div className="min-w-0">
-                <p className="text-xs font-medium text-foreground">Replicate to paired LAN nodes</p>
-                <p className="text-[11px] text-muted-foreground">Auto-pushes new media to your desktop/NAS</p>
+                <p className="text-xs font-medium text-foreground">Also save to my other devices</p>
+                <p className="text-[11px] text-muted-foreground">Automatically sends new photos to your computer or drive</p>
               </div>
               <Switch checked={autoReplicate} onCheckedChange={setAutoReplicate} />
             </div>
@@ -336,16 +336,16 @@ export function PhotoBackupDialog({
               <span className="inline-flex items-center gap-2">
                 <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
                 {scanPhase === "checking"
-                  ? "Checking vault duplicates…"
-                  : `Hashing ${scanProgress.done} of ${scanProgress.total}…`}
+                  ? "Skipping photos already saved…"
+                  : `Checking ${scanProgress.done} of ${scanProgress.total}…`}
               </span>
             ) : (
               <>
                 <span className="inline-flex items-center gap-2 font-medium">
-                  <ImageUp className="h-4 w-4" /> Select Photos &amp; Videos to Compare
+                  <ImageUp className="h-4 w-4" /> Select Photos &amp; Videos
                 </span>
                 <span className="text-[11px] font-normal text-muted-foreground">
-                  Only new items will be encrypted and uploaded
+                  Skips duplicates automatically — only new items are uploaded
                 </span>
               </>
             )}
@@ -356,10 +356,10 @@ export function PhotoBackupDialog({
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="min-w-0 flex-1 truncate text-muted-foreground">
                   {scanPhase === "checking"
-                    ? "Comparing SHA-384 fingerprints with Vault…"
+                    ? "Skipping photos already saved…"
                     : currentFileName
-                    ? `Hashing: ${currentFileName}`
-                    : "Hashing selected media…"}
+                    ? `Checking: ${currentFileName}`
+                    : "Checking selected photos…"}
                 </span>
                 <span className="shrink-0 font-mono text-[11px] text-foreground tabular-nums">
                   {progressPct}%
@@ -402,7 +402,7 @@ export function PhotoBackupDialog({
                 className="h-9 w-full border-destructive/30 text-xs sm:h-8"
                 onClick={() => void handleRetryDedup()}
               >
-                <RotateCcw className="h-3.5 w-3.5" /> Retry Dedup Check
+                <RotateCcw className="h-3.5 w-3.5" /> Check Again
               </Button>
             </div>
           )}
@@ -423,7 +423,7 @@ export function PhotoBackupDialog({
               </div>
               {oversizedCount > 0 && (
                 <p className="text-[11px] text-muted-foreground">
-                  {oversizedCount} large video{oversizedCount === 1 ? "" : "s"} (&gt;256 MiB) will upload directly without local RAM hashing.
+                  {oversizedCount} large video{oversizedCount === 1 ? "" : "s"} (over 250 MB) will upload directly without duplicate checking.
                 </p>
               )}
               {newFiles.length > 0 && (

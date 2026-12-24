@@ -265,3 +265,71 @@ func TestReadLineAndReadPasswordNonTTY(t *testing.T) {
 		}
 	}
 }
+
+func TestCredentialStoreCAPathPersistenceAndValidation(t *testing.T) {
+	tmp := t.TempDir()
+	credsPath := filepath.Join(tmp, "go-share", "credentials.json")
+	t.Setenv(EnvCredentialsFile, credsPath)
+
+	caFile := filepath.Join(tmp, "remote-ca.crt")
+	if err := os.WriteFile(caFile, []byte("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"), 0o600); err != nil {
+		t.Fatalf("write caFile: %v", err)
+	}
+
+	// Relative path resolves to clean absolute path on Set.
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatalf("Chdir: %v", err)
+	}
+
+	if err := Set(CredentialEntry{
+		ServerURL:   "https://192.168.1.50:8443/",
+		Email:       "remote@lan.local",
+		AccessToken: "tok-1",
+		CAPath:      "./remote-ca.crt",
+	}); err != nil {
+		t.Fatalf("Set with relative CAPath: %v", err)
+	}
+
+	got, ok, err := Get("https://192.168.1.50:8443")
+	if err != nil || !ok {
+		t.Fatalf("Get: ok=%v err=%v", ok, err)
+	}
+	wantAbs, err := filepath.Abs(caFile)
+	if err != nil {
+		t.Fatalf("Abs: %v", err)
+	}
+	if got.CAPath != wantAbs {
+		t.Fatalf("CAPath = %q, want %q", got.CAPath, wantAbs)
+	}
+
+	// Non-regular path (directory) and missing file are rejected by ValidateCAPath / Set.
+	if _, err := ValidateCAPath(tmp); err == nil {
+		t.Fatal("expected ValidateCAPath to reject directory")
+	}
+	if err := Set(CredentialEntry{
+		ServerURL:   "https://192.168.1.51:8443",
+		Email:       "bad@lan.local",
+		AccessToken: "tok-2",
+		CAPath:      filepath.Join(tmp, "missing-ca.crt"),
+	}); err == nil {
+		t.Fatal("expected Set to reject missing CAPath")
+	}
+
+	// If a previously saved CAPath is later removed on disk, LoadStore still succeeds
+	// and clears the stale CAPath rather than failing the whole credential store.
+	if err := os.Remove(caFile); err != nil {
+		t.Fatalf("remove caFile: %v", err)
+	}
+	gotAfterRemove, ok, err := Get("https://192.168.1.50:8443")
+	if err != nil || !ok {
+		t.Fatalf("Get after removing CA file: ok=%v err=%v", ok, err)
+	}
+	if gotAfterRemove.CAPath != "" {
+		t.Fatalf("expected stale CAPath cleared on load, got %q", gotAfterRemove.CAPath)
+	}
+}

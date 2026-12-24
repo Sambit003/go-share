@@ -1,6 +1,7 @@
 "use client";
 
 import { apiFetch, EncryptionMode, FileRecord, SyncPolicy } from "./api";
+import { translateAPIError } from "./friendly-error";
 
 // Large enough that a fast LAN upload stays inside a node's request limit (20 a second by default)
 export const CHUNK_SIZE = 4 * 1024 * 1024;
@@ -49,7 +50,7 @@ export async function runResumableUpload(
 ): Promise<FileRecord | null> {
   const fileObj = item.file;
   if (!fileObj) {
-    throw new Error("File handle is no longer available");
+    throw new Error("Please pick this file again to retry uploading.");
   }
 
   // If sync_policy is "replicate", use multipart POST /api/v1/files directly
@@ -81,7 +82,7 @@ export async function runResumableUpload(
     }
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      throw new Error(data.error || `Upload failed (HTTP ${resp.status})`);
+      throw new Error(translateAPIError(resp.status, data.code, data.error, "upload").message);
     }
     const elapsedSec = Math.max(0.05, (performance.now() - started) / 1000);
     onProgress({
@@ -123,7 +124,14 @@ export async function runResumableUpload(
     }
     const sess = await createResp.json().catch(() => ({}));
     if (!createResp.ok) {
-      throw new Error(sess.error || `Could not start upload (HTTP ${createResp.status})`);
+      throw new Error(
+        translateAPIError(
+          createResp.status,
+          sess.code,
+          sess.error || "Couldn't start the upload. Check your Wi-Fi and try again.",
+          "upload"
+        ).message
+      );
     }
     sessionId = sess.id as string;
     offset = 0;
@@ -178,7 +186,7 @@ export async function runResumableUpload(
     if (resp.status === 409) {
       offsetRetries++;
       if (offsetRetries > MAX_OFFSET_RETRIES) {
-        throw new Error("Upload offset repeatedly conflicted with server; please retry.");
+        throw new Error("Upload got out of sync. Tap Retry to finish sending.");
       }
       const serverOff = parseInt(resp.headers.get("Upload-Offset") || "0", 10);
       offset = Number.isFinite(serverOff) && serverOff >= 0 ? serverOff : offset;
@@ -189,7 +197,14 @@ export async function runResumableUpload(
 
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({}));
-      throw new Error(err.error || `Chunk upload failed (HTTP ${resp.status})`);
+      throw new Error(
+        translateAPIError(
+          resp.status,
+          err.code,
+          err.error || "Part of the upload was interrupted. Tap Retry to continue.",
+          "upload"
+        ).message
+      );
     }
     offset = end;
     const now = performance.now();
@@ -209,7 +224,14 @@ export async function runResumableUpload(
   });
   const file = await doneResp.json().catch(() => ({}));
   if (!doneResp.ok) {
-    throw new Error(file.error || `Finalizing upload failed (HTTP ${doneResp.status})`);
+    throw new Error(
+      translateAPIError(
+        doneResp.status,
+        file.code,
+        file.error || "Almost done, but saving the file failed. Please retry.",
+        "upload"
+      ).message
+    );
   }
   onProgress({
     status: "completed",

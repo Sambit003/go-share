@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -230,12 +231,45 @@ func (s *ShortcutTokenStore) persistLocked() {
 	if err != nil {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
+	dir := filepath.Dir(s.filePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
-	tmp := s.filePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
 		return
 	}
-	_ = os.Rename(tmp, s.filePath)
+	tmpPath := f.Name()
+	closed := false
+	cleanup := true
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(0o600); err != nil {
+			return
+		}
+	}
+	if _, err := f.Write(raw); err != nil {
+		return
+	}
+	if err := f.Sync(); err != nil {
+		return
+	}
+	closed = true
+	if err := f.Close(); err != nil {
+		return
+	}
+	if err := os.Rename(tmpPath, s.filePath); err != nil {
+		return
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(s.filePath, 0o600)
+	}
+	cleanup = false
 }

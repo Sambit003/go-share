@@ -48,6 +48,21 @@ export function FileTypeIcon({ file }: { file: FileRecord }) {
   return <FileIcon className={cls} />;
 }
 
+function formatEncryptionMode(mode: string): string {
+  switch (mode) {
+    case "managed":
+      return "Auto-Encrypted";
+    case "passphrase":
+      return "Passphrase-Locked";
+    case "pqc":
+      return "Quantum-Locked";
+    case "none":
+      return "Unencrypted";
+    default:
+      return mode;
+  }
+}
+
 export interface FileItemCallbacks {
   onQuickLook: (index: number) => void;
   onToggleSelect: (id: string) => void;
@@ -128,7 +143,7 @@ function FileRowMenu({
         </DropdownMenuItem>
         {canStream && (
           <DropdownMenuItem onClick={() => onCopyStreamURL(file)}>
-            <Play className="h-4 w-4 text-muted-foreground" /> Copy Stream URL (VLC)
+            <Play className="h-4 w-4 text-muted-foreground" /> Copy Video Link
           </DropdownMenuItem>
         )}
         <DropdownMenuItem onClick={() => onDownload(file)}>
@@ -140,11 +155,11 @@ function FileRowMenu({
         {pushTargets.length > 0 && (
           <>
             <DropdownMenuSeparator />
-            <DropdownMenuLabel>Push to Peer</DropdownMenuLabel>
+            <DropdownMenuLabel>Send to Device</DropdownMenuLabel>
             <DropdownMenuItem onClick={() => onBroadcast(file)}>
               <Radio className="h-3.5 w-3.5 text-foreground" />
               <span className="font-medium">
-                Broadcast to All{pushTargets.length > 1 ? ` (${pushTargets.length})` : ""}
+                Send to All Devices{pushTargets.length > 1 ? ` (${pushTargets.length})` : ""}
               </span>
             </DropdownMenuItem>
             {pushTargets.map((p) => (
@@ -167,7 +182,7 @@ function FileRowMenu({
         </DropdownMenuItem>
         {isLocal && hasRemoteCopy && (
           <DropdownMenuItem onClick={() => onEvictLocal(file)}>
-            <HardDrive className="h-3.5 w-3.5 text-muted-foreground" /> Evict Local Copy
+            <HardDrive className="h-3.5 w-3.5 text-muted-foreground" /> Free Up Space Here
           </DropdownMenuItem>
         )}
         <DropdownMenuItem className="text-destructive focus:text-destructive" onClick={() => onMoveToTrash(file)}>
@@ -343,9 +358,9 @@ export const FileTableRow = React.memo(function FileTableRow({
   const folderDisplay = file.folder_path ? formatFolderDisplay(file.folder_path) : null;
   const locationLabel =
     isLocal && reps.length > 1
-      ? `This Node +${reps.length - 1}`
+      ? `This Device +${reps.length - 1}`
       : isLocal
-      ? "This Node"
+      ? "This Device"
       : peerDisplayName(reps[0] || file.origin_node_id);
 
   return (
@@ -418,7 +433,7 @@ export const FileTableRow = React.memo(function FileTableRow({
       <TableCell className="hidden whitespace-nowrap md:table-cell">
         <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
           {file.encryption_mode !== "none" && <Lock className="h-3 w-3 shrink-0" />}
-          <span className="capitalize">{file.encryption_mode}</span>
+          <span>{formatEncryptionMode(file.encryption_mode)}</span>
         </span>
       </TableCell>
       <TableCell className="hidden max-w-[140px] whitespace-nowrap sm:table-cell">

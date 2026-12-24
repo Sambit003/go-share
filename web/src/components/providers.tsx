@@ -26,6 +26,7 @@ import {
 } from "@/lib/api";
 import { filterAndSortOtherDevices, parseDeviceEventPayload } from "@/lib/devices";
 import { formatFolderDisplay } from "@/lib/folder-labels";
+import { friendlyErrorMessage } from "@/lib/friendly-error";
 import { downloadBlobSafely, isSafeHTTPURL, isSafeRelativePath, safeCopyText } from "@/lib/preview";
 import { SSEMessage, SSEStatus, useEventStream } from "@/lib/sse";
 import { QueuedUploadItem, runResumableUpload } from "@/lib/uploader";
@@ -260,7 +261,7 @@ function LocalSendIncomingToast({
         toast.info(`Declined LocalSend transfer from ${senderAlias}`);
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not send decision");
+      toast.error(friendlyErrorMessage(err, "Couldn't send your response. Please try again."));
       setSubmitting(null);
     }
   };
@@ -670,7 +671,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
             } catch {
               // ignore
             }
-            toast.success(`Signed in as ${res.user.email}`);
+            toast.success(`Signed in as ${res.user.email}`, { id: "auth-signin", duration: 3000 });
             void refreshPeers();
             void refreshConnectedDevices();
             void refreshSetupStatus();
@@ -712,6 +713,8 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
 
       let current = getAccessToken();
       if (!current) {
+        // Skip unauthenticated POST /api/v1/auth/refresh on first-run setup or fresh visits
+        // with no prior session hint so browsers never emit noisy 401 console errors.
         if (status?.needs_setup) {
           setAuthHint(false);
           authHydratedRef.current = true;
@@ -720,8 +723,10 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         }
         const onDropPage =
           isDropRoute || (typeof window !== "undefined" && isDropPathname(window.location.pathname));
-        if ((isGuestPinDropLocation() || onDropPage) && !hasAuthHint()) {
-          // Keep authHydratedRef false so navigating to Sign In (/) still hydrates if needed.
+        if (!hasAuthHint()) {
+          if (!onDropPage && !isGuestPinDropLocation()) {
+            authHydratedRef.current = true;
+          }
           setAuthLoading(false);
           return;
         }
@@ -817,7 +822,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
           setLastDeviceConnected({ device_id: dId, device_name: dName, platform: dPlat, at: Date.now() });
           if (!vaultLockedRef.current && (!dId || dId !== myId)) {
             toast.success(privacyModeRef.current ? "Device connected" : `${dName} connected`, {
-              description: "Ready for instant file beaming & clipboard sync",
+              description: "Ready to send files & share your clipboard",
             });
           }
         }
@@ -936,11 +941,11 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         const sender = typeof msg.data?.sender_name === "string" && msg.data.sender_name ? ` from ${msg.data.sender_name}` : "";
         toast.success(isPrivate ? "Quick-Drop file received (hidden)" : `Quick-Drop received: ${name}${sender}`);
       } else if (msg.type === "mesh.peer_online") {
-        const name = typeof msg.data?.name === "string" ? msg.data.name : "LAN peer";
-        toast.info(`LAN peer online: ${name}`);
+        const name = typeof msg.data?.name === "string" ? msg.data.name : "Nearby device";
+        toast.info(`${name} is nearby`);
         void refreshPeers();
       } else if (msg.type === "clipboard.updated") {
-        toast.info("LAN Clipboard updated");
+        toast.info("Shared Clipboard updated", { id: "clipboard-updated", duration: 2500 });
       } else if (msg.type === "device.file_offer") {
         const targetDeviceId = typeof msg.data?.device_id === "string" ? msg.data.device_id : "";
         const myDeviceId = typeof window !== "undefined" ? getOrCreateClientDeviceInfo().deviceId : "";
@@ -995,10 +1000,10 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         const from =
           typeof msg.data?.from_node_name === "string" && msg.data.from_node_name
             ? msg.data.from_node_name
-            : "Paired node";
+            : "Paired device";
 
         if (safeURL) {
-          toast(`Link beamed from ${from}`, {
+          toast(`Link sent from ${from}`, {
             description: isPrivate
               ? "URL hidden in Privacy Mode — click Open to visit"
               : title
@@ -1014,14 +1019,14 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
           });
         } else if (note) {
           // Never flash raw beamed note contents (often tokens/passwords) on screen.
-          toast(`Note beamed from ${from}`, {
+          toast(`Note sent from ${from}`, {
             description: `Hidden (${note.length} chars) — click Copy without revealing`,
             duration: 12000,
             action: {
               label: "Copy",
               onClick: () => {
                 void safeCopyText(note).then((ok) => {
-                  if (ok) toast.success("Copied beamed note");
+                  if (ok) toast.success("Copied note");
                 });
               },
             },
@@ -1117,8 +1122,8 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   const peerDisplayName = React.useCallback(
     (nodeId?: string): string => {
-      if (!nodeId) return "This Node";
-      if (selfNode && nodeId === selfNode.node_id) return selfNode.name || "This Node";
+      if (!nodeId) return "This Device";
+      if (selfNode && nodeId === selfNode.node_id) return selfNode.name || "This Device";
       const match = peers.find((p) => p.node_id === nodeId);
       return match ? match.name || match.hostname || nodeId.slice(0, 8) : nodeId.slice(0, 8);
     },
@@ -1147,7 +1152,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
           bumpEvent("file.created");
         }
       } catch (err) {
-        const message = err instanceof Error ? err.message : "Upload failed";
+        const message = friendlyErrorMessage(err, "The upload ran into a problem. Check your Wi-Fi and tap Retry.", "upload");
         // Retain retryable file & passphrase refs while status === "error";
         // scrubbed on retry completion, cancel, dismiss, clearFinishedUploads, or logout.
         patchUpload(item.clientId, {
@@ -1429,13 +1434,18 @@ function ThemedToaster() {
     <Toaster
       theme={theme}
       richColors
-      position={isMobileViewport ? "top-center" : "bottom-right"}
+      expand
+      gap={8}
+      visibleToasts={isMobileViewport ? 3 : 4}
+      position={isMobileViewport ? "bottom-center" : "bottom-right"}
+      offset={isMobileViewport ? undefined : 20}
       mobileOffset={{
-        top: "calc(3.75rem + env(safe-area-inset-top, 0px))",
+        bottom: "calc(5.25rem + env(safe-area-inset-bottom, 0px))",
         left: 16,
         right: 16,
       }}
       toastOptions={{
+        className: "max-w-[calc(100vw-2rem)]",
         style: {
           fontFamily: "inherit",
         },

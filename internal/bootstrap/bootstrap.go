@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -243,7 +245,7 @@ func RunInteractive(in io.Reader, out io.Writer, opts InitOptions) (Result, erro
 	if !opts.NonInteractive {
 		reader := bufio.NewReader(in)
 		fmt.Fprintln(out)
-		ui.Header("First-Run Setup", "Generate configuration with random 256-bit secrets")
+		ui.Header("First-Run Setup", "Set up your private Go-Share preferences (secure keys generated automatically)")
 
 		opts.HTTPAddr, err = promptLine(reader, out, ui, "HTTP listen address", opts.HTTPAddr)
 		if err != nil {
@@ -280,8 +282,8 @@ func RunInteractive(in io.Reader, out io.Writer, opts InitOptions) (Result, erro
 		{Key: "Config file", Value: res.ConfigPath, Bold: true},
 		{Key: "Uploads dir", Value: res.Paths.UploadsDir},
 		{Key: "Certs dir", Value: res.Paths.CertsDir},
-		{Key: "JWT secret ID", Value: fmt.Sprintf("sha256:%s (256-bit random)", res.JWTSecretFingerprint)},
-		{Key: "Master key ID", Value: fmt.Sprintf("sha256:%s (256-bit random)", res.MasterKeyFingerprint)},
+		{Key: "Sign-in key ID", Value: fmt.Sprintf("sha256:%s (256-bit random)", res.JWTSecretFingerprint)},
+		{Key: "Encryption key ID", Value: fmt.Sprintf("sha256:%s (256-bit random)", res.MasterKeyFingerprint)},
 	})
 	fmt.Fprintln(out)
 	ui.Hint(fmt.Sprintf("run `go-share serve --config %q`", res.ConfigPath))
@@ -326,15 +328,15 @@ func Doctor(configPath string) (*DoctorReport, error) {
 		if err := CheckPermissions(configPath); err != nil {
 			switch {
 			case errors.Is(err, os.ErrNotExist):
-				add("config_file", StatusWarn, fmt.Sprintf("%s not found (relying on environment variables)", configPath))
+				add("config_file", StatusWarn, fmt.Sprintf("No settings file yet (%s) — Go-Share will create one automatically on first run", configPath))
 			case errors.Is(err, ErrInsecurePermissions):
-				add("config_permissions", StatusWarn, err.Error())
+				add("config_permissions", StatusWarn, fmt.Sprintf("Other users on this computer can read your settings file — fix with: chmod 600 %s", configPath))
 				envFiles = append(envFiles, configPath)
 			default:
 				add("config_file", StatusFail, err.Error())
 			}
 		} else {
-			add("config_permissions", StatusOK, fmt.Sprintf("%s present with safe permissions", configPath))
+			add("config_permissions", StatusOK, fmt.Sprintf("Private settings file is protected (%s)", configPath))
 			envFiles = append(envFiles, configPath)
 		}
 	}
@@ -345,21 +347,21 @@ func Doctor(configPath string) (*DoctorReport, error) {
 		add("config_validation", StatusFail, err.Error())
 		return report, nil
 	}
-	add("config_validation", StatusOK, fmt.Sprintf("valid (db=%s, storage=%s, addr=%s)", cfg.DBDriver, cfg.StorageDriver, cfg.HTTPAddr))
+	add("config_validation", StatusOK, fmt.Sprintf("Ready to run (%s storage on %s)", cfg.StorageDriver, cfg.HTTPAddr))
 
 	// 3. Key fingerprints (never print raw secrets)
 	if strings.EqualFold(cfg.JWTAlg, "MLDSA87") {
-		add("jwt_secret", StatusOK, fmt.Sprintf("configured (alg=MLDSA87, signing_key=%s)", cfg.SigningKeyPath))
+		add("jwt_secret", StatusOK, fmt.Sprintf("Active (unique device signing key ready: %s)", cfg.SigningKeyPath))
 	} else {
-		add("jwt_secret", StatusOK, fmt.Sprintf("configured (alg=%s, %d bytes, fingerprint sha256:%s)", cfg.JWTAlg, len(cfg.JWTSecret), KeyFingerprint(cfg.JWTSecret)))
+		add("jwt_secret", StatusOK, fmt.Sprintf("Active (alg=%s, %d bytes, sha256:%s)", cfg.JWTAlg, len(cfg.JWTSecret), KeyFingerprint(cfg.JWTSecret)))
 	}
 	if len(cfg.StorageMasterKey) == 32 {
-		add("storage_master_key", StatusOK, fmt.Sprintf("configured (32 bytes, fingerprint sha256:%s)", KeyFingerprint(cfg.StorageMasterKey)))
+		add("storage_master_key", StatusOK, fmt.Sprintf("On — uploaded files are encrypted on disk (sha256:%s)", KeyFingerprint(cfg.StorageMasterKey)))
 	} else {
-		add("storage_master_key", StatusWarn, "not configured (server-managed envelope encryption disabled; run `go-share init` or set STORAGE_MASTER_KEY)")
+		add("storage_master_key", StatusWarn, "Off — run `go-share init` to turn on encrypted file storage")
 	}
 	if warns := cfg.PlaceholderSecretWarnings(); len(warns) > 0 {
-		add("placeholder_secrets", StatusWarn, strings.Join(warns, "; ")+" (replace before production use)")
+		add("placeholder_secrets", StatusWarn, strings.Join(warns, "; ")+" (replace before sharing on a network)")
 	}
 
 	// 4. Local database state directory check
@@ -367,7 +369,7 @@ func Doctor(configPath string) (*DoctorReport, error) {
 		if err := probeWritableDir(cfg.DBLocalDir); err != nil {
 			add("localdb_writability", StatusFail, err.Error())
 		} else {
-			add("localdb_writability", StatusOK, fmt.Sprintf("%s is readable and writable (sync=%s)", cfg.DBLocalDir, cfg.DBLocalSync))
+			add("localdb_writability", StatusOK, fmt.Sprintf("Ready (%s)", cfg.DBLocalDir))
 		}
 	}
 
@@ -376,7 +378,7 @@ func Doctor(configPath string) (*DoctorReport, error) {
 		if err := probeWritableDir(cfg.StorageBasePath); err != nil {
 			add("storage_writability", StatusFail, err.Error())
 		} else {
-			add("storage_writability", StatusOK, fmt.Sprintf("%s is readable and writable", cfg.StorageBasePath))
+			add("storage_writability", StatusOK, fmt.Sprintf("Ready (%s)", cfg.StorageBasePath))
 		}
 	}
 
@@ -544,6 +546,47 @@ func writeFileAtomic0600(dstPath string, data []byte, force bool) error {
 	return nil
 }
 
+// deriveInitRedirectAddr computes a matching plain-HTTP redirect & /trust port
+// for a given HTTPS listen address so `go-share init --http-addr :18443` does
+// not hardcode `:8080` and collide with an existing local service.
+func deriveInitRedirectAddr(httpAddr string) string {
+	trimmed := strings.TrimSpace(httpAddr)
+	if trimmed == "" || trimmed == ":8443" {
+		return ":8080"
+	}
+	host, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return ":8080"
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return ":8080"
+	}
+	if port == 8080 {
+		return ""
+	}
+	var redirPort int
+	switch {
+	case port == 8443:
+		redirPort = 8080
+	case port == 443:
+		redirPort = 80
+	case port >= 1443 && port%1000 == 443:
+		// e.g. :18443 -> :18080, :28443 -> :28080, :9443 -> :9080
+		redirPort = port - 363
+	case port > 1025:
+		redirPort = port - 1
+	case port < 65535:
+		redirPort = port + 1
+	default:
+		redirPort = port - 1
+	}
+	if host == "" {
+		return ":" + strconv.Itoa(redirPort)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(redirPort))
+}
+
 func renderEnvFile(opts InitOptions, paths Paths, jwtSecret, masterKeyHex string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Go-Share configuration generated on %s\n", time.Now().UTC().Format(time.RFC3339))
@@ -555,8 +598,8 @@ func renderEnvFile(opts InitOptions, paths Paths, jwtSecret, masterKeyHex string
 	} else {
 		fmt.Fprintf(&b, "TLS_MODE=auto\n")
 		fmt.Fprintf(&b, "TLS_CERTS_DIR=%s\n", filepath.ToSlash(paths.CertsDir))
-		if opts.HTTPAddr != ":8080" {
-			fmt.Fprintf(&b, "HTTP_REDIRECT_ADDR=:8080\n")
+		if redirAddr := deriveInitRedirectAddr(opts.HTTPAddr); redirAddr != "" {
+			fmt.Fprintf(&b, "HTTP_REDIRECT_ADDR=%s\n", redirAddr)
 		}
 	}
 	fmt.Fprintf(&b, "PQC_PROFILE=hybrid\n")
@@ -566,7 +609,7 @@ func renderEnvFile(opts InitOptions, paths Paths, jwtSecret, masterKeyHex string
 	fmt.Fprintf(&b, "LOG_MAX_SIZE_MB=20\n")
 	fmt.Fprintf(&b, "LOG_MAX_BACKUPS=5\n")
 	fmt.Fprintf(&b, "AUDIT_LOG_PATH=%s\n", filepath.ToSlash(filepath.Join(paths.AuditDir, "audit.jsonl")))
-	fmt.Fprintf(&b, "CORS_ALLOWED_ORIGINS=*\n")
+	fmt.Fprintf(&b, "CORS_ALLOWED_ORIGINS=\n")
 	fmt.Fprintf(&b, "MAX_UPLOAD_BYTES=%d\n", config.DefaultMaxUploadBytes)
 	fmt.Fprintf(&b, "RATE_LIMIT_RPS=20\n")
 	fmt.Fprintf(&b, "RATE_LIMIT_BURST=40\n\n")

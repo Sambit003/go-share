@@ -1,5 +1,7 @@
 "use client";
 
+import { translateAPIError } from "./friendly-error";
+
 export interface User {
   id: string;
   email: string;
@@ -644,12 +646,25 @@ export class APIError extends Error {
   status: number;
   code: string;
   field?: string;
-  constructor(status: number, code: string, message: string, field?: string) {
+  detail?: string;
+  constructor(status: number, code: string, message: string, field?: string, detail?: string) {
     super(message);
     this.status = status;
     this.code = code;
     this.field = field;
+    this.detail = detail;
   }
+}
+
+function makeAPIError(
+  status: number,
+  code: string | undefined,
+  rawMessage: string | undefined,
+  field?: string,
+  context: "upload" | "download" | "auth" | "general" = "general"
+): APIError {
+  const translated = translateAPIError(status, code, rawMessage, context);
+  return new APIError(status, code || "api_error", translated.message, field, translated.detail);
 }
 
 function isGuestOptionalProbePath(path: string): boolean {
@@ -713,14 +728,14 @@ export async function refreshAccessToken(): Promise<string> {
 
 function formatNetworkUnreachableMessage(): string {
   if (typeof window === "undefined") {
-    return "Cannot reach Go-Share server — verify 'go-share serve' is running.";
+    return "Can't reach Go-Share right now — make sure it's still running and you're on the same Wi-Fi.";
   }
   const { protocol, hostname, port, host } = window.location;
   if (hostname.toLowerCase().endsWith(".local")) {
     const localFallback = `${protocol}//localhost${port ? `:${port}` : ""}`;
-    return `Cannot reach ${host} (.local mDNS did not resolve). Open ${localFallback} on this PC or use the node's LAN IP.`;
+    return `Can't reach this device at ${host}. Try opening ${localFallback} on this computer or use its Wi-Fi address.`;
   }
-  return `Cannot reach Go-Share server at ${host} — verify 'go-share serve' is running.`;
+  return `Can't reach Go-Share right now at ${host} — make sure it's still running and you're on the same Wi-Fi.`;
 }
 
 export async function apiFetch(path: string, init: RequestInit = {}, retryAuth = true): Promise<Response> {
@@ -778,7 +793,7 @@ export async function apiJSON<T>(path: string, init: RequestInit = {}): Promise<
   }
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new APIError(resp.status, data.code || "api_error", data.error || `HTTP ${resp.status}`, data.field);
+    throw makeAPIError(resp.status, data.code || "api_error", data.error, data.field);
   }
   return data as T;
 }
@@ -866,7 +881,7 @@ export const api = {
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      throw new APIError(resp.status, data.code || "claim_error", data.error || `HTTP ${resp.status}`);
+      throw makeAPIError(resp.status, data.code || "claim_error", data.error, undefined, "auth");
     }
     return {
       ...normalizeAuthResult(data),
@@ -946,12 +961,7 @@ export const api = {
       }
     }
     if (!resp.ok) {
-      throw new APIError(
-        resp.status,
-        data.code || "localsend_send_error",
-        data.error || `HTTP ${resp.status}`,
-        data.field
-      );
+      throw makeAPIError(resp.status, data.code || "localsend_send_error", data.error, data.field);
     }
     return data as LocalSendSendResult;
   },
@@ -960,7 +970,7 @@ export const api = {
   getQuickInfo: async (nonce: string, signal?: AbortSignal): Promise<QuickSessionInfo> => {
     const resp = await fetch(`/api/v1/quick/info?s=${encodeURIComponent(nonce)}`, { signal });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "quick_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "quick_error", data.error);
     return data as QuickSessionInfo;
   },
   verifyQuickPin: async (nonce: string, pin: string): Promise<QuickVerifyResult> => {
@@ -970,7 +980,7 @@ export const api = {
       body: JSON.stringify({ nonce, pin }),
     });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "quick_verify_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "quick_verify_error", data.error);
     return data as QuickVerifyResult;
   },
   uploadQuickFile: (
@@ -1007,10 +1017,12 @@ export const api = {
           resolve(data as unknown as FileRecord);
         } else {
           reject(
-            new APIError(
+            makeAPIError(
               xhr.status,
               String(data.code || "quick_upload_error"),
-              String(data.error || `Upload failed (HTTP ${xhr.status})`)
+              typeof data.error === "string" ? data.error : undefined,
+              undefined,
+              "upload"
             )
           );
         }
@@ -1028,11 +1040,15 @@ export const api = {
       xhr.send(fd);
     }),
   logout: async (): Promise<void> => {
+    const token = getAccessToken();
     try {
       await fetch("/api/v1/auth/logout", {
         method: "POST",
         credentials: "same-origin",
-        headers: { "X-GoShare-Client": "web" },
+        headers: {
+          "X-GoShare-Client": "web",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
       });
     } catch {
       // ignore network failure on logout
@@ -1151,13 +1167,13 @@ export const api = {
   inspectPublicLink: async (token: string, signal?: AbortSignal): Promise<PublicLinkPreview> => {
     const resp = await fetch(`/api/v1/s/${encodeURIComponent(token)}`, { signal });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "link_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "link_error", data.error);
     return data as PublicLinkPreview;
   },
   getPublicManifest: async (token: string, signal?: AbortSignal): Promise<FileManifest> => {
     const resp = await fetch(`/api/v1/s/${encodeURIComponent(token)}/manifest`, { signal });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "manifest_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "manifest_error", data.error);
     return data as FileManifest;
   },
 
@@ -1219,7 +1235,7 @@ export const api = {
       body: JSON.stringify({ file_id, target_node_id, queue_if_offline: true }),
     });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "push_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "push_error", data.error);
     if (resp.status === 202) return { queued: true, job: data.job };
     return { queued: false, file: data as FileRecord };
   },
@@ -1242,7 +1258,7 @@ export const api = {
       body: JSON.stringify({ file_id, queue_if_offline: true }),
     });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "broadcast_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "broadcast_error", data.error);
     return data;
   },
   beamToNodes: (payload: {
@@ -1271,7 +1287,7 @@ export const api = {
     const resp = await apiFetch("/api/v1/clipboard", { signal });
     if (resp.status === 404) return null;
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "clipboard_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "clipboard_error", data.error);
     return data as ClipboardSnippet;
   },
   listClipboardHistory: (signal?: AbortSignal) =>
@@ -1301,14 +1317,14 @@ export const api = {
     if (target_node_id) fd.append("target_node_id", target_node_id);
     const resp = await apiFetch("/api/v1/clipboard/image", { method: "POST", body: fd });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "clipboard_image_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "clipboard_image_error", data.error, undefined, "upload");
     return data as ClipboardSnippet;
   },
   fetchClipboardItemBlob: async (id: string, signal?: AbortSignal): Promise<Blob> => {
     const resp = await apiFetch(`/api/v1/clipboard/items/${encodeURIComponent(id)}/content`, { signal });
     if (!resp.ok) {
       const data = await resp.json().catch(() => ({}));
-      throw new APIError(resp.status, data.code || "clipboard_content_error", data.error || `HTTP ${resp.status}`);
+      throw makeAPIError(resp.status, data.code || "clipboard_content_error", data.error, undefined, "download");
     }
     return resp.blob();
   },
@@ -1360,7 +1376,7 @@ export const api = {
   getDropPinInfo: async (pin: string, signal?: AbortSignal): Promise<DropPinInfo> => {
     const resp = await fetch(`/api/v1/drop/${encodeURIComponent(pin)}/info`, { signal });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "drop_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "drop_error", data.error);
     return data as DropPinInfo;
   },
   guestDropText: async (
@@ -1378,7 +1394,7 @@ export const api = {
       }),
     });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "drop_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "drop_error", data.error);
     return data as FileRecord;
   },
   guestDropUpload: (
@@ -1496,7 +1512,7 @@ export const api = {
         });
         const initData = await initResp.json().catch(() => ({}));
         if (!initResp.ok) {
-          throw new APIError(initResp.status, initData.code || "drop_error", initData.error || `HTTP ${initResp.status}`);
+          throw makeAPIError(initResp.status, initData.code || "drop_error", initData.error, undefined, "upload");
         }
         const uploadId = String(initData.id || initData.upload_id || "");
         const abortStagedUpload = () => {
@@ -1547,10 +1563,12 @@ export const api = {
                 } catch {
                   // ignore
                 }
-                throw new APIError(
+                throw makeAPIError(
                   patchResult.status,
                   String(errData.code || "drop_error"),
-                  String(errData.error || `HTTP ${patchResult.status}`)
+                  typeof errData.error === "string" ? errData.error : undefined,
+                  undefined,
+                  "upload"
                 );
               }
               offset = end;
@@ -1568,7 +1586,7 @@ export const api = {
           );
           const doneData = await doneResp.json().catch(() => ({}));
           if (!doneResp.ok) {
-            throw new APIError(doneResp.status, doneData.code || "drop_error", doneData.error || `HTTP ${doneResp.status}`);
+            throw makeAPIError(doneResp.status, doneData.code || "drop_error", doneData.error, undefined, "upload");
           }
           opts.onProgress?.(file.size, file.size);
           return doneData as FileRecord;
@@ -1611,10 +1629,12 @@ export const api = {
           resolve(data as unknown as FileRecord);
         } else {
           reject(
-            new APIError(
+            makeAPIError(
               xhr.status,
               String(data.code || "drop_error"),
-              String(data.error || `HTTP ${xhr.status}`)
+              typeof data.error === "string" ? data.error : undefined,
+              undefined,
+              "upload"
             )
           );
         }
@@ -1652,7 +1672,7 @@ export const api = {
     if (roomToken) headers["X-Room-Token"] = roomToken;
     const resp = await apiFetch(`/api/v1/rooms/${encodeURIComponent(code)}`, { signal, headers });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "room_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "room_error", data.error);
     return data as BroadcastRoom;
   },
   unlockRoom: async (code: string, passphrase: string): Promise<{ room: BroadcastRoom; room_token: string }> => {
@@ -1662,7 +1682,7 @@ export const api = {
       body: JSON.stringify({ passphrase }),
     });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "room_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "room_error", data.error);
     return data as { room: BroadcastRoom; room_token: string };
   },
   postRoomMessage: async (
@@ -1680,7 +1700,7 @@ export const api = {
       signal,
     });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "room_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "room_error", data.error);
     return data as RoomItem;
   },
   postRoomFile: async (
@@ -1702,7 +1722,7 @@ export const api = {
       signal,
     });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "room_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "room_error", data.error);
     return data as RoomItem;
   },
 

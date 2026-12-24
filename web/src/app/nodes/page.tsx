@@ -228,9 +228,9 @@ function MeshNodesWorkspace() {
 
   const handleStartPairing = async () => {
     const sudoToken = await requestSudo({
-      title: "Confirm Password to Host Pairing Code",
+      title: "Confirm Password to Show Pairing Code",
       description:
-        "Anyone who scans this 6-digit pairing code can join your LAN mesh, enroll a Sub-CA, and sync vault accounts.",
+        "Anyone who enters this 6-digit code can connect their device and sync with your account.",
     });
     if (!sudoToken) return;
     setBusy(true);
@@ -281,7 +281,7 @@ function MeshNodesWorkspace() {
       setPeerURL("");
       setExpectedFP("");
       setExpectedRootCAFP("");
-      toast.success(`Paired with ${paired.name || paired.node_id} (auto-enrolling mesh Sub-CA)`);
+      toast.success(`Connected to ${paired.name || paired.node_id}`);
       await Promise.all([refreshPeers(), loadPKI()]);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Pairing failed");
@@ -316,8 +316,8 @@ function MeshNodesWorkspace() {
   const handleUnpair = React.useCallback(
     async (nodeId: string, name: string) => {
       const sudoToken = await requestSudo({
-        title: `Confirm Password to Unpair ${name}`,
-        description: "Revoking this node removes its ML-DSA-87 peer trust and stops encrypted LAN sync.",
+        title: `Confirm Password to Disconnect ${name}`,
+        description: "Disconnecting this device stops syncing files and clipboard with it.",
       });
       if (!sudoToken) return;
       try {
@@ -369,13 +369,13 @@ function MeshNodesWorkspace() {
       });
       if (res.delivered.length > 0) {
         toast.success(
-          `Beamed to ${res.delivered.length} paired node${res.delivered.length === 1 ? "" : "s"}`
+          `Sent to ${res.delivered.length} device${res.delivered.length === 1 ? "" : "s"}`
         );
         setBeamURL("");
         setBeamNote("");
         setBeamOpen(false);
       } else {
-        toast.error(res.failed[0]?.error || "No paired nodes reachable to receive beam");
+        toast.error(res.failed[0]?.error || "None of your other devices are reachable right now");
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Beam failed");
@@ -385,6 +385,7 @@ function MeshNodesWorkspace() {
   };
 
   const pairedPeers = React.useMemo(() => peers.filter((p) => p.paired), [peers]);
+  const nearbyUnpairedPeers = React.useMemo(() => peers.filter((p) => !p.paired), [peers]);
   const selfLANURL = directLANURL(selfNode?.urls) || (typeof window !== "undefined" ? window.location.origin : "");
   const visibleTransfers = React.useMemo(() => transfers.slice(0, MAX_DISPLAY_TRANSFERS), [transfers]);
 
@@ -393,15 +394,15 @@ function MeshNodesWorkspace() {
       {/* Canvas Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-5">
         <div className="min-w-0">
-          <h1 className="font-display text-2xl font-semibold tracking-[-0.03em]">LAN Mesh</h1>
+          <h1 className="font-display text-2xl font-semibold tracking-[-0.03em]">My Devices</h1>
           <p className="mt-1 truncate text-sm text-muted-foreground">
-            {selfNode?.name || "This Node"} · {selfNode?.os}/{selfNode?.arch} · {selfNode?.version || "dev"}
+            {selfNode?.name || "This Device"} · {selfNode?.os}/{selfNode?.arch} · {selfNode?.version || "dev"}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {pairedPeers.length > 0 && (
             <Button size="sm" onClick={() => openBeamModal("*")}>
-              <Send className="h-3.5 w-3.5" /> Beam URL
+              <Send className="h-3.5 w-3.5" /> Send Link
             </Button>
           )}
           <Button variant="outline" size="sm" disabled={refreshing} onClick={() => void handleManualRefresh()}>
@@ -411,124 +412,107 @@ function MeshNodesWorkspace() {
       </div>
 
       {/* Borderless Hairline Identity Strip */}
-      <dl className="grid grid-cols-1 gap-6 border-b border-border/60 pb-8 sm:grid-cols-3">
-        <div className="min-w-0 space-y-1">
-          <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Direct LAN</dt>
-          <dd className="flex items-center gap-1.5">
-            <span className="min-w-0 truncate font-mono text-sm font-medium text-foreground">{selfLANURL || "—"}</span>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
-              aria-label="Copy Direct LAN URL"
-              title="Copy Direct LAN URL"
-              onClick={() => copyValue("self-url", selfLANURL, "Direct LAN URL")}
-            >
-              {copiedKey === "self-url" ? (
-                <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
-              )}
-            </Button>
-          </dd>
-          <p className="truncate font-mono text-xs text-muted-foreground">{selfNode?.hostname || "—"}</p>
-        </div>
-
-        <div className="min-w-0 space-y-1">
-          <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Node ID</dt>
-          <dd className="flex flex-wrap items-center gap-2">
-            <span className="truncate font-mono text-sm font-medium text-foreground">{selfNode?.node_id || "—"}</span>
-            {pkiStatus && (
-              <Badge variant={pkiStatus.role === "founder" ? "default" : pkiStatus.role === "standby" ? "success" : "secondary"}>
-                {pkiStatus.role === "founder" ? "Founder CA₁" : pkiStatus.role === "standby" ? "Standby CA₂" : "Member"}
-              </Badge>
-            )}
-          </dd>
-          <div className="pt-0.5">
-            <DiscoveryStatusPill discovery={discovery} />
+      <div className="space-y-4 border-b border-border/60 pb-8">
+        <dl className="grid grid-cols-1 gap-6 sm:grid-cols-3">
+          <div className="min-w-0 space-y-1">
+            <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Wi-Fi Address</dt>
+            <dd className="flex items-center gap-1.5">
+              <span className="min-w-0 truncate font-mono text-sm font-medium text-foreground">{selfLANURL || "—"}</span>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
+                aria-label="Copy Wi-Fi address"
+                title="Copy Wi-Fi address"
+                onClick={() => copyValue("self-url", selfLANURL, "Wi-Fi address")}
+              >
+                {copiedKey === "self-url" ? (
+                  <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+              </Button>
+            </dd>
+            <p className="truncate font-mono text-xs text-muted-foreground">{selfNode?.hostname || "—"}</p>
           </div>
-        </div>
 
-        <div className="min-w-0 space-y-1">
-          <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">ML-DSA-87 Key</dt>
-          <dd className="flex items-center gap-1.5">
-            <span className="min-w-0 truncate font-mono text-sm font-medium text-foreground">
-              {truncateHash(selfNode?.signing_key_fp, 12, 8)}
-            </span>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
-              aria-label="Copy ML-DSA-87 Fingerprint"
-              title="Copy ML-DSA-87 Fingerprint"
-              onClick={() => copyValue("self-fp", selfNode?.signing_key_fp || "", "Fingerprint")}
-            >
-              {copiedKey === "self-fp" ? (
-                <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
+          <div className="min-w-0 space-y-1">
+            <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">This Device</dt>
+            <dd className="flex flex-wrap items-center gap-2">
+              <span className="truncate text-sm font-medium text-foreground">{selfNode?.name || "This Device"}</span>
+              {pkiStatus && (
+                <Badge variant={pkiStatus.role === "founder" ? "default" : pkiStatus.role === "standby" ? "success" : "secondary"}>
+                  {pkiStatus.role === "founder" ? "Primary" : pkiStatus.role === "standby" ? "Backup" : "Device"}
+                </Badge>
               )}
-            </Button>
-          </dd>
-          <p className="text-xs text-muted-foreground">FIPS 204 verified identity</p>
-        </div>
-      </dl>
+            </dd>
+            <div className="pt-0.5">
+              <DiscoveryStatusPill discovery={discovery} />
+            </div>
+          </div>
 
-      {/* Peers Section */}
+          <div className="min-w-0 space-y-1">
+            <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Device Identity</dt>
+            <dd className="text-sm font-medium text-foreground">Verified &amp; tamper-checked</dd>
+            <p className="text-xs text-muted-foreground">Protected across your Wi-Fi</p>
+          </div>
+        </dl>
+
+        <details className="group border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
+          <summary className="flex min-h-[36px] cursor-pointer list-none items-center justify-between gap-2 font-medium hover:text-foreground sm:min-h-[28px]">
+            <span>Technical details</span>
+            <span className="font-mono text-[10px] opacity-70 group-open:hidden">Show</span>
+            <span className="hidden font-mono text-[10px] opacity-70 group-open:inline">Hide</span>
+          </summary>
+          <dl className="mt-2 grid grid-cols-1 gap-2 pb-1 font-mono text-[11px] sm:grid-cols-2">
+            <div className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-card/50 px-2.5 py-1.5">
+              <dt className="shrink-0 text-muted-foreground">Node ID</dt>
+              <dd className="min-w-0 truncate text-foreground">{selfNode?.node_id || "—"}</dd>
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-card/50 px-2.5 py-1.5">
+              <dt className="shrink-0 text-muted-foreground">ML-DSA-87 Key</dt>
+              <dd className="flex min-w-0 items-center gap-1">
+                <span className="min-w-0 truncate text-foreground">{truncateHash(selfNode?.signing_key_fp, 10, 6)}</span>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
+                  aria-label="Copy ML-DSA-87 Fingerprint"
+                  title="Copy FIPS 204 ML-DSA-87 Fingerprint"
+                  onClick={() => copyValue("self-fp", selfNode?.signing_key_fp || "", "Fingerprint")}
+                >
+                  {copiedKey === "self-fp" ? (
+                    <Check className="gs-check-pop h-3 w-3 text-signal-ink" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                </Button>
+              </dd>
+            </div>
+          </dl>
+        </details>
+      </div>
+
+      {/* Connected Devices Section (paired only) */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h2 className="font-display text-sm font-semibold tracking-[-0.025em] text-foreground">
-            Peers <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">{peers.length}</span>
+            Connected Devices <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">{pairedPeers.length}</span>
           </h2>
-          <p className="text-xs text-muted-foreground">Shared accounts, catalogs &amp; encrypted pushes</p>
+          <p className="text-xs text-muted-foreground">Devices that share your files and clipboard</p>
         </div>
 
         <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
-          {peers.length === 0 ? (
-            <div className="space-y-4 px-6 py-10 text-center">
-              <div className="space-y-1">
-                <p className="text-sm font-medium text-foreground">No other Go-Share nodes discovered on this Wi-Fi yet</p>
-                <p className="mx-auto max-w-md text-xs leading-relaxed text-muted-foreground">
-                  Not seeing a Mac or LAN device? Check the quick checklist below, trigger an immediate scan, or pair
-                  directly with your LAN URL.
-                </p>
-              </div>
-              <ol className="mx-auto max-w-md list-decimal space-y-1 rounded-lg border border-border/60 bg-background/50 px-5 py-3 text-left text-xs text-muted-foreground">
-                <li>
-                  <strong className="text-foreground">macOS Local Network Privacy:</strong> System Settings → Privacy &amp;
-                  Security → Local Network → allow Go-Share / your terminal.
-                </li>
-                <li>
-                  <strong className="text-foreground">Firewall:</strong> Network → Firewall → Options → allow incoming
-                  connections for <code className="font-mono">go-share</code> (disable Stealth Mode if blocked).
-                </li>
-                <li>
-                  <strong className="text-foreground">Same Wi-Fi / VLAN:</strong> Ensure guest Wi-Fi client isolation is
-                  disabled.
-                </li>
-              </ol>
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                <Button size="sm" variant="default" disabled={scanningNow} onClick={() => void handleScanNow()}>
-                  <RefreshCw className={cn("h-3.5 w-3.5", scanningNow && "animate-spin motion-reduce:animate-none")} />
-                  {scanningNow ? "Scanning…" : "Scan Now"}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => copyValue("self-url-empty", selfLANURL, "Direct LAN URL")}
-                >
-                  {copiedKey === "self-url-empty" ? (
-                    <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  Copy Direct LAN URL
-                </Button>
-              </div>
+          {pairedPeers.length === 0 ? (
+            <div className="space-y-1 px-6 py-8 text-center">
+              <p className="text-sm font-medium text-foreground">No connected devices yet</p>
+              <p className="mx-auto max-w-md text-xs leading-relaxed text-muted-foreground">
+                Pair a device from Nearby on Wi-Fi below, or use Show Pairing Code / Connect Another Device.
+              </p>
             </div>
           ) : (
             <div className="divide-y divide-border/60">
-              {peers.map((p) => {
+              {pairedPeers.map((p) => {
                 const lanURL = directLANURL(p.urls);
                 const mdnsURL = p.urls?.find((u) => isSafeHTTPURL(u) && u.includes(".local"));
                 const peerMeta = nearbyMetaById[p.node_id];
@@ -548,7 +532,7 @@ function MeshNodesWorkspace() {
                         >
                           {peerLabel}
                         </span>
-                        {p.paired && <Badge variant="default">Paired</Badge>}
+                        <Badge variant="default">Paired</Badge>
                         <span
                           className={cn(
                             "shrink-0 font-mono text-xs",
@@ -558,14 +542,14 @@ function MeshNodesWorkspace() {
                           {p.online ? "Online" : "Offline"}
                         </span>
                         {transportKind === "lan" && (
-                          <Badge variant="outline" className="font-mono text-[10px]">
-                            LAN Direct
+                          <Badge variant="outline" className="text-[10px]">
+                            Same Wi-Fi
                           </Badge>
                         )}
                         {transportKind === "overlay" && (
-                          <Badge variant="outline" className="font-mono text-[10px]">
+                          <Badge variant="outline" className="text-[10px]">
                             <Globe className="h-2.5 w-2.5 shrink-0" />
-                            WAN Overlay
+                            Private VPN
                           </Badge>
                         )}
                       </div>
@@ -600,40 +584,162 @@ function MeshNodesWorkspace() {
                     </div>
 
                     <div className="flex shrink-0 flex-wrap items-center gap-2">
-                      {p.paired ? (
-                        <>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => openBeamModal(p.node_id)}
-                            title={`Beam a URL or note to ${p.name || p.node_id}`}
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => openBeamModal(p.node_id)}
+                        title={`Send a link or note to ${p.name || p.node_id}`}
+                      >
+                        <Send className="h-3.5 w-3.5" /> Send Link
+                      </Button>
+                      <HoldButton
+                        onConfirm={() => handleUnpair(p.node_id, p.name || p.node_id)}
+                        holdingLabel={
+                          <>
+                            <Link2Off className="h-3.5 w-3.5" /> Unpairing...
+                          </>
+                        }
+                      >
+                        <Link2Off className="h-3.5 w-3.5" /> Hold to Unpair
+                      </HoldButton>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Nearby on Wi-Fi (unpaired discovered devices) */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="font-display text-sm font-semibold tracking-[-0.025em] text-foreground">
+            Nearby on Wi-Fi <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">{nearbyUnpairedPeers.length}</span>
+          </h2>
+          <p className="text-xs text-muted-foreground">Ready to pair</p>
+        </div>
+
+        <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
+          {nearbyUnpairedPeers.length === 0 ? (
+            <div className="space-y-4 px-6 py-10 text-center">
+              <div className="space-y-1">
+                <p className="text-sm font-medium text-foreground">No other Go-Share devices discovered on this Wi-Fi yet</p>
+                <p className="mx-auto max-w-md text-xs leading-relaxed text-muted-foreground">
+                  Not seeing a Mac or nearby computer? Check the quick checklist below, scan again, or connect directly
+                  with its Wi-Fi address.
+                </p>
+              </div>
+              <ol className="mx-auto max-w-md list-decimal space-y-1 rounded-lg border border-border/60 bg-background/50 px-5 py-3 text-left text-xs text-muted-foreground">
+                <li>
+                  <strong className="text-foreground">macOS Local Network Privacy:</strong> System Settings → Privacy &amp;
+                  Security → Local Network → allow Go-Share / your terminal.
+                </li>
+                <li>
+                  <strong className="text-foreground">Firewall:</strong> Network → Firewall → Options → allow incoming
+                  connections for <code className="font-mono">go-share</code>.
+                </li>
+                <li>
+                  <strong className="text-foreground">Same Wi-Fi network:</strong> Ensure guest Wi-Fi client isolation is
+                  disabled.
+                </li>
+              </ol>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <Button size="sm" variant="default" disabled={scanningNow} onClick={() => void handleScanNow()}>
+                  <RefreshCw className={cn("h-3.5 w-3.5", scanningNow && "animate-spin motion-reduce:animate-none")} />
+                  {scanningNow ? "Scanning…" : "Scan Now"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => copyValue("self-url-empty", selfLANURL, "Direct Wi-Fi address")}
+                >
+                  {copiedKey === "self-url-empty" ? (
+                    <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  Copy Wi-Fi Address
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <div className="divide-y divide-border/60">
+              {nearbyUnpairedPeers.map((p) => {
+                const lanURL = directLANURL(p.urls);
+                const mdnsURL = p.urls?.find((u) => isSafeHTTPURL(u) && u.includes(".local"));
+                const peerMeta = nearbyMetaById[p.node_id];
+                const rawTransport = peerMeta?.transport || (p as { transport?: string }).transport;
+                const transportKind = p.online ? normalizeTransport(rawTransport) : null;
+                const peerLabel = p.name || p.hostname || p.node_id;
+                return (
+                  <div
+                    key={p.node_id}
+                    className="flex flex-col justify-between gap-3 px-4 py-4 sm:flex-row sm:items-center sm:px-5"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className="min-w-0 max-w-full truncate text-sm font-medium text-foreground"
+                          title={peerLabel}
+                        >
+                          {peerLabel}
+                        </span>
+                        <Badge variant="outline">Ready to pair</Badge>
+                        {transportKind === "lan" && (
+                          <Badge variant="outline" className="text-[10px]">
+                            Same Wi-Fi
+                          </Badge>
+                        )}
+                        {transportKind === "overlay" && (
+                          <Badge variant="outline" className="text-[10px]">
+                            <Globe className="h-2.5 w-2.5 shrink-0" />
+                            Private VPN
+                          </Badge>
+                        )}
+                      </div>
+
+                      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-xs text-muted-foreground">
+                        {lanURL ? (
+                          <a
+                            href={lanURL}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className={cn(
+                              "inline-flex max-w-full items-center gap-1 text-foreground/80 underline-offset-4 hover:text-foreground hover:underline",
+                              privacyMode && "select-none blur-[4px]"
+                            )}
                           >
-                            <Send className="h-3.5 w-3.5" /> Beam
-                          </Button>
-                          <HoldButton
-                            onConfirm={() => handleUnpair(p.node_id, p.name || p.node_id)}
-                            holdingLabel={
-                              <>
-                                <Link2Off className="h-3.5 w-3.5" /> Unpairing...
-                              </>
-                            }
-                          >
-                            <Link2Off className="h-3.5 w-3.5" /> Hold to Unpair
-                          </HoldButton>
-                        </>
-                      ) : (
-                        lanURL && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => {
-                              setPeerURL(lanURL);
-                              toast.info(`Filled ${lanURL} — enter its 6-digit code below`);
-                            }}
-                          >
-                            Pair
-                          </Button>
-                        )
+                            <span className="min-w-0 truncate">{lanURL}</span>
+                            <ExternalLink className="h-3 w-3 shrink-0 opacity-60" />
+                          </a>
+                        ) : (
+                          <span>No reachable URL</span>
+                        )}
+                        {mdnsURL && mdnsURL !== lanURL && (
+                          <span className={cn("max-w-full truncate", privacyMode && "select-none blur-[4px]")}>
+                            {mdnsURL}
+                          </span>
+                        )}
+                        <span className="shrink-0">
+                          {p.os}/{p.arch}
+                          {p.version ? ` · ${p.version}` : ""}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      {lanURL && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            setPeerURL(lanURL);
+                            toast.info(`Filled ${lanURL} — enter its 6-digit code below`);
+                          }}
+                        >
+                          Pair
+                        </Button>
                       )}
                     </div>
                   </div>
@@ -648,9 +754,9 @@ function MeshNodesWorkspace() {
       <section className="grid grid-cols-1 gap-8 border-t border-border/60 pt-8 lg:grid-cols-2 lg:gap-12">
         <div className="min-w-0 space-y-4">
           <div>
-            <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Host a Pairing Code</h2>
+            <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Show Pairing Code</h2>
             <p className="mt-1 text-xs text-muted-foreground">
-              Open a 5-minute one-time pairing window on this machine.
+              Open a 5-minute one-time code to connect another computer or device.
             </p>
           </div>
           <Button variant="outline" size="sm" onClick={handleStartPairing} disabled={busy}>
@@ -663,7 +769,7 @@ function MeshNodesWorkspace() {
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src={offerQRSrc}
-                    alt="Node pairing QR code"
+                    alt="Device pairing QR code"
                     className={cn(
                       "h-36 w-36 rounded-lg border border-border bg-white p-2 transition-[filter] duration-150",
                       (!offerRevealed || privacyMode) && "select-none blur-md"
@@ -725,7 +831,7 @@ function MeshNodesWorkspace() {
                 </p>
                 {offer.root_ca_fingerprint_short && (
                   <p className="font-mono text-[11px] text-muted-foreground">
-                    Root CA: <span className="text-foreground">{offer.root_ca_fingerprint_short}</span>
+                    Safety code: <span className="text-foreground">{offer.root_ca_fingerprint_short}</span>
                   </p>
                 )}
                 <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
@@ -752,9 +858,9 @@ function MeshNodesWorkspace() {
         <div className="min-w-0 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="min-w-0 flex-1">
-              <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Pair With Another Node</h2>
+              <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Connect Another Device</h2>
               <p className="mt-1 text-xs text-muted-foreground">
-                Scan the other node&apos;s QR code or enter its LAN URL and 6-digit code.
+                Scan the other device&apos;s QR code or enter its Wi-Fi address and 6-digit code.
               </p>
             </div>
             <Button variant="outline" size="sm" className="shrink-0" onClick={() => setScannerOpen(true)}>
@@ -785,15 +891,12 @@ function MeshNodesWorkspace() {
                 onKeyDown={(e) => e.key === "Enter" && handleAcceptPairing()}
               />
               <Button onClick={() => handleAcceptPairing()} disabled={busy} className="shrink-0">
-                Pair Node
+                Connect
               </Button>
             </div>
             {(expectedRootCAFP || expectedFP) && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-signal/30 bg-signal/10 px-3 py-1.5 text-[11px] text-signal-ink">
-                <span className="truncate font-mono">
-                  Pinned{expectedRootCAFP ? ` CA:${expectedRootCAFP.slice(0, 8)}…` : ""}
-                  {expectedFP ? ` PQC:${expectedFP.slice(0, 8)}…` : ""}
-                </span>
+                <span className="truncate font-medium">Safety code verified</span>
                 <button
                   type="button"
                   className="underline underline-offset-2 hover:opacity-80"
@@ -806,14 +909,34 @@ function MeshNodesWorkspace() {
                 </button>
               </div>
             )}
-            <Input
-              autoCapitalize="none"
-              autoCorrect="off"
-              placeholder="Optional: Peer Root CA SHA-256 prefix (anti-MITM pin on shared Wi-Fi)"
-              className="font-mono text-base sm:text-xs"
-              value={expectedRootCAFP}
-              onChange={(e) => setExpectedRootCAFP(e.target.value)}
-            />
+            <details className="group border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
+              <summary className="flex min-h-[36px] cursor-pointer list-none items-center justify-between gap-2 font-medium hover:text-foreground sm:min-h-[28px]">
+                <span>Technical details (Safety code)</span>
+                <span className="font-mono text-[10px] opacity-70 group-open:hidden">Show</span>
+                <span className="hidden font-mono text-[10px] opacity-70 group-open:inline">Hide</span>
+              </summary>
+              <div className="mt-2 space-y-2 pb-1">
+                {(expectedRootCAFP || expectedFP) && (
+                  <p className="break-all font-mono text-[11px] text-foreground/80">
+                    Pinned{expectedRootCAFP ? ` CA:${expectedRootCAFP.slice(0, 8)}…` : ""}
+                    {expectedFP ? ` PQC:${expectedFP.slice(0, 8)}…` : ""}
+                  </p>
+                )}
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] text-muted-foreground">
+                    Extra safety code (optional)
+                  </label>
+                  <Input
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    placeholder="SHA-256 prefix from the other device"
+                    className="font-mono text-base sm:text-xs"
+                    value={expectedRootCAFP}
+                    onChange={(e) => setExpectedRootCAFP(e.target.value)}
+                  />
+                </div>
+              </div>
+            </details>
           </div>
         </div>
       </section>
@@ -827,12 +950,12 @@ function MeshNodesWorkspace() {
               {transfers.length}
             </span>
           </h2>
-          <p className="text-xs text-muted-foreground">Resumes automatically when offline peers return</p>
+          <p className="text-xs text-muted-foreground">Resumes automatically when offline devices return</p>
         </div>
 
         <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
           {visibleTransfers.length === 0 ? (
-            <p className="px-6 py-8 text-center text-xs text-muted-foreground">No pending or recent peer transfers.</p>
+            <p className="px-6 py-8 text-center text-xs text-muted-foreground">No pending or recent device transfers.</p>
           ) : (
             <>
               {/* Stacked mobile cards so Cancel & last_error never clip off-screen at 320px–390px */}
@@ -960,8 +1083,8 @@ function MeshNodesWorkspace() {
         <QRScannerDialog
           open={scannerOpen}
           onOpenChange={setScannerOpen}
-          title="Scan Node Pairing QR"
-          description="Point your camera at the 6-digit pairing QR shown on the other Go-Share node."
+          title="Scan Device Pairing QR"
+          description="Point your camera at the 6-digit pairing QR shown on the other Go-Share device."
           onScan={handleScannedPairingQR}
         />
       )}
@@ -970,10 +1093,10 @@ function MeshNodesWorkspace() {
         <DialogContent className="sm:max-w-md">
           <DialogHeader className="min-w-0 pr-6">
             <DialogTitle className="truncate">
-              Beam to {beamTargetId === "*" ? `All Paired Nodes (${pairedPeers.length})` : peerDisplayName(beamTargetId)}
+              Send Link to {beamTargetId === "*" ? `All Devices (${pairedPeers.length})` : peerDisplayName(beamTargetId)}
             </DialogTitle>
             <DialogDescription>
-              Sends an ML-DSA-87 signed link or note that pops a 1-click Open notification on the receiving device.
+              Sends a verified link or note that pops up on the other device right away.
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleBeamSubmit} className="space-y-3">

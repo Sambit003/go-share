@@ -60,7 +60,7 @@ const UploadRow = React.memo(function UploadRow({
 
   const linkTooltip =
     item.encryptionMode === "passphrase"
-      ? `Copy 1-hour ${scopeLabel} share link (passphrase required to decrypt)`
+      ? `Copy 1-hour ${scopeLabel} share link (passphrase required to unlock)`
       : `Copy 1-hour ${scopeLabel} share link`;
 
   return (
@@ -92,7 +92,7 @@ const UploadRow = React.memo(function UploadRow({
               </>
             )}
             <span className="min-w-0 truncate">
-              {item.status === "completed" && `Encrypted · ${formatBytes(item.totalSize)}`}
+              {item.status === "completed" && `Saved & encrypted · ${formatBytes(item.totalSize)}`}
               {item.status === "uploading" &&
                 (item.speedBps > 0
                   ? `${displayPct}% · ${formatBytes(item.offset)} / ${formatBytes(item.totalSize)} · ${formatBytes(item.speedBps)}/s`
@@ -232,10 +232,10 @@ export function UploadDock() {
 
   const scopeLabel =
     setupStatus?.wan_mode === "guest-funnel"
-      ? "public guest"
+      ? "public web"
       : setupStatus?.wan_mode === "overlay" || setupStatus?.wan_mode === "tsnet"
-      ? "Tailnet overlay"
-      : "LAN-only";
+      ? "private VPN"
+      : "local Wi-Fi";
 
   const quickCopyShareLink = React.useCallback(
     async (
@@ -260,7 +260,7 @@ export function UploadDock() {
         toast.success(`Copied 1h ${scopeLabel} link`, {
           description:
             encryptionMode === "passphrase"
-              ? `${fileName} · Passphrase required to decrypt`
+              ? `${fileName} · Passphrase required to unlock`
               : fileName,
         });
       } catch (err) {

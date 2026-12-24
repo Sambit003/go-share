@@ -866,12 +866,20 @@ func currentURLs(fn func() []string) []string {
 //  2. Effective scheme from isRequestHTTPS(r, trustedProxies) + valid mobile-resolvable r.Host.
 //  3. First mobile-resolvable URL from the live reachableURLs list.
 func preferredShareBaseURL(r *http.Request, reachableURLs []string, publicBaseURL string, trustedProxies []netip.Prefix) string {
-	reqHost := strings.TrimSpace(r.Host)
+	reqHost := ""
+	if r != nil {
+		reqHost = strings.TrimSpace(r.Host)
+	}
 	if !isSafeRequestHost(reqHost) {
 		reqHost = ""
 	}
 
-	if pubURL, pubHost, ok := parseValidPublicBaseURL(publicBaseURL); ok {
+	pubURL, pubHost, pubOK := parseValidPublicBaseURL(publicBaseURL)
+	if reqHost != "" && !isTrustedRequestHost(r, reqHost, reachableURLs, pubHost, pubOK, trustedProxies) {
+		reqHost = ""
+	}
+
+	if pubOK {
 		if isTrustedProxyPeer(r, trustedProxies) ||
 			reqHost == "" ||
 			isMobileUnresolvableHost(reqHost) ||
@@ -901,10 +909,104 @@ func preferredShareBaseURL(r *http.Request, reachableURLs []string, publicBaseUR
 			return u
 		}
 	}
-	if reqHost != "" {
+	if reqHost != "" && (isTrustedProxyPeer(r, trustedProxies) || isOwnReachableHost(reqHost, reachableURLs) || isLoopbackOrLocalhostHost(reqHost)) {
 		return scheme + "://" + reqHost
 	}
+	for _, raw := range reachableURLs {
+		u := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if parsed, err := url.Parse(u); err == nil && parsed != nil && parsed.Host != "" {
+			return u
+		}
+	}
 	return scheme + "://localhost"
+}
+
+// isTrustedRequestHost validates r.Host against configured PUBLIC_BASE_URL, known server
+// reachableURLs (IPs, mDNS .local, overlay FQDNs), or an explicitly configured reverse proxy,
+// preventing Host-header spoofing on minted QR codes, handoff links, and share URLs (F-11).
+func isTrustedRequestHost(r *http.Request, reqHost string, reachableURLs []string, pubHost string, pubOK bool, trustedProxies []netip.Prefix) bool {
+	if isTrustedProxyPeer(r, trustedProxies) {
+		return true
+	}
+	if pubOK && strings.EqualFold(extractHostOnly(reqHost), pubHost) {
+		return true
+	}
+	if isOwnReachableHost(reqHost, reachableURLs) {
+		return true
+	}
+	if !hasMobileResolvableReachableURL(reachableURLs) && isLoopbackOrLocalhostHost(reqHost) {
+		return true
+	}
+	return false
+}
+
+func hasMobileResolvableReachableURL(reachableURLs []string) bool {
+	for _, raw := range reachableURLs {
+		u := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u == "" {
+			continue
+		}
+		parsed, err := url.Parse(u)
+		if err != nil || parsed.Host == "" {
+			continue
+		}
+		if !isMobileUnresolvableHost(parsed.Host) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLoopbackOrLocalhostHost(hostport string) bool {
+	h := extractHostOnly(hostport)
+	if h == "localhost" {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return addr.Unmap().IsLoopback()
+	}
+	return false
+}
+
+// isOwnReachableHost reports whether hostport matches one of the server's own live reachableURLs
+// (by exact hostname/IP and port).
+func isOwnReachableHost(hostport string, reachableURLs []string) bool {
+	reqHost := extractHostOnly(hostport)
+	if reqHost == "" {
+		return false
+	}
+	_, reqPort, reqHasPort := splitHostPortSafe(hostport)
+	for _, raw := range reachableURLs {
+		u := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u == "" {
+			continue
+		}
+		parsed, err := url.Parse(u)
+		if err != nil || parsed.Host == "" {
+			continue
+		}
+		if !strings.EqualFold(extractHostOnly(parsed.Host), reqHost) {
+			continue
+		}
+		_, candPort, candHasPort := splitHostPortSafe(parsed.Host)
+		if !candHasPort {
+			if strings.EqualFold(parsed.Scheme, "https") {
+				candPort = "443"
+			} else if strings.EqualFold(parsed.Scheme, "http") {
+				candPort = "80"
+			}
+		}
+		if !reqHasPort {
+			if candPort == "80" || candPort == "443" || candPort == "" {
+				return true
+			}
+			continue
+		}
+		if reqPort == candPort {
+			return true
+		}
+	}
+	return false
 }
 
 func parseValidPublicBaseURL(raw string) (cleanURL, lowerHost string, ok bool) {

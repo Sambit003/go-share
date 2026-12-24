@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/hex"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"go-share/internal/buildinfo"
+	"go-share/internal/crypto"
 	"go-share/internal/termui"
 )
 
@@ -48,16 +50,18 @@ type githubAsset struct {
 }
 
 type updateOptions struct {
-	repo           string
-	apiBaseURL     string
-	targetVersion  string
-	checkOnly      bool
-	force          bool
-	goos           string
-	goarch         string
-	currentVersion string
-	exePath        string
-	httpClient     *http.Client
+	repo            string
+	apiBaseURL      string
+	targetVersion   string
+	verifyKeySource string
+	checkOnly       bool
+	force           bool
+	verbose         bool
+	goos            string
+	goarch          string
+	currentVersion  string
+	exePath         string
+	httpClient      *http.Client
 }
 
 func runUpdate(args []string, out, errOut io.Writer) error {
@@ -67,8 +71,10 @@ func runUpdate(args []string, out, errOut io.Writer) error {
 	var opts updateOptions
 	fs.StringVar(&opts.repo, "repo", defaultUpdateRepo, "GitHub repository (owner/repo)")
 	fs.StringVar(&opts.targetVersion, "version", "", "Specific release tag to install (e.g. v0.3.0; defaults to latest)")
+	fs.StringVar(&opts.verifyKeySource, "verify-key", os.Getenv("GOSHARE_UPDATE_PUBKEY"), "Path or HTTPS URL to ML-DSA-87 release public key to verify SHA384SUMS.manifest.json")
 	fs.BoolVar(&opts.checkOnly, "check", false, "Check for updates without installing")
 	fs.BoolVar(&opts.force, "force", false, "Install even if already running the target version")
+	fs.BoolVar(&opts.verbose, "verbose", false, "Show technical signature and SHA-384 verification details")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -138,7 +144,7 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 				{Key: "Status", Value: fmt.Sprintf("Update available (%s -> %s)", opts.currentVersion, rel.TagName), Tone: termui.TokenSignal, Bold: true},
 			})
 			fmt.Fprintln(out)
-			ui.Hint("run `go-share update` to download, SHA-384 verify, and install.")
+			ui.Hint("run `go-share update` to download, verify, and install.")
 		}
 		return nil
 	}
@@ -152,6 +158,11 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 		return nil
 	}
 
+	if opts.force && !isDevVersion(opts.currentVersion) && cmp > 0 {
+		ui.WarningBox("DOWNGRADE", fmt.Sprintf("Installing older release %s over current %s because --force was passed.", rel.TagName, opts.currentVersion))
+		fmt.Fprintln(out)
+	}
+
 	ui.KV([]termui.KVRow{
 		{Key: "Current", Value: opts.currentVersion},
 		{Key: "Target", Value: rel.TagName, Bold: true},
@@ -161,8 +172,9 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 
 	assetName := expectedReleaseAssetName(rel.TagName, opts.goos, opts.goarch)
 	var (
-		archiveAsset *githubAsset
-		sumsAsset    *githubAsset
+		archiveAsset  *githubAsset
+		sumsAsset     *githubAsset
+		manifestAsset *githubAsset
 	)
 	for i := range rel.Assets {
 		a := &rel.Assets[i]
@@ -171,6 +183,8 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 			archiveAsset = a
 		case "SHA384SUMS.txt":
 			sumsAsset = a
+		case "SHA384SUMS.manifest.json":
+			manifestAsset = a
 		}
 	}
 	if archiveAsset == nil {
@@ -180,13 +194,30 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 		return fmt.Errorf("release %s is missing SHA384SUMS.txt; refusing unverified binary update", rel.TagName)
 	}
 
-	sumsSp := termui.NewSpinner(ui, "Fetching SHA384SUMS.txt…")
+	sumsSp := termui.NewSpinner(ui, "Checking release integrity…")
 	sumsSp.Start()
 	sumsBytes, err := downloadBytes(ctx, opts.httpClient, sumsAsset.BrowserDownloadURL, 1<<20)
 	sumsSp.Stop()
 	if err != nil {
 		return fmt.Errorf("download SHA384SUMS.txt: %w", err)
 	}
+
+	verifyKeySrc := strings.TrimSpace(opts.verifyKeySource)
+	if verifyKeySrc != "" {
+		if manifestAsset == nil {
+			return fmt.Errorf("release %s is missing SHA384SUMS.manifest.json required by --verify-key", rel.TagName)
+		}
+		if err := verifyReleaseSumsManifest(ctx, opts.httpClient, manifestAsset.BrowserDownloadURL, verifyKeySrc, sumsBytes); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "  %s ML-DSA-87 release manifest verified\n", ui.SignalBold("✓"))
+	} else if manifestAsset != nil {
+		// Validate manifest JSON structure & digest binding when present even without an explicit pinned key.
+		if err := verifyReleaseSumsManifestDigestOnly(ctx, opts.httpClient, manifestAsset.BrowserDownloadURL, sumsBytes); err != nil {
+			return err
+		}
+	}
+
 	expectedHex, err := lookupChecksum(sumsBytes, assetName)
 	if err != nil {
 		return err
@@ -208,7 +239,11 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 	if subtle.ConstantTimeCompare([]byte(strings.ToLower(gotHex)), []byte(strings.ToLower(expectedHex))) != 1 {
 		return fmt.Errorf("SHA-384 checksum mismatch for %s (expected=%s got=%s)", assetName, expectedHex, gotHex)
 	}
-	fmt.Fprintf(out, "  %s SHA-384 verified %s\n", ui.SignalBold("✓"), ui.Muted(gotHex[:24]+"…"))
+	if opts.verbose {
+		fmt.Fprintf(out, "  %s File integrity verified (SHA-384 %s)\n", ui.SignalBold("✓"), ui.Muted(gotHex[:24]+"…"))
+	} else {
+		fmt.Fprintf(out, "  %s File integrity verified\n", ui.SignalBold("✓"))
+	}
 
 	wantBinName := "go-share"
 	if opts.goos == "windows" {
@@ -238,9 +273,13 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 	} else {
 		extractErr = extractBinaryFromTarGz(tmpArchivePath, wantBinName, stagedFile)
 	}
+	syncErr := stagedFile.Sync()
 	closeErr := stagedFile.Close()
 	if extractErr != nil {
 		return fmt.Errorf("extract %s from %s: %w", wantBinName, assetName, extractErr)
+	}
+	if syncErr != nil {
+		return fmt.Errorf("sync staged binary: %w", syncErr)
 	}
 	if closeErr != nil {
 		return closeErr
@@ -258,6 +297,54 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 	installSp.Stop()
 
 	fmt.Fprintf(out, "  %s Updated %s to %s\n", ui.SignalBold("✓"), ui.Bold(termui.Sanitize(opts.exePath)), ui.SignalBold(termui.Sanitize(rel.TagName)))
+	return nil
+}
+
+func verifyReleaseSumsManifest(ctx context.Context, client *http.Client, manifestURL, pubKeySource string, sumsBytes []byte) error {
+	raw, err := downloadBytes(ctx, client, manifestURL, 1<<20)
+	if err != nil {
+		return fmt.Errorf("download SHA384SUMS.manifest.json: %w", err)
+	}
+	var manifest crypto.FileManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return fmt.Errorf("parse SHA384SUMS.manifest.json: %w", err)
+	}
+	pubKeyBytes, err := loadPublicKeyBytes(pubKeySource, manifest.KeyID)
+	if err != nil {
+		return fmt.Errorf("load release verification key: %w", err)
+	}
+	if err := crypto.VerifyFileManifest(manifest, pubKeyBytes); err != nil {
+		return fmt.Errorf("ML-DSA-87 release signature verification FAILED: %w", err)
+	}
+	return verifySumsMatchesManifest(manifest, sumsBytes)
+}
+
+func verifyReleaseSumsManifestDigestOnly(ctx context.Context, client *http.Client, manifestURL string, sumsBytes []byte) error {
+	raw, err := downloadBytes(ctx, client, manifestURL, 1<<20)
+	if err != nil {
+		return fmt.Errorf("download SHA384SUMS.manifest.json: %w", err)
+	}
+	var manifest crypto.FileManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return fmt.Errorf("parse SHA384SUMS.manifest.json: %w", err)
+	}
+	return verifySumsMatchesManifest(manifest, sumsBytes)
+}
+
+func verifySumsMatchesManifest(manifest crypto.FileManifest, sumsBytes []byte) error {
+	if int64(len(sumsBytes)) != manifest.Size {
+		return fmt.Errorf("SHA384SUMS.txt size mismatch against manifest: got=%d manifest=%d", len(sumsBytes), manifest.Size)
+	}
+	s256 := sha256.Sum256(sumsBytes)
+	s384 := sha512.Sum384(sumsBytes)
+	got256 := hex.EncodeToString(s256[:])
+	got384 := hex.EncodeToString(s384[:])
+	if manifest.SHA256 != "" && subtle.ConstantTimeCompare([]byte(strings.ToLower(got256)), []byte(strings.ToLower(manifest.SHA256))) != 1 {
+		return errors.New("SHA384SUMS.txt SHA-256 does not match signed release manifest")
+	}
+	if manifest.SHA384 != "" && subtle.ConstantTimeCompare([]byte(strings.ToLower(got384)), []byte(strings.ToLower(manifest.SHA384))) != 1 {
+		return errors.New("SHA384SUMS.txt SHA-384 does not match signed release manifest")
+	}
 	return nil
 }
 

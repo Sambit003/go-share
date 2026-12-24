@@ -1,6 +1,7 @@
 package events
 
 import (
+	"errors"
 	"testing"
 	"time"
 )
@@ -192,4 +193,47 @@ func TestBrokerPublishToDeviceTargetsOnlyMatchingDeviceStream(t *testing.T) {
 		t.Fatalf("bob unexpectedly received alice's user-wide event: %+v", ev)
 	default:
 	}
+}
+
+func TestBrokerPerUserAndGlobalSubscriberCaps(t *testing.T) {
+	b := NewBroker()
+	defer b.Close()
+	b.SetLimits(2, 3)
+
+	_, c1, err := b.TrySubscribeDevice("alice", "dev-1")
+	if err != nil {
+		t.Fatalf("alice sub 1: %v", err)
+	}
+	defer c1()
+
+	_, c2, err := b.TrySubscribeDevice("alice", "dev-2")
+	if err != nil {
+		t.Fatalf("alice sub 2: %v", err)
+	}
+	defer c2()
+
+	// 3rd concurrent subscription for alice exceeds maxPerUser=2.
+	if _, _, err := b.TrySubscribeDevice("alice", "dev-3"); !errors.Is(err, ErrSubscriberLimitReached) {
+		t.Fatalf("expected per-user ErrSubscriberLimitReached, got %v", err)
+	}
+
+	// Bob can still subscribe (total=3 == maxTotal).
+	_, cBob, err := b.TrySubscribeDevice("bob", "dev-b1")
+	if err != nil {
+		t.Fatalf("bob sub 1: %v", err)
+	}
+	defer cBob()
+
+	// Charlie hits global cap maxTotal=3.
+	if _, _, err := b.TrySubscribeDevice("charlie", "dev-c1"); !errors.Is(err, ErrSubscriberLimitReached) {
+		t.Fatalf("expected global ErrSubscriberLimitReached, got %v", err)
+	}
+
+	// Canceling alice's 1st stream frees both per-user and global capacity.
+	c1()
+	_, c3, err := b.TrySubscribeDevice("alice", "dev-3")
+	if err != nil {
+		t.Fatalf("expected alice sub 3 to succeed after c1 cancel: %v", err)
+	}
+	c3()
 }

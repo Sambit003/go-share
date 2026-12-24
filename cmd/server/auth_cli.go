@@ -76,7 +76,25 @@ func runLoginWithUI(args []string, in io.Reader, ui, errUI *termui.Renderer) err
 		return err
 	}
 
-	client, err := newCLIHTTPClient(20*time.Second, caPath, insecure, configPath)
+	effectiveCAPath := strings.TrimSpace(caPath)
+	if effectiveCAPath == "" && !insecure {
+		if existingStore, lErr := cli.LoadStore(); lErr == nil {
+			if prev, ok := existingStore.Get(normURL); ok && prev.CAPath != "" {
+				effectiveCAPath = prev.CAPath
+			}
+		}
+	}
+	var persistedCAPath string
+	if effectiveCAPath != "" && !insecure {
+		absCA, caErr := cli.ValidateCAPath(effectiveCAPath)
+		if caErr != nil {
+			return fmt.Errorf("read CA certificate %s: %w", effectiveCAPath, caErr)
+		}
+		effectiveCAPath = absCA
+		persistedCAPath = absCA
+	}
+
+	client, err := newCLIHTTPClient(20*time.Second, effectiveCAPath, insecure, configPath)
 	if err != nil {
 		return err
 	}
@@ -132,6 +150,7 @@ func runLoginWithUI(args []string, in io.Reader, ui, errUI *termui.Renderer) err
 	if err != nil {
 		return err
 	}
+	entry.CAPath = persistedCAPath
 
 	store, err := cli.LoadStore()
 	if err != nil {
@@ -158,7 +177,7 @@ func runLoginWithUI(args []string, in io.Reader, ui, errUI *termui.Renderer) err
 			ui.Bold(safeEmail),
 		)
 		ui.KV([]termui.KVRow{
-			{Key: "  Credentials", Value: fmt.Sprintf("%s (0600)", safePath), Tone: termui.TokenZinc},
+			{Key: "  Credentials", Value: fmt.Sprintf("%s — private (0600)", safePath), Tone: termui.TokenZinc},
 		})
 	} else {
 		fmt.Fprintf(ui.Out, "Logged in to %s as %s (saved to %s)\n", safeURL, safeEmail, safePath)
@@ -222,7 +241,13 @@ func runLogoutWithUI(args []string, ui, errUI *termui.Renderer) error {
 	if logoutAll {
 		entries := store.List()
 		for _, entry := range entries {
-			bestEffortRemoteLogout(ctx, client, entry)
+			entryClient := client
+			if strings.TrimSpace(caPath) == "" && !insecure && entry.CAPath != "" {
+				if c, cErr := newCLIHTTPClient(10*time.Second, entry.CAPath, false, configPath); cErr == nil {
+					entryClient = c
+				}
+			}
+			bestEffortRemoteLogout(ctx, entryClient, entry)
 		}
 		removed := store.DeleteAll()
 		if removed == 0 {
@@ -259,7 +284,13 @@ func runLogoutWithUI(args []string, ui, errUI *termui.Renderer) error {
 		}
 		return nil
 	}
-	bestEffortRemoteLogout(ctx, client, entry)
+	entryClient := client
+	if strings.TrimSpace(caPath) == "" && !insecure && entry.CAPath != "" {
+		if c, cErr := newCLIHTTPClient(10*time.Second, entry.CAPath, false, configPath); cErr == nil {
+			entryClient = c
+		}
+	}
+	bestEffortRemoteLogout(ctx, entryClient, entry)
 	store.Delete(normURL)
 	if err := store.Save(); err != nil {
 		return fmt.Errorf("save credentials: %w", err)
@@ -291,7 +322,7 @@ func resolveCLITokenPair(ctx context.Context, client *http.Client, serverURL, fl
 	}
 
 	if client == nil {
-		client = newLANHTTPClient(20 * time.Second)
+		client = newLANHTTPClientForServer(20*time.Second, serverURL)
 	}
 
 	if strings.TrimSpace(flagEmail) != "" && flagPassword != "" {
@@ -649,6 +680,26 @@ func extractAPIErrorMessage(body []byte) string {
 	return trimmed
 }
 
+// cliCheckRedirect enforces strict redirect hygiene on all CLI HTTP clients:
+// blocks HTTPS->HTTP scheme downgrades and cross-origin redirects so Authorization
+// headers, cookies, POST login bodies, and TLS pins cannot leak to another host.
+func cliCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if len(via) == 0 {
+		return nil
+	}
+	orig := via[0].URL
+	if strings.EqualFold(orig.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+		return fmt.Errorf("refusing insecure redirect downgrade from https to %s", req.URL.Scheme)
+	}
+	if !strings.EqualFold(req.URL.Hostname(), orig.Hostname()) {
+		return fmt.Errorf("refusing cross-host redirect from %q to %q", orig.Hostname(), req.URL.Hostname())
+	}
+	return nil
+}
+
 func newCLIHTTPClient(timeout time.Duration, caPath string, insecure bool, configPath string) (*http.Client, error) {
 	tr := &http.Transport{
 		Proxy: nil, // Direct LAN/loopback transport
@@ -694,7 +745,8 @@ func newCLIHTTPClient(timeout time.Duration, caPath string, insecure bool, confi
 		}
 	}
 	return &http.Client{
-		Timeout:   timeout,
-		Transport: tr,
+		Timeout:       timeout,
+		Transport:     tr,
+		CheckRedirect: cliCheckRedirect,
 	}, nil
 }

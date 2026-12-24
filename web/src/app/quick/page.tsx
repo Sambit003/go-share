@@ -102,12 +102,12 @@ export default function QuickDropStandalonePage() {
         setInfo(res);
         setStagedFiles(res.staged_files || []);
         if (!res.active) {
-          setInfoError("This Quick Drop session has expired or is no longer active.");
+          setInfoError("This Instant Drop session has expired or is no longer active.");
         }
       })
       .catch((err) => {
         if (err instanceof DOMException && err.name === "AbortError") return;
-        setInfoError(err instanceof Error ? err.message : "Quick Drop session not found");
+        setInfoError(err instanceof Error ? err.message : "Instant Drop session not found");
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setLoadingInfo(false);
@@ -337,21 +337,21 @@ export default function QuickDropStandalonePage() {
       <div className="w-full max-w-md space-y-5">
         <div className="flex flex-col items-center text-center">
           <BrandWordmark size={26} />
-          <p className="mt-2 text-xs text-muted-foreground">Instant Zero-CA LAN Quick Drop</p>
+          <p className="mt-2 text-xs text-muted-foreground">Instant Drop (No Setup)</p>
         </div>
 
         <div className="overflow-hidden rounded-xl border border-border bg-card">
           {loadingInfo ? (
             <div className="flex flex-col items-center justify-center gap-3 px-6 py-14 text-center text-xs text-muted-foreground">
               <Loader2 className="h-5 w-5 animate-spin motion-reduce:animate-none" />
-              <span>Checking Quick Drop session…</span>
+              <span>Checking Instant Drop session…</span>
             </div>
           ) : infoError || !info?.active ? (
             <div className="flex flex-col items-center px-6 py-12 text-center">
               <AlertCircle className="h-8 w-8 text-destructive" />
-              <p className="mt-3 text-base font-semibold text-foreground">Quick Drop Unavailable</p>
+              <p className="mt-3 text-base font-semibold text-foreground">Instant Drop Unavailable</p>
               <p className="mt-1 max-w-xs text-xs leading-relaxed text-muted-foreground">
-                {infoError || "Ask the host to run `go-share serve --quick` and scan the fresh QR code."}
+                {infoError || "Ask the sender to start a new Instant Drop and scan the fresh QR code."}
               </p>
             </div>
           ) : !quickToken ? (
@@ -389,7 +389,7 @@ export default function QuickDropStandalonePage() {
                     enterKeyHint="go"
                     autoFocus
                     placeholder="123 · 456"
-                    aria-label="6-digit Quick Drop PIN"
+                    aria-label="6-digit Instant Drop PIN"
                     className="h-14 pl-[0.18em] pr-11 text-center font-pixel text-2xl font-semibold tracking-[0.18em] tabular-nums"
                     value={formatPinDisplay(pin)}
                     onChange={(e) => handlePinRawInput(e.target.value)}
@@ -421,14 +421,14 @@ export default function QuickDropStandalonePage() {
                 )}
               </div>
 
-              <Button type="submit" className="h-10 w-full sm:h-9" disabled={verifying || pin.length !== 6}>
+              <Button type="submit" className="min-h-[44px] w-full sm:min-h-[36px]" disabled={verifying || pin.length !== 6}>
                 {verifying ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" /> Verifying PIN…
                   </>
                 ) : (
                   <>
-                    <KeyRound className="h-4 w-4" /> Unlock Quick Drop
+                    <KeyRound className="h-4 w-4" /> Unlock Drop
                   </>
                 )}
               </Button>
@@ -436,8 +436,8 @@ export default function QuickDropStandalonePage() {
               <p className="flex items-start gap-2 rounded-lg border border-border/60 bg-background/50 p-3 text-[11px] leading-relaxed text-muted-foreground">
                 <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
                 <span>
-                  The 6-digit PIN protects against unauthorized LAN devices. Files are encrypted at rest in the host
-                  vault; upgrade to Dual-CA HTTPS for encryption in transit.
+                  This 6-digit PIN keeps strangers on your Wi-Fi out. Files are locked once saved. Want full
+                  lock-in-transit? Turn on Private HTTPS later.
                 </span>
               </p>
             </form>
@@ -507,7 +507,7 @@ export default function QuickDropStandalonePage() {
                 <UploadCloud className="h-7 w-7 text-foreground" />
                 <p className="mt-2.5 text-sm font-medium text-foreground">Select Photos or Files</p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Drop multiple files here — saved encrypted into host&apos;s Quick Drop
+                  Drop multiple files here — no account needed, saved privately for this drop
                 </p>
               </div>
 
@@ -678,7 +678,7 @@ export default function QuickDropStandalonePage() {
 
               <div className="flex items-center justify-center gap-1.5 text-[11px] text-muted-foreground">
                 <ShieldCheck className="h-3.5 w-3.5 text-signal-ink" />
-                <span>Scoped to Quick Drop only — no vault access.</span>
+                <span>Only for this drop — can&apos;t see any other files.</span>
               </div>
             </div>
           )}

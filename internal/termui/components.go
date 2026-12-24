@@ -496,8 +496,9 @@ func (r *Renderer) ErrorBox(err error, hint string) {
 	}
 }
 
-// ErrorWithHint splits an error containing an inline "hint:" suffix or prints
-// it directly via ErrorBox.
+// ErrorWithHint splits an error containing an inline "hint:" suffix, translates
+// known technical OS/TLS/HTTP errors into calm plain English via TranslateError,
+// or prints the raw error via ErrorBox.
 func (r *Renderer) ErrorWithHint(err error) {
 	if err == nil {
 		return
@@ -508,6 +509,16 @@ func (r *Renderer) ErrorWithHint(err error) {
 		hintMsg := strings.TrimSpace(msg[idx+len("\nhint:"):])
 		fmt.Fprintf(r.Out, "  %s %s\n", r.DangerBold("error:"), mainMsg)
 		r.Hint(hintMsg)
+		return
+	}
+	if fe, ok := TranslateError(err); ok {
+		fmt.Fprintf(r.Out, "  %s %s\n", r.DangerBold("error:"), strings.TrimSpace(Sanitize(fe.Summary)))
+		if h := strings.TrimSpace(Sanitize(fe.Hint)); h != "" {
+			fmt.Fprintf(r.Out, "  %s %s\n", r.Bold("What to do:"), h)
+		}
+		if d := strings.TrimSpace(Sanitize(fe.Detail)); d != "" {
+			fmt.Fprintf(r.Out, "  %s\n", r.Muted("detail: "+d))
+		}
 		return
 	}
 	r.ErrorBox(err, "")

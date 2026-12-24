@@ -52,7 +52,6 @@ function formatBackendLabel(backend?: string): string {
 
 export function DiscoveryStatusPill({
   discovery,
-  compact = false,
 }: {
   discovery?: DiscoveryTelemetry | null;
   compact?: boolean;
@@ -61,35 +60,30 @@ export function DiscoveryStatusPill({
     return (
       <span className="inline-flex max-w-full items-center gap-1.5 whitespace-nowrap rounded-md border border-border/80 bg-secondary/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
         <Wifi className="h-3 w-3 shrink-0" />
-        <span className="truncate">Checking LAN…</span>
+        <span className="truncate">Looking nearby…</span>
       </span>
     );
   }
   if (discovery.mdns_active) {
     const parts = [discovery.interface, discovery.ip, formatBackendLabel(discovery.backend)].filter(Boolean);
-    const fullLabel = parts.length > 0 ? `Visible on LAN (${parts.join(" · ")})` : "Visible on LAN";
+    const techDetail = parts.length > 0 ? `Wi-Fi discovery (${parts.join(" · ")})` : "Wi-Fi discovery active";
     return (
       <span
         className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/80 bg-secondary/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground"
-        title={discovery.hostname ? `Advertising ${discovery.hostname} · ${fullLabel}` : fullLabel}
+        title={discovery.hostname ? `${discovery.hostname} · ${techDetail}` : techDetail}
       >
         <Wifi className="h-3 w-3 shrink-0 text-muted-foreground" />
-        <span className="truncate">
-          Visible on LAN
-          {!compact && parts.length > 0 ? (
-            <span className="hidden sm:inline"> ({parts.join(" · ")})</span>
-          ) : null}
-        </span>
+        <span className="truncate">Visible on Wi-Fi</span>
       </span>
     );
   }
   return (
     <span
       className="inline-flex max-w-full items-center gap-1.5 whitespace-nowrap rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400"
-      title={discovery.last_error || "LAN mDNS advertisement is inactive"}
+      title={discovery.last_error || "Local Wi-Fi discovery is inactive"}
     >
       <AlertTriangle className="h-3 w-3 shrink-0" />
-      <span className="truncate">Not Discoverable</span>
+      <span className="truncate">Hidden on Wi-Fi</span>
     </span>
   );
 }
@@ -134,7 +128,7 @@ function CircularProgressRing({ pct }: { pct: number }) {
         />
       </svg>
       {completed && (
-        <span className="gs-check-pop absolute inset-1 flex items-center justify-center rounded-full bg-signal text-signal-foreground">
+        <span className="gs-check-pop bg-signal text-signal-foreground absolute inset-1 flex items-center justify-center rounded-full">
           <Check className="h-5 w-5 stroke-[2.5]" />
         </span>
       )}
@@ -203,7 +197,7 @@ function DeviceTile({
       ? device.online
         ? "Paired"
         : "Offline"
-      : "Tap to Pair";
+      : "Tap to Connect";
 
   const normalizedTransport = (device.transport || "").toLowerCase();
   const transportKind: "lan" | "overlay" | null =
@@ -218,9 +212,9 @@ function DeviceTile({
   const conciseStatus =
     device.kind === "mesh_node" && device.paired && device.online
       ? transportKind === "overlay"
-        ? "Paired · Overlay"
+        ? "Private VPN"
         : transportKind === "lan"
-        ? "Paired · LAN"
+        ? "Same Wi-Fi"
         : "Paired"
       : statusText;
 
@@ -258,7 +252,7 @@ function DeviceTile({
   const handlePair = async (e: React.FormEvent) => {
     e.preventDefault();
     if (pairCode.trim().length !== 6) {
-      toast.error("Enter the 6-digit pairing code shown on the other node");
+      toast.error("Enter the 6-digit code shown on the other device");
       return;
     }
     setPairing(true);
@@ -362,8 +356,11 @@ function DeviceTile({
           {device.kind === "mesh_node" && device.overlay_fqdn && (
             <div className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-secondary/40 px-2.5 py-1.5">
               <div className="min-w-0">
-                <p className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-                  Overlay FQDN
+                <p
+                  className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground"
+                  title="Overlay FQDN"
+                >
+                  Private network address
                 </p>
                 <p
                   className="truncate font-mono text-[11px] text-foreground"
@@ -377,7 +374,7 @@ function DeviceTile({
                 size="icon"
                 variant="ghost"
                 className="h-9 w-9 shrink-0 sm:h-7 sm:w-7"
-                aria-label="Copy overlay FQDN"
+                aria-label="Copy private network address"
                 onClick={() => {
                   void safeCopyText(device.overlay_fqdn!).then((ok) => {
                     if (!ok) {
@@ -385,7 +382,7 @@ function DeviceTile({
                       return;
                     }
                     setCopiedFqdn(true);
-                    toast.success("Copied overlay FQDN");
+                    toast.success("Copied private network address");
                     window.setTimeout(() => setCopiedFqdn(false), 1500);
                   });
                 }}
@@ -431,16 +428,21 @@ function DeviceTile({
 
           {device.kind === "mesh_node" && device.paired && (
             <div className="space-y-2.5">
-              <Button size="sm" className="w-full justify-start gap-2 text-xs" onClick={() => inputRef.current?.click()}>
+              <Button
+                size="sm"
+                className="w-full justify-start gap-2 text-xs"
+                title="End-to-end encrypted (ML-KEM-1024)"
+                onClick={() => inputRef.current?.click()}
+              >
                 <Send className="h-3.5 w-3.5" />
-                {device.online ? "Send File(s) via ML-KEM" : "Queue File(s) for Sync"}
+                {device.online ? "Send File(s)" : "Send When Online"}
               </Button>
               <div className="space-y-1">
                 <form className="flex gap-1.5" onSubmit={(e) => void handleBeam(e)}>
                   <Input
                     disabled={!device.online}
                     enterKeyHint="send"
-                    placeholder={device.online ? "Beam URL or note…" : "Node offline"}
+                    placeholder={device.online ? "Send a link or note…" : "Offline"}
                     className="h-9 text-base sm:h-8 sm:text-xs"
                     value={beamInput}
                     onChange={(e) => setBeamInput(e.target.value)}
@@ -451,19 +453,19 @@ function DeviceTile({
                     className="h-9 shrink-0 px-2.5 text-xs sm:h-8"
                     disabled={!device.online || beaming || !beamInput.trim()}
                   >
-                    Beam
+                    Send
                   </Button>
                 </form>
                 {!device.online && (
                   <p className="text-[11px] text-muted-foreground">
-                    Node offline — Beam requires an online peer. Queued files sync automatically when it reconnects.
+                    This device is offline. Files you send now will arrive automatically when it comes back.
                   </p>
                 )}
               </div>
               {isSafeHTTPURL(device.url) && (
                 <Button size="sm" variant="outline" className="w-full justify-start gap-2 text-xs" asChild>
                   <a href={device.url} target="_blank" rel="noopener noreferrer">
-                    <ExternalLink className="h-3.5 w-3.5" /> Open Node Web UI
+                    <ExternalLink className="h-3.5 w-3.5" /> Open on Device
                   </a>
                 </Button>
               )}
@@ -473,7 +475,7 @@ function DeviceTile({
           {device.kind === "mesh_node" && !device.paired && (
             <form className="space-y-2" onSubmit={(e) => void handlePair(e)}>
               <p className="text-[11px] leading-relaxed text-muted-foreground">
-                1-Tap Pair: open <strong>Host a Pairing Code</strong> on {device.name} and enter the 6-digit code below.
+                Open <strong>Show pairing code</strong> on {device.name} and type the 6 digits here.
               </p>
               <div className="flex gap-1.5">
                 <Input
@@ -500,7 +502,7 @@ function DeviceTile({
                 className="w-full justify-start gap-2 text-xs"
                 onClick={() => inputRef.current?.click()}
               >
-                <Send className="h-3.5 w-3.5" /> Send File(s) via LocalSend
+                <Send className="h-3.5 w-3.5" /> Send File(s)
               </Button>
               <Button
                 size="sm"
@@ -509,7 +511,7 @@ function DeviceTile({
                 onClick={() => void handleOpenVaultPicker()}
               >
                 <FolderOpen className="h-3.5 w-3.5" />
-                {vaultPickerOpen ? "Hide Vault Files" : "Send Existing Vault File"}
+                {vaultPickerOpen ? "Hide Saved Files" : "Send Existing Vault File"}
               </Button>
 
               {vaultPickerOpen && (
@@ -547,7 +549,7 @@ function DeviceTile({
               )}
 
               <p className="text-[11px] leading-relaxed text-muted-foreground">
-                Drag OS files or Vault rows directly onto this tile to beam over LocalSend v2.
+                You can also drag any file directly onto this device.
               </p>
             </div>
           )}
@@ -708,7 +710,7 @@ export function NearbyDevicesStrip({
       if (res.discovery) setDiscovery(res.discovery);
       void refreshPeers();
       void refreshConnectedDevices();
-      toast.success("Scanned LAN for nearby devices");
+      toast.success("Refreshed nearby devices");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Nearby scan failed");
     } finally {
@@ -784,9 +786,7 @@ export function NearbyDevicesStrip({
         } else {
           setProgressById((p) => ({ ...p, [dev.id]: 100 }));
           toast.success(
-            dev.kind === "client_device"
-              ? `Offered ${sent} file${sent === 1 ? "" : "s"} to ${dev.name}`
-              : dev.kind === "localsend_device"
+            dev.kind === "localsend_device"
               ? `Sent ${sent} file${sent === 1 ? "" : "s"} to ${dev.name} via LocalSend`
               : `Sent ${sent} file${sent === 1 ? "" : "s"} to ${dev.name}`,
             { id: toastId }
@@ -853,7 +853,7 @@ export function NearbyDevicesStrip({
         try {
           if (dev.kind === "client_device") {
             await api.beamFileToDevice(dev.id, vaultFileId);
-            toast.success(`Offered "${vaultFileName}" to ${dev.name}`, { id: toastId });
+            toast.success(`Sent "${vaultFileName}" to ${dev.name}`, { id: toastId });
           } else if (dev.kind === "mesh_node") {
             const res = await api.pushFile(vaultFileId, dev.id);
             toast.success(
@@ -894,7 +894,7 @@ export function NearbyDevicesStrip({
     async (dev: NearbyDevice, code: string) => {
       const targetURL = dev.url || (dev.ip ? `https://${dev.ip}:8443` : "");
       if (!isSafeHTTPURL(targetURL)) {
-        toast.error("Node does not advertise a valid URL to pair with");
+        toast.error("Couldn't find an address for this device.");
         return;
       }
       try {
@@ -929,9 +929,9 @@ export function NearbyDevicesStrip({
         note: isUrl ? undefined : raw,
         target_node_id: dev.id,
       });
-      toast.success(`Beamed to ${dev.name}`);
+      toast.success(`Sent to ${dev.name}`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Beam failed");
+      toast.error(err instanceof Error ? err.message : "Could not send message");
     }
   }, []);
 
@@ -946,7 +946,7 @@ export function NearbyDevicesStrip({
     const ok = await safeCopyText(selfLANURL);
     if (ok) {
       setCopiedLAN(true);
-      toast.success("Copied direct LAN URL");
+      toast.success("Copied Wi-Fi address");
       window.setTimeout(() => setCopiedLAN(false), 1500);
     }
   };
@@ -965,6 +965,7 @@ export function NearbyDevicesStrip({
   return (
     <section
       aria-label="Nearby devices"
+      data-tour="nearby-devices"
       className={cn("rounded-xl border border-border/80 bg-card/60 p-3.5 sm:p-4", className)}
     >
       {/* Non-wrapping header row: Scan Now stays pinned top-right at all viewports */}
@@ -1085,8 +1086,8 @@ export function NearbyDevicesStrip({
                     </p>
                   )}
                   <p>
-                    On macOS, check System Settings → Privacy &amp; Security → Local Network and Network → Firewall →
-                    Options (allow go-share).
+                    On a Mac? Go to <strong>System Settings → Privacy &amp; Security → Local Network</strong> and turn on
+                    Go-Share. If it&apos;s still hidden, allow it under <strong>Network → Firewall</strong>.
                   </p>
                 </div>
               </div>
@@ -1098,7 +1099,7 @@ export function NearbyDevicesStrip({
                 onClick={() => void handleCopyLAN()}
               >
                 {copiedLAN ? <Check className="gs-check-pop h-3 w-3 text-signal-ink" /> : <Copy className="h-3 w-3" />}
-                Copy Direct LAN URL
+                Copy Wi-Fi Link
               </Button>
             </div>
           )}
@@ -1109,7 +1110,7 @@ export function NearbyDevicesStrip({
                 <div className="flex min-w-0 items-center gap-2">
                   <Wifi className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                   <p className="min-w-0 leading-relaxed">
-                    Drag files onto any phone, paired node, or LocalSend tile to beam directly.
+                    Drag any file onto a phone, computer, or LocalSend device to send it right away.
                   </p>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -1139,14 +1140,15 @@ export function NearbyDevicesStrip({
                     ) : (
                       <Copy className="h-3 w-3" />
                     )}
-                    Copy LAN URL
+                    Copy Wi-Fi Link
                   </Button>
                 </div>
               </div>
               {macChecklistOpen && (
                 <p className="border-t border-border/60 pt-2 leading-relaxed">
-                  On macOS, allow Go-Share in <strong>System Settings → Privacy &amp; Security → Local Network</strong>{" "}
-                  and <strong>Network → Firewall → Options</strong> (disable Stealth Mode if blocked).
+                  On a Mac? Go to <strong>System Settings → Privacy &amp; Security → Local Network</strong> and turn on
+                  Go-Share. If it&apos;s still hidden, allow it under <strong>Network → Firewall → Options</strong>{" "}
+                  (disable Stealth Mode if blocked).
                 </p>
               )}
             </div>

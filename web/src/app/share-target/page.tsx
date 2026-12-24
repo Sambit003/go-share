@@ -115,7 +115,7 @@ function ShareTargetWorkspace() {
       }
     );
     toast.success(
-      `Queued ${files.length} shared file${files.length === 1 ? "" : "s"} for ${replicate ? "mesh upload" : "upload"}`
+      `Queued ${files.length} shared file${files.length === 1 ? "" : "s"} for ${replicate ? "sync to all devices" : "upload"}`
     );
     setFiles([]);
     router.push("/");
@@ -132,12 +132,12 @@ function ShareTargetWorkspace() {
         all: true,
       });
       if (res.delivered.length > 0) {
-        toast.success(`Beamed to ${res.delivered.length} paired node${res.delivered.length === 1 ? "" : "s"}`);
+        toast.success(`Sent to ${res.delivered.length} device${res.delivered.length === 1 ? "" : "s"}`);
       } else {
-        toast.error(res.failed[0]?.error || "No paired nodes reachable");
+        toast.error(res.failed[0]?.error || "None of your other devices are reachable right now");
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Beam failed");
+      toast.error(err instanceof Error ? err.message : "Could not send to your other devices");
     } finally {
       setBusy(false);
     }
@@ -154,7 +154,7 @@ function ShareTargetWorkspace() {
     setBusy(true);
     try {
       await api.setClipboardImage(img, 600, true);
-      toast.success("Screenshot sent to encrypted LAN clipboard (10m TTL)");
+      toast.success("Screenshot added to Shared Clipboard (clears in 10 min)");
       router.push("/clipboard");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Clipboard image sync failed");
@@ -174,7 +174,7 @@ function ShareTargetWorkspace() {
     setBusy(true);
     try {
       await api.setClipboard(content, 600, true);
-      toast.success("Copied to encrypted LAN RAM clipboard (10m TTL)");
+      toast.success("Added to Shared Clipboard (clears in 10 min)");
       router.push("/clipboard");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Clipboard update failed");
@@ -189,7 +189,7 @@ function ShareTargetWorkspace() {
         <div className="min-w-0">
           <h1 className="font-display text-2xl font-semibold tracking-[-0.035em]">Incoming Share</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Received from your device&apos;s OS Share Sheet — upload to your vault or beam across your LAN mesh.
+            Ready to save to your files, copy to your Shared Clipboard, or send to your other devices.
           </p>
         </div>
         <Button variant="outline" size="sm" asChild>
@@ -208,8 +208,8 @@ function ShareTargetWorkspace() {
           <FileUp className="mx-auto h-7 w-7 text-muted-foreground" />
           <p className="text-sm font-medium text-foreground">No pending shared items</p>
           <p className="mx-auto max-w-md text-xs text-muted-foreground">
-            Install Go-Share as a PWA on Android or Chrome (Add to Home Screen), then tap{" "}
-            <strong>Share → Go-Share</strong> from Photos, Files, or your browser to drop items directly here.
+            Add Go-Share to your home screen on Android or Chrome, then choose{" "}
+            <strong>Share → Go-Share</strong> from Photos, Files, or your browser to send items directly here.
           </p>
         </div>
       ) : (
@@ -229,15 +229,15 @@ function ShareTargetWorkspace() {
                   </Button>
                   {singleClipboardImage && (
                     <Button variant="outline" size="sm" disabled={busy} onClick={() => void handleSendImageToClipboard()}>
-                      <ClipboardCopy className="h-3.5 w-3.5" /> Send to LAN Clipboard
+                      <ClipboardCopy className="h-3.5 w-3.5" /> Send to Clipboard
                     </Button>
                   )}
                   <Button size="sm" onClick={() => handleUploadToVault(false)}>
-                    <Upload className="h-3.5 w-3.5" /> Upload to Vault
+                    <Upload className="h-3.5 w-3.5" /> Save to Vault
                   </Button>
                   {pairedCount > 0 && (
                     <Button variant="outline" size="sm" onClick={() => handleUploadToVault(true)}>
-                      <Send className="h-3.5 w-3.5" /> Upload &amp; Sync All
+                      <Send className="h-3.5 w-3.5" /> Save to All Devices
                     </Button>
                   )}
                 </div>
@@ -282,11 +282,11 @@ function ShareTargetWorkspace() {
               <div className="flex flex-wrap gap-2">
                 {pairedCount > 0 && (
                   <Button size="sm" disabled={busy} onClick={() => void handleBeamLink()}>
-                    <Send className="h-3.5 w-3.5" /> Beam to {pairedCount} Paired Node{pairedCount === 1 ? "" : "s"}
+                    <Send className="h-3.5 w-3.5" /> Send to {pairedCount} Device{pairedCount === 1 ? "" : "s"}
                   </Button>
                 )}
                 <Button variant="outline" size="sm" disabled={busy} onClick={() => void handleSendToClipboard()}>
-                  <ClipboardCopy className="h-3.5 w-3.5" /> Send to LAN Clipboard
+                  <ClipboardCopy className="h-3.5 w-3.5" /> Send to Clipboard
                 </Button>
               </div>
             </section>

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/mldsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
@@ -37,6 +38,9 @@ const (
 
 	// DefaultPeerDirectoryTTL is the default validity lifetime for a signed PeerDirectoryRecord.
 	DefaultPeerDirectoryTTL = 24 * time.Hour
+
+	// MaxPeerDirectoryTTL is the hard maximum validity lifetime permitted on any PeerDirectoryRecord.
+	MaxPeerDirectoryTTL = 24 * time.Hour
 
 	// MaxPeerDirectoryClockSkew bounds future IssuedAt drift when verifying peer directory records.
 	MaxPeerDirectoryClockSkew = 5 * time.Minute
@@ -178,7 +182,7 @@ func SplitPeerEndpoints(urls []string, defaultPort string) (lanAddrs []string, o
 			}
 			if lan.ContainsAddr(lan.OverlayCIDRs(), addr) {
 				ovSet[hp] = struct{}{}
-			} else {
+			} else if addr.IsPrivate() {
 				lanSet[hp] = struct{}{}
 			}
 			continue
@@ -257,29 +261,71 @@ func hasForbiddenCanonicalChars(s string) bool {
 	return strings.ContainsAny(s, "\r\n,")
 }
 
-func validatePeerEndpointAddr(raw string) error {
+func deriveNodeIDFromMLDSA87PubKey(pubKeyBytes []byte) (string, error) {
+	if _, err := mldsa.NewPublicKey(mldsa.MLDSA87(), pubKeyBytes); err != nil {
+		return "", err
+	}
+	sum := sha512.Sum384(pubKeyBytes)
+	return hex.EncodeToString(sum[:8]), nil
+}
+
+func parsePeerEndpointAddr(raw string) (netip.Addr, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return errors.New("endpoint address must not be empty")
+		return netip.Addr{}, errors.New("endpoint address must not be empty")
 	}
 	if hasForbiddenCanonicalChars(s) {
-		return errors.New("endpoint address contains forbidden canonical characters")
+		return netip.Addr{}, errors.New("endpoint address contains forbidden canonical characters")
 	}
 	host, portStr, err := net.SplitHostPort(s)
 	if err != nil {
-		return fmt.Errorf("endpoint address %q must be host:port: %w", s, err)
+		return netip.Addr{}, fmt.Errorf("endpoint address %q must be host:port: %w", s, err)
 	}
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
-		return fmt.Errorf("endpoint address %q host must be a valid IP literal: %w", s, err)
+		return netip.Addr{}, fmt.Errorf("endpoint address %q host must be a valid IP literal: %w", s, err)
 	}
 	unmapped := addr.Unmap()
-	if unmapped.IsUnspecified() || unmapped.IsMulticast() {
-		return fmt.Errorf("endpoint address %q must not be unspecified or multicast", s)
+	if !unmapped.IsValid() || unmapped.IsUnspecified() || unmapped.IsMulticast() {
+		return netip.Addr{}, fmt.Errorf("endpoint address %q must not be unspecified or multicast", s)
+	}
+	if unmapped.IsLoopback() {
+		return netip.Addr{}, fmt.Errorf("endpoint address %q must not be a loopback address", s)
+	}
+	if unmapped.IsLinkLocalUnicast() || unmapped.IsLinkLocalMulticast() {
+		return netip.Addr{}, fmt.Errorf("endpoint address %q must not be link-local or cloud metadata", s)
+	}
+	if unmapped.Is4() {
+		b := unmapped.As4()
+		if b[0] == 0 || b == [4]byte{255, 255, 255, 255} {
+			return netip.Addr{}, fmt.Errorf("endpoint address %q must not be zero-network or broadcast", s)
+		}
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
-		return fmt.Errorf("endpoint address %q must have a valid numeric port (1..65535)", s)
+		return netip.Addr{}, fmt.Errorf("endpoint address %q must have a valid numeric port (1..65535)", s)
+	}
+	return unmapped, nil
+}
+
+func validatePeerLANEndpointAddr(raw string) error {
+	addr, err := parsePeerEndpointAddr(raw)
+	if err != nil {
+		return err
+	}
+	if !addr.IsPrivate() || lan.ContainsAddr(lan.OverlayCIDRs(), addr) {
+		return fmt.Errorf("LAN endpoint %q must be a private RFC 1918 or RFC 4193 LAN address", strings.TrimSpace(raw))
+	}
+	return nil
+}
+
+func validatePeerOverlayEndpointAddr(raw string) error {
+	addr, err := parsePeerEndpointAddr(raw)
+	if err != nil {
+		return err
+	}
+	if !lan.ContainsAddr(lan.OverlayCIDRs(), addr) && !(addr.Is6() && addr.IsPrivate()) {
+		return fmt.Errorf("overlay endpoint %q must be a valid WAN overlay (CGNAT/ULA) address", strings.TrimSpace(raw))
 	}
 	return nil
 }
@@ -301,12 +347,12 @@ func validatePeerDirectoryFields(rec PeerDirectoryRecord) error {
 		return errors.New("overlay_fqdn must be a valid .ts.net or .internal hostname")
 	}
 	for _, a := range rec.LANAddrs {
-		if err := validatePeerEndpointAddr(a); err != nil {
+		if err := validatePeerLANEndpointAddr(a); err != nil {
 			return fmt.Errorf("invalid lan_addrs entry: %w", err)
 		}
 	}
 	for _, a := range rec.OverlayAddrs {
-		if err := validatePeerEndpointAddr(a); err != nil {
+		if err := validatePeerOverlayEndpointAddr(a); err != nil {
 			return fmt.Errorf("invalid overlay_addrs entry: %w", err)
 		}
 	}
@@ -409,6 +455,9 @@ func SignPeerDirectoryRecord(signer crypto.Signer, rec *PeerDirectoryRecord) err
 	if !rec.ExpiresAt.After(rec.IssuedAt) {
 		return errors.New("expires_at must be after issued_at")
 	}
+	if rec.ExpiresAt.Sub(rec.IssuedAt) > MaxPeerDirectoryTTL {
+		return fmt.Errorf("expires_at exceeds maximum allowed TTL (%s)", MaxPeerDirectoryTTL)
+	}
 	if err := validatePeerDirectoryFields(*rec); err != nil {
 		return err
 	}
@@ -447,6 +496,13 @@ func VerifyPeerDirectoryRecord(rec PeerDirectoryRecord, pubKeyBytes []byte, now 
 	if len(pubKeyBytes) == 0 {
 		return fmt.Errorf("%w: empty public key", ErrInvalidPeerSignature)
 	}
+	derivedID, err := deriveNodeIDFromMLDSA87PubKey(pubKeyBytes)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidPeerSignature, err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(rec.NodeID), derivedID) {
+		return fmt.Errorf("%w: record node_id %q does not match ML-DSA-87 public key ID %q", ErrInvalidPeerSignature, rec.NodeID, derivedID)
+	}
 	if err := validatePeerDirectoryFields(rec); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidPeerSignature, err)
 	}
@@ -473,6 +529,12 @@ func VerifyPeerDirectoryRecord(rec PeerDirectoryRecord, pubKeyBytes []byte, now 
 	}
 	if rec.IssuedAt.UTC().After(now.Add(MaxPeerDirectoryClockSkew)) {
 		return fmt.Errorf("%w: issued_at is in the future", ErrPeerRecordExpired)
+	}
+	if rec.ExpiresAt.UTC().Sub(rec.IssuedAt.UTC()) > MaxPeerDirectoryTTL {
+		return fmt.Errorf("%w: record lifetime exceeds maximum %s", ErrPeerRecordExpired, MaxPeerDirectoryTTL)
+	}
+	if rec.ExpiresAt.UTC().After(now.Add(MaxPeerDirectoryTTL + MaxPeerDirectoryClockSkew)) {
+		return fmt.Errorf("%w: expires_at exceeds maximum %s window from now", ErrPeerRecordExpired, MaxPeerDirectoryTTL)
 	}
 	return nil
 }
@@ -561,14 +623,19 @@ func (s *PeerDirectoryStore) SetClock(fn func() time.Time) {
 	s.mu.Unlock()
 }
 
-// PinPeerKey registers a trusted peer's raw ML-DSA-87 public key for signature verification.
+// PinPeerKey registers a trusted peer's raw ML-DSA-87 public key for signature verification,
+// strictly enforcing self-certifying NodeID == hex(SHA-384(pubKey)[:8]).
 func (s *PeerDirectoryStore) PinPeerKey(nodeID string, pubKeyBytes []byte) error {
 	id := strings.ToLower(strings.TrimSpace(nodeID))
 	if id == "" {
 		return errors.New("node_id is required")
 	}
-	if _, err := mldsa.NewPublicKey(mldsa.MLDSA87(), pubKeyBytes); err != nil {
+	derivedID, err := deriveNodeIDFromMLDSA87PubKey(pubKeyBytes)
+	if err != nil {
 		return fmt.Errorf("invalid ML-DSA-87 public key for %s: %w", id, err)
+	}
+	if id != derivedID {
+		return fmt.Errorf("%w: node_id %q does not match ML-DSA-87 public key ID %q", ErrInvalidPeerSignature, id, derivedID)
 	}
 	s.mu.Lock()
 	s.pinnedKeys[id] = append([]byte(nil), pubKeyBytes...)
@@ -576,16 +643,19 @@ func (s *PeerDirectoryStore) PinPeerKey(nodeID string, pubKeyBytes []byte) error
 	return nil
 }
 
-// PinPeerKeyIfAbsent registers a peer's ML-DSA-87 public key only if no key is pinned yet for nodeID.
+// PinPeerKeyIfAbsent registers a peer's ML-DSA-87 public key only if no key is pinned yet for nodeID,
+// strictly enforcing NodeID == hex(SHA-384(pubKey)[:8]).
 // If a different key is already pinned for nodeID, ErrPeerKeyMismatch is returned.
 func (s *PeerDirectoryStore) PinPeerKeyIfAbsent(nodeID string, pubKeyBytes []byte) error {
 	id := strings.ToLower(strings.TrimSpace(nodeID))
 	if id == "" {
 		return errors.New("node_id is required")
 	}
-	if _, err := mldsa.NewPublicKey(mldsa.MLDSA87(), pubKeyBytes); err != nil {
+	derivedID, err := deriveNodeIDFromMLDSA87PubKey(pubKeyBytes)
+	if err != nil {
 		return fmt.Errorf("invalid ML-DSA-87 public key for %s: %w", id, err)
 	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if existing, ok := s.pinnedKeys[id]; ok {
@@ -593,6 +663,9 @@ func (s *PeerDirectoryStore) PinPeerKeyIfAbsent(nodeID string, pubKeyBytes []byt
 			return ErrPeerKeyMismatch
 		}
 		return nil
+	}
+	if id != derivedID {
+		return fmt.Errorf("%w: node_id %q does not match ML-DSA-87 public key ID %q", ErrInvalidPeerSignature, id, derivedID)
 	}
 	s.pinnedKeys[id] = append([]byte(nil), pubKeyBytes...)
 	return nil

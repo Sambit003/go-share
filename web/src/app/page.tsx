@@ -9,6 +9,7 @@ import {
   ArrowUpDown,
   Check,
   ChevronRight,
+  Compass,
   Copy,
   Download,
   Folder,
@@ -36,6 +37,7 @@ import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { FileGridCard, FileTableRow, FileTypeIcon } from "@/components/file-list-items";
 import { FolderKindIcon } from "@/components/folder-icon";
+import { GettingStartedStrip } from "@/components/getting-started-strip";
 import { MiddleTruncate } from "@/components/middle-truncate";
 import { DiscoveryStatusPill, NearbyDevicesStrip } from "@/components/nearby-devices-strip";
 import { useAuth, useDevices, useMesh, useSecurityUX, useSSE, useUploadActions } from "@/components/providers";
@@ -161,6 +163,13 @@ function FilesWorkspace() {
     }
     prevRemoteCountRef.current = remoteDeviceCount;
   }, [remoteDeviceCount]);
+
+  // Allow the interactive product tour to expand Nearby Devices automatically if collapsed.
+  React.useEffect(() => {
+    const onExpandNearby = () => setNearbyExpanded(true);
+    window.addEventListener("goshare:expand-nearby", onExpandNearby);
+    return () => window.removeEventListener("goshare:expand-nearby", onExpandNearby);
+  }, []);
 
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const folderInputRef = React.useRef<HTMLInputElement>(null);
@@ -333,7 +342,7 @@ function FilesWorkspace() {
       if (entries.length === 0) return;
       if (encMode === "passphrase" && passphrase.length < 8) {
         setShowUploadOpts(true);
-        toast.error("Passphrase must be at least 8 characters for zero-knowledge encryption");
+        toast.error("Choose a passphrase of at least 8 characters to lock this file.");
         return;
       }
       const syncPolicy: SyncPolicy = autoReplicate ? "replicate" : "local";
@@ -344,7 +353,7 @@ function FilesWorkspace() {
         })),
         { encryptionMode: encMode, passphrase, description: uploadDesc.trim(), syncPolicy }
       );
-      toast.info(`Queued ${entries.length} file${entries.length > 1 ? "s" : ""} for encrypted upload`);
+      toast.info(`Queued ${entries.length} file${entries.length > 1 ? "s" : ""} for upload`);
     },
     [encMode, passphrase, autoReplicate, folder, uploadDesc, enqueueUploads]
   );
@@ -509,9 +518,9 @@ function FilesWorkspace() {
         toast.error("Clipboard unavailable on this origin");
         return;
       }
-      toast.success(`Copied direct stream URL for "${f.name}" (paste into VLC / MPV)`);
+      toast.success(`Copied video link for "${f.name}" (paste into VLC or another player)`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not generate stream URL");
+      toast.error(err instanceof Error ? err.message : "Could not create video link");
     }
   }, []);
 
@@ -576,9 +585,9 @@ function FilesWorkspace() {
       }
       const blob = await resp.blob();
       downloadBlobSafely(blob, `${folder ? folder.split("/").pop() : "go-share-archive"}.zip`);
-      toast.success("Streaming decrypted ZIP archive downloaded");
+      toast.success("ZIP folder downloaded");
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "ZIP archive failed");
+      toast.error(err instanceof Error ? err.message : "ZIP download failed");
     }
   }, [folder]);
 
@@ -587,13 +596,13 @@ function FilesWorkspace() {
       try {
         const res = await api.pushFile(f.id, targetNodeId);
         if (res.queued) {
-          toast.info(`Peer offline — queued "${f.name}" for ${peerDisplayName(targetNodeId)}`);
+          toast.info(`${peerDisplayName(targetNodeId)} is offline — "${f.name}" will send when it reconnects`);
         } else {
           toast.success(`Sent "${f.name}" to ${peerDisplayName(targetNodeId)}`);
           void loadFiles();
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Push failed");
+        toast.error(err instanceof Error ? err.message : "Could not send file");
       }
     },
     [peerDisplayName, loadFiles]
@@ -608,11 +617,11 @@ function FilesWorkspace() {
         const skippedN = res.skipped?.length || 0;
         const failedN = res.failed?.length || 0;
         if (res.total_peers === 0) {
-          toast.info("No paired nodes available to broadcast to");
+          toast.info("Connect another device first to send files to all of them.");
           return;
         }
         if (pushedN === 0 && queuedN === 0 && failedN === 0 && skippedN > 0) {
-          toast.info(`"${f.name}" is already replicated on all ${skippedN} paired node${skippedN === 1 ? "" : "s"}`);
+          toast.info(`"${f.name}" is already on all ${skippedN} of your device${skippedN === 1 ? "" : "s"}`);
           return;
         }
         const parts: string[] = [];
@@ -620,13 +629,13 @@ function FilesWorkspace() {
         if (queuedN > 0) parts.push(`queued for ${queuedN} offline`);
         if (failedN > 0) parts.push(`${failedN} failed`);
         if (failedN > 0 && pushedN === 0 && queuedN === 0) {
-          toast.error(`Broadcast failed for "${f.name}" (${res.failed[0]?.error || "peer error"})`);
+          toast.error(`Couldn't send "${f.name}" to all devices`);
         } else {
-          toast.success(`Broadcast "${f.name}" — ${parts.join(" · ")}`);
+          toast.success(`Sent "${f.name}" — ${parts.join(" · ")}`);
         }
         void loadFiles();
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Broadcast failed");
+        toast.error(err instanceof Error ? err.message : "Couldn't send to all devices");
       }
     },
     [loadFiles]
@@ -644,7 +653,7 @@ function FilesWorkspace() {
         // continue
       }
     }
-    toast.success(`Pushed ${sent} of ${picked.length} file(s) to ${peerDisplayName(targetNodeId)}`);
+    toast.success(`Sent ${sent} of ${picked.length} file(s) to ${peerDisplayName(targetNodeId)}`);
     setSelectedIds(new Set());
     void loadFiles();
   };
@@ -666,12 +675,12 @@ function FilesWorkspace() {
       }
     }
     const parts: string[] = [];
-    if (totalPushed > 0) parts.push(`${totalPushed} replica${totalPushed === 1 ? "" : "s"} sent`);
+    if (totalPushed > 0) parts.push(`${totalPushed} copied`);
     if (totalQueued > 0) parts.push(`${totalQueued} queued offline`);
     toast.success(
       parts.length > 0
-        ? `Broadcast ${okFiles} file${okFiles === 1 ? "" : "s"} — ${parts.join(" · ")}`
-        : `All ${okFiles} file${okFiles === 1 ? "" : "s"} already synced across paired nodes`
+        ? `Sent ${okFiles} file${okFiles === 1 ? "" : "s"} — ${parts.join(" · ")}`
+        : `All ${okFiles} file${okFiles === 1 ? "" : "s"} already on all your devices`
     );
     setSelectedIds(new Set());
     void loadFiles();
@@ -777,10 +786,10 @@ function FilesWorkspace() {
     async (f: FileRecord) => {
       try {
         await api.evictLocalCopy(f.id);
-        toast.success(`Freed ${formatBytes(f.size)} locally — "${f.name}" remains downloadable from paired peer`);
+        toast.success(`Freed ${formatBytes(f.size)} on this device — you can still download "${f.name}" from your other device`);
         void loadFiles();
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Could not evict local copy");
+        toast.error(err instanceof Error ? err.message : "Could not free up local space");
       }
     },
     [loadFiles]
@@ -908,8 +917,8 @@ function FilesWorkspace() {
   const hasMoreFiles = scope !== "trash" && files.length < totalFiles;
   const remainingCount = Math.max(0, totalFiles - files.length);
 
-  const encLabel = encMode === "managed" ? "Managed" : encMode === "passphrase" ? "Passphrase" : "Unencrypted";
-  const optsSummary = autoReplicate ? `${encLabel} · Sync` : encLabel;
+  const encLabel = encMode === "managed" ? "Auto-Encrypted" : encMode === "passphrase" ? "Passphrase-Locked" : "Unencrypted";
+  const optsSummary = autoReplicate ? `${encLabel} · All Devices` : encLabel;
   const hasCustomOpts = encMode !== "managed" || autoReplicate || uploadDesc.trim().length > 0;
 
   const userEmail = user?.email || "you@lan.local";
@@ -929,11 +938,11 @@ function FilesWorkspace() {
 
   let headerSubtitle: string;
   if (loading) {
-    headerSubtitle = "Loading encrypted vault...";
+    headerSubtitle = "Loading your files...";
   } else if (scope === "trash") {
     headerSubtitle = `${trashFiles.length} ${trashFiles.length === 1 ? "item" : "items"} in Trash · ${formatBytes(trashBytes)} · purged after 7 days`;
   } else if (totalFiles === 0 && !isFilteredEmpty) {
-    headerSubtitle = "Zero cloud. Every transfer encrypted on your own network.";
+    headerSubtitle = "Private files on your own Wi-Fi. Never uploaded to the cloud.";
   } else if (hasMoreFiles) {
     headerSubtitle = `${totalFiles} items (showing ${files.length}) · ${formatBytes(totalBytes)} loaded`;
   } else {
@@ -1001,7 +1010,8 @@ function FilesWorkspace() {
             <p className="mt-1.5 inline-flex items-center gap-1.5 text-xs text-muted-foreground">
               <Lock className="h-3 w-3 shrink-0" />
               <span>
-                {encLabel} encryption{autoReplicate ? " · auto-replicate enabled" : ""}
+                {encLabel}
+                {autoReplicate ? " · copying to all my devices" : ""}
               </span>
             </p>
           </div>
@@ -1030,24 +1040,36 @@ function FilesWorkspace() {
                 <span>{optsSummary}</span>
               </Button>
             </PopoverTrigger>
-            <PopoverContent align="end" className="space-y-4">
+            <PopoverContent align="end" className="w-[min(21rem,calc(100vw-1.5rem))] space-y-4">
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <label className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                    Encryption
+                    File Protection
                   </label>
                   <span className="text-[11px] text-muted-foreground">
-                    {encMode === "managed" && "AES-256-GCM"}
-                    {encMode === "passphrase" && "Zero-Knowledge"}
-                    {encMode === "none" && "Plaintext"}
+                    {encMode === "managed" && "Automatic"}
+                    {encMode === "passphrase" && "Extra passphrase"}
+                    {encMode === "none" && "No lock"}
                   </span>
                 </div>
-                <div className="grid grid-cols-3 rounded-lg border border-border/80 bg-secondary/40 p-0.5 text-xs">
+                <div className="space-y-1 rounded-lg border border-border/80 bg-secondary/40 p-1 text-xs">
                   {(
                     [
-                      { value: "managed", label: "Managed" },
-                      { value: "passphrase", label: "Passphrase" },
-                      { value: "none", label: "None" },
+                      {
+                        value: "managed",
+                        label: "Auto-Encrypted",
+                        hint: "Protected automatically (default)",
+                      },
+                      {
+                        value: "passphrase",
+                        label: "Passphrase-Locked",
+                        hint: "Only opens with your secret passphrase",
+                      },
+                      {
+                        value: "none",
+                        label: "Unencrypted",
+                        hint: "Best only for public or non-sensitive files",
+                      },
                     ] as const
                   ).map((opt) => (
                     <button
@@ -1055,13 +1077,14 @@ function FilesWorkspace() {
                       type="button"
                       onClick={() => setEncMode(opt.value)}
                       className={cn(
-                        "rounded-md py-1.5 text-center font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.97]",
+                        "flex min-h-[38px] w-full flex-col items-start rounded-md px-2.5 py-1.5 text-left transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98] sm:min-h-[34px]",
                         encMode === opt.value
                           ? "border border-border/80 bg-background text-foreground"
-                          : "text-muted-foreground hover:text-foreground"
+                          : "border border-transparent text-muted-foreground hover:text-foreground"
                       )}
                     >
-                      {opt.label}
+                      <span className="font-medium leading-tight">{opt.label}</span>
+                      <span className="text-[10px] leading-tight text-muted-foreground">{opt.hint}</span>
                     </button>
                   ))}
                 </div>
@@ -1096,11 +1119,21 @@ function FilesWorkspace() {
 
               <div className="flex items-center justify-between gap-4 border-t border-border/60 pt-3.5">
                 <div className="min-w-0 space-y-0.5">
-                  <p className="text-xs font-medium text-foreground">Auto-replicate to LAN</p>
-                  <p className="text-[11px] text-muted-foreground">ML-KEM-1024 HPKE with offline queue</p>
+                  <p className="text-xs font-medium text-foreground">Copy to all my devices</p>
+                  <p className="text-[11px] text-muted-foreground">Syncs automatically when devices reconnect</p>
                 </div>
                 <Switch checked={autoReplicate} onCheckedChange={setAutoReplicate} />
               </div>
+
+              <details className="border-t border-border/60 pt-2.5 text-[11px] text-muted-foreground">
+                <summary className="cursor-pointer select-none font-medium text-muted-foreground hover:text-foreground">
+                  Technical details
+                </summary>
+                <p className="mt-1.5 leading-relaxed">
+                  Auto-Encrypted uses AES-256-GCM managed keys. Passphrase-Locked uses zero-knowledge passphrase
+                  encryption. Device sync uses ML-KEM-1024 HPKE with an offline queue.
+                </p>
+              </details>
             </PopoverContent>
           </Popover>
 
@@ -1110,11 +1143,24 @@ function FilesWorkspace() {
           <Button variant="outline" size="sm" className="h-9 sm:h-8" onClick={() => folderInputRef.current?.click()}>
             <FolderUp className="h-4 w-4" /> Folder
           </Button>
-          <Button size="sm" className="h-9 sm:h-8" onClick={() => fileInputRef.current?.click()}>
+          <Button
+            size="sm"
+            className="h-9 sm:h-8"
+            data-tour="vault-upload"
+            onClick={() => fileInputRef.current?.click()}
+          >
             <UploadCloud className="h-4 w-4" /> Upload
           </Button>
         </div>
       </div>
+
+      {/* Dismissible 3-Step Getting-Started Checklist */}
+      {scope === "mesh" && !folder && !debouncedQuery && (
+        <GettingStartedStrip
+          totalFiles={totalFiles}
+          onUploadClick={() => fileInputRef.current?.click()}
+        />
+      )}
 
       {/* Collapsible Nearby Devices Strip — defaults collapsed when 0 remote devices so Vault sits above the fold */}
       {nearbyExpanded ? (
@@ -1122,6 +1168,7 @@ function FilesWorkspace() {
       ) : (
         <section
           aria-label="Nearby devices"
+          data-tour="nearby-devices"
           className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-card/60 px-3.5 py-2 sm:px-4"
         >
           <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -1165,7 +1212,7 @@ function FilesWorkspace() {
                   scope === "mesh" ? "border border-border/80 bg-background text-foreground" : "text-muted-foreground hover:text-foreground"
                 )}
               >
-                All Mesh
+                All Devices
               </button>
               <button
                 type="button"
@@ -1175,7 +1222,7 @@ function FilesWorkspace() {
                   scope === "local" ? "border border-border/80 bg-background text-foreground" : "text-muted-foreground hover:text-foreground"
                 )}
               >
-                This Node
+                This Device
               </button>
               <button
                 type="button"
@@ -1443,14 +1490,14 @@ function FilesWorkspace() {
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button variant="outline" size="sm" className="h-10 text-xs sm:h-8">
-                    <Send className="h-3.5 w-3.5" /> Push to Node
+                    <Send className="h-3.5 w-3.5" /> Send to Device
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  <DropdownMenuLabel>Send Encrypted Replicas</DropdownMenuLabel>
+                  <DropdownMenuLabel>Send a copy to</DropdownMenuLabel>
                   <DropdownMenuItem onClick={handleBatchBroadcast}>
                     <Radio className="h-3.5 w-3.5 text-foreground" />
-                    <span className="font-medium">Broadcast to All Nodes ({pairedPeers.length})</span>
+                    <span className="font-medium">All My Devices ({pairedPeers.length})</span>
                   </DropdownMenuItem>
                   <DropdownMenuSeparator />
                   {pairedPeers.map((p) => (
@@ -1491,27 +1538,32 @@ function FilesWorkspace() {
 
       {/* Level 3: Primary File Surface */}
       {!loading && scope !== "trash" && files.length === 0 && !isFilteredEmpty ? (
-        <div className="space-y-4">
+        <div data-tour="vault-area" className="space-y-4">
           <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border/90 bg-card px-5 py-9 text-center">
             <UploadCloud className="h-8 w-8 text-foreground" />
             <h2 className="mt-3 font-display text-base font-semibold tracking-[-0.025em] text-foreground">
-              Your encrypted vault is ready
+              Your private space is ready
             </h2>
             <p className="mt-1 max-w-sm text-xs leading-relaxed text-muted-foreground">
-              Drop files or folders anywhere on this window, beam from a connected phone, or mount this vault as a
-              network drive.
+              Drop files or folders anywhere on this window to store them privately on your own Wi-Fi — or pick a file
+              below.
             </p>
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-              <Button size="sm" className="h-10 sm:h-8" onClick={() => fileInputRef.current?.click()}>
-                <UploadCloud className="h-3.5 w-3.5" /> Upload Files
+              <Button size="sm" className="h-11 sm:h-8" onClick={() => fileInputRef.current?.click()}>
+                <UploadCloud className="h-3.5 w-3.5" /> Upload from this device
               </Button>
-              <Button size="sm" variant="ghost" className="h-10 text-muted-foreground sm:h-8" onClick={() => folderInputRef.current?.click()}>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-11 text-muted-foreground sm:h-8"
+                onClick={() => folderInputRef.current?.click()}
+              >
                 <FolderUp className="h-3.5 w-3.5" /> or Upload Folder
               </Button>
             </div>
           </div>
 
-          {/* 3 Distinct, Non-Overlapping Quick-Start Cards */}
+          {/* 3 Calm Consumer Quick-Start Actions */}
           <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
             <button
               type="button"
@@ -1526,9 +1578,9 @@ function FilesWorkspace() {
                 <Smartphone className="h-4 w-4" />
               </span>
               <div>
-                <p className="text-xs font-semibold text-foreground">Drop from Phone</p>
+                <p className="text-xs font-semibold text-foreground">Scan QR to send from phone</p>
                 <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-                  Scan a single-use QR to sign in on iOS or Android and beam files in 1 tap.
+                  Scan a QR code with your phone camera to connect and send files in 1 tap.
                 </p>
               </div>
             </button>
@@ -1542,59 +1594,78 @@ function FilesWorkspace() {
                 <ImageUp className="h-4 w-4" />
               </span>
               <div>
-                <p className="text-xs font-semibold text-foreground">Camera Roll LAN Backup</p>
+                <p className="text-xs font-semibold text-foreground">Back up photos</p>
                 <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-                  SHA-384 local deduplication skips duplicates and streams only new photos &amp; videos.
+                  Skips duplicate photos automatically and only copies new photos &amp; videos over Wi-Fi.
                 </p>
               </div>
             </button>
 
-            <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-border/80 bg-card p-4 text-left">
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
-                    <HardDrive className="h-4 w-4" />
-                  </span>
-                  <div className="inline-flex rounded-md border border-border/80 bg-secondary/40 p-0.5 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => setQuickConnectTab("cli")}
-                      className={cn(
-                        "rounded px-2 py-0.5 font-medium transition-colors",
-                        quickConnectTab === "cli" ? "border border-border/80 bg-background text-foreground" : "text-muted-foreground"
-                      )}
-                    >
-                      CLI
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setQuickConnectTab("webdav")}
-                      className={cn(
-                        "rounded px-2 py-0.5 font-medium transition-colors",
-                        quickConnectTab === "webdav" ? "border border-border/80 bg-background text-foreground" : "text-muted-foreground"
-                      )}
-                    >
-                      WebDAV
-                    </button>
-                  </div>
-                </div>
-                <div>
-                  <p className="text-xs font-semibold text-foreground">WebDAV Drive / CLI Login</p>
-                  <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-                    {quickConnectTab === "cli" ? (
-                      <>
-                        Pre-filled for{" "}
-                        <span
-                          className={cn("break-all font-mono text-foreground", privacyMode && "select-none blur-[5px]")}
-                          title={privacyMode ? undefined : userEmail}
-                        >
-                          {userEmail}
-                        </span>
-                      </>
-                    ) : (
-                      "Mount in Finder, Windows Explorer, or rclone using your account password."
+            <button
+              type="button"
+              onClick={() => {
+                if (typeof window !== "undefined") {
+                  window.dispatchEvent(new Event("goshare:start-tour"));
+                }
+              }}
+              className="flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-card p-4 text-left transition-[border-color,background-color,transform] duration-150 ease-out-quint hover:border-foreground/35 hover:bg-secondary/35 active:scale-[0.99]"
+            >
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
+                <Compass className="h-4 w-4" />
+              </span>
+              <div>
+                <p className="text-xs font-semibold text-foreground">Take a 45-second tour</p>
+                <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
+                  See how to share with your phone, drop files with guests, and sync your clipboard.
+                </p>
+              </div>
+            </button>
+          </div>
+
+          {/* Tucked Technical Mount / Terminal Disclosure */}
+          <details className="rounded-xl border border-border/70 bg-card/60 px-4 py-2 text-xs">
+            <summary className="flex min-h-[38px] cursor-pointer select-none items-center gap-2 font-medium text-muted-foreground hover:text-foreground sm:min-h-[32px]">
+              <HardDrive className="h-3.5 w-3.5 shrink-0" />
+              <span>Open as a computer drive or connect from terminal (advanced)</span>
+            </summary>
+            <div className="mt-2 space-y-2.5 border-t border-border/60 pb-2 pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  {quickConnectTab === "cli" ? (
+                    <>
+                      Sign in from the terminal as{" "}
+                      <span
+                        className={cn("break-all font-mono text-foreground", privacyMode && "select-none blur-[5px]")}
+                        title={privacyMode ? undefined : userEmail}
+                      >
+                        {userEmail}
+                      </span>
+                    </>
+                  ) : (
+                    "Browse these files in Finder, Windows Explorer, or iPhone Files using your Go-Share email and password."
+                  )}
+                </p>
+                <div className="inline-flex rounded-md border border-border/80 bg-secondary/40 p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setQuickConnectTab("cli")}
+                    className={cn(
+                      "rounded px-2 py-0.5 font-medium transition-colors",
+                      quickConnectTab === "cli" ? "border border-border/80 bg-background text-foreground" : "text-muted-foreground"
                     )}
-                  </p>
+                  >
+                    Terminal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setQuickConnectTab("webdav")}
+                    className={cn(
+                      "rounded px-2 py-0.5 font-medium transition-colors",
+                      quickConnectTab === "webdav" ? "border border-border/80 bg-background text-foreground" : "text-muted-foreground"
+                    )}
+                  >
+                    Computer Drive
+                  </button>
                 </div>
               </div>
               <div className="flex items-center justify-between gap-1.5 rounded-lg border border-border/70 bg-background/60 px-2.5 py-1.5">
@@ -1617,7 +1688,7 @@ function FilesWorkspace() {
                       if (ok) {
                         setCopiedQuickCmd(true);
                         toast.success(
-                          quickConnectTab === "cli" ? "Copied CLI login command" : "Copied WebDAV drive URL"
+                          quickConnectTab === "cli" ? "Copied terminal login command" : "Copied computer drive address"
                         );
                         window.setTimeout(() => setCopiedQuickCmd(false), 1600);
                       } else {
@@ -1625,7 +1696,7 @@ function FilesWorkspace() {
                       }
                     });
                   }}
-                  aria-label={quickConnectTab === "cli" ? "Copy CLI login command" : "Copy WebDAV drive URL"}
+                  aria-label={quickConnectTab === "cli" ? "Copy terminal login command" : "Copy computer drive address"}
                 >
                   {copiedQuickCmd ? (
                     <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
@@ -1635,10 +1706,10 @@ function FilesWorkspace() {
                 </Button>
               </div>
             </div>
-          </div>
+          </details>
         </div>
       ) : (
-      <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
+      <div data-tour="vault-area" className="overflow-hidden rounded-xl border border-border/80 bg-card">
         {loading ? (
           <div className="space-y-3 p-5">
             <Skeleton className="h-9 w-full" />
@@ -1651,7 +1722,7 @@ function FilesWorkspace() {
               <Trash2 className="h-8 w-8 text-muted-foreground/60" />
               <p className="mt-3 text-sm font-medium text-foreground">Trash is empty</p>
               <p className="mt-1 max-w-xs text-xs text-muted-foreground">
-                Deleted files are kept safely for 7 days with 1-click restore before permanent purge.
+                Deleted files stay recoverable here for 7 days before disappearing.
               </p>
             </div>
           ) : filteredTrashFiles.length === 0 ? (
@@ -1741,14 +1812,14 @@ function FilesWorkspace() {
                 ? `No files match “${debouncedQuery}”`
                 : folder
                 ? "This folder is empty"
-                : "No files stored on this node"}
+                : "No files on this device yet"}
             </p>
             <p className="mt-1 max-w-sm text-xs text-muted-foreground">
               {debouncedQuery
-                ? "Check the spelling, clear the search filter, or switch back to All Mesh."
+                ? "No matches here. Try a shorter filename, clear your search, or switch to All Devices."
                 : folder
-                ? "Drop files anywhere on this window to upload into this folder, or return to Root."
-                : "Files replicated on other paired LAN nodes are visible under All Mesh."}
+                ? "Nothing in this folder yet. Drop files here to add them, or head back to all files."
+                : "Files saved on your other devices appear under All Devices."}
             </p>
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
               {debouncedQuery && (
@@ -1763,7 +1834,7 @@ function FilesWorkspace() {
               )}
               {scope === "local" && (
                 <Button variant="outline" size="sm" className="h-9 sm:h-8" onClick={() => setScope("mesh")}>
-                  Switch to All Mesh
+                  Show All Devices
                 </Button>
               )}
             </div>
@@ -1968,16 +2039,16 @@ function FilesWorkspace() {
           <DialogHeader className="min-w-0 pr-6">
             <DialogTitle className="flex items-center gap-2 py-0.5">
               <Lock className="h-4 w-4 shrink-0" />
-              <span className="truncate">Decrypt File</span>
+              <span className="truncate">Unlock File</span>
             </DialogTitle>
             <DialogDescription className="break-words">
-              Enter the zero-knowledge passphrase to decrypt &ldquo;{passphraseTarget?.name}&rdquo;.
+              Enter the passphrase used to lock &ldquo;{passphraseTarget?.name}&rdquo;.
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handlePassphraseDownloadSubmit} className="space-y-4">
             <Input
               type="password"
-              placeholder="Zero-knowledge passphrase"
+              placeholder="Enter passphrase"
               enterKeyHint="go"
               className="h-11 text-base sm:h-9 sm:text-sm"
               value={downloadPassphrase}
@@ -1995,7 +2066,7 @@ function FilesWorkspace() {
                 Cancel
               </Button>
               <Button type="submit" disabled={!downloadPassphrase || downloadingPassphrase}>
-                {downloadingPassphrase ? "Decrypting..." : "Download"}
+                {downloadingPassphrase ? "Unlocking..." : "Download"}
               </Button>
             </DialogFooter>
           </form>
@@ -2102,7 +2173,7 @@ function FilesWorkspace() {
           <AlertDialogHeader>
             <AlertDialogTitle className="break-words">Delete &ldquo;{deleteTarget?.name}&rdquo;?</AlertDialogTitle>
             <AlertDialogDescription>
-              This removes the encrypted blob, revokes active share links, and broadcasts a deletion tombstone to paired LAN nodes.
+              This permanently deletes the file, turns off any share links, and removes copies from your other devices.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

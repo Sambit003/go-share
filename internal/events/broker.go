@@ -1,12 +1,21 @@
 package events
 
 import (
+	"errors"
 	"strings"
 	"sync"
 	"time"
 
 	"go-share/internal/domain"
 )
+
+const (
+	DefaultMaxSubscribersPerUser = 32
+	DefaultMaxTotalSubscribers   = 512
+)
+
+// ErrSubscriberLimitReached indicates a user or the node reached its concurrent SSE stream cap.
+var ErrSubscriberLimitReached = errors.New("maximum number of SSE subscribers reached")
 
 const (
 	TypeFileCreated          = "file.created"
@@ -47,19 +56,31 @@ type subscriber struct {
 
 // Broker is a concurrency-safe in-memory pub/sub hub for Server-Sent Events (SSE).
 type Broker struct {
-	mu     sync.RWMutex
-	subs   map[uint64]*subscriber
-	seq    uint64
-	closed bool
-	now    func() time.Time
+	mu         sync.RWMutex
+	subs       map[uint64]*subscriber
+	seq        uint64
+	maxPerUser int
+	maxTotal   int
+	closed     bool
+	now        func() time.Time
 }
 
-// NewBroker constructs an empty SSE Broker.
+// NewBroker constructs an empty SSE Broker with bounded per-user and global subscriber caps.
 func NewBroker() *Broker {
 	return &Broker{
-		subs: make(map[uint64]*subscriber),
-		now:  time.Now,
+		subs:       make(map[uint64]*subscriber),
+		maxPerUser: DefaultMaxSubscribersPerUser,
+		maxTotal:   DefaultMaxTotalSubscribers,
+		now:        time.Now,
 	}
+}
+
+// SetLimits overrides the per-user and global concurrent SSE subscriber caps (<=0 disables a cap).
+func (b *Broker) SetLimits(maxPerUser, maxTotal int) {
+	b.mu.Lock()
+	b.maxPerUser = maxPerUser
+	b.maxTotal = maxTotal
+	b.mu.Unlock()
 }
 
 // Subscribe registers a listener for events visible to userID.
@@ -70,13 +91,40 @@ func (b *Broker) Subscribe(userID string) (<-chan Event, func()) {
 
 // SubscribeDevice registers a listener for events visible to userID bound to a specific deviceID.
 // Events published with a non-empty DeviceID are delivered strictly to subscribers whose deviceID matches.
+// If the broker is closed or subscriber limits are exceeded, a closed channel is returned.
 func (b *Broker) SubscribeDevice(userID, deviceID string) (<-chan Event, func()) {
+	ch, cancel, err := b.TrySubscribeDevice(userID, deviceID)
+	if err != nil {
+		closedCh := make(chan Event)
+		close(closedCh)
+		return closedCh, func() {}
+	}
+	return ch, cancel
+}
+
+// TrySubscribeDevice registers a listener for (userID, deviceID), enforcing per-user and global
+// concurrent SSE subscriber caps and returning ErrSubscriberLimitReached when exceeded.
+func (b *Broker) TrySubscribeDevice(userID, deviceID string) (<-chan Event, func(), error) {
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
-		ch := make(chan Event)
-		close(ch)
-		return ch, func() {}
+		return nil, nil, errors.New("event broker closed")
+	}
+	if b.maxTotal > 0 && len(b.subs) >= b.maxTotal {
+		b.mu.Unlock()
+		return nil, nil, ErrSubscriberLimitReached
+	}
+	if userID != "" && b.maxPerUser > 0 {
+		userCount := 0
+		for _, existing := range b.subs {
+			if existing.userID == userID {
+				userCount++
+			}
+		}
+		if userCount >= b.maxPerUser {
+			b.mu.Unlock()
+			return nil, nil, ErrSubscriberLimitReached
+		}
 	}
 	b.seq++
 	id := b.seq
@@ -99,7 +147,20 @@ func (b *Broker) SubscribeDevice(userID, deviceID string) (<-chan Event, func())
 			b.mu.Unlock()
 		})
 	}
-	return sub.ch, cancel
+	return sub.ch, cancel, nil
+}
+
+// UserSubscriberCount returns the number of active connected SSE listeners for userID.
+func (b *Broker) UserSubscriberCount(userID string) int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	n := 0
+	for _, s := range b.subs {
+		if s.userID == userID {
+			n++
+		}
+	}
+	return n
 }
 
 // SubscriberCount returns the number of active connected SSE listeners.
