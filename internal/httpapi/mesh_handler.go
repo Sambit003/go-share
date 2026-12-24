@@ -19,6 +19,7 @@ import (
 
 	"go-share/internal/audit"
 	"go-share/internal/auth"
+	"go-share/internal/discovery/mdns"
 	"go-share/internal/domain"
 	"go-share/internal/events"
 	"go-share/internal/lan"
@@ -35,18 +36,19 @@ func MeshPeerFromContext(ctx context.Context) *domain.TrustedPeer {
 }
 
 type meshHandler struct {
-	registry       *mesh.PeerRegistry
-	pairing        *mesh.PairingService
-	pki            *mesh.PKIService
-	identitySync   *mesh.IdentitySyncService
-	catalog        *mesh.CatalogService
-	queue          *mesh.TransferQueue
-	fileSvc        *service.FileService
-	tokens         *auth.TokenManager
-	broker         *events.Broker
-	auditLog       *audit.Logger
-	trustedProxies []netip.Prefix
-	logger         *slog.Logger
+	registry        *mesh.PeerRegistry
+	pairing         *mesh.PairingService
+	pki             *mesh.PKIService
+	identitySync    *mesh.IdentitySyncService
+	catalog         *mesh.CatalogService
+	queue           *mesh.TransferQueue
+	fileSvc         *service.FileService
+	tokens          *auth.TokenManager
+	broker          *events.Broker
+	auditLog        *audit.Logger
+	discoveryStatus func() mdns.DiscoveryStatus
+	trustedProxies  []netip.Prefix
+	logger          *slog.Logger
 }
 
 // selfWithAttestation returns the local node snapshot plus an ML-DSA-87 signed Root CA attestation when TLS CA is active.
@@ -62,13 +64,30 @@ func (h *meshHandler) selfWithAttestation() mesh.NodeInfo {
 	return info
 }
 
-// self serves GET /api/v1/mesh/self (unauthenticated) with the local node's identity and ML-DSA-87 fingerprint.
+// self serves GET /api/v1/mesh/self (unauthenticated) with the local node's identity,
+// ML-DSA-87 fingerprint, and live mDNS discovery telemetry.
 func (h *meshHandler) self(w http.ResponseWriter, r *http.Request) {
 	if h.registry == nil {
 		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh peer registry is not configured", "")
 		return
 	}
-	writeJSON(w, http.StatusOK, h.selfWithAttestation())
+	disc := mdns.DiscoveryStatus{
+		MDNSActive: false,
+		Backend:    "off",
+	}
+	if h.discoveryStatus != nil {
+		disc = h.discoveryStatus()
+		if disc.Backend == "" {
+			disc.Backend = "off"
+		}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		mesh.NodeInfo
+		Discovery mdns.DiscoveryStatus `json:"discovery"`
+	}{
+		NodeInfo:  h.selfWithAttestation(),
+		Discovery: disc,
+	})
 }
 
 // peers serves GET /api/v1/mesh/peers (authenticated) with the local node and all discovered/paired LAN peers.

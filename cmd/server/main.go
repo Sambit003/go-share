@@ -39,6 +39,7 @@ import (
 	"go-share/internal/lan"
 	"go-share/internal/logging"
 	"go-share/internal/mesh"
+	"go-share/internal/presence"
 	"go-share/internal/qr"
 	"go-share/internal/repository"
 	"go-share/internal/repository/localdb"
@@ -74,6 +75,10 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runRestart(args[1:], out, errOut)
 	case "logs":
 		return runLogs(args[1:], out, errOut)
+	case "login":
+		return runLoginIO(args[1:], in, out, errOut)
+	case "logout":
+		return runLogoutIO(args[1:], out, errOut)
 	case "qr":
 		return runQR(args[1:], out, errOut)
 	case "init":
@@ -142,17 +147,19 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, `go-share — Encrypted local-network-first file-sharing server
 
 Usage:
-  go-share [serve] [--config PATH] [--auto-init=true|false] [--insecure-http] [-d|--detach] [--quiet] [--no-qr] [--no-banner] [--log-file PATH]
-  go-share start    [--config PATH] [--auto-init=true|false] [--insecure-http] [--no-qr] [--no-banner] [--log-file PATH]
+  go-share [serve] [--config PATH] [--wan off|overlay] [--quick] [--quick-ttl 30m] [--quick-file PATH] [--auto-init=true|false] [--insecure-http] [-d|--detach] [--quiet] [--no-qr] [--no-banner] [--log-file PATH]
+  go-share start    [--config PATH] [--wan off|overlay] [--auto-init=true|false] [--insecure-http] [--no-qr] [--no-banner] [--log-file PATH]
   go-share stop     [--config PATH] [--timeout 10s] [--force]
   go-share restart  [--config PATH] [--foreground] [--no-qr] [--no-banner] [--force]
   go-share logs     [-f|--follow] [-n 100] [--level info] [--grep TEXT] [--since 15m] [--json] [--url URL]
-  go-share qr       [--trust] [--mdns] [--interface NAME] [--style compact|large|invert|ascii] [--no-banner] [--url URL] [--config PATH]
+  go-share login    [--url URL] [--email EMAIL] [--ca PATH] [--config PATH]
+  go-share logout   [--url URL] [--all] [--config PATH]
+  go-share qr       [--trust] [--portal] [--mdns] [--interface NAME] [--style compact|large|invert|ascii] [--no-banner] [--url URL] [--config PATH]
   go-share init     [--config PATH] [--data-dir PATH] [--http-addr ADDR] [--insecure-http] [--non-interactive] [--force]
   go-share doctor   [--config PATH] [--healthcheck] [--timeout 3s]
   go-share status   [--qr] [--trust] [--mdns] [--interface NAME] [--style compact|large|invert|ascii] [--url URL] [--config PATH]
   go-share open     [--url URL] [--config PATH]
-  go-share tls      <enable|rotate-root> [--config PATH] [--https-addr :8443] [--redirect-addr :8080]
+  go-share tls      <enable|rotate-root> [--overlay] [--config PATH] [--https-addr :8443] [--redirect-addr :8080]
   go-share trust-ca [--config PATH] [--ca PATH] [--url URL] [--system] [--print-only]
   go-share discover  [--timeout 2s] [--service _goshare._tcp]
   go-share mesh      <status|peers|pair|unpair|rotate-root> [--url URL] [--token JWT | --email E --password P]
@@ -178,7 +185,9 @@ Commands:
   stop      Gracefully stop a running detached server (draining SSE, mDNS, and local DB WAL)
   restart   Gracefully restart a running server
   logs      Inspect or live-tail structured server logs locally or remotely via SSE (-f)
-  qr        Print a crisp terminal QR code & connection details card for the running server (or --trust CA page)
+  login     Authenticate once with a Go-Share server and save local CLI credentials (0600)
+  logout    Clear saved local CLI credentials and notify the server
+  qr        Print a crisp terminal QR code & connection details card for the running server (or --trust / --portal)
   init      Generate a secure first-run configuration file with random 256-bit secrets
   doctor    Validate configuration, file permissions, key strength, and storage writability
   status    Check whether a local go-share server is running and print node/mesh info
@@ -410,6 +419,41 @@ func runDiscover(args []string, out, errOut io.Writer) error {
 	return nil
 }
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	trimmed := strings.TrimSpace(val)
+	if trimmed != "" {
+		*s = append(*s, trimmed)
+	}
+	return nil
+}
+
+func validateQuickAndWANFlags(quickMode bool, wanFlag string, cfg config.Config) error {
+	if wf := strings.ToLower(strings.TrimSpace(wanFlag)); wf != "" {
+		if quickMode && wf != config.WANModeOff {
+			return fmt.Errorf("--quick cannot be combined with --wan=%s (Invariant #1: Zero-CA Quick Drop requires --wan=off pure-LAN mode)", wf)
+		}
+		if wf != config.WANModeOff && wf != config.WANModeOverlay {
+			return fmt.Errorf("unsupported --wan %q (expected off or overlay)", wanFlag)
+		}
+	}
+	if quickMode {
+		if !cfg.LANOnly {
+			return errors.New("--quick cannot be combined with LAN_ONLY=false (Invariant #1: Zero-CA Quick Drop is strictly LAN-only)")
+		}
+		effWAN := strings.ToLower(strings.TrimSpace(cfg.WANMode))
+		if effWAN != "" && effWAN != config.WANModeOff {
+			return fmt.Errorf("--quick cannot be combined with WAN_MODE=%s (Invariant #1: Zero-CA Quick Drop requires --wan=off pure-LAN mode)", effWAN)
+		}
+	}
+	return nil
+}
+
 func runServe(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(errOut)
@@ -426,6 +470,10 @@ func runServe(args []string, out, errOut io.Writer) error {
 		noBanner        bool
 		clipSync        bool
 		logFileOverride string
+		wanFlag         string
+		quickMode       bool
+		quickTTL        time.Duration
+		quickFiles      stringSliceFlag
 	)
 	fs.StringVar(&configPath, "config", "", "Path to configuration file")
 	fs.StringVar(&dataDir, "data-dir", "", "Data directory used if --auto-init generates a config")
@@ -440,7 +488,16 @@ func runServe(args []string, out, errOut io.Writer) error {
 	fs.BoolVar(&noBanner, "no-banner", false, "Suppress startup ASCII brand banner")
 	fs.BoolVar(&clipSync, "clip-sync", strings.EqualFold(strings.TrimSpace(os.Getenv("CLIPBOARD_SYNC")), "true"), "Enable live native OS clipboard sync in-process (can also be toggled in Web UI)")
 	fs.StringVar(&logFileOverride, "log-file", "", "Override rotating JSONL log file path (use 'off' to disable)")
+	fs.StringVar(&wanFlag, "wan", "", "WAN exposure mode: off (pure-LAN default) or overlay (Tailscale/Headscale/NetBird 100.64.0.0/10 + .internal/.ts.net)")
+	fs.BoolVar(&quickMode, "quick", false, "Enable Zero-CA Quick Drop TOFU PIN mode on the local LAN (strictly LAN-only)")
+	fs.DurationVar(&quickTTL, "quick-ttl", service.DefaultQuickTTL, "Lifetime of the ephemeral --quick TOFU PIN session (default 30m)")
+	fs.Var(&quickFiles, "quick-file", "Pre-stage a local file for instant download during --quick mode (repeatable)")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	// Early invariant & flag check before touching config/disk.
+	if err := validateQuickAndWANFlags(quickMode, wanFlag, config.Config{LANOnly: true}); err != nil {
 		return err
 	}
 
@@ -456,7 +513,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 	}
 
 	if detach && !isDetachedChild() {
-		return spawnDetachedServe(configPath, dataDir, autoInit, autoInitExplicit, insecureHTTP, logFileOverride, noQR, noBanner, quiet, out, errOut)
+		return spawnDetachedServe(configPath, dataDir, autoInit, autoInitExplicit, insecureHTTP, logFileOverride, wanFlag, noQR, noBanner, quiet, out, errOut)
 	}
 
 	cfgFile, bootstrapCreated, err := prepareServeConfigWithOptions(configPath, dataDir, autoInit, autoInitExplicit, insecureHTTP)
@@ -473,12 +530,24 @@ func runServe(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		return formatConfigLoadError(cfgFile, err)
 	}
+	if strings.TrimSpace(wanFlag) != "" {
+		cfg.WANMode = strings.ToLower(strings.TrimSpace(wanFlag))
+		if err := cfg.Validate(); err != nil {
+			return err
+		}
+	}
+	if err := validateQuickAndWANFlags(quickMode, wanFlag, cfg); err != nil {
+		return err
+	}
 	if insecureHTTP {
 		cfg.TLSMode = tlsutil.ModeOff
 		cfg.HTTPRedirectAddr = ""
 		if cfg.HTTPAddr == ":8443" && strings.TrimSpace(os.Getenv("HTTP_ADDR")) == "" {
 			cfg.HTTPAddr = ":8080"
 		}
+	}
+	if quickMode && cfg.TLSMode != tlsutil.ModeOff && strings.TrimSpace(cfg.HTTPRedirectAddr) == "" {
+		cfg.HTTPRedirectAddr = ":8080"
 	}
 
 	detached := isDetachedChild()
@@ -677,6 +746,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 
 	// Wire services
 	authSvc := service.NewAuthService(userRepo, hasher, tokens)
+	authSvc.SetRegistrationMode(cfg.RegistrationMode)
 	fileSvc := service.NewFileService(fileRepo, shareRepo, store, envelope)
 	fileSvc.SetStreamSuite(cfg.PQCProfile.DefaultStreamSuite(cfg.HashAlgorithm))
 	fileSvc.SetPQCKeyRepository(pqcKeyRepo)
@@ -694,6 +764,28 @@ func runServe(args []string, out, errOut io.Writer) error {
 		return fmt.Errorf("initialize resumable upload manager: %w", err)
 	}
 	dropSvc := service.NewDropService(fileSvc, cfg.MaxUploadBytes)
+	dropSvc.SetHostName(cfg.NodeName)
+
+	var quickSvc *service.QuickSessionService
+	if quickMode {
+		quickSvc, err = service.NewQuickSessionService(service.QuickSessionConfig{
+			TTL:            quickTTL,
+			StagedFiles:    quickFiles,
+			Storage:        store,
+			Envelope:       envelope,
+			FileService:    fileSvc,
+			MaxUploadBytes: cfg.MaxUploadBytes,
+			StreamSuite:    cfg.PQCProfile.DefaultStreamSuite(cfg.HashAlgorithm),
+		})
+		if err != nil {
+			return fmt.Errorf("initialize quick drop session: %w", err)
+		}
+		logger.Info("enabled Zero-CA Quick Drop mode (LAN-only)",
+			"expires_at", quickSvc.ExpiresAt().Format(time.RFC3339),
+			"verify_code", quickSvc.VerificationCode(),
+			"staged_files", len(quickSvc.StagedFiles()),
+		)
+	}
 	go func() {
 		ticker := time.NewTicker(15 * time.Minute)
 		defer ticker.Stop()
@@ -716,8 +808,12 @@ func runServe(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		logger.Warn("failed to enumerate network interfaces", "error", err)
 	}
+	overlayEnabled := cfg.EffectiveOverlayEnabled()
+	if cfg.TLSAllowCGNAT && !strings.EqualFold(strings.TrimSpace(cfg.WANMode), config.WANModeOverlay) {
+		logger.Warn("TLS_ALLOW_CGNAT is deprecated; prefer --wan=overlay or WAN_MODE=overlay")
+	}
 	advOpts := lan.AdvertiseOptions{
-		IncludeVPN:         cfg.TLSAllowCGNAT,
+		IncludeVPN:         overlayEnabled,
 		PreferredInterface: cfg.PreferredInterface,
 	}
 	if cfg.PreferredInterface != "" && !lan.HasInterface(endpoints, cfg.PreferredInterface) {
@@ -744,10 +840,10 @@ func runServe(args []string, out, errOut io.Writer) error {
 	switch cfg.TLSMode {
 	case tlsutil.ModeAuto:
 		lanIPs := selectTLSIPs(endpoints, listenAddr, cfg.PublicBaseURL, advOpts)
-		if cfg.PreferredInterface != "" && !cfg.TLSAllowCGNAT {
+		if cfg.PreferredInterface != "" && !overlayEnabled {
 			for _, ep := range endpoints {
 				if strings.EqualFold(ep.InterfaceName, cfg.PreferredInterface) && ep.Class == lan.ClassVPN && !tlsutil.IsPermittedLANIP(ep.Addr, false) {
-					logger.Warn("PREFERRED_INTERFACE uses a CGNAT/tailnet IP while TLS_ALLOW_CGNAT=false; set TLS_ALLOW_CGNAT=true and rotate Sub-CA/Root CA to include it in TLS certificate SANs",
+					logger.Warn("PREFERRED_INTERFACE uses a CGNAT/tailnet IP while --wan=off; run with --wan=overlay (or WAN_MODE=overlay) and `go-share tls rotate-root --overlay` to include it in TLS certificate SANs",
 						"preferred_interface", cfg.PreferredInterface,
 						"ip", ep.Addr.String(),
 					)
@@ -762,12 +858,14 @@ func runServe(args []string, out, errOut io.Writer) error {
 			}
 		}
 		mgr, err := tlsutil.NewManager(tlsutil.ManagerOptions{
-			CertsDir:   cfg.TLSCertsDir,
-			NodeID:     pqcSigner.KeyID(),
-			Hostnames:  hostnames,
-			IPs:        lanIPs,
-			AllowCGNAT: cfg.TLSAllowCGNAT,
-			PQCProfile: cfg.PQCProfile,
+			CertsDir:       cfg.TLSCertsDir,
+			NodeID:         pqcSigner.KeyID(),
+			Hostnames:      hostnames,
+			IPs:            lanIPs,
+			AllowCGNAT:     overlayEnabled,
+			AllowOverlay:   overlayEnabled,
+			OverlayDomains: cfg.TLSOverlayDomains,
+			PQCProfile:     cfg.PQCProfile,
 		})
 		if err != nil {
 			return fmt.Errorf("initialize local TLS manager: %w", err)
@@ -779,6 +877,11 @@ func runServe(args []string, out, errOut io.Writer) error {
 		info := mgr.Info()
 		tlsCertInfo = &info
 		scheme = "https"
+		if overlayEnabled && mgr.NeedsOverlayRootRotation() {
+			logger.Warn("existing Root CA lacks --wan=overlay Name Constraints (100.64.0.0/10, .internal, .ts.net); run `go-share tls rotate-root --overlay` to migrate cleanly",
+				"certs_dir", cfg.TLSCertsDir,
+			)
+		}
 		logger.Info("initialized automatic hybrid PQC LAN TLS",
 			"hierarchy_version", info.HierarchyVersion,
 			"legacy_v1_root", info.LegacyV1Root,
@@ -919,14 +1022,29 @@ func runServe(args []string, out, errOut io.Writer) error {
 
 	var meshPKI *mesh.PKIService
 	meshRegistry := mesh.NewPeerRegistry(localNode, logger)
+	if mdnsAdv != nil {
+		mdnsAdv.SetOnPeerEvent(meshRegistry.IngestPassiveEvent)
+	}
 	meshRegistry.SetOnPeerOnline(func(n mesh.NodeInfo) {
 		eventBroker.Publish(events.Event{
 			Type: events.TypeMeshPeerOnline,
-			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "urls": n.URLs},
+			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "urls": n.URLs, "paired": n.Paired, "online": true},
 		})
 		if meshPKI != nil {
 			go meshPKI.RenewIfNeeded(ctx)
 		}
+	})
+	meshRegistry.SetOnPeerOffline(func(n mesh.NodeInfo) {
+		eventBroker.Publish(events.Event{
+			Type: events.TypeMeshPeerOffline,
+			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "urls": n.URLs, "paired": n.Paired, "online": false},
+		})
+	})
+	meshRegistry.SetOnPeerUpdated(func(n mesh.NodeInfo) {
+		eventBroker.Publish(events.Event{
+			Type: events.TypeMeshPeerUpdated,
+			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "urls": n.URLs, "paired": n.Paired, "online": n.Online},
+		})
 	})
 	meshRegistry.SetOnCloneDetected(func(remote mesh.NodeInfo) {
 		if meshPKI != nil {
@@ -975,9 +1093,46 @@ func runServe(args []string, out, errOut io.Writer) error {
 	}
 	meshTransfers := mesh.NewTransferQueue(transferRepo, meshCatalog, meshPairing, meshRegistry, fileRepo, logger)
 	meshTransfers.Start(ctx)
+
+	// Built-in native OS clipboard bridge (0% CPU while paused; toggleable live from Web UI or --clip-sync).
+	clipBridge := clipbridge.NewBridge(nil, 0, nil)
+	clipBridge.SetPaused(!clipSync)
+	if users, err := userRepo.ListAll(ctx); err == nil && len(users) == 1 {
+		clipBridge.SetOwner(users[0].ID)
+		if clipSync {
+			logger.Info("enabled built-in native OS clipboard bridge", "adapter", clipBridge.Status().Adapter, "owner", users[0].Email)
+		}
+	} else if clipSync {
+		logger.Info("built-in native OS clipboard bridge ready (will auto-bind on first user signup or toggle in Web UI /clipboard)", "adapter", clipBridge.Status().Adapter)
+	}
+	go func() {
+		_ = clipBridge.Run(ctx)
+	}()
+
 	authSvc.SetOnUserRegistered(func(u domain.User) {
+		if clipBridge != nil && clipBridge.OwnerID() == "" {
+			clipBridge.SetOwner(u.ID)
+			logger.Info("auto-bound native OS clipboard bridge to first user", "user_id", u.ID, "email", u.Email)
+		}
 		go meshIdentitySync.BroadcastUser(context.Background(), u)
 	})
+
+	// Optional headless admin bootstrap (idempotent; creates initial admin ONLY when CountUsers() == 0).
+	if cfg.BootstrapAdminEmail != "" && cfg.BootstrapAdminPassword != "" {
+		bootUser, created, bootErr := authSvc.BootstrapAdmin(ctx, cfg.BootstrapAdminEmail, cfg.BootstrapAdminPassword)
+		if bootErr != nil {
+			return fmt.Errorf("bootstrap initial admin account: %w", bootErr)
+		}
+		if created && bootUser != nil {
+			logger.Warn("bootstrapped initial admin account from BOOTSTRAP_ADMIN_* env vars; unset BOOTSTRAP_ADMIN_PASSWORD from your environment now",
+				"user_id", bootUser.ID,
+				"email", bootUser.Email,
+			)
+		}
+	} else if cfg.BootstrapAdminEmail != "" || cfg.BootstrapAdminPassword != "" {
+		logger.Warn("ignoring partial headless admin bootstrap config; both BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD must be set")
+	}
+
 	pqcSvc.SetOnKeyRegistered(func(k domain.UserPQCKey) {
 		go meshIdentitySync.BroadcastPQCKey(context.Background(), k)
 	})
@@ -1057,26 +1212,15 @@ func runServe(args []string, out, errOut io.Writer) error {
 	if meshPKI != nil {
 		onCAExported = meshPKI.RecordCAExported
 	}
-	// Built-in native OS clipboard bridge (0% CPU while paused; toggleable live from Web UI or --clip-sync).
-	clipBridge := clipbridge.NewBridge(nil, 0, nil)
-	clipBridge.SetPaused(!clipSync)
-	if clipSync {
-		if users, err := userRepo.ListAll(ctx); err == nil && len(users) == 1 {
-			clipBridge.SetOwner(users[0].ID)
-			logger.Info("enabled built-in native OS clipboard bridge", "adapter", clipBridge.Status().Adapter, "owner", users[0].Email)
-		} else {
-			logger.Info("built-in native OS clipboard bridge ready (toggle in Web UI /clipboard to bind account)", "adapter", clipBridge.Status().Adapter)
-		}
-	}
-	go func() {
-		_ = clipBridge.Run(ctx)
-	}()
 
 	var clipTokenPath string
 	if cfg.DBDriver == "local" && strings.TrimSpace(cfg.DBLocalDir) != "" {
 		clipTokenPath = filepath.Join(cfg.DBLocalDir, "clip-tokens.json")
 	}
 	clipTokens := clipboard.NewShortcutTokenStore(clipTokenPath)
+	presenceReg := presence.NewRegistry(presence.DefaultDisconnectGrace)
+	defer presenceReg.Close()
+	mobileQRSvc := service.NewMobileQRService()
 
 	// Wire HTTP API
 	handler := httpapi.NewHandler(httpapi.Dependencies{
@@ -1088,6 +1232,9 @@ func runServe(args []string, out, errOut io.Writer) error {
 		PQCService:         pqcSvc,
 		UploadService:      uploadMgr,
 		DropService:        dropSvc,
+		MobileQR:           mobileQRSvc,
+		QuickService:       quickSvc,
+		Presence:           presenceReg,
 		DBHealth:           dbHealth,
 		Storage:            store,
 		MaxUploadBytes:     cfg.MaxUploadBytes,
@@ -1100,6 +1247,8 @@ func runServe(args []string, out, errOut io.Writer) error {
 		TrustedProxies:     cfg.TrustedProxies,
 		PublicBaseURL:      cfg.PublicBaseURL,
 		LANOnly:            len(allowedCIDRs) > 0,
+		WANMode:            cfg.EffectiveWANMode(),
+		HTTPRedirectAddr:   cfg.HTTPRedirectAddr,
 		BindMode:           cfg.BindMode,
 		LANEndpoints:       endpoints,
 		LANEndpointsProvider: func() []lan.Endpoint {
@@ -1162,22 +1311,43 @@ func runServe(args []string, out, errOut io.Writer) error {
 	var redirectSrv *http.Server
 	if tlsConfig != nil && strings.TrimSpace(cfg.HTTPRedirectAddr) != "" {
 		_, httpsPort, _ := net.SplitHostPort(listenAddr)
-		redirectHandler := newDynamicHTTPRedirectHandler(httpsPort, localNode.Name, func() ([]byte, *tlsutil.CertInfo) {
-			if tlsMgr != nil {
-				info := tlsMgr.Info()
-				return tlsMgr.CACertPEM(), &info
-			}
-			return caCertPEM, tlsCertInfo
-		}, onCAExported)
+		redirectHandler := newHTTPRedirectHandlerWithOptions(httpRedirectOptions{
+			HTTPSPort: httpsPort,
+			NodeName:  localNode.Name,
+			GetCA: func() ([]byte, *tlsutil.CertInfo) {
+				if tlsMgr != nil {
+					info := tlsMgr.Info()
+					return tlsMgr.CACertPEM(), &info
+				}
+				return caCertPEM, tlsCertInfo
+			},
+			OnExported: onCAExported,
+			QuickActive: func() bool {
+				return quickSvc != nil && !quickSvc.IsExpired()
+			},
+			QuickDropPath: func() string {
+				if quickSvc == nil {
+					return ""
+				}
+				return "/quick?s=" + quickSvc.Nonce()
+			},
+			QuickHandler: handler,
+		})
 		if len(allowedCIDRs) > 0 {
 			redirectHandler = lan.AllowlistMiddleware(allowedCIDRs, cfg.TrustedProxies, logger)(redirectHandler)
 		}
+		readTimeout := 10 * time.Second
+		writeTimeout := 10 * time.Second
+		if quickSvc != nil {
+			readTimeout = 5 * time.Minute
+			writeTimeout = 5 * time.Minute
+		}
 		redirectSrv = &http.Server{
 			Addr:              cfg.HTTPRedirectAddr,
-			ReadHeaderTimeout: 5 * time.Second,
-			ReadTimeout:       10 * time.Second,
-			WriteTimeout:      10 * time.Second,
-			IdleTimeout:       30 * time.Second,
+			ReadHeaderTimeout: 15 * time.Second,
+			ReadTimeout:       readTimeout,
+			WriteTimeout:      writeTimeout,
+			IdleTimeout:       2 * time.Minute,
 			Handler:           redirectHandler,
 		}
 		go func() {
@@ -1237,9 +1407,21 @@ func runServe(args []string, out, errOut io.Writer) error {
 			details.CASHA256 = tlsCertInfo.CAFingerprintSHA256
 		}
 		populateDerivedURLs(&details, reachableURLs)
+		if quickSvc != nil {
+			details.QuickURL = deriveQuickDropURL(details.PortalURL, details.RedirectAddr, quickSvc.Nonce())
+			details.QuickPIN = quickSvc.PIN()
+			details.QuickVerifyCode = quickSvc.VerificationCode()
+			details.QuickExpiresAt = quickSvc.ExpiresAt()
+			details.QuickStagedCount = len(quickSvc.StagedFiles())
+		}
+		title, qrURL, pickErr := pickQRTargetURLWithOptions(details, false, false, false)
+		if pickErr != nil {
+			title = "Go-Share LAN Portal"
+			qrURL = details.PortalURL
+		}
 		style, _ := resolveQRStyle("", false, errOut)
 		useColor := shouldUseColor(errOut) && style != qr.TerminalASCII
-		_ = renderConnectionCard(errOut, "Go-Share LAN Portal", details.PortalURL, details, style, useColor)
+		_ = renderConnectionCard(errOut, title, qrURL, details, style, useColor)
 	}
 	go func() {
 		logger.Info("starting go-share server",

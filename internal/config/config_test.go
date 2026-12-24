@@ -166,3 +166,87 @@ func TestPlaceholderSecretsRejectedInProductionAndWarnedInDev(t *testing.T) {
 		})
 	}
 }
+
+func TestWANModeOverlayCIDRsAndRegistrationConfig(t *testing.T) {
+	for _, k := range []string{
+		"APP_ENV", "JWT_ALG", "JWT_SECRET", "WAN_MODE", "TLS_ALLOW_CGNAT",
+		"TLS_OVERLAY_DOMAINS", "LAN_ONLY", "LAN_ALLOWED_CIDRS",
+		"REGISTRATION_MODE", "BOOTSTRAP_ADMIN_EMAIL", "BOOTSTRAP_ADMIN_PASSWORD",
+	} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+
+	// Default pure-LAN (--wan=off) excludes 100.64.0.0/10 and defaults REGISTRATION_MODE=first-user.
+	cfgOff, err := Load()
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if cfgOff.WANMode != WANModeOff || cfgOff.EffectiveOverlayEnabled() {
+		t.Fatalf("expected default WANMode=off, got %q overlay=%v", cfgOff.WANMode, cfgOff.EffectiveOverlayEnabled())
+	}
+	if cfgOff.RegistrationMode != RegistrationModeFirstUser {
+		t.Fatalf("expected default REGISTRATION_MODE=first-user, got %q", cfgOff.RegistrationMode)
+	}
+	for _, p := range cfgOff.EffectiveAllowedCIDRs() {
+		if p.String() == "100.64.0.0/10" {
+			t.Fatalf("pure-LAN mode must exclude CGNAT 100.64.0.0/10, got %v", cfgOff.EffectiveAllowedCIDRs())
+		}
+	}
+
+	// WAN_MODE=overlay enables CGNAT + Tailscale IPv6 and custom overlay suffixes.
+	t.Setenv("WAN_MODE", "overlay")
+	t.Setenv("TLS_OVERLAY_DOMAINS", "home.arpa, corp.internal")
+	t.Setenv("REGISTRATION_MODE", "closed")
+	t.Setenv("BOOTSTRAP_ADMIN_EMAIL", "admin@lan.local")
+	t.Setenv("BOOTSTRAP_ADMIN_PASSWORD", "SuperSecret123!")
+	cfgOverlay, err := Load()
+	if err != nil {
+		t.Fatalf("Load overlay: %v", err)
+	}
+	if !cfgOverlay.EffectiveOverlayEnabled() || cfgOverlay.EffectiveWANMode() != WANModeOverlay {
+		t.Fatalf("expected overlay enabled, got %+v", cfgOverlay)
+	}
+	foundCGNAT := false
+	for _, p := range cfgOverlay.EffectiveAllowedCIDRs() {
+		if p.String() == "100.64.0.0/10" {
+			foundCGNAT = true
+		}
+	}
+	if !foundCGNAT {
+		t.Fatalf("expected 100.64.0.0/10 in overlay EffectiveAllowedCIDRs, got %v", cfgOverlay.EffectiveAllowedCIDRs())
+	}
+	if cfgOverlay.RegistrationMode != RegistrationModeClosed || cfgOverlay.BootstrapAdminEmail != "admin@lan.local" || cfgOverlay.BootstrapAdminPassword != "SuperSecret123!" {
+		t.Fatalf("unexpected registration/bootstrap fields: %+v", cfgOverlay)
+	}
+
+	// Deprecated TLS_ALLOW_CGNAT=true still maps to overlay CIDRs when WAN_MODE is unset.
+	t.Setenv("WAN_MODE", "")
+	t.Setenv("TLS_OVERLAY_DOMAINS", "")
+	t.Setenv("TLS_ALLOW_CGNAT", "true")
+	cfgLegacy, err := Load()
+	if err != nil {
+		t.Fatalf("Load legacy TLS_ALLOW_CGNAT: %v", err)
+	}
+	if !cfgLegacy.EffectiveOverlayEnabled() {
+		t.Fatal("expected TLS_ALLOW_CGNAT=true to enable overlay")
+	}
+
+	// Public domain in TLS_OVERLAY_DOMAINS must be rejected.
+	t.Setenv("TLS_OVERLAY_DOMAINS", "example.com")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected public domain in TLS_OVERLAY_DOMAINS to fail validation")
+	}
+	t.Setenv("TLS_OVERLAY_DOMAINS", "")
+
+	// Unsupported WAN_MODE and REGISTRATION_MODE fail validation.
+	t.Setenv("WAN_MODE", "public")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected unsupported WAN_MODE=public to fail validation")
+	}
+	t.Setenv("WAN_MODE", "off")
+	t.Setenv("REGISTRATION_MODE", "anyone")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected unsupported REGISTRATION_MODE=anyone to fail validation")
+	}
+}

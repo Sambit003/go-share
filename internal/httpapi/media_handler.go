@@ -41,6 +41,7 @@ type streamGrant struct {
 	userID    string
 	fileID    string
 	expiresAt time.Time
+	oneTime   bool
 }
 
 type thumbCacheEntry struct {
@@ -143,7 +144,29 @@ func (h *mediaHandler) issueStreamToken(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (h *mediaHandler) lookupGrant(tok string) (streamGrant, bool) {
+func (h *mediaHandler) issueOneTimeGrant(r *http.Request, userID, fileID string, ttl time.Duration) (downloadURL string, expiresAt time.Time, err error) {
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", time.Time{}, err
+	}
+	tok := base64.RawURLEncoding.EncodeToString(raw[:])
+	exp := time.Now().UTC().Add(ttl)
+
+	h.grantMu.Lock()
+	h.pruneGrantsLocked(time.Now().UTC())
+	h.enforceGrantLimitsLocked(userID)
+	h.grants[tok] = streamGrant{userID: userID, fileID: fileID, expiresAt: exp, oneTime: true}
+	h.grantMu.Unlock()
+
+	streamPath := "/api/v1/stream/" + tok + "?download=1"
+	downloadURL = preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies) + streamPath
+	return downloadURL, exp, nil
+}
+
+func (h *mediaHandler) lookupGrant(tok string, consume bool) (streamGrant, bool) {
 	now := time.Now().UTC()
 	h.grantMu.Lock()
 	defer h.grantMu.Unlock()
@@ -154,6 +177,9 @@ func (h *mediaHandler) lookupGrant(tok string) (streamGrant, bool) {
 	if now.After(g.expiresAt) {
 		delete(h.grants, tok)
 		return streamGrant{}, false
+	}
+	if g.oneTime && consume {
+		delete(h.grants, tok)
 	}
 	return g, true
 }
@@ -209,7 +235,7 @@ func (h *mediaHandler) streamByToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusUnauthorized, "invalid_stream_token", "invalid or expired stream token", "")
 		return
 	}
-	grant, ok := h.lookupGrant(tok)
+	grant, ok := h.lookupGrant(tok, r.Method == http.MethodGet)
 	if !ok {
 		writeError(w, r, http.StatusUnauthorized, "invalid_stream_token", "invalid or expired stream token", "")
 		return
@@ -238,6 +264,10 @@ func (h *mediaHandler) streamByToken(w http.ResponseWriter, r *http.Request) {
 	res, err := h.svc.Download(r.Context(), grant.userID, grant.fileID, "")
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
+		return
+	}
+	if r.URL.Query().Get("download") == "1" {
+		streamDownload(w, r, h.logger, res)
 		return
 	}
 	streamMediaInline(w, r, h.logger, res)

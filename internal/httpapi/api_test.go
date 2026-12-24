@@ -117,6 +117,7 @@ func newTestEnvWithJWTAlg(t *testing.T, rps float64, burst int, jwtAlg string) *
 	tokens.SetClock(clock)
 
 	authSvc := service.NewAuthService(mem.Users(), hasher, tokens)
+	authSvc.SetRegistrationMode(service.RegistrationModeOpen)
 	fileSvc := service.NewFileService(mem.Files(), mem.Shares(), localStore, envelope)
 	fileSvc.SetClock(clock)
 	fileSvc.SetPQCKeyRepository(mem.PQCKeys())

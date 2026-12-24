@@ -27,6 +27,27 @@ import (
 	"go-share/internal/tlsutil"
 )
 
+// httpRedirectOptions configures the plain-HTTP listener used alongside HTTPS for
+// /trust onboarding, /ca.* downloads, and optional --quick Zero-CA Quick Drop routes.
+type httpRedirectOptions struct {
+	HTTPSPort     string
+	NodeName      string
+	GetCA         func() ([]byte, *tlsutil.CertInfo)
+	OnExported    func()
+	QuickActive   func() bool
+	QuickDropPath func() string
+	QuickHandler  http.Handler
+}
+
+// isQuickPlainHTTPPath reports whether path must be served directly over plain HTTP
+// without a 308 redirect to HTTPS when --quick mode is active.
+func isQuickPlainHTTPPath(p string) bool {
+	if p == "/quick" || p == "/quick.txt" || p == "/logo.svg" || p == "/icon.svg" || p == "/manifest.webmanifest" {
+		return true
+	}
+	return strings.HasPrefix(p, "/api/v1/quick/") || strings.HasPrefix(p, "/_next/")
+}
+
 // newHTTPRedirectHandler serves plain-HTTP /trust onboarding and /ca.crt downloads without
 // triggering a browser TLS warning, while permanently redirecting all other traffic to HTTPS.
 func newHTTPRedirectHandler(httpsPort, nodeName string, caCertPEM []byte, certInfo *tlsutil.CertInfo) http.Handler {
@@ -38,8 +59,29 @@ func newHTTPRedirectHandler(httpsPort, nodeName string, caCertPEM []byte, certIn
 // newDynamicHTTPRedirectHandler dynamically reads the active Mesh Root CA and CertInfo on every
 // request so hot-swapping credentials (mesh join / root rotation) updates /trust & /ca.crt live.
 func newDynamicHTTPRedirectHandler(httpsPort, nodeName string, getCA func() ([]byte, *tlsutil.CertInfo), onExported func()) http.Handler {
+	return newHTTPRedirectHandlerWithOptions(httpRedirectOptions{
+		HTTPSPort:  httpsPort,
+		NodeName:   nodeName,
+		GetCA:      getCA,
+		OnExported: onExported,
+	})
+}
+
+func newHTTPRedirectHandlerWithOptions(opts httpRedirectOptions) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		caPEM, certInfo := getCA()
+		quickActive := opts.QuickActive != nil && opts.QuickActive()
+		if quickActive && opts.QuickHandler != nil && isQuickPlainHTTPPath(r.URL.Path) {
+			opts.QuickHandler.ServeHTTP(w, r)
+			return
+		}
+
+		var (
+			caPEM    []byte
+			certInfo *tlsutil.CertInfo
+		)
+		if opts.GetCA != nil {
+			caPEM, certInfo = opts.GetCA()
+		}
 		switch r.URL.Path {
 		case "/healthz":
 			w.Header().Set("Content-Type", "application/json")
@@ -47,34 +89,60 @@ func newDynamicHTTPRedirectHandler(httpsPort, nodeName string, getCA func() ([]b
 			_, _ = w.Write([]byte(`{"status":"ok","redirect_to_https":true}`))
 			return
 		case "/ca.crt":
-			if onExported != nil && len(caPEM) > 0 {
-				onExported()
+			if opts.OnExported != nil && len(caPEM) > 0 {
+				opts.OnExported()
 			}
 			tlsutil.WriteCACertResponse(w, caPEM)
 			return
 		case "/ca.der":
-			if onExported != nil && len(caPEM) > 0 {
-				onExported()
+			if opts.OnExported != nil && len(caPEM) > 0 {
+				opts.OnExported()
 			}
 			tlsutil.WriteCADERResponse(w, caPEM)
 			return
 		case "/ca.mobileconfig":
-			if onExported != nil && len(caPEM) > 0 {
-				onExported()
+			if opts.OnExported != nil && len(caPEM) > 0 {
+				opts.OnExported()
 			}
-			tlsutil.WriteMobileConfigResponse(w, nodeName, caPEM, certInfo)
+			tlsutil.WriteMobileConfigResponse(w, opts.NodeName, caPEM, certInfo)
 			return
 		case "/trust":
 			host := sanitizeRedirectHost(r.Host)
-			httpsURL := buildHTTPSURL(host, httpsPort, "/")
-			tlsutil.WriteTrustOnboardingResponse(w, nodeName, httpsURL, certInfo)
+			httpsURL := buildHTTPSURL(host, opts.HTTPSPort, "/")
+			trustURL := buildHTTPURL(r.Host, host, "/trust")
+			quickDropURL := ""
+			if quickActive && opts.QuickDropPath != nil {
+				quickDropURL = opts.QuickDropPath()
+			}
+			tlsutil.WriteTrustOnboardingResponseWithOptions(w, r, tlsutil.TrustOnboardingOptions{
+				NodeName:     opts.NodeName,
+				HTTPSURL:     httpsURL,
+				TrustURL:     trustURL,
+				QuickDropURL: quickDropURL,
+				UserAgent:    r.UserAgent(),
+				Next:         r.URL.Query().Get("next"),
+				CertInfo:     certInfo,
+			})
 			return
 		}
 
 		host := sanitizeRedirectHost(r.Host)
-		target := buildHTTPSURL(host, httpsPort, sanitizeRedirectRequestURI(r.URL.RequestURI()))
+		target := buildHTTPSURL(host, opts.HTTPSPort, sanitizeRedirectRequestURI(r.URL.RequestURI()))
 		http.Redirect(w, r, target, http.StatusPermanentRedirect)
 	})
+}
+
+func buildHTTPURL(rawHostPort, sanitizedHost, path string) string {
+	targetHost := sanitizedHost
+	if _, port, err := net.SplitHostPort(strings.TrimSpace(rawHostPort)); err == nil && port != "" && port != "80" {
+		targetHost = net.JoinHostPort(sanitizedHost, port)
+	} else if strings.Contains(sanitizedHost, ":") {
+		targetHost = "[" + sanitizedHost + "]"
+	}
+	if path == "" {
+		path = "/"
+	}
+	return "http://" + targetHost + path
 }
 
 func stripPort(hostport string) string {
@@ -155,14 +223,20 @@ func runTLS(args []string, out, errOut io.Writer) error {
 func runTLSRotateRoot(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("tls rotate-root", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	var configPath string
+	var (
+		configPath string
+		overlay    bool
+	)
 	fs.StringVar(&configPath, "config", "", "Path to go-share.env configuration file")
+	fs.BoolVar(&overlay, "overlay", false, "Include --wan=overlay Name Constraints (100.64.0.0/10 + .internal/.ts.net) in the rotated Root CA")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	resolved := resolveExistingConfigPath(configPath)
 	certsDir := "./data/certs"
 	allowCGNAT := false
+	allowOverlay := overlay
+	var overlayDomains []string
 	nodeID := ""
 	if resolved != "" {
 		if cfg, err := config.Load(resolved); err == nil {
@@ -170,6 +244,10 @@ func runTLSRotateRoot(args []string, out, errOut io.Writer) error {
 				certsDir = cfg.TLSCertsDir
 			}
 			allowCGNAT = cfg.TLSAllowCGNAT
+			if cfg.EffectiveOverlayEnabled() {
+				allowOverlay = true
+			}
+			overlayDomains = cfg.TLSOverlayDomains
 			if cfg.SigningKeyPath != "" {
 				if signer, sErr := crypto.LoadOrCreateMLDSASigner(cfg.SigningKeyPath, crypto.SignMLDSA87); sErr == nil {
 					nodeID = signer.KeyID()
@@ -177,10 +255,15 @@ func runTLSRotateRoot(args []string, out, errOut io.Writer) error {
 			}
 		}
 	}
+	if allowOverlay {
+		allowCGNAT = true
+	}
 	mgr, err := tlsutil.NewManager(tlsutil.ManagerOptions{
-		CertsDir:   certsDir,
-		NodeID:     nodeID,
-		AllowCGNAT: allowCGNAT,
+		CertsDir:       certsDir,
+		NodeID:         nodeID,
+		AllowCGNAT:     allowCGNAT,
+		AllowOverlay:   allowOverlay,
+		OverlayDomains: overlayDomains,
 	})
 	if err != nil {
 		return fmt.Errorf("load TLS manager in %s: %w", certsDir, err)
@@ -193,6 +276,9 @@ func runTLSRotateRoot(args []string, out, errOut io.Writer) error {
 	fmt.Fprintf(out, "  Old SHA-256:    %s\n", res.OldFingerprintSHA256)
 	fmt.Fprintf(out, "  New SHA-256:    %s\n", res.NewFingerprintSHA256)
 	fmt.Fprintf(out, "  Verify (OS):    %s\n", res.NewFingerprintShort)
+	if allowOverlay {
+		fmt.Fprintln(out, "  WAN Overlay:    enabled (100.64.0.0/10 + .internal/.ts.net Name Constraints)")
+	}
 	if res.HasTransitionCross {
 		fmt.Fprintln(out, "  Transition:     90-day CrossCert(CA_next by old_CA) active — existing phones remain trusted with zero downtime.")
 	} else if res.UpgradedFromV1 {

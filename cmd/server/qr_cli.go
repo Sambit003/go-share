@@ -25,20 +25,25 @@ import (
 )
 
 type nodeRuntimeDetails struct {
-	Info          *mesh.NodeInfo
-	TargetURL     string
-	PublicBaseURL string
-	ConfigPath    string
-	TLSMode       string
-	PQCProfile    string
-	CASHA256      string
-	RedirectAddr  string
-	PortalURL     string
-	MDNSURL       string
-	LocalURL      string
-	TrustURL      string
-	PID           int
-	LogFile       string
+	Info             *mesh.NodeInfo
+	TargetURL        string
+	PublicBaseURL    string
+	ConfigPath       string
+	TLSMode          string
+	PQCProfile       string
+	CASHA256         string
+	RedirectAddr     string
+	PortalURL        string
+	MDNSURL          string
+	LocalURL         string
+	TrustURL         string
+	QuickURL         string
+	QuickPIN         string
+	QuickVerifyCode  string
+	QuickExpiresAt   time.Time
+	QuickStagedCount int
+	PID              int
+	LogFile          string
 }
 
 func runQR(args []string, out, errOut io.Writer) error {
@@ -51,6 +56,7 @@ func runQR(args []string, out, errOut io.Writer) error {
 		ifaceName  string
 		wantTrust  bool
 		wantMDNS   bool
+		wantPortal bool
 		styleStr   string
 		noColor    bool
 		noBanner   bool
@@ -61,6 +67,7 @@ func runQR(args []string, out, errOut io.Writer) error {
 	fs.StringVar(&ifaceName, "interface", "", "Pin QR and /trust URL to a specific local network interface (e.g. en0, eth0, utun0)")
 	fs.BoolVar(&wantTrust, "trust", false, "Encode the HTTP /trust CA onboarding URL for new devices")
 	fs.BoolVar(&wantMDNS, "mdns", false, "Encode the .local mDNS URL instead of the direct LAN IP")
+	fs.BoolVar(&wantPortal, "portal", false, "Encode the raw HTTPS portal URL directly (skip smart /trust auto-probe)")
 	fs.StringVar(&styleStr, "style", "", "Terminal QR rendering style: compact, large, invert, or ascii (default: large on macOS Terminal.app, compact otherwise)")
 	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI colors (falls back to ASCII QR unless --style is set)")
 	fs.BoolVar(&noBanner, "no-banner", false, "Suppress the ASCII brand banner above the QR card")
@@ -91,7 +98,7 @@ func runQR(args []string, out, errOut io.Writer) error {
 		}
 	}
 
-	title, qrURL, err := pickQRTargetURL(details, wantTrust, wantMDNS)
+	title, qrURL, err := pickQRTargetURLWithOptions(details, wantTrust, wantMDNS, wantPortal)
 	if err != nil {
 		return err
 	}
@@ -304,6 +311,10 @@ func loadCAFingerprintSHA256(caPEM []byte) string {
 }
 
 func pickQRTargetURL(details nodeRuntimeDetails, wantTrust, wantMDNS bool) (string, string, error) {
+	return pickQRTargetURLWithOptions(details, wantTrust, wantMDNS, false)
+}
+
+func pickQRTargetURLWithOptions(details nodeRuntimeDetails, wantTrust, wantMDNS, wantPortal bool) (string, string, error) {
 	if wantTrust {
 		if details.TrustURL == "" {
 			return "", "", errors.New("HTTP /trust onboarding URL is unavailable (HTTPS auto TLS redirect listener is not configured)")
@@ -316,10 +327,37 @@ func pickQRTargetURL(details nodeRuntimeDetails, wantTrust, wantMDNS bool) (stri
 		}
 		return "Go-Share LAN Portal (mDNS)", details.MDNSURL, nil
 	}
+	if wantPortal {
+		if details.PortalURL == "" {
+			return "", "", errors.New("no reachable portal URL found")
+		}
+		return "Go-Share LAN Portal", details.PortalURL, nil
+	}
+	if details.QuickURL != "" {
+		return "Go-Share Quick Drop (Zero-CA)", details.QuickURL, nil
+	}
+	if strings.EqualFold(strings.TrimSpace(details.TLSMode), string(tlsutil.ModeAuto)) && details.TrustURL != "" {
+		return "Go-Share Smart Connect", details.TrustURL + "?next=portal", nil
+	}
 	if details.PortalURL == "" {
 		return "", "", errors.New("no reachable portal URL found")
 	}
 	return "Go-Share LAN Portal", details.PortalURL, nil
+}
+
+func deriveQuickDropURL(portalURL, redirectAddr, nonce string) string {
+	nonce = strings.TrimSpace(nonce)
+	if nonce == "" {
+		return ""
+	}
+	if trustURL := deriveTrustURL(portalURL, redirectAddr); trustURL != "" {
+		return strings.TrimSuffix(trustURL, "/trust") + "/quick?s=" + nonce
+	}
+	base := strings.TrimRight(strings.TrimSpace(portalURL), "/")
+	if base == "" {
+		return ""
+	}
+	return base + "/quick?s=" + nonce
 }
 
 func renderConnectionCard(out io.Writer, title, qrURL string, details nodeRuntimeDetails, style qr.TerminalStyle, useColor bool) error {
@@ -415,6 +453,22 @@ func buildConnectionInfoLines(title, qrURL string, d nodeRuntimeDetails, useColo
 		dim("Scan with your phone camera to connect"),
 		"",
 		label("QR URL", cyan(qrURL)),
+	}
+	if d.QuickPIN != "" {
+		pinDisplay := d.QuickPIN
+		if len(pinDisplay) == 6 {
+			pinDisplay = pinDisplay[:3] + " " + pinDisplay[3:]
+		}
+		lines = append(lines, label("Quick PIN", cyan(pinDisplay)))
+		if d.QuickVerifyCode != "" {
+			lines = append(lines, label("Verify", bold(d.QuickVerifyCode)))
+		}
+		if !d.QuickExpiresAt.IsZero() {
+			lines = append(lines, label("Expires", d.QuickExpiresAt.Local().Format("15:04:05")))
+		}
+		if d.QuickStagedCount > 0 {
+			lines = append(lines, label("Staged", fmt.Sprintf("%d file(s) ready to fetch", d.QuickStagedCount)))
+		}
 	}
 	if d.PortalURL != "" && d.PortalURL != qrURL {
 		lines = append(lines, label("Portal", d.PortalURL))

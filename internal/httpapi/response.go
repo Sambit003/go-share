@@ -59,6 +59,15 @@ func writeDomainError(w http.ResponseWriter, r *http.Request, logger *slog.Logge
 		writeError(w, r, http.StatusUnauthorized, "invalid_credentials", "invalid email or password", "")
 	case errors.Is(err, domain.ErrInvalidToken), errors.Is(err, domain.ErrUnauthorized):
 		writeError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required", "")
+	case errors.Is(err, domain.ErrRegistrationClosed):
+		writeError(w, r, http.StatusForbidden, "registration_closed", "account registration is closed", "")
+	case errors.Is(err, service.ErrRateLimited):
+		w.Header().Set("Retry-After", "60")
+		writeError(w, r, http.StatusTooManyRequests, "rate_limited", err.Error(), "")
+	case errors.Is(err, service.ErrQuickSessionExpired):
+		writeError(w, r, http.StatusGone, "quick_session_expired", err.Error(), "")
+	case errors.Is(err, service.ErrQuickSessionInvalid):
+		writeError(w, r, http.StatusUnauthorized, "quick_pin_invalid", err.Error(), "")
 	case errors.Is(err, domain.ErrForbidden):
 		writeError(w, r, http.StatusForbidden, "forbidden", "you do not have permission to perform this action", "")
 	case errors.Is(err, domain.ErrNotFound):

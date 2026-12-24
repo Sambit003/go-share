@@ -3,7 +3,9 @@ package httpapi
 import (
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"strconv"
+	"strings"
 
 	"go-share/api"
 	"go-share/internal/audit"
@@ -11,29 +13,35 @@ import (
 	"go-share/internal/discovery/mdns"
 	"go-share/internal/lan"
 	"go-share/internal/repository"
+	"go-share/internal/service"
 	"go-share/internal/storage"
 	"go-share/internal/tlsutil"
 )
 
 type healthHandler struct {
-	db            repository.HealthChecker
-	storage       storage.Backend
-	auditLog      *audit.Logger
-	logger        *slog.Logger
-	lanOnly       bool
-	bindMode      string
-	lanEndpoints    func() []lan.Endpoint
-	reachableURLs   func() []string
-	discoveryStatus func() mdns.DiscoveryStatus
-	cryptoPosture   crypto.CryptoPosture
-	tlsMode       tlsutil.Mode
-	tlsManager    *tlsutil.Manager
-	onCAExported  func()
-	caCertPEM     []byte
-	tlsCertInfo   *tlsutil.CertInfo
-	nodeName      string
-	jwtAlg        string
-	pqcSigner     crypto.Signer
+	db               repository.HealthChecker
+	storage          storage.Backend
+	auditLog         *audit.Logger
+	logger           *slog.Logger
+	lanOnly          bool
+	wanMode          string
+	bindMode         string
+	lanEndpoints     func() []lan.Endpoint
+	reachableURLs    func() []string
+	discoveryStatus  func() mdns.DiscoveryStatus
+	cryptoPosture    crypto.CryptoPosture
+	tlsMode          tlsutil.Mode
+	tlsManager       *tlsutil.Manager
+	onCAExported     func()
+	caCertPEM        []byte
+	tlsCertInfo      *tlsutil.CertInfo
+	quickSvc         *service.QuickSessionService
+	httpRedirectAddr string
+	publicBaseURL    string
+	trustedProxies   []netip.Prefix
+	nodeName         string
+	jwtAlg           string
+	pqcSigner        crypto.Signer
 }
 
 func (h *healthHandler) liveness(w http.ResponseWriter, r *http.Request) {
@@ -100,8 +108,13 @@ func (h *healthHandler) networkInfo(w http.ResponseWriter, r *http.Request) {
 			discovery.Backend = "off"
 		}
 	}
+	wanMode := strings.TrimSpace(h.wanMode)
+	if wanMode == "" {
+		wanMode = "off"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"lan_only":       h.lanOnly,
+		"wan_mode":       wanMode,
 		"bind_mode":      h.bindMode,
 		"reachable_urls": urls,
 		"endpoints":      endpoints,
@@ -211,7 +224,29 @@ func (h *healthHandler) trustPage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "not_found", "local Root CA onboarding is only available in TLS_MODE=auto", "")
 		return
 	}
+	baseURL := preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies)
+	httpBase := derivePlainHTTPBaseURL(baseURL, h.httpRedirectAddr)
+	trustURL := ""
+	if httpBase != "" {
+		trustURL = httpBase + "/trust"
+	}
+	quickDropURL := ""
+	if h.quickSvc != nil && !h.quickSvc.IsExpired() {
+		if httpBase != "" {
+			quickDropURL = httpBase + "/quick?s=" + h.quickSvc.Nonce()
+		} else {
+			quickDropURL = "/quick?s=" + h.quickSvc.Nonce()
+		}
+	}
 	// On the HTTPS listener, link back to "/" on the current origin so the page never
 	// interpolates an untrusted Host header into HTML hrefs.
-	tlsutil.WriteTrustOnboardingResponse(w, h.nodeName, "/", info)
+	tlsutil.WriteTrustOnboardingResponseWithOptions(w, r, tlsutil.TrustOnboardingOptions{
+		NodeName:     h.nodeName,
+		HTTPSURL:     "/",
+		TrustURL:     trustURL,
+		QuickDropURL: quickDropURL,
+		UserAgent:    r.UserAgent(),
+		Next:         r.URL.Query().Get("next"),
+		CertInfo:     info,
+	})
 }

@@ -36,6 +36,7 @@ func TestBatchArchiveAndDedupCheckEndpoints(t *testing.T) {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
 	authSvc := service.NewAuthService(store.Users(), hasher, tokens)
+	authSvc.SetRegistrationMode(service.RegistrationModeOpen)
 	fileSvc := service.NewFileService(store.Files(), store.Shares(), blobStore, env)
 
 	ctx := context.Background()

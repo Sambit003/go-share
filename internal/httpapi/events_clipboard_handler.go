@@ -21,12 +21,16 @@ import (
 	"go-share/internal/events"
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
+	"go-share/internal/presence"
 )
 
 type eventsHandler struct {
-	broker *events.Broker
-	tokens *auth.TokenManager
-	logger *slog.Logger
+	broker            *events.Broker
+	tokens            *auth.TokenManager
+	presence          *presence.Registry
+	trustedProxies    []netip.Prefix
+	recordDeviceOwner func(deviceID, userID string)
+	logger            *slog.Logger
 }
 
 // stream serves GET /api/v1/events as a pure-stdlib Server-Sent Events (SSE) stream.
@@ -56,6 +60,10 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusUnauthorized, "unauthorized", "invalid or expired access token", "")
 		return
 	}
+	if claims.DeviceID != "" && h.tokens.IsDeviceRevoked(claims.DeviceID) {
+		writeError(w, r, http.StatusUnauthorized, "unauthorized", "device session has been revoked", "")
+		return
+	}
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -71,11 +79,42 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
+	streamCtx, streamCancel := context.WithCancel(r.Context())
+	defer streamCancel()
+
+	q := r.URL.Query()
+	deviceID := strings.TrimSpace(q.Get("device_id"))
+	if deviceID == "" {
+		deviceID = strings.TrimSpace(claims.DeviceID)
+	}
+	deviceName := strings.TrimSpace(q.Get("device_name"))
+	platform := strings.TrimSpace(q.Get("platform"))
+	if deviceName == "" || platform == "" {
+		parsedName, parsedPlatform := presence.ParseDeviceLabel(r.UserAgent())
+		if deviceName == "" {
+			deviceName = parsedName
+		}
+		if platform == "" {
+			platform = parsedPlatform
+		}
+	}
+
+	effectiveDeviceID := deviceID
+	if h.presence != nil {
+		clientIP := lan.ClientIPString(r, h.trustedProxies)
+		connID, dev, _ := h.presence.Connect(claims.Subject, deviceID, deviceName, platform, clientIP, r.UserAgent(), streamCancel)
+		effectiveDeviceID = dev.DeviceID
+		if h.recordDeviceOwner != nil {
+			h.recordDeviceOwner(dev.DeviceID, claims.Subject)
+		}
+		defer h.presence.Disconnect(claims.Subject, dev.DeviceID, connID)
+	}
+
 	ch, cancel := h.broker.Subscribe(claims.Subject)
 	defer cancel()
 
 	// Emit initial handshake event immediately so clients know stream is live.
-	_, _ = fmt.Fprintf(w, "event: connected\ndata: {\"user_id\":%q}\n\n", claims.Subject)
+	_, _ = fmt.Fprintf(w, "event: connected\ndata: {\"user_id\":%q,\"device_id\":%q}\n\n", claims.Subject, effectiveDeviceID)
 	flusher.Flush()
 
 	keepalive := time.NewTicker(20 * time.Second)
@@ -83,7 +122,7 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		select {
-		case <-r.Context().Done():
+		case <-streamCtx.Done():
 			return
 		case <-keepalive.C:
 			_, _ = io.WriteString(w, ": ping\n\n")
@@ -110,26 +149,53 @@ type clipboardHandler struct {
 	broker         *events.Broker
 	pairing        *mesh.PairingService
 	registry       *mesh.PeerRegistry
+	presence       *presence.Registry
+	nodeName       string
 	auditLog       *audit.Logger
 	trustedProxies []netip.Prefix
 	logger         *slog.Logger
 }
 
 type clipboardSyncPayload struct {
-	Action       string `json:"action,omitempty"` // "set" (default), "delete_item", "wipe_all"
-	OwnerID      string `json:"owner_id"`
-	ItemID       string `json:"item_id,omitempty"`
-	Kind         string `json:"kind,omitempty"` // "text" | "image"
-	MimeType     string `json:"mime_type,omitempty"`
-	Text         string `json:"text,omitempty"`
-	ImageB64     string `json:"image_b64,omitempty"`
-	SHA256       string `json:"sha256,omitempty"`
-	Sensitive    bool   `json:"sensitive,omitempty"`
-	TTLSeconds   int64  `json:"ttl_seconds,omitempty"`
-	Seq          uint64 `json:"seq,omitempty"`
-	UpdatedAtMs  int64  `json:"updated_at_ms,omitempty"`
-	WipedAtMs    int64  `json:"wiped_at_ms,omitempty"`
-	OriginNodeID string `json:"origin_node_id,omitempty"`
+	Action           string `json:"action,omitempty"` // "set" (default), "delete_item", "wipe_all"
+	OwnerID          string `json:"owner_id"`
+	ItemID           string `json:"item_id,omitempty"`
+	Kind             string `json:"kind,omitempty"` // "text" | "image"
+	MimeType         string `json:"mime_type,omitempty"`
+	Text             string `json:"text,omitempty"`
+	ImageB64         string `json:"image_b64,omitempty"`
+	SHA256           string `json:"sha256,omitempty"`
+	Sensitive        bool   `json:"sensitive,omitempty"`
+	TTLSeconds       int64  `json:"ttl_seconds,omitempty"`
+	Seq              uint64 `json:"seq,omitempty"`
+	UpdatedAtMs      int64  `json:"updated_at_ms,omitempty"`
+	WipedAtMs        int64  `json:"wiped_at_ms,omitempty"`
+	OriginNodeID     string `json:"origin_node_id,omitempty"`
+	OriginDeviceName string `json:"origin_device_name,omitempty"`
+}
+
+func (h *clipboardHandler) selfNodeName() string {
+	if h.registry != nil && strings.TrimSpace(h.registry.Self().Name) != "" {
+		return strings.TrimSpace(h.registry.Self().Name)
+	}
+	return strings.TrimSpace(h.nodeName)
+}
+
+func (h *clipboardHandler) resolveOriginDeviceName(r *http.Request, explicit string) string {
+	if clean := strings.TrimSpace(explicit); clean != "" {
+		return clean
+	}
+	if r != nil {
+		if devID := DeviceIDFromContext(r.Context()); devID != "" && h.presence != nil {
+			if dev, ok := h.presence.Get(UserIDFromContext(r.Context()), devID); ok && strings.TrimSpace(dev.DeviceName) != "" {
+				return dev.DeviceName
+			}
+		}
+		if parsed, _ := presence.ParseDeviceLabel(r.UserAgent()); parsed != "" && parsed != "Unknown Device" {
+			return parsed
+		}
+	}
+	return h.selfNodeName()
 }
 
 func (h *clipboardHandler) attachBridge(b *clipbridge.Bridge) {
@@ -143,12 +209,14 @@ func (h *clipboardHandler) attachBridge(b *clipbridge.Bridge) {
 			return nil
 		}
 		originID := h.selfNodeID()
+		originDev := h.selfNodeName()
 		snip, deduped, err := h.store.SetItem(ownerID, clipboard.SetInput{
-			Kind:         p.Kind,
-			MimeType:     p.MimeType,
-			Text:         p.Text,
-			Data:         p.Data,
-			OriginNodeID: originID,
+			Kind:             p.Kind,
+			MimeType:         p.MimeType,
+			Text:             p.Text,
+			Data:             p.Data,
+			OriginNodeID:     originID,
+			OriginDeviceName: originDev,
 		})
 		if err != nil || snip == nil {
 			return err
@@ -156,18 +224,19 @@ func (h *clipboardHandler) attachBridge(b *clipbridge.Bridge) {
 		h.publishUpdate(ownerID, snip)
 		if !deduped {
 			syncPayload := clipboardSyncPayload{
-				Action:       "set",
-				OwnerID:      ownerID,
-				ItemID:       snip.ID,
-				Kind:         snip.Kind,
-				MimeType:     snip.MimeType,
-				Text:         p.Text,
-				SHA256:       snip.SHA256,
-				Sensitive:    snip.Sensitive,
-				TTLSeconds:   int64(time.Until(snip.ExpiresAt).Seconds()),
-				Seq:          snip.Seq,
-				UpdatedAtMs:  snip.UpdatedAtMs,
-				OriginNodeID: originID,
+				Action:           "set",
+				OwnerID:          ownerID,
+				ItemID:           snip.ID,
+				Kind:             snip.Kind,
+				MimeType:         snip.MimeType,
+				Text:             p.Text,
+				SHA256:           snip.SHA256,
+				Sensitive:        snip.Sensitive,
+				TTLSeconds:       int64(time.Until(snip.ExpiresAt).Seconds()),
+				Seq:              snip.Seq,
+				UpdatedAtMs:      snip.UpdatedAtMs,
+				OriginNodeID:     originID,
+				OriginDeviceName: originDev,
 			}
 			if p.Kind == clipboard.KindImage && len(p.Data) > 0 {
 				syncPayload.ImageB64 = base64.StdEncoding.EncodeToString(p.Data)
@@ -193,14 +262,15 @@ func (h *clipboardHandler) publishUpdate(ownerID string, snip *clipboard.Snippet
 		Type:   events.TypeClipboardUpdated,
 		UserID: ownerID,
 		Data: map[string]any{
-			"id":             snip.ID,
-			"kind":           snip.Kind,
-			"category":       snip.Category,
-			"sensitive":      snip.Sensitive,
-			"size":           snip.Size,
-			"sha256":         snip.SHA256,
-			"origin_node_id": snip.OriginNodeID,
-			"expires_at":     snip.ExpiresAt,
+			"id":                 snip.ID,
+			"kind":               snip.Kind,
+			"category":           snip.Category,
+			"sensitive":          snip.Sensitive,
+			"size":               snip.Size,
+			"sha256":             snip.SHA256,
+			"origin_node_id":     snip.OriginNodeID,
+			"origin_device_name": snip.OriginDeviceName,
+			"expires_at":         snip.ExpiresAt,
 		},
 	})
 }
@@ -222,11 +292,12 @@ func (h *clipboardHandler) set(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Text         string `json:"text"`
-		TTLSeconds   int64  `json:"ttl_seconds,omitempty"`
-		Gossip       *bool  `json:"gossip,omitempty"`
-		TargetNodeID string `json:"target_node_id,omitempty"`
-		Sensitive    bool   `json:"sensitive,omitempty"`
+		Text             string `json:"text"`
+		TTLSeconds       int64  `json:"ttl_seconds,omitempty"`
+		Gossip           *bool  `json:"gossip,omitempty"`
+		TargetNodeID     string `json:"target_node_id,omitempty"`
+		Sensitive        bool   `json:"sensitive,omitempty"`
+		OriginDeviceName string `json:"origin_device_name,omitempty"`
 	}
 	if err := decodeJSON(r, &in, 256<<10); err != nil {
 		writeDomainError(w, r, h.logger, err)
@@ -235,13 +306,15 @@ func (h *clipboardHandler) set(w http.ResponseWriter, r *http.Request) {
 	ownerID := UserIDFromContext(r.Context())
 	ttl := time.Duration(in.TTLSeconds) * time.Second
 	originID := h.selfNodeID()
+	originDev := h.resolveOriginDeviceName(r, in.OriginDeviceName)
 
 	snip, _, err := h.store.SetItem(ownerID, clipboard.SetInput{
-		Kind:           clipboard.KindText,
-		Text:           in.Text,
-		TTL:            ttl,
-		OriginNodeID:   originID,
-		ForceSensitive: in.Sensitive,
+		Kind:             clipboard.KindText,
+		Text:             in.Text,
+		TTL:              ttl,
+		OriginNodeID:     originID,
+		OriginDeviceName: originDev,
+		ForceSensitive:   in.Sensitive,
 	})
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
@@ -258,18 +331,19 @@ func (h *clipboardHandler) set(w http.ResponseWriter, r *http.Request) {
 	shouldGossip := in.Gossip == nil || *in.Gossip
 	if shouldGossip {
 		go h.gossipToPeers(clipboardSyncPayload{
-			Action:       "set",
-			OwnerID:      ownerID,
-			ItemID:       snip.ID,
-			Kind:         clipboard.KindText,
-			MimeType:     snip.MimeType,
-			Text:         in.Text,
-			SHA256:       snip.SHA256,
-			Sensitive:    snip.Sensitive,
-			TTLSeconds:   in.TTLSeconds,
-			Seq:          snip.Seq,
-			UpdatedAtMs:  snip.UpdatedAtMs,
-			OriginNodeID: originID,
+			Action:           "set",
+			OwnerID:          ownerID,
+			ItemID:           snip.ID,
+			Kind:             clipboard.KindText,
+			MimeType:         snip.MimeType,
+			Text:             in.Text,
+			SHA256:           snip.SHA256,
+			Sensitive:        snip.Sensitive,
+			TTLSeconds:       in.TTLSeconds,
+			Seq:              snip.Seq,
+			UpdatedAtMs:      snip.UpdatedAtMs,
+			OriginNodeID:     originID,
+			OriginDeviceName: originDev,
 		}, strings.TrimSpace(in.TargetNodeID))
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -286,10 +360,11 @@ func (h *clipboardHandler) setImage(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, clipboard.MaxImageBytes+(128<<10))
 
 	var (
-		data         []byte
-		ttlSec       int64
-		gossip       = true
-		targetNodeID string
+		data             []byte
+		ttlSec           int64
+		gossip           = true
+		targetNodeID     string
+		explicitOrigName string
 	)
 
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
@@ -322,6 +397,7 @@ func (h *clipboardHandler) setImage(w http.ResponseWriter, r *http.Request) {
 			gossip = !strings.EqualFold(v, "false") && v != "0"
 		}
 		targetNodeID = strings.TrimSpace(r.FormValue("target_node_id"))
+		explicitOrigName = strings.TrimSpace(r.FormValue("origin_device_name"))
 	} else {
 		raw, err := io.ReadAll(io.LimitReader(r.Body, clipboard.MaxImageBytes+1))
 		if err != nil {
@@ -336,14 +412,17 @@ func (h *clipboardHandler) setImage(w http.ResponseWriter, r *http.Request) {
 			gossip = !strings.EqualFold(v, "false") && v != "0"
 		}
 		targetNodeID = strings.TrimSpace(r.URL.Query().Get("target_node_id"))
+		explicitOrigName = strings.TrimSpace(r.URL.Query().Get("origin_device_name"))
 	}
 
 	originID := h.selfNodeID()
+	originDev := h.resolveOriginDeviceName(r, explicitOrigName)
 	snip, _, err := h.store.SetItem(ownerID, clipboard.SetInput{
-		Kind:         clipboard.KindImage,
-		Data:         data,
-		TTL:          time.Duration(ttlSec) * time.Second,
-		OriginNodeID: originID,
+		Kind:             clipboard.KindImage,
+		Data:             data,
+		TTL:              time.Duration(ttlSec) * time.Second,
+		OriginNodeID:     originID,
+		OriginDeviceName: originDev,
 	})
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
@@ -361,17 +440,18 @@ func (h *clipboardHandler) setImage(w http.ResponseWriter, r *http.Request) {
 	if gossip {
 		imgB64 := base64.StdEncoding.EncodeToString(data)
 		go h.gossipToPeers(clipboardSyncPayload{
-			Action:       "set",
-			OwnerID:      ownerID,
-			ItemID:       snip.ID,
-			Kind:         clipboard.KindImage,
-			MimeType:     snip.MimeType,
-			ImageB64:     imgB64,
-			SHA256:       snip.SHA256,
-			TTLSeconds:   ttlSec,
-			Seq:          snip.Seq,
-			UpdatedAtMs:  snip.UpdatedAtMs,
-			OriginNodeID: originID,
+			Action:           "set",
+			OwnerID:          ownerID,
+			ItemID:           snip.ID,
+			Kind:             clipboard.KindImage,
+			MimeType:         snip.MimeType,
+			ImageB64:         imgB64,
+			SHA256:           snip.SHA256,
+			TTLSeconds:       ttlSec,
+			Seq:              snip.Seq,
+			UpdatedAtMs:      snip.UpdatedAtMs,
+			OriginNodeID:     originID,
+			OriginDeviceName: originDev,
 		}, targetNodeID)
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -710,15 +790,16 @@ func (h *clipboardHandler) syncFromPeer(w http.ResponseWriter, r *http.Request) 
 			kind = clipboard.KindText
 		}
 		in := clipboard.SetInput{
-			ID:             payload.ItemID,
-			Kind:           kind,
-			MimeType:       payload.MimeType,
-			Text:           payload.Text,
-			TTL:            time.Duration(payload.TTLSeconds) * time.Second,
-			OriginNodeID:   payload.OriginNodeID,
-			UpdatedAtMs:    payload.UpdatedAtMs,
-			Seq:            payload.Seq,
-			ForceSensitive: payload.Sensitive,
+			ID:               payload.ItemID,
+			Kind:             kind,
+			MimeType:         payload.MimeType,
+			Text:             payload.Text,
+			TTL:              time.Duration(payload.TTLSeconds) * time.Second,
+			OriginNodeID:     payload.OriginNodeID,
+			OriginDeviceName: payload.OriginDeviceName,
+			UpdatedAtMs:      payload.UpdatedAtMs,
+			Seq:              payload.Seq,
+			ForceSensitive:   payload.Sensitive,
 		}
 		if kind == clipboard.KindImage {
 			raw, err := base64.StdEncoding.DecodeString(payload.ImageB64)

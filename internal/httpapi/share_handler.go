@@ -5,7 +5,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"path"
 	"strconv"
+	"strings"
 
 	"go-share/internal/domain"
 	"go-share/internal/service"
@@ -13,10 +15,25 @@ import (
 
 type shareHandler struct {
 	svc            *service.ShareService
+	fileSvc        *service.FileService
 	logger         *slog.Logger
 	publicBaseURL  string
 	trustedProxies []netip.Prefix
 	reachableURLs  func() []string
+	wanMode        string
+}
+
+type shareLinkListItem struct {
+	domain.ShareLink
+	URL   string `json:"url,omitempty"`
+	Scope string `json:"scope"`
+}
+
+func resolveShareScope(wanMode string) string {
+	if strings.EqualFold(strings.TrimSpace(wanMode), "overlay") {
+		return "overlay"
+	}
+	return "lan"
 }
 
 func (h *shareHandler) createLink(w http.ResponseWriter, r *http.Request) {
@@ -44,6 +61,7 @@ func (h *shareHandler) createLink(w http.ResponseWriter, r *http.Request) {
 		"token":     created.Token,
 		"url":       "/api/v1/s/" + created.Token,
 		"share_url": preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies) + "/s/" + created.Token,
+		"scope":     resolveShareScope(h.wanMode),
 	})
 }
 
@@ -58,7 +76,20 @@ func (h *shareHandler) listLinks(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": links})
+	baseURL := preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies)
+	scope := resolveShareScope(h.wanMode)
+	items := make([]shareLinkListItem, 0, len(links))
+	for _, l := range links {
+		item := shareLinkListItem{
+			ShareLink: l,
+			Scope:     scope,
+		}
+		if l.Token != "" {
+			item.URL = baseURL + "/s/" + l.Token
+		}
+		items = append(items, item)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func (h *shareHandler) revokeLink(w http.ResponseWriter, r *http.Request) {
@@ -106,12 +137,72 @@ func (h *shareHandler) downloadPublicLink(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	isPreview := r.URL.Query().Get("preview") == "1" || strings.EqualFold(r.URL.Query().Get("preview"), "true")
+
+	// Pre-inspect active state & remaining downloads (enforces expiry/revocation/remaining>0).
+	preview, err := h.svc.InspectPublicLink(r.Context(), token)
+	if err != nil {
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+
+	// Skip decrement ONLY for previewable inline views when no link password gate requires verification
+	// via DownloadPublicLink (never bypassing download caps since InspectPublicLink rejects remaining==0).
+	if isPreview && !preview.RequiresLinkPassword && isPreviewableInlineContent(preview.ContentType, preview.FileName) && h.fileSvc != nil {
+		file, gErr := h.svc.GetPublicLinkFile(r.Context(), token)
+		if gErr != nil {
+			writeDomainError(w, r, h.logger, gErr)
+			return
+		}
+		res, dErr := h.fileSvc.Download(r.Context(), file.OwnerID, file.ID, filePassphrase)
+		if dErr != nil {
+			writeDomainError(w, r, h.logger, dErr)
+			return
+		}
+		if preview.RemainingDownloads != nil {
+			w.Header().Set("X-GoShare-Remaining-Downloads", strconv.Itoa(*preview.RemainingDownloads))
+		}
+		streamMediaInline(w, r, h.logger, res)
+		return
+	}
+
 	res, err := h.svc.DownloadPublicLink(r.Context(), token, linkPassword, filePassphrase)
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
+	if preview != nil && preview.RemainingDownloads != nil {
+		rem := *preview.RemainingDownloads - 1
+		if rem < 0 {
+			rem = 0
+		}
+		w.Header().Set("X-GoShare-Remaining-Downloads", strconv.Itoa(rem))
+	}
 	streamDownload(w, r, h.logger, res)
+}
+
+func isPreviewableInlineContent(contentType, fileName string) bool {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+		ct = strings.TrimSpace(ct[:semi])
+	}
+	// Never render active HTML/SVG inline on same origin.
+	if ct == "text/html" || ct == "image/svg+xml" || ct == "application/xhtml+xml" {
+		return false
+	}
+	switch {
+	case ct == "image/png" || ct == "image/jpeg" || ct == "image/gif" || ct == "image/webp" || ct == "image/avif":
+		return true
+	case strings.HasPrefix(ct, "video/") || strings.HasPrefix(ct, "audio/"):
+		return true
+	case ct == "application/pdf" || ct == "text/plain" || ct == "text/markdown" || ct == "text/csv" || ct == "application/json":
+		return true
+	}
+	switch strings.ToLower(path.Ext(fileName)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".mp4", ".webm", ".mov", ".mp3", ".wav", ".ogg", ".m4a", ".pdf", ".txt", ".md", ".csv", ".json":
+		return true
+	}
+	return false
 }
 
 func (h *shareHandler) shareWithUser(w http.ResponseWriter, r *http.Request) {

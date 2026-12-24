@@ -24,6 +24,15 @@ import (
 // Setting MAX_UPLOAD_BYTES=0 disables the upload size cap.
 const DefaultMaxUploadBytes int64 = 10 << 30
 
+const (
+	WANModeOff     = "off"
+	WANModeOverlay = "overlay"
+
+	RegistrationModeFirstUser = "first-user"
+	RegistrationModeOpen      = "open"
+	RegistrationModeClosed    = "closed"
+)
+
 var (
 	placeholderJWTSecrets = []string{
 		"change-me-to-a-strong-random-secret-at-least-32-chars",
@@ -58,9 +67,14 @@ type Config struct {
 	BindMode           string
 	PreferredInterface string
 	LANOnly            bool
+	WANMode            string
 	LANAllowedCIDRs    []netip.Prefix
 	TrustedProxies     []netip.Prefix
 	PublicBaseURL      string
+
+	RegistrationMode       string
+	BootstrapAdminEmail    string
+	BootstrapAdminPassword string
 
 	NodeName         string
 	MDNSEnabled      bool
@@ -68,12 +82,13 @@ type Config struct {
 	MDNSInstanceName string
 	StartupQR        bool
 
-	TLSMode          tlsutil.Mode
-	TLSCertsDir      string
-	TLSCertFile      string
-	TLSKeyFile       string
-	TLSAllowCGNAT    bool
-	HTTPRedirectAddr string
+	TLSMode           tlsutil.Mode
+	TLSCertsDir       string
+	TLSCertFile       string
+	TLSKeyFile        string
+	TLSAllowCGNAT     bool
+	TLSOverlayDomains []string
+	HTTPRedirectAddr  string
 
 	JWTSecret      []byte
 	JWTAlg         string
@@ -174,10 +189,14 @@ func Load(envFiles ...string) (Config, error) {
 		LogLevel:         getEnv("LOG_LEVEL", "info"),
 		LogFormat:        getEnv("LOG_FORMAT", "text"),
 		LogFile:          getEnv("LOG_FILE", ""),
-		BindMode:           getEnv("BIND_MODE", "lan"),
-		PreferredInterface: getEnv("PREFERRED_INTERFACE", ""),
-		PublicBaseURL:      getEnv("PUBLIC_BASE_URL", ""),
-		NodeName:         nodeName,
+		BindMode:               getEnv("BIND_MODE", "lan"),
+		PreferredInterface:     getEnv("PREFERRED_INTERFACE", ""),
+		WANMode:                strings.ToLower(getEnv("WAN_MODE", WANModeOff)),
+		PublicBaseURL:          getEnv("PUBLIC_BASE_URL", ""),
+		RegistrationMode:       strings.ToLower(getEnv("REGISTRATION_MODE", RegistrationModeFirstUser)),
+		BootstrapAdminEmail:    getEnv("BOOTSTRAP_ADMIN_EMAIL", ""),
+		BootstrapAdminPassword: os.Getenv("BOOTSTRAP_ADMIN_PASSWORD"),
+		NodeName:               nodeName,
 		MDNSHostname:     getEnv("MDNS_HOSTNAME", mesh.DefaultMDNSHostname()),
 		MDNSInstanceName: getEnv("MDNS_INSTANCE_NAME", defaultInstance),
 		TLSCertsDir:      tlsCertsDir,
@@ -264,6 +283,13 @@ func Load(envFiles ...string) (Config, error) {
 	}
 	if cfg.TLSAllowCGNAT, err = getEnvBool("TLS_ALLOW_CGNAT", false); err != nil {
 		return Config{}, err
+	}
+	if rawOverlayDomains := strings.TrimSpace(os.Getenv("TLS_OVERLAY_DOMAINS")); rawOverlayDomains != "" {
+		for _, part := range strings.Split(rawOverlayDomains, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				cfg.TLSOverlayDomains = append(cfg.TLSOverlayDomains, trimmed)
+			}
+		}
 	}
 	if rawCIDRs := strings.TrimSpace(os.Getenv("LAN_ALLOWED_CIDRS")); rawCIDRs != "" {
 		cfg.LANAllowedCIDRs, err = lan.ParseCIDRs(strings.Split(rawCIDRs, ","))
@@ -389,7 +415,37 @@ func (c Config) Validate() error {
 	if bm != "" && bm != "lan" && bm != "all" && bm != "loopback" && !strings.HasPrefix(bm, "interface:") {
 		return fmt.Errorf("unsupported BIND_MODE %q (expected lan, loopback, all, or interface:<name>)", c.BindMode)
 	}
+	wm := strings.ToLower(strings.TrimSpace(c.WANMode))
+	if wm != "" && wm != WANModeOff && wm != WANModeOverlay {
+		return fmt.Errorf("unsupported WAN_MODE %q (expected off or overlay)", c.WANMode)
+	}
+	for _, dom := range c.TLSOverlayDomains {
+		clean := strings.Trim(strings.TrimSpace(dom), ".")
+		if clean == "" {
+			continue
+		}
+		if !tlsutil.IsPermittedOverlayDNS(clean, []string{clean}) {
+			return fmt.Errorf("TLS_OVERLAY_DOMAINS: %q is not a permitted private/overlay DNS suffix", dom)
+		}
+	}
+	rm := strings.ToLower(strings.TrimSpace(c.RegistrationMode))
+	if rm != "" && rm != RegistrationModeFirstUser && rm != RegistrationModeOpen && rm != RegistrationModeClosed {
+		return fmt.Errorf("unsupported REGISTRATION_MODE %q (expected first-user, open, or closed)", c.RegistrationMode)
+	}
 	return nil
+}
+
+// EffectiveOverlayEnabled reports whether --wan=overlay (or deprecated TLS_ALLOW_CGNAT=true) is active.
+func (c Config) EffectiveOverlayEnabled() bool {
+	return strings.EqualFold(strings.TrimSpace(c.WANMode), WANModeOverlay) || c.TLSAllowCGNAT
+}
+
+// EffectiveWANMode returns the normalized active WAN mode ("off" or "overlay").
+func (c Config) EffectiveWANMode() string {
+	if c.EffectiveOverlayEnabled() {
+		return WANModeOverlay
+	}
+	return WANModeOff
 }
 
 // EffectiveAllowedCIDRs returns the active CIDR allowlist (or nil when LAN_ONLY is disabled and no custom list is set).
@@ -398,6 +454,9 @@ func (c Config) EffectiveAllowedCIDRs() []netip.Prefix {
 		return c.LANAllowedCIDRs
 	}
 	if c.LANOnly {
+		if c.EffectiveOverlayEnabled() {
+			return lan.OverlayPrivateCIDRs()
+		}
 		return lan.DefaultPrivateCIDRs()
 	}
 	return nil

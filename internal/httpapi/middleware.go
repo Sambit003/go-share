@@ -22,6 +22,8 @@ const (
 	ctxKeyRequestID ctxKey = iota + 1
 	ctxKeyUserID
 	ctxKeyUserEmail
+	ctxKeyUserRole
+	ctxKeyDeviceID
 	ctxKeyPathParams
 )
 
@@ -34,6 +36,18 @@ func RequestIDFromContext(ctx context.Context) string {
 // UserIDFromContext extracts the authenticated user's ID.
 func UserIDFromContext(ctx context.Context) string {
 	v, _ := ctx.Value(ctxKeyUserID).(string)
+	return v
+}
+
+// UserRoleFromContext extracts the authenticated user's RBAC role ("admin" or "member").
+func UserRoleFromContext(ctx context.Context) string {
+	v, _ := ctx.Value(ctxKeyUserRole).(string)
+	return v
+}
+
+// DeviceIDFromContext extracts the authenticated JWT's optional device ID ("did" claim).
+func DeviceIDFromContext(ctx context.Context) string {
+	v, _ := ctx.Value(ctxKeyDeviceID).(string)
 	return v
 }
 
@@ -236,8 +250,8 @@ func CORSMiddleware(allowedOrigins []string) Middleware {
 					w.Header().Add("Vary", "Origin")
 				}
 				w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-ID, X-GoShare-Client, X-GoShare-Sudo, X-Clipboard-Token, X-File-Passphrase, X-Link-Password, X-PQC-Decap-Key, Upload-Offset, Upload-Length, Range, If-Range")
-				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, ETag, X-Request-ID, Upload-Offset, Upload-Length, Content-Range, Accept-Ranges, Location")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-ID, X-GoShare-Client, X-GoShare-Sudo, X-GoShare-Drop-Token, X-GoShare-Quick-Token, X-Clipboard-Token, X-File-Passphrase, X-Link-Password, X-PQC-Decap-Key, Upload-Offset, Upload-Length, Range, If-Range")
+				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, ETag, X-Request-ID, X-GoShare-Remaining-Downloads, Upload-Offset, Upload-Length, Content-Range, Accept-Ranges, Location")
 				w.Header().Set("Access-Control-Max-Age", "600")
 			}
 			if r.Method == http.MethodOptions && r.URL.Path != "/dav" && !strings.HasPrefix(r.URL.Path, "/dav/") {
@@ -269,12 +283,29 @@ func AuthMiddleware(tokens *auth.TokenManager) Middleware {
 				writeError(w, r, http.StatusUnauthorized, "unauthorized", "invalid or expired access token", "")
 				return
 			}
+			if claims.DeviceID != "" && tokens.IsDeviceRevoked(claims.DeviceID) {
+				writeError(w, r, http.StatusUnauthorized, "unauthorized", "device session has been revoked", "")
+				return
+			}
 
 			ctx := context.WithValue(r.Context(), ctxKeyUserID, claims.Subject)
 			ctx = context.WithValue(ctx, ctxKeyUserEmail, claims.Email)
+			ctx = context.WithValue(ctx, ctxKeyUserRole, domain.NormalizeRole(claims.Role))
+			ctx = context.WithValue(ctx, ctxKeyDeviceID, claims.DeviceID)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
+}
+
+// RequireAdmin rejects authenticated callers who do not hold the "admin" role with 403 forbidden.
+func RequireAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if UserRoleFromContext(r.Context()) != domain.RoleAdmin {
+			writeError(w, r, http.StatusForbidden, "forbidden", "administrator privileges are required", "")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // RateLimiter implements a per-IP token-bucket rate limiter with automatic stale bucket cleanup.

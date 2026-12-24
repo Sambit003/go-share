@@ -19,6 +19,7 @@ import (
 	"go-share/internal/lan"
 	"go-share/internal/logging"
 	"go-share/internal/mesh"
+	"go-share/internal/presence"
 	"go-share/internal/repository"
 	"go-share/internal/rooms"
 	"go-share/internal/service"
@@ -38,6 +39,9 @@ type Dependencies struct {
 	PQCService         *service.PQCService
 	UploadService      service.UploadSessionService
 	DropService        *service.DropService
+	MobileQR           *service.MobileQRService
+	QuickService       *service.QuickSessionService
+	Presence           *presence.Registry
 	DBHealth           repository.HealthChecker
 	Storage            storage.Backend
 	MaxUploadBytes     int64
@@ -50,6 +54,8 @@ type Dependencies struct {
 	TrustedProxies        []netip.Prefix
 	PublicBaseURL         string
 	LANOnly               bool
+	WANMode               string
+	HTTPRedirectAddr      string
 	BindMode              string
 	LANEndpoints            []lan.Endpoint
 	LANEndpointsProvider    func() []lan.Endpoint
@@ -199,31 +205,81 @@ func NewHandler(deps Dependencies) http.Handler {
 		endpointsProvider = func() []lan.Endpoint { return staticEps }
 	}
 
+	presReg := deps.Presence
+	if presReg == nil {
+		presReg = presence.NewRegistry(presence.DefaultDisconnectGrace)
+	}
+	if deps.EventBroker != nil {
+		presReg.SetOnConnect(func(userID string, dev presence.Device) {
+			deps.EventBroker.Publish(events.Event{
+				Type:   events.TypeDeviceConnected,
+				UserID: userID,
+				Data:   dev,
+			})
+		})
+		presReg.SetOnDisconnect(func(userID string, dev presence.Device) {
+			deps.EventBroker.Publish(events.Event{
+				Type:   events.TypeDeviceDisconnected,
+				UserID: userID,
+				Data:   dev,
+			})
+		})
+		presReg.SetOnUpdate(func(userID string, dev presence.Device) {
+			deps.EventBroker.Publish(events.Event{
+				Type:   events.TypeDeviceUpdated,
+				UserID: userID,
+				Data:   dev,
+			})
+		})
+	}
+	mobileQR := deps.MobileQR
+	if mobileQR == nil {
+		mobileQR = service.NewMobileQRService()
+	}
+
+	mediaH := newMediaHandler(deps.FileService, deps.MeshCatalog, urlProvider, deps.PublicBaseURL, deps.TrustedProxies, deps.Logger)
+	deviceH := newDeviceHandler(presReg, deps.Tokens, deps.FileService, mediaH, deps.EventBroker, deps.AuditLog, deps.TrustedProxies, nodeName, deps.Logger)
+
 	healthH := &healthHandler{
-		db:            deps.DBHealth,
-		storage:       deps.Storage,
-		auditLog:      deps.AuditLog,
-		logger:        deps.Logger,
-		lanOnly:       deps.LANOnly,
-		bindMode:      deps.BindMode,
-		lanEndpoints:    endpointsProvider,
-		reachableURLs:   urlProvider,
-		discoveryStatus: deps.DiscoveryStatusProvider,
-		cryptoPosture:   deps.CryptoPosture,
-		tlsMode:       deps.TLSMode,
-		tlsManager:    deps.TLSManager,
-		onCAExported:  deps.OnCAExported,
-		caCertPEM:     deps.CACertPEM,
-		tlsCertInfo:   deps.TLSCertInfo,
-		nodeName:      nodeName,
-		jwtAlg:        jwtAlg,
-		pqcSigner:     deps.PQCSigner,
+		db:               deps.DBHealth,
+		storage:          deps.Storage,
+		auditLog:         deps.AuditLog,
+		logger:           deps.Logger,
+		lanOnly:          deps.LANOnly,
+		wanMode:          deps.WANMode,
+		bindMode:         deps.BindMode,
+		lanEndpoints:     endpointsProvider,
+		reachableURLs:    urlProvider,
+		discoveryStatus:  deps.DiscoveryStatusProvider,
+		cryptoPosture:    deps.CryptoPosture,
+		tlsMode:          deps.TLSMode,
+		tlsManager:       deps.TLSManager,
+		onCAExported:     deps.OnCAExported,
+		caCertPEM:        deps.CACertPEM,
+		tlsCertInfo:      deps.TLSCertInfo,
+		quickSvc:         deps.QuickService,
+		httpRedirectAddr: deps.HTTPRedirectAddr,
+		publicBaseURL:    deps.PublicBaseURL,
+		trustedProxies:   deps.TrustedProxies,
+		nodeName:         nodeName,
+		jwtAlg:           jwtAlg,
+		pqcSigner:        deps.PQCSigner,
 	}
 	authH := &authHandler{
-		svc:            deps.AuthService,
-		auditLog:       deps.AuditLog,
-		trustedProxies: deps.TrustedProxies,
-		logger:         deps.Logger,
+		svc:               deps.AuthService,
+		tokens:            deps.Tokens,
+		mobileQR:          mobileQR,
+		quickSvc:          deps.QuickService,
+		clipBridge:        deps.ClipboardBridge,
+		auditLog:          deps.AuditLog,
+		trustedProxies:    deps.TrustedProxies,
+		publicBaseURL:     deps.PublicBaseURL,
+		reachableURLs:     urlProvider,
+		tlsMode:           deps.TLSMode,
+		wanMode:           deps.WANMode,
+		httpRedirectAddr:  deps.HTTPRedirectAddr,
+		recordDeviceOwner: deviceH.recordOwner,
+		logger:            deps.Logger,
 	}
 	fileH := &fileHandler{
 		svc:            deps.FileService,
@@ -236,10 +292,12 @@ func NewHandler(deps Dependencies) http.Handler {
 	}
 	shareH := &shareHandler{
 		svc:            deps.ShareService,
+		fileSvc:        deps.FileService,
 		logger:         deps.Logger,
 		publicBaseURL:  deps.PublicBaseURL,
 		trustedProxies: deps.TrustedProxies,
 		reachableURLs:  urlProvider,
+		wanMode:        deps.WANMode,
 	}
 	pqcH := &pqcHandler{
 		svc:    deps.PQCService,
@@ -258,6 +316,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	dropH := &dropHandler{
 		dropSvc:        deps.DropService,
 		shareSvc:       deps.ShareService,
+		uploadSvc:      deps.UploadService,
 		broker:         deps.EventBroker,
 		auditLog:       deps.AuditLog,
 		logger:         deps.Logger,
@@ -265,11 +324,15 @@ func NewHandler(deps Dependencies) http.Handler {
 		trustedProxies: deps.TrustedProxies,
 		publicBaseURL:  deps.PublicBaseURL,
 		reachableURLs:  urlProvider,
+		wanMode:        deps.WANMode,
 	}
 	eventsH := &eventsHandler{
-		broker: deps.EventBroker,
-		tokens: deps.Tokens,
-		logger: deps.Logger,
+		broker:            deps.EventBroker,
+		tokens:            deps.Tokens,
+		presence:          presReg,
+		trustedProxies:    deps.TrustedProxies,
+		recordDeviceOwner: deviceH.recordOwner,
+		logger:            deps.Logger,
 	}
 	clipTokens := deps.ClipboardTokens
 	if clipTokens == nil {
@@ -282,23 +345,43 @@ func NewHandler(deps Dependencies) http.Handler {
 		broker:         deps.EventBroker,
 		pairing:        deps.MeshPairing,
 		registry:       deps.MeshRegistry,
+		presence:       presReg,
+		nodeName:       nodeName,
 		auditLog:       deps.AuditLog,
 		trustedProxies: deps.TrustedProxies,
 		logger:         deps.Logger,
 	}
 	clipH.attachBridge(deps.ClipboardBridge)
 	meshH := &meshHandler{
-		registry:       deps.MeshRegistry,
-		pairing:        deps.MeshPairing,
-		pki:            deps.MeshPKI,
-		identitySync:   deps.MeshIdentitySync,
-		catalog:        deps.MeshCatalog,
-		queue:          deps.MeshTransfers,
+		registry:        deps.MeshRegistry,
+		pairing:         deps.MeshPairing,
+		pki:             deps.MeshPKI,
+		identitySync:    deps.MeshIdentitySync,
+		catalog:         deps.MeshCatalog,
+		queue:           deps.MeshTransfers,
+		fileSvc:         deps.FileService,
+		tokens:          deps.Tokens,
+		broker:          deps.EventBroker,
+		auditLog:        deps.AuditLog,
+		discoveryStatus: deps.DiscoveryStatusProvider,
+		trustedProxies:  deps.TrustedProxies,
+		logger:          deps.Logger,
+	}
+	nearbyH := &nearbyHandler{
+		meshRegistry:    deps.MeshRegistry,
+		presence:        presReg,
+		discoveryStatus: deps.DiscoveryStatusProvider,
+		logger:          deps.Logger,
+	}
+	quickH := &quickHandler{
+		quickSvc:       deps.QuickService,
+		authSvc:        deps.AuthService,
 		fileSvc:        deps.FileService,
-		tokens:         deps.Tokens,
 		broker:         deps.EventBroker,
 		auditLog:       deps.AuditLog,
+		maxUploadBytes: deps.MaxUploadBytes,
 		trustedProxies: deps.TrustedProxies,
+		nodeName:       nodeName,
 		logger:         deps.Logger,
 	}
 	roomH := &roomHandler{
@@ -310,17 +393,21 @@ func NewHandler(deps Dependencies) http.Handler {
 		trustedProxies: deps.TrustedProxies,
 		logger:         deps.Logger,
 	}
-	mediaH := newMediaHandler(deps.FileService, deps.MeshCatalog, urlProvider, deps.PublicBaseURL, deps.TrustedProxies, deps.Logger)
 	logsH := &logsHandler{
 		hub:    deps.LogHub,
 		logger: deps.Logger,
 	}
 
 	requireAuth := AuthMiddleware(deps.Tokens)
+	requireAdmin := func(next http.Handler) http.Handler {
+		return requireAuth(RequireAdmin(next))
+	}
 	limiter := NewRateLimiter(deps.RateLimitRPS, deps.RateLimitBurst)
 	limitMW := limiter.Middleware(deps.TrustedProxies)
 	dropLimiter := NewRateLimiter(deps.DropRateLimitRPS, deps.DropRateLimitBurst)
 	dropLimitMW := dropLimiter.Middleware(deps.TrustedProxies)
+	scanLimiter := NewRateLimiter(0.5, 5)
+	scanLimitMW := scanLimiter.Middleware(deps.TrustedProxies)
 
 	if deps.AuthService != nil && deps.FileService != nil {
 		davH := webdav.NewHandler(webdav.Options{
@@ -340,6 +427,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/nodes", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServePage(w, r, "nodes") }))
 	rt.handle(http.MethodGet, "/clipboard", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServePage(w, r, "clipboard") }))
 	rt.handle(http.MethodGet, "/drop", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServePage(w, r, "drop") }))
+	rt.handle(http.MethodGet, "/quick", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServePage(w, r, "quick") }))
 	rt.handle(http.MethodGet, "/security", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServePage(w, r, "security") }))
 	rt.handle(http.MethodGet, "/share-target", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServePage(w, r, "share-target") }))
 	rt.handle(http.MethodPost, "/share-target", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -348,7 +436,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/logo.svg", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServeAsset(w, r, "logo.svg") }))
 	rt.handle(http.MethodGet, "/icon.svg", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServeAsset(w, r, "icon.svg") }))
 	// Next.js App Router static RSC prefetch payloads for zero-reload client navigation
-	for _, rscFile := range []string{"index.txt", "nodes.txt", "clipboard.txt", "drop.txt", "security.txt", "share-target.txt", "s.txt", "room.txt"} {
+	for _, rscFile := range []string{"index.txt", "nodes.txt", "clipboard.txt", "drop.txt", "quick.txt", "security.txt", "share-target.txt", "s.txt", "room.txt"} {
 		name := rscFile
 		rt.handle(http.MethodGet, "/"+name, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			webui.ServeAsset(w, r, name)
@@ -376,27 +464,39 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/ca.mobileconfig", limitMW(http.HandlerFunc(healthH.caMobileConfig)))
 	rt.handle(http.MethodGet, "/trust", limitMW(http.HandlerFunc(healthH.trustPage)))
 	rt.handle(http.MethodGet, "/.well-known/pqc-keys.json", http.HandlerFunc(manifestH.pqcKeys))
-	rt.handle(http.MethodGet, "/api/v1/system/network", limitMW(requireAuth(http.HandlerFunc(healthH.networkInfo))))
+	rt.handle(http.MethodGet, "/api/v1/system/network", limitMW(requireAdmin(http.HandlerFunc(healthH.networkInfo))))
 	rt.handle(http.MethodGet, "/api/v1/system/crypto", limitMW(requireAuth(http.HandlerFunc(healthH.cryptoInfo))))
-	rt.handle(http.MethodGet, "/api/v1/system/audit", limitMW(requireAuth(http.HandlerFunc(healthH.auditLogEntries))))
+	rt.handle(http.MethodGet, "/api/v1/system/audit", limitMW(requireAdmin(http.HandlerFunc(healthH.auditLogEntries))))
 	rt.handle(http.MethodGet, "/api/v1/system/storage", limitMW(requireAuth(http.HandlerFunc(fileH.storageSummary))))
-	rt.handle(http.MethodGet, "/api/v1/system/logs", limitMW(requireAuth(http.HandlerFunc(logsH.listLogs))))
-	rt.handle(http.MethodGet, "/api/v1/system/logs/stream", limitMW(requireAuth(http.HandlerFunc(logsH.streamLogs))))
+	rt.handle(http.MethodGet, "/api/v1/system/logs", limitMW(requireAdmin(http.HandlerFunc(logsH.listLogs))))
+	rt.handle(http.MethodGet, "/api/v1/system/logs/stream", limitMW(requireAdmin(http.HandlerFunc(logsH.streamLogs))))
+
+	// Admin user management (admin-only)
+	rt.handle(http.MethodGet, "/api/v1/admin/users", limitMW(requireAdmin(http.HandlerFunc(authH.adminListUsers))))
+	rt.handle(http.MethodPost, "/api/v1/admin/users", limitMW(requireAdmin(http.HandlerFunc(authH.adminCreateUser))))
+	rt.handle(http.MethodPatch, "/api/v1/admin/users/{id}/role", limitMW(requireAdmin(http.HandlerFunc(authH.adminUpdateUserRole))))
 
 	// Multi-node LAN mesh discovery, pairing & ML-DSA-87 signed peer RPC
 	rt.handle(http.MethodGet, "/api/v1/mesh/self", limitMW(http.HandlerFunc(meshH.self)))
 	rt.handle(http.MethodGet, "/api/v1/mesh/peers", limitMW(requireAuth(http.HandlerFunc(meshH.peers))))
-	rt.handle(http.MethodPost, "/api/v1/mesh/pair/start", limitMW(requireAuth(http.HandlerFunc(meshH.startPairing))))
-	rt.handle(http.MethodDelete, "/api/v1/mesh/pair/start", limitMW(requireAuth(http.HandlerFunc(meshH.cancelPairing))))
-	rt.handle(http.MethodPost, "/api/v1/mesh/pair/accept", limitMW(requireAuth(http.HandlerFunc(meshH.acceptPairing))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/pair/start", limitMW(requireAdmin(http.HandlerFunc(meshH.startPairing))))
+	rt.handle(http.MethodDelete, "/api/v1/mesh/pair/start", limitMW(requireAdmin(http.HandlerFunc(meshH.cancelPairing))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/pair/accept", limitMW(requireAdmin(http.HandlerFunc(meshH.acceptPairing))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/pair/complete", limitMW(http.HandlerFunc(meshH.completePairing)))
-	rt.handle(http.MethodDelete, "/api/v1/mesh/peers/{nodeId}", limitMW(requireAuth(http.HandlerFunc(meshH.unpairPeer))))
+	rt.handle(http.MethodDelete, "/api/v1/mesh/peers/{nodeId}", limitMW(requireAdmin(http.HandlerFunc(meshH.unpairPeer))))
 	rt.handle(http.MethodGet, "/api/v1/mesh/pki/status", limitMW(requireAuth(http.HandlerFunc(meshH.pkiStatus))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/pki/challenge", limitMW(http.HandlerFunc(meshH.pkiChallenge)))
 	rt.handle(http.MethodPost, "/api/v1/mesh/pki/enroll", limitMW(http.HandlerFunc(meshH.pkiEnroll("mesh.pki.enroll"))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/pki/renew", limitMW(http.HandlerFunc(meshH.pkiEnroll("mesh.pki.renew"))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/pki/standby-crosscert", limitMW(http.HandlerFunc(meshH.pkiStandbyCrossCert)))
-	rt.handle(http.MethodPost, "/api/v1/mesh/pki/rotate-root", limitMW(requireAuth(http.HandlerFunc(meshH.pkiRotateRoot))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/pki/rotate-root", limitMW(requireAdmin(http.HandlerFunc(meshH.pkiRotateRoot))))
+
+	// Unified Nearby Devices & Connected Client Devices (AirDrop / Quick Share style)
+	rt.handle(http.MethodGet, "/api/v1/devices", limitMW(requireAuth(http.HandlerFunc(deviceH.list))))
+	rt.handle(http.MethodDelete, "/api/v1/devices/{deviceId}", limitMW(requireAuth(http.HandlerFunc(deviceH.revoke))))
+	rt.handle(http.MethodPost, "/api/v1/devices/{deviceId}/beam-file", limitMW(requireAuth(http.HandlerFunc(deviceH.beamFile))))
+	rt.handle(http.MethodGet, "/api/v1/nearby", limitMW(requireAuth(http.HandlerFunc(nearbyH.list))))
+	rt.handle(http.MethodPost, "/api/v1/nearby/scan", scanLimitMW(requireAuth(http.HandlerFunc(nearbyH.scan))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/rpc/ping", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.rpcPing))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/sync/users", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.syncUsers))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/sync/catalog", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.syncCatalog))))
@@ -442,12 +542,16 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/rooms/{code}/items/{itemId}/download", limitMW(http.HandlerFunc(roomH.downloadItem)))
 
 	// Auth endpoints
+	rt.handle(http.MethodGet, "/api/v1/auth/setup-status", limitMW(http.HandlerFunc(authH.setupStatus)))
 	rt.handle(http.MethodPost, "/api/v1/auth/register", limitMW(http.HandlerFunc(authH.register)))
 	rt.handle(http.MethodPost, "/api/v1/auth/login", limitMW(http.HandlerFunc(authH.login)))
 	rt.handle(http.MethodPost, "/api/v1/auth/refresh", limitMW(http.HandlerFunc(authH.refresh)))
 	rt.handle(http.MethodPost, "/api/v1/auth/logout", limitMW(http.HandlerFunc(authH.logout)))
 	rt.handle(http.MethodPost, "/api/v1/auth/verify-password", dropLimitMW(requireAuth(http.HandlerFunc(authH.verifyPassword))))
 	rt.handle(http.MethodGet, "/api/v1/auth/me", limitMW(requireAuth(http.HandlerFunc(authH.me))))
+	rt.handle(http.MethodPost, "/api/v1/auth/mobile-qr", limitMW(requireAuth(http.HandlerFunc(authH.createMobileQR))))
+	rt.handle(http.MethodPost, "/api/v1/auth/mobile-claim", dropLimitMW(http.HandlerFunc(authH.mobileClaim)))
+	rt.handle(http.MethodDelete, "/api/v1/auth/mobile-qr/{handoffId}", limitMW(requireAuth(http.HandlerFunc(authH.cancelMobileQR))))
 	rt.handle(http.MethodPost, "/api/v1/auth/keys", limitMW(requireAuth(http.HandlerFunc(pqcH.registerKey))))
 	rt.handle(http.MethodGet, "/api/v1/auth/keys", limitMW(requireAuth(http.HandlerFunc(pqcH.getOwnKey))))
 	rt.handle(http.MethodGet, "/api/v1/users/{id}/public-key", limitMW(requireAuth(http.HandlerFunc(pqcH.getUserPublicKey))))
@@ -509,7 +613,18 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodPost, "/api/v1/drop-sessions", limitMW(requireAuth(http.HandlerFunc(dropH.createSession))))
 	rt.handle(http.MethodGet, "/api/v1/drop-sessions", limitMW(requireAuth(http.HandlerFunc(dropH.listSessions))))
 	rt.handle(http.MethodDelete, "/api/v1/drop-sessions/{id}", limitMW(requireAuth(http.HandlerFunc(dropH.closeSession))))
+	rt.handle(http.MethodGet, "/api/v1/drop/{pin}/info", dropLimitMW(http.HandlerFunc(dropH.verifyPINInfo)))
 	rt.handle(http.MethodPost, "/api/v1/drop/{pin}", dropLimitMW(http.HandlerFunc(dropH.uploadByPIN)))
+	rt.handle(http.MethodPost, "/api/v1/drop/{pin}/uploads", limitMW(http.HandlerFunc(dropH.createDropUpload)))
+	rt.handle(http.MethodPatch, "/api/v1/drop/{pin}/uploads/{uploadId}", limitMW(http.HandlerFunc(dropH.appendDropUploadChunk)))
+	rt.handle(http.MethodPost, "/api/v1/drop/{pin}/uploads/{uploadId}/complete", limitMW(http.HandlerFunc(dropH.completeDropUpload)))
+	rt.handle(http.MethodPost, "/api/v1/drop/{pin}/text", dropLimitMW(http.HandlerFunc(dropH.dropText)))
+
+	// Zero-CA Quick Drop (--quick TOFU PIN mode; strictly scoped quick tokens ONLY)
+	rt.handle(http.MethodGet, "/api/v1/quick/info", limitMW(http.HandlerFunc(quickH.info)))
+	rt.handle(http.MethodPost, "/api/v1/quick/verify", dropLimitMW(http.HandlerFunc(quickH.verify)))
+	rt.handle(http.MethodPost, "/api/v1/quick/upload", limitMW(http.HandlerFunc(quickH.upload)))
+	rt.handle(http.MethodGet, "/api/v1/quick/files/{id}", limitMW(http.HandlerFunc(quickH.downloadStagedFile)))
 
 	return chain(
 		rt,
