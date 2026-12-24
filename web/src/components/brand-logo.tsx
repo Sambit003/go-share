@@ -10,9 +10,9 @@ interface BrandLogoProps {
 }
 
 /**
- * Minimal monochrome geometric relay mark — sharp at 16px through 64px,
- * zero gradients, zero visual noise. Two interlocking precision vectors
- * suggest direct peer-to-peer relay and a geometric "G" silhouette.
+ * Go-Share official brand mark (32×32 field):
+ * Obsidian tile (#09090B), 45° beam & arrow (#FAFAFA), and Signal origin dot (#10B981).
+ * One device, pointing at another — nothing in between.
  */
 export function BrandLogo({ className, size = 28 }: BrandLogoProps) {
   return (
@@ -22,24 +22,25 @@ export function BrandLogo({ className, size = 28 }: BrandLogoProps) {
       width={size}
       height={size}
       fill="none"
-      className={cn("shrink-0 select-none text-foreground", className)}
+      className={cn("shrink-0 select-none", className)}
       aria-label="Go-Share"
     >
-      <rect width="32" height="32" rx="8" fill="currentColor" />
+      <rect width="32" height="32" rx="8" fill="#09090B" />
+      <rect x="0.75" y="0.75" width="30.5" height="30.5" rx="7.25" stroke="#27272A" strokeWidth="1.2" />
       <path
         d="M11.5 11.5H20.5V20.5"
-        stroke="hsl(var(--background))"
+        stroke="#FAFAFA"
         strokeWidth="2.5"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
       <path
         d="M20.5 11.5L11.5 20.5"
-        stroke="hsl(var(--background))"
+        stroke="#FAFAFA"
         strokeWidth="2.5"
         strokeLinecap="round"
       />
-      <circle cx="11.5" cy="20.5" r="2" fill="hsl(var(--background))" />
+      <circle cx="11.5" cy="20.5" r="2.2" fill="#10B981" />
     </svg>
   );
 }
@@ -58,7 +59,7 @@ export function BrandWordmark({
     <div className={cn("inline-flex items-center gap-2.5", className)}>
       <BrandLogo size={size} />
       {!compact && (
-        <span className="text-[15px] font-semibold tracking-[-0.025em] text-foreground">
+        <span className="font-display text-[15px] font-semibold tracking-[-0.03em] text-foreground">
           Go-Share
         </span>
       )}

@@ -9,16 +9,19 @@ import { SudoConfirmDialog, SudoPromptState } from "@/components/security-dialog
 import {
   api,
   clearTokens,
+  ConnectedDevice,
   EncryptionMode,
   getAccessToken,
+  getOrCreateClientDeviceInfo,
   NodeInfo,
   refreshAccessToken,
   saveTokens,
+  SetupStatus,
   SyncPolicy,
   TokenPair,
   User,
 } from "@/lib/api";
-import { isSafeHTTPURL, safeCopyText } from "@/lib/preview";
+import { downloadBlobSafely, isSafeHTTPURL, isSafeRelativePath, safeCopyText } from "@/lib/preview";
 import { SSEMessage, SSEStatus, useEventStream } from "@/lib/sse";
 import { QueuedUploadItem, runResumableUpload } from "@/lib/uploader";
 
@@ -44,10 +47,22 @@ export interface SecurityUXContextValue {
 
 export interface AuthContextValue {
   user: User | null;
+  isAdmin: boolean;
   authLoading: boolean;
   token: string;
-  loginWithTokens: (user: User, tokens: TokenPair) => void;
+  setupStatus: SetupStatus | null;
+  refreshSetupStatus: () => Promise<SetupStatus | null>;
+  mobileClaimError: string;
+  clearMobileClaimError: () => void;
+  loginWithTokens: (user: User, tokens: TokenPair, sudoToken?: string) => void;
   logout: () => void;
+}
+
+export interface DevicesContextValue {
+  connectedDevices: ConnectedDevice[];
+  selfDeviceId: string;
+  refreshConnectedDevices: () => Promise<void>;
+  lastDeviceConnected: { device_id?: string; device_name?: string; platform?: string; at: number } | null;
 }
 
 export interface MeshContextValue {
@@ -60,6 +75,7 @@ export interface MeshContextValue {
 export interface SSEContextValue {
   sseStatus: SSEStatus;
   eventTick: Record<string, number>;
+  lastEvent: SSEMessage | null;
 }
 
 export interface UploadActionsValue {
@@ -83,11 +99,18 @@ export interface AppContextValue
     UploadContextValue {}
 
 const AuthContext = React.createContext<AuthContextValue | null>(null);
+const DevicesContext = React.createContext<DevicesContextValue | null>(null);
 const MeshContext = React.createContext<MeshContextValue | null>(null);
 const SSEContext = React.createContext<SSEContextValue | null>(null);
 const UploadActionsContext = React.createContext<UploadActionsValue | null>(null);
 const UploadContext = React.createContext<UploadContextValue | null>(null);
 const SecurityUXContext = React.createContext<SecurityUXContextValue | null>(null);
+
+export function useDevices(): DevicesContextValue {
+  const ctx = React.useContext(DevicesContext);
+  if (!ctx) throw new Error("useDevices must be used inside <Providers>");
+  return ctx;
+}
 
 export function useSecurityUX(): SecurityUXContextValue {
   const ctx = React.useContext(SecurityUXContext);
@@ -155,10 +178,27 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   const [token, setToken] = React.useState<string>("");
   const [user, setUser] = React.useState<User | null>(null);
   const [authLoading, setAuthLoading] = React.useState(true);
+  const [setupStatus, setSetupStatus] = React.useState<SetupStatus | null>(null);
+  const [mobileClaimError, setMobileClaimError] = React.useState<string>("");
   const [selfNode, setSelfNode] = React.useState<NodeInfo | null>(null);
   const [peers, setPeers] = React.useState<NodeInfo[]>([]);
+  const [connectedDevices, setConnectedDevices] = React.useState<ConnectedDevice[]>([]);
+  const [lastDeviceConnected, setLastDeviceConnected] = React.useState<{
+    device_id?: string;
+    device_name?: string;
+    platform?: string;
+    at: number;
+  } | null>(null);
   const [eventTick, setEventTick] = React.useState<Record<string, number>>({});
+  const [lastEvent, setLastEvent] = React.useState<SSEMessage | null>(null);
   const [uploads, setUploads] = React.useState<QueuedUploadItem[]>([]);
+  const [selfDeviceId, setSelfDeviceId] = React.useState<string>("");
+
+  React.useEffect(() => {
+    if (typeof window !== "undefined") {
+      setSelfDeviceId(getOrCreateClientDeviceInfo().deviceId);
+    }
+  }, []);
 
   // Security UX state: Privacy/Screen-Share Mode, Vault Lock + Idle Timer, Sudo Step-Up
   const [privacyMode, setPrivacyModeState] = React.useState<boolean>(false);
@@ -344,7 +384,23 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Fetch public self node identity immediately
+  const refreshSetupStatus = React.useCallback(async (): Promise<SetupStatus | null> => {
+    const st = await api.getSetupStatus();
+    if (st) setSetupStatus(st);
+    return st;
+  }, []);
+
+  const refreshConnectedDevices = React.useCallback(async () => {
+    if (!getAccessToken()) return;
+    try {
+      const list = await api.listConnectedDevices();
+      setConnectedDevices(list);
+    } catch {
+      // ignore transient or unsupported endpoint errors
+    }
+  }, []);
+
+  // Fetch public self node identity & setup status immediately
   React.useEffect(() => {
     api
       .getSelfNode()
@@ -352,7 +408,8 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         if (n) setSelfNode(n);
       })
       .catch(() => {});
-  }, []);
+    void refreshSetupStatus();
+  }, [refreshSetupStatus]);
 
   const refreshPeers = React.useCallback(async () => {
     if (!getAccessToken()) return;
@@ -365,10 +422,66 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Hydrate auth on mount using HttpOnly refresh cookie (no tokens stored in localStorage)
+  // Hydrate auth on mount: handle 1-scan Mobile QR handoff (?mobile_login=1#t=<token>) first,
+  // then fall back to HttpOnly refresh cookie (no tokens stored in localStorage).
   React.useEffect(() => {
     let active = true;
     (async () => {
+      if (typeof window !== "undefined") {
+        const params = new URLSearchParams(window.location.search);
+        const hash = window.location.hash || "";
+        const hashParams = new URLSearchParams(hash.startsWith("#") ? hash.slice(1) : hash);
+        const claimToken = hashParams.get("t") || "";
+        const isMobileLogin = params.get("mobile_login") === "1" || Boolean(claimToken);
+
+        if (isMobileLogin && claimToken) {
+          // Immediately scrub secret token from address bar before network round-trip.
+          try {
+            window.history.replaceState(null, "", "/");
+          } catch {
+            // ignore
+          }
+          const dev = getOrCreateClientDeviceInfo();
+          try {
+            const res = await api.claimMobileQR({
+              token: claimToken,
+              device_id: dev.deviceId,
+              device_name: dev.deviceName,
+              platform: dev.platform,
+            });
+            if (!active) return;
+            saveTokens(res.tokens);
+            setToken(res.tokens.access_token);
+            setUser(res.user);
+            setMobileClaimError("");
+            setVaultLockedState(false);
+            lastActivityRef.current = Date.now();
+            try {
+              sessionStorage.removeItem(VAULT_LOCKED_KEY);
+            } catch {
+              // ignore
+            }
+            toast.success(`Signed in as ${res.user.email}`);
+            void refreshPeers();
+            void refreshConnectedDevices();
+            void refreshSetupStatus();
+            setAuthLoading(false);
+            return;
+          } catch (err) {
+            if (!active) return;
+            const msg =
+              err instanceof Error && err.message
+                ? err.message
+                : "QR expired — scan again on laptop";
+            setMobileClaimError(
+              msg.toLowerCase().includes("expired") || msg.toLowerCase().includes("invalid") || msg.toLowerCase().includes("used")
+                ? "QR expired — scan again on laptop"
+                : msg
+            );
+          }
+        }
+      }
+
       let current = getAccessToken();
       if (!current) {
         current = await refreshAccessToken();
@@ -385,6 +498,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         setUser(u);
         setToken(getAccessToken());
         void refreshPeers();
+        void refreshConnectedDevices();
       } catch {
         if (!active) return;
         clearTokens(false);
@@ -397,7 +511,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, [refreshPeers]);
+  }, [refreshPeers, refreshConnectedDevices, refreshSetupStatus]);
 
   // Keep in-memory token React state aligned whenever silent cookie refresh rotates tokens
   React.useEffect(() => {
@@ -428,6 +542,30 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   const handleSSE = React.useCallback(
     (msg: SSEMessage) => {
       bumpEvent(msg.type);
+      setLastEvent(msg);
+
+      if (msg.type === "device.connected" || msg.type === "device.disconnected" || msg.type === "device.updated") {
+        void refreshConnectedDevices();
+        if (msg.type === "device.connected") {
+          const dId = typeof msg.data?.device_id === "string" ? msg.data.device_id : undefined;
+          const dName = typeof msg.data?.device_name === "string" ? msg.data.device_name : "Device";
+          const dPlat = typeof msg.data?.platform === "string" ? msg.data.platform : "web";
+          const myId = typeof window !== "undefined" ? getOrCreateClientDeviceInfo().deviceId : "";
+          setLastDeviceConnected({ device_id: dId, device_name: dName, platform: dPlat, at: Date.now() });
+          if (!vaultLockedRef.current && (!dId || dId !== myId)) {
+            toast.success(`${dName} connected`, {
+              description: "Ready for instant file beaming & clipboard sync",
+            });
+          }
+        }
+        return;
+      }
+
+      if (msg.type === "mesh.peer_offline" || msg.type === "mesh.peer_updated") {
+        void refreshPeers();
+        return;
+      }
+
       // Never leak filenames, URLs, or notes in toast popups while the vault is locked.
       if (vaultLockedRef.current) {
         if (msg.type === "mesh.peer_online") {
@@ -437,14 +575,61 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
       }
       const isPrivate = privacyModeRef.current;
       if (msg.type === "drop.received") {
-        const name = typeof msg.data?.name === "string" ? msg.data.name : "a new file";
-        toast.success(isPrivate ? "Quick-Drop file received (hidden)" : `Quick-Drop received: ${name}`);
+        const name =
+          typeof msg.data?.file_name === "string"
+            ? msg.data.file_name
+            : typeof msg.data?.name === "string"
+            ? msg.data.name
+            : "a new file";
+        const sender = typeof msg.data?.sender_name === "string" && msg.data.sender_name ? ` from ${msg.data.sender_name}` : "";
+        toast.success(isPrivate ? "Quick-Drop file received (hidden)" : `Quick-Drop received: ${name}${sender}`);
       } else if (msg.type === "mesh.peer_online") {
         const name = typeof msg.data?.name === "string" ? msg.data.name : "LAN peer";
         toast.info(`LAN peer online: ${name}`);
         void refreshPeers();
       } else if (msg.type === "clipboard.updated") {
-        toast.info("LAN Clipboard updated (masked until revealed)");
+        toast.info("LAN Clipboard updated");
+      } else if (msg.type === "device.file_offer") {
+        const fileName =
+          typeof msg.data?.file_name === "string"
+            ? msg.data.file_name
+            : typeof msg.data?.filename === "string"
+            ? msg.data.filename
+            : "Shared file";
+        const downloadUrl =
+          typeof msg.data?.download_url === "string"
+            ? msg.data.download_url
+            : typeof msg.data?.url === "string"
+            ? msg.data.url
+            : "";
+        const safeOfferURL = isSafeHTTPURL(downloadUrl) || isSafeRelativePath(downloadUrl) ? downloadUrl : "";
+        const from =
+          typeof msg.data?.from_device_name === "string" && msg.data.from_device_name
+            ? msg.data.from_device_name
+            : "Your computer";
+        if (safeOfferURL) {
+          toast(`Incoming file from ${from}`, {
+            description: isPrivate ? "Filename hidden in Privacy Mode" : fileName,
+            duration: 20000,
+            action: {
+              label: "Save / Open",
+              onClick: () => {
+                void fetch(safeOfferURL, { credentials: "same-origin" })
+                  .then((r) => {
+                    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                    return r.blob();
+                  })
+                  .then((blob) => {
+                    downloadBlobSafely(blob, fileName);
+                    toast.success(`Saved ${fileName}`);
+                  })
+                  .catch(() => {
+                    window.open(safeOfferURL, "_blank", "noopener,noreferrer");
+                  });
+              },
+            },
+          });
+        }
       } else if (msg.type === "mesh.beam") {
         const rawURL = typeof msg.data?.url === "string" ? msg.data.url : "";
         const safeURL = isSafeHTTPURL(rawURL) ? rawURL : "";
@@ -487,17 +672,18 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         }
       }
     },
-    [bumpEvent, refreshPeers]
+    [bumpEvent, refreshPeers, refreshConnectedDevices]
   );
 
   const sseStatus = useEventStream(user ? token : "", handleSSE);
 
-  // Refresh LAN peer status immediately when returning to the tab or waking from sleep.
+  // Refresh LAN peer & connected device status immediately when returning to the tab or waking from sleep.
   React.useEffect(() => {
     if (!user || typeof window === "undefined") return;
     const onWake = () => {
       if (!document.hidden) {
         void refreshPeers();
+        void refreshConnectedDevices();
       }
     };
     window.addEventListener("online", onWake);
@@ -506,24 +692,34 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener("online", onWake);
       document.removeEventListener("visibilitychange", onWake);
     };
-  }, [user, refreshPeers]);
+  }, [user, refreshPeers, refreshConnectedDevices]);
 
   const loginWithTokens = React.useCallback(
-    (u: User, tokens: TokenPair) => {
+    (u: User, tokens: TokenPair, sudoToken?: string) => {
       saveTokens(tokens);
       setToken(tokens.access_token);
       setUser(u);
+      setMobileClaimError("");
       setVaultLockedState(false);
       lastActivityRef.current = Date.now();
+      if (sudoToken) {
+        const expMs = Date.now() + 5 * 60_000;
+        sudoTokenRef.current = { token: sudoToken, expiresAt: expMs };
+        setSudoExpiresAt(expMs);
+      }
       try {
         sessionStorage.removeItem(VAULT_LOCKED_KEY);
       } catch {
         // ignore
       }
       void refreshPeers();
+      void refreshConnectedDevices();
+      void refreshSetupStatus();
     },
-    [refreshPeers]
+    [refreshPeers, refreshConnectedDevices, refreshSetupStatus]
   );
+
+  const clearMobileClaimError = React.useCallback(() => setMobileClaimError(""), []);
 
   const logout = React.useCallback(() => {
     // Abort any active uploads and scrub in-memory thumbnail & upload caches.
@@ -548,6 +744,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     setToken("");
     setUser(null);
     setPeers([]);
+    setConnectedDevices([]);
   }, [clearSudo]);
 
   const peerDisplayName = React.useCallback(
@@ -665,9 +862,43 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     );
   }, []);
 
+  const isAdmin = !user?.role || user.role === "admin";
+
   const authValue = React.useMemo<AuthContextValue>(
-    () => ({ user, authLoading, token, loginWithTokens, logout }),
-    [user, authLoading, token, loginWithTokens, logout]
+    () => ({
+      user,
+      isAdmin,
+      authLoading,
+      token,
+      setupStatus,
+      refreshSetupStatus,
+      mobileClaimError,
+      clearMobileClaimError,
+      loginWithTokens,
+      logout,
+    }),
+    [
+      user,
+      isAdmin,
+      authLoading,
+      token,
+      setupStatus,
+      refreshSetupStatus,
+      mobileClaimError,
+      clearMobileClaimError,
+      loginWithTokens,
+      logout,
+    ]
+  );
+
+  const devicesValue = React.useMemo<DevicesContextValue>(
+    () => ({
+      connectedDevices,
+      selfDeviceId,
+      refreshConnectedDevices,
+      lastDeviceConnected,
+    }),
+    [connectedDevices, selfDeviceId, refreshConnectedDevices, lastDeviceConnected]
   );
 
   const meshValue = React.useMemo<MeshContextValue>(
@@ -676,8 +907,8 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   );
 
   const sseValue = React.useMemo<SSEContextValue>(
-    () => ({ sseStatus, eventTick }),
-    [sseStatus, eventTick]
+    () => ({ sseStatus, eventTick, lastEvent }),
+    [sseStatus, eventTick, lastEvent]
   );
 
   const uploadActionsValue = React.useMemo<UploadActionsValue>(
@@ -731,23 +962,25 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <AuthContext.Provider value={authValue}>
-      <MeshContext.Provider value={meshValue}>
-        <SSEContext.Provider value={sseValue}>
-          <SecurityUXContext.Provider value={securityUXValue}>
-            <UploadActionsContext.Provider value={uploadActionsValue}>
-              <UploadContext.Provider value={uploadValue}>
-                {children}
-                <SudoConfirmDialog
-                  state={sudoPrompt}
-                  userEmail={user?.email}
-                  onVerify={handleSudoVerify}
-                  onCancel={handleSudoCancel}
-                />
-              </UploadContext.Provider>
-            </UploadActionsContext.Provider>
-          </SecurityUXContext.Provider>
-        </SSEContext.Provider>
-      </MeshContext.Provider>
+      <DevicesContext.Provider value={devicesValue}>
+        <MeshContext.Provider value={meshValue}>
+          <SSEContext.Provider value={sseValue}>
+            <SecurityUXContext.Provider value={securityUXValue}>
+              <UploadActionsContext.Provider value={uploadActionsValue}>
+                <UploadContext.Provider value={uploadValue}>
+                  {children}
+                  <SudoConfirmDialog
+                    state={sudoPrompt}
+                    userEmail={user?.email}
+                    onVerify={handleSudoVerify}
+                    onCancel={handleSudoCancel}
+                  />
+                </UploadContext.Provider>
+              </UploadActionsContext.Provider>
+            </SecurityUXContext.Provider>
+          </SSEContext.Provider>
+        </MeshContext.Provider>
+      </DevicesContext.Provider>
     </AuthContext.Provider>
   );
 }

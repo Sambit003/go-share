@@ -4,52 +4,58 @@
 
 @layer base {
   :root {
-    --background: 0 0% 98.8%;
-    --foreground: 240 10% 4%;
+    /* Go-Share Brand Book — Bone paper light ground, Obsidian ink, Signal emerald */
+    --background: 43 22% 95%;
+    --foreground: 240 10% 3.9%;
     --card: 0 0% 100%;
-    --card-foreground: 240 10% 4%;
+    --card-foreground: 240 10% 3.9%;
     --popover: 0 0% 100%;
-    --popover-foreground: 240 10% 4%;
-    --primary: 240 6% 10%;
+    --popover-foreground: 240 10% 3.9%;
+    --primary: 240 10% 3.9%;
     --primary-foreground: 0 0% 98%;
-    --secondary: 240 4.8% 94.5%;
-    --secondary-foreground: 240 6% 10%;
-    --muted: 240 4.8% 95%;
-    --muted-foreground: 240 4% 45%;
-    --accent: 240 4.8% 93.5%;
-    --accent-foreground: 240 6% 10%;
+    --secondary: 43 16% 90.5%;
+    --secondary-foreground: 240 10% 3.9%;
+    --muted: 43 15% 91.5%;
+    --muted-foreground: 220 7% 41%;
+    --accent: 43 16% 89%;
+    --accent-foreground: 240 10% 3.9%;
     --destructive: 0 72% 51%;
     --destructive-foreground: 0 0% 99%;
-    --border: 240 5.9% 89.5%;
-    --input: 240 5.9% 86%;
-    --ring: 240 6% 20%;
-    --radius: 0.55rem;
+    --border: 42 13% 83%;
+    --input: 42 13% 80%;
+    --ring: 240 10% 15%;
+    --radius: 0.6rem;
 
-    /* Emil Kowalski design-engineering motion tokens */
+    /* Brand tokens */
+    --gs-signal: 160 84% 39%;
+    --gs-signal-deep: 161 94% 30%;
+
+    /* Motion tokens */
     --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
     --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
     --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   }
 
   .dark {
+    /* Go-Share Brand Book — Obsidian (#09090B), Surface (#0E0F12), Graphite (#14171C), Zinc (#8A8F98), Signal (#10B981) */
     --background: 240 10% 3.9%;
     --foreground: 0 0% 98%;
-    --card: 240 6% 6.5%;
+    --card: 225 12% 6.3%;
     --card-foreground: 0 0% 98%;
-    --popover: 240 6% 7.5%;
+    --popover: 218 17% 8.5%;
     --popover-foreground: 0 0% 98%;
     --primary: 0 0% 98%;
-    --primary-foreground: 240 10% 4%;
-    --secondary: 240 4.5% 12.5%;
+    --primary-foreground: 240 10% 3.9%;
+    --secondary: 218 17% 10.5%;
     --secondary-foreground: 0 0% 98%;
-    --muted: 240 4.5% 11.5%;
-    --muted-foreground: 240 5% 56%;
-    --accent: 240 4.5% 14.5%;
+    --muted: 218 14% 11%;
+    --muted-foreground: 219 7% 57%;
+    --accent: 218 15% 13.5%;
     --accent-foreground: 0 0% 98%;
     --destructive: 0 68% 52%;
     --destructive-foreground: 0 0% 99%;
-    --border: 240 4% 14.5%;
-    --input: 240 4% 17%;
+    --border: 240 4% 15.5%;
+    --input: 240 4% 18%;
     --ring: 0 0% 80%;
   }
 }

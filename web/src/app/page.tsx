@@ -4,10 +4,13 @@ import * as React from "react";
 import dynamic from "next/dynamic";
 import {
   Archive,
+  Check,
   ChevronRight,
+  Copy,
   Download,
   Folder,
   FolderUp,
+  HardDrive,
   History,
   ImageUp,
   LayoutGrid,
@@ -19,6 +22,7 @@ import {
   Search,
   Send,
   Settings2,
+  Smartphone,
   Trash2,
   UploadCloud,
   X,
@@ -26,7 +30,8 @@ import {
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { FileGridCard, FileTableRow, FileTypeIcon } from "@/components/file-list-items";
-import { useMesh, useSecurityUX, useSSE, useUploadActions } from "@/components/providers";
+import { NearbyDevicesStrip } from "@/components/nearby-devices-strip";
+import { useAuth, useMesh, useSecurityUX, useSSE, useUploadActions } from "@/components/providers";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -72,10 +77,12 @@ const PhotoBackupDialog = dynamic(
 );
 
 function FilesWorkspace() {
+  const { user } = useAuth();
   const { selfNode, peers, peerDisplayName } = useMesh();
   const { eventTick } = useSSE();
   const { enqueueUploads } = useUploadActions();
   const { privacyMode, requestSudo } = useSecurityUX();
+  const [copiedQuickCmd, setCopiedQuickCmd] = React.useState(false);
 
   const [files, setFiles] = React.useState<FileRecord[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -715,10 +722,12 @@ function FilesWorkspace() {
       {/* Level 1: Canvas Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-5">
         <div className="min-w-0">
-          <h1 className="text-2xl font-semibold tracking-[-0.03em]">Files</h1>
+          <h1 className="font-display text-2xl font-semibold tracking-[-0.035em]">Vault</h1>
           <p className="mt-1 text-sm text-muted-foreground tabular-nums">
             {loading
               ? "Loading encrypted vault..."
+              : files.length === 0 && scope !== "trash"
+              ? "Zero cloud. Every transfer encrypted on your own network."
               : `${files.length} ${files.length === 1 ? "item" : "items"} · ${formatBytes(totalBytes)} · drop anywhere to upload`}
           </p>
         </div>
@@ -824,7 +833,11 @@ function FilesWorkspace() {
         </div>
       </div>
 
-      {/* Level 2: Borderless Filter & Breadcrumb Control Strip */}
+      {/* Collapsible AirDrop-Style Nearby Devices Strip */}
+      <NearbyDevicesStrip collapsible />
+
+      {/* Level 2: Borderless Filter & Breadcrumb Control Strip (hidden on brand-new empty vault to remove noise) */}
+      {(loading || scope === "trash" || files.length > 0 || query.length > 0 || folder.length > 0 || trashFiles.length > 0) && (
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <div className="inline-flex rounded-lg border border-border/80 bg-secondary/40 p-0.5 text-xs">
@@ -950,6 +963,7 @@ function FilesWorkspace() {
           </Button>
         </div>
       </div>
+      )}
 
       {/* Multi-Select Action Bar */}
       {selectedIds.size > 0 && (
@@ -1105,17 +1119,108 @@ function FilesWorkspace() {
             </div>
           )
         ) : files.length === 0 ? (
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="flex w-full flex-col items-center justify-center px-6 py-16 text-center transition-[background-color,transform] duration-150 ease-out-quint hover:bg-secondary/30 active:scale-[0.99]"
-          >
-            <UploadCloud className="h-8 w-8 text-muted-foreground" />
-            <p className="mt-3 text-sm font-medium text-foreground">No files yet</p>
-            <p className="mt-1 max-w-xs text-xs text-muted-foreground">
-              Drop files or folders anywhere on this page, or click here to upload.
-            </p>
-          </button>
+          <div className="space-y-6 p-5 sm:p-6">
+            <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border/90 bg-background/40 px-6 py-10 text-center">
+              <UploadCloud className="h-8 w-8 text-foreground" />
+              <p className="mt-3 font-display text-base font-semibold tracking-tight text-foreground">
+                Your encrypted vault is ready
+              </p>
+              <p className="mt-1 max-w-sm text-xs leading-relaxed text-muted-foreground">
+                Drop files or folders anywhere on this window, beam from a connected phone, or mount this vault as a
+                network drive.
+              </p>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                <Button size="sm" onClick={() => fileInputRef.current?.click()}>
+                  <UploadCloud className="h-3.5 w-3.5" /> Upload Files
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => folderInputRef.current?.click()}>
+                  <FolderUp className="h-3.5 w-3.5" /> Upload Folder
+                </Button>
+              </div>
+            </div>
+
+            {/* 3-Card Quick-Start Strip */}
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof window !== "undefined") {
+                    window.dispatchEvent(new Event("goshare:open-connect-phone"));
+                  }
+                }}
+                className="flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-background/60 p-4 text-left transition-[border-color,background-color,transform] duration-150 ease-out-quint hover:border-foreground/35 hover:bg-secondary/35 active:scale-[0.99]"
+              >
+                <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                  <Smartphone className="h-4 w-4" />
+                </span>
+                <div>
+                  <p className="text-xs font-semibold text-foreground">Drop from Phone</p>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
+                    Scan a single-use QR to sign in on iOS or Android and beam photos in 1 tap.
+                  </p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-background/60 p-4 text-left transition-[border-color,background-color,transform] duration-150 ease-out-quint hover:border-foreground/35 hover:bg-secondary/35 active:scale-[0.99]"
+              >
+                <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
+                  <FolderUp className="h-4 w-4" />
+                </span>
+                <div>
+                  <p className="text-xs font-semibold text-foreground">Upload Files &amp; Folders</p>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
+                    Resumable 4 MiB chunks with AES-256-GCM encryption and optional LAN replication.
+                  </p>
+                </div>
+              </button>
+
+              <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-border/80 bg-background/60 p-4 text-left">
+                <div className="space-y-2">
+                  <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
+                    <HardDrive className="h-4 w-4" />
+                  </span>
+                  <div>
+                    <p className="text-xs font-semibold text-foreground">WebDAV Drive / CLI Login</p>
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
+                      Pre-filled for <span className="font-mono text-foreground">{user?.email || "you@lan.local"}</span>
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-1.5 rounded-lg border border-border/70 bg-card px-2.5 py-1.5">
+                  <code className="truncate font-mono text-[10px] text-foreground">
+                    {`go-share login --email ${user?.email || "you@lan.local"}`}
+                  </code>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    className="h-6 w-6 shrink-0"
+                    onClick={() => {
+                      const origin = typeof window !== "undefined" ? window.location.origin : "https://localhost:8443";
+                      const cmd = `go-share login --url ${origin} --email ${user?.email || "you@lan.local"}`;
+                      void safeCopyText(cmd).then((ok) => {
+                        if (ok) {
+                          setCopiedQuickCmd(true);
+                          toast.success("Copied CLI login command");
+                          window.setTimeout(() => setCopiedQuickCmd(false), 1600);
+                        }
+                      });
+                    }}
+                    aria-label="Copy CLI login command"
+                  >
+                    {copiedQuickCmd ? (
+                      <Check className="gs-check-pop h-3 w-3 text-emerald-500" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </div>
         ) : viewMode === "grid" ? (
           <div className="grid grid-cols-2 gap-3 p-3 sm:grid-cols-3 sm:gap-3.5 sm:p-4 lg:grid-cols-4">
             {files.map((f, idx) => (

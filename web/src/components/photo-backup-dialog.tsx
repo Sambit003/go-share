@@ -3,6 +3,7 @@
 import * as React from "react";
 import { CheckCircle2, ImageUp, Loader2, UploadCloud } from "lucide-react";
 import { toast } from "sonner";
+import { SecureContextPrompt } from "@/components/tls-upgrade-banner";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -48,10 +49,14 @@ export function PhotoBackupDialog({
   const [newFiles, setNewFiles] = React.useState<File[]>([]);
   const [skippedCount, setSkippedCount] = React.useState(0);
   const [scannedTotal, setScannedTotal] = React.useState(0);
+  const [insecureContext, setInsecureContext] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const abortRef = React.useRef<AbortController | null>(null);
 
   React.useEffect(() => {
+    if (open && typeof window !== "undefined") {
+      setInsecureContext(!window.isSecureContext || typeof crypto === "undefined" || !crypto.subtle);
+    }
     if (!open) {
       abortRef.current?.abort();
       setScanning(false);
@@ -61,7 +66,7 @@ export function PhotoBackupDialog({
   const handleSelectMedia = async (picked: FileList | null) => {
     if (!picked || picked.length === 0) return;
     if (typeof crypto === "undefined" || !crypto.subtle) {
-      toast.error("Photo dedup requires HTTPS (install the local Root CA at /trust first)");
+      setInsecureContext(true);
       return;
     }
 
@@ -157,6 +162,13 @@ export function PhotoBackupDialog({
         </DialogHeader>
 
         <div className="space-y-4">
+          {insecureContext && (
+            <SecureContextPrompt
+              feature="SHA-384 Photo Backup Dedup"
+              description="Local SHA-384 hashing uses Web Crypto (crypto.subtle), which browsers enable only over HTTPS."
+            />
+          )}
+
           <div className="space-y-1.5">
             <label className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
               Destination Folder

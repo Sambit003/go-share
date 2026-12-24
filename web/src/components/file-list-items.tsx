@@ -208,6 +208,12 @@ export const FileGridCard = React.memo(function FileGridCard({
 
   return (
     <div
+      draggable
+      onDragStart={(e) => {
+        e.dataTransfer.setData("application/x-goshare-file-id", file.id);
+        e.dataTransfer.setData("application/x-goshare-file-name", file.name);
+        e.dataTransfer.effectAllowed = "copy";
+      }}
       data-state={isSelected ? "selected" : undefined}
       className={cn(
         "group relative flex flex-col overflow-hidden rounded-xl border bg-background transition-[border-color,box-shadow] duration-150 ease-out-quint",
@@ -321,7 +327,16 @@ export const FileTableRow = React.memo(function FileTableRow({
       : peerDisplayName(reps[0] || file.origin_node_id);
 
   return (
-    <TableRow data-state={isSelected ? "selected" : undefined} className="group border-border/50">
+    <TableRow
+      draggable
+      onDragStart={(e) => {
+        e.dataTransfer.setData("application/x-goshare-file-id", file.id);
+        e.dataTransfer.setData("application/x-goshare-file-name", file.name);
+        e.dataTransfer.effectAllowed = "copy";
+      }}
+      data-state={isSelected ? "selected" : undefined}
+      className="group border-border/50"
+    >
       <TableCell className="w-9 pr-0">
         <input
           type="checkbox"
@@ -407,7 +422,7 @@ export const FileTableRow = React.memo(function FileTableRow({
           <Button
             variant="ghost"
             size="icon"
-            className="hidden h-8 w-8 text-muted-foreground hover:text-foreground sm:inline-flex"
+            className="h-8 w-8 text-muted-foreground hover:text-foreground"
             onClick={() => onShare(file)}
             title="Share & QR"
             aria-label={`Share ${file.name}`}

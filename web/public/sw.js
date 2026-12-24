@@ -1,5 +1,5 @@
 // Go-Share air-gapped Service Worker (zero external dependencies)
-const CACHE_NAME = "goshare-shell-v4";
+const CACHE_NAME = "goshare-shell-v5";
 const SHARE_CACHE = "goshare-share-staging-v1";
 const MAX_SHARE_FILES = 25;
 const MAX_SHARE_TOTAL_BYTES = 250 * 1024 * 1024; // 250 MiB safety cap
@@ -123,6 +123,9 @@ self.addEventListener("fetch", (event) => {
     url.pathname.startsWith("/api/") ||
     url.pathname.startsWith("/dav/") ||
     url.pathname === "/dav" ||
+    url.pathname === "/quick" ||
+    url.pathname.startsWith("/quick/") ||
+    url.pathname === "/quick.txt" ||
     url.pathname === "/trust" ||
     url.pathname === "/ca.crt" ||
     url.pathname === "/ca.der" ||

@@ -1,7 +1,12 @@
 "use client";
 
 import * as React from "react";
-import { getAccessToken, isAccessTokenExpiringSoon, refreshAccessToken } from "@/lib/api";
+import {
+  getAccessToken,
+  getOrCreateClientDeviceInfo,
+  isAccessTokenExpiringSoon,
+  refreshAccessToken,
+} from "@/lib/api";
 
 export type SSEStatus = "disconnected" | "connecting" | "connected";
 
@@ -17,10 +22,17 @@ const KNOWN_EVENTS = [
   "file.updated",
   "file.deleted",
   "drop.received",
+  "drop.uploading",
   "mesh.peer_online",
+  "mesh.peer_offline",
+  "mesh.peer_updated",
   "mesh.transfer_progress",
   "mesh.beam",
   "clipboard.updated",
+  "device.connected",
+  "device.disconnected",
+  "device.updated",
+  "device.file_offer",
 ] as const;
 
 export function useEventStream(
@@ -93,7 +105,14 @@ export function useEventStream(
           return;
         }
 
-        const source = new EventSource(`/api/v1/events?access_token=${encodeURIComponent(activeToken)}`);
+        const dev = getOrCreateClientDeviceInfo();
+        const qs = new URLSearchParams({
+          access_token: activeToken,
+          device_id: dev.deviceId,
+          device_name: dev.deviceName,
+          platform: dev.platform,
+        });
+        const source = new EventSource(`/api/v1/events?${qs.toString()}`);
         es = source;
 
         source.addEventListener("connected", () => {

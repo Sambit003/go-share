@@ -3,9 +3,9 @@ import { Providers } from "@/components/providers";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Go-Share — Post-Quantum LAN File Mesh",
+  title: "Go-Share — Private File Sharing for Your Own Network",
   description:
-    "Zero-cloud, CNSA 2.0 post-quantum encrypted LAN file sharing, Quick-Drop PINs, RAM clipboard, and multi-node mesh.",
+    "Share gigabytes across the room without touching the cloud. Post-quantum encrypted LAN vault, Quick Drop, WebDAV drive, and volatile RAM clipboard.",
   manifest: "/manifest.webmanifest",
   icons: {
     icon: "/icon.svg",
@@ -23,7 +23,7 @@ export const viewport: Viewport = {
   viewportFit: "cover",
   interactiveWidget: "resizes-content",
   themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#fcfcfc" },
+    { media: "(prefers-color-scheme: light)", color: "#f3f1ec" },
     { media: "(prefers-color-scheme: dark)", color: "#09090b" },
   ],
 };

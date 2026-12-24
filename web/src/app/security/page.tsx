@@ -4,7 +4,8 @@ import * as React from "react";
 import { AlertTriangle, Check, Copy, Download, EyeOff, FileKey2, HardDrive, Lock, RefreshCw, RotateCw, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
-import { useSecurityUX } from "@/components/providers";
+import { DiscoveryStatusPill } from "@/components/nearby-devices-strip";
+import { useAuth, useSecurityUX } from "@/components/providers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { HoldButton } from "@/components/ui/hold-button";
@@ -12,17 +13,19 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api, AuditEntry, MeshPKIStatus } from "@/lib/api";
+import { api, AuditEntry, DiscoveryTelemetry, MeshPKIStatus } from "@/lib/api";
 import { safeCopyText } from "@/lib/preview";
 import { cn, formatDateTime, truncateHash } from "@/lib/utils";
 
 function SecurityAuditWorkspace() {
+  const { user, isAdmin, setupStatus } = useAuth();
   const { privacyMode, setPrivacyMode, lockVault, idleMinutes, setIdleMinutes, sudoActive, requestSudo } = useSecurityUX();
   const [cryptoInfo, setCryptoInfo] = React.useState<Record<string, unknown> | null>(null);
   const [netInfo, setNetInfo] = React.useState<Record<string, unknown> | null>(null);
   const [pkiStatus, setPkiStatus] = React.useState<MeshPKIStatus | null>(null);
   const [auditEntries, setAuditEntries] = React.useState<AuditEntry[]>([]);
   const [auditTotal, setAuditTotal] = React.useState(0);
+  const [loadErrors, setLoadErrors] = React.useState<string[]>([]);
   const [refreshing, setRefreshing] = React.useState(false);
   const [rotatingRoot, setRotatingRoot] = React.useState(false);
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
@@ -41,25 +44,49 @@ function SecurityAuditWorkspace() {
     const controller = new AbortController();
     abortRef.current = controller;
     setRefreshing(true);
+    setLoadErrors([]);
     try {
-      const [c, n, a, p] = await Promise.all([
-        api.getCryptoInfo(controller.signal).catch(() => null),
-        api.getNetworkInfo(controller.signal).catch(() => null),
-        api.getAuditLog(50, 0, controller.signal).catch(() => null),
-        api.getPKIStatus(controller.signal).catch(() => null),
+      const [cRes, nRes, aRes, pRes] = await Promise.allSettled([
+        api.getCryptoInfo(controller.signal),
+        isAdmin ? api.getNetworkInfo(controller.signal) : Promise.resolve(null),
+        isAdmin ? api.getAuditLog(50, 0, controller.signal) : Promise.resolve(null),
+        isAdmin ? api.getPKIStatus(controller.signal) : Promise.resolve(null),
       ]);
       if (controller.signal.aborted) return;
-      if (c) setCryptoInfo(c);
-      if (n) setNetInfo(n);
-      if (p) setPkiStatus(p);
-      if (a) {
-        setAuditEntries(a.items || []);
-        setAuditTotal(a.total || 0);
+
+      const errs: string[] = [];
+      if (cRes.status === "fulfilled") {
+        setCryptoInfo(cRes.value);
+      } else if (!(cRes.reason instanceof DOMException && cRes.reason.name === "AbortError")) {
+        errs.push(`Crypto posture: ${cRes.reason instanceof Error ? cRes.reason.message : "failed to load"}`);
       }
+
+      if (nRes.status === "fulfilled") {
+        if (nRes.value) setNetInfo(nRes.value);
+      } else if (!(nRes.reason instanceof DOMException && nRes.reason.name === "AbortError")) {
+        errs.push(`Network info: ${nRes.reason instanceof Error ? nRes.reason.message : "failed to load"}`);
+      }
+
+      if (pRes.status === "fulfilled") {
+        if (pRes.value) setPkiStatus(pRes.value);
+      } else if (!(pRes.reason instanceof DOMException && pRes.reason.name === "AbortError")) {
+        errs.push(`PKI status: ${pRes.reason instanceof Error ? pRes.reason.message : "failed to load"}`);
+      }
+
+      if (aRes.status === "fulfilled") {
+        if (aRes.value) {
+          setAuditEntries(aRes.value.items || []);
+          setAuditTotal(aRes.value.total || 0);
+        }
+      } else if (!(aRes.reason instanceof DOMException && aRes.reason.name === "AbortError")) {
+        errs.push(`Audit log: ${aRes.reason instanceof Error ? aRes.reason.message : "failed to load"}`);
+      }
+
+      setLoadErrors(errs);
     } finally {
       if (abortRef.current === controller) setRefreshing(false);
     }
-  }, []);
+  }, [isAdmin]);
 
   React.useEffect(() => {
     void loadAll();
@@ -112,16 +139,21 @@ function SecurityAuditWorkspace() {
       ? "Standby CA₂"
       : "Mesh Member";
 
-  const tlsMode = String(cryptoInfo?.tls_mode || "off");
+  const tlsMode = String(cryptoInfo?.tls_mode || setupStatus?.tls_mode || "—");
   const isTLSAuto = tlsMode === "auto";
   const tlsCurve = cryptoInfo?.connection_tls_curve ? String(cryptoInfo.connection_tls_curve) : "";
+  const discovery = (netInfo?.discovery as DiscoveryTelemetry | undefined) || null;
 
   const trustURL = React.useMemo(() => {
+    if (setupStatus?.trust_url) return setupStatus.trust_url;
+    if (typeof netInfo?.trust_url === "string" && netInfo.trust_url) return netInfo.trust_url;
     const urls = Array.isArray(netInfo?.reachable_urls) ? (netInfo.reachable_urls as string[]) : [];
     const candidate = urls.find((u) => !u.includes("localhost") && !u.includes("127.0.0.1")) || urls[0];
     if (!candidate) {
       if (typeof window !== "undefined") {
-        return `${window.location.origin}/trust`;
+        return window.location.protocol === "https:"
+          ? `http://${window.location.hostname}:8080/trust`
+          : `${window.location.origin}/trust`;
       }
       return "http://localhost:8080/trust";
     }
@@ -131,7 +163,7 @@ function SecurityAuditWorkspace() {
     } catch {
       return "http://localhost:8080/trust";
     }
-  }, [netInfo]);
+  }, [netInfo, setupStatus?.trust_url]);
 
   const davURL = React.useMemo(() => {
     const urls = Array.isArray(netInfo?.reachable_urls) ? (netInfo.reachable_urls as string[]) : [];
@@ -145,7 +177,7 @@ function SecurityAuditWorkspace() {
     return "https://localhost:8443/dav/";
   }, [netInfo]);
 
-  const winMountCmd = `net use Z: "${davURL}" /user:you@email.com *`;
+  const winMountCmd = `net use Z: "${davURL}" /user:${user?.email || "you@email.com"} *`;
   const linuxMountCmd = `gio mount ${davURL.replace(/^https:\/\//i, "davs://").replace(/^http:\/\//i, "dav://")}`;
 
   const networkJSON = React.useMemo(() => (netInfo ? JSON.stringify(netInfo, null, 2) : ""), [netInfo]);
@@ -197,36 +229,63 @@ function SecurityAuditWorkspace() {
         </Button>
       </div>
 
+      {/* Real Error Surface with Retry (no silent fallback masking) */}
+      {loadErrors.length > 0 && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs text-destructive"
+        >
+          <div className="min-w-0 space-y-1">
+            <p className="font-semibold">Failed to load one or more security endpoints</p>
+            <ul className="list-disc space-y-0.5 pl-4 text-destructive/90">
+              {loadErrors.map((e, i) => (
+                <li key={i}>{e}</li>
+              ))}
+            </ul>
+          </div>
+          <Button size="sm" variant="outline" className="h-7 shrink-0 text-xs" onClick={() => void loadAll()}>
+            <RefreshCw className="h-3 w-3" /> Retry
+          </Button>
+        </div>
+      )}
+
       {/* Borderless Hairline Metric Strip */}
       <dl className="grid grid-cols-2 gap-4 border-b border-border/60 pb-8 sm:gap-6 lg:grid-cols-4">
         <div className="min-w-0 space-y-1">
           <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">PQC Profile</dt>
           <dd className="break-words font-mono text-sm font-medium text-foreground">
-            {String(cryptoInfo?.profile || cryptoInfo?.pqc_profile || "hybrid")}
+            {cryptoInfo ? String(cryptoInfo.profile || cryptoInfo.pqc_profile || "—") : "Unavailable"}
           </dd>
         </div>
         <div className="min-w-0 space-y-1">
           <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Stream Cipher</dt>
           <dd className="break-words font-mono text-sm font-medium text-foreground">
-            {String(cryptoInfo?.symmetric_cipher || cryptoInfo?.stream_cipher || "AES-256-GCM")}
+            {cryptoInfo ? String(cryptoInfo.symmetric_cipher || cryptoInfo.stream_cipher || "—") : "Unavailable"}
           </dd>
         </div>
         <div className="min-w-0 space-y-1">
           <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">JWT Signature</dt>
           <dd className="break-words font-mono text-sm font-medium text-foreground">
-            {String(cryptoInfo?.jwt_algorithm || cryptoInfo?.jwt_alg || "ML-DSA-87")}
+            {cryptoInfo ? String(cryptoInfo.jwt_algorithm || cryptoInfo.jwt_alg || "—") : "Unavailable"}
           </dd>
         </div>
         <div className="min-w-0 space-y-1">
           <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">TLS Transport</dt>
           <dd className="break-words font-mono text-sm font-medium text-foreground">
-            {tlsMode}
+            {cryptoInfo ? tlsMode : "Unavailable"}
             {tlsCurve ? (
               <span className="ml-1.5 inline-block break-all text-xs font-normal text-muted-foreground">({tlsCurve})</span>
             ) : null}
           </dd>
         </div>
       </dl>
+
+      {discovery && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-card px-4 py-3 text-xs">
+          <span className="font-medium text-foreground">LAN Discovery Telemetry</span>
+          <DiscoveryStatusPill discovery={discovery} />
+        </div>
+      )}
 
       {/* Cloned NodeID Security Alert */}
       {pkiStatus?.cloned_node_detected && (

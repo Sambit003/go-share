@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useTheme } from "next-themes";
 import {
+  AlertCircle,
   Clipboard,
   Eye,
   EyeOff,
@@ -20,31 +21,54 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Smartphone,
   Sun,
+  User as UserIcon,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
+import { AdminDrawer } from "@/components/admin-drawer";
 import { BrandLogo, BrandWordmark } from "@/components/brand-logo";
+import { ConnectPhoneDialog } from "@/components/connect-phone-dialog";
+import { ConnectedDevicesPopover } from "@/components/connected-devices-popover";
 import { useAuth, useMesh, useSecurityUX, useSSE, useUploads } from "@/components/providers";
 import { VaultLockScreen } from "@/components/security-dialogs";
+import { SetupWizard } from "@/components/setup-wizard";
 import { UploadDock } from "@/components/upload-dock";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, FileRecord, StorageSummary } from "@/lib/api";
 import { isSafeHTTPURL } from "@/lib/preview";
 import { cn, formatBytes } from "@/lib/utils";
 
+/**
+ * Primary 3-action navigation across desktop & mobile:
+ * Drop, Vault, Clipboard (+ Admin Drawer trigger for full mobile parity).
+ */
 const NAV_ITEMS = [
-  { href: "/", label: "Files", shortLabel: "Files", icon: FolderOpen, mobile: true },
-  { href: "/nodes", label: "LAN Mesh", shortLabel: "Mesh", icon: Network, mobile: true },
-  { href: "/room", label: "Broadcast Room", shortLabel: "Room", icon: Radio, mobile: true },
-  { href: "/clipboard", label: "Clipboard", shortLabel: "Clip", icon: Clipboard, mobile: true },
-  { href: "/drop", label: "Quick-Drop", shortLabel: "Drop", icon: Inbox, mobile: true },
-  { href: "/security", label: "Security", shortLabel: "Security", icon: ShieldCheck, mobile: false },
+  { href: "/drop", label: "Drop", shortLabel: "Drop", icon: Inbox },
+  { href: "/", label: "Vault", shortLabel: "Vault", icon: FolderOpen },
+  { href: "/clipboard", label: "Clipboard", shortLabel: "Clipboard", icon: Clipboard },
 ] as const;
 
-const MOBILE_NAV_ITEMS = NAV_ITEMS.filter((i) => i.mobile);
+const PALETTE_NAV_ITEMS = [
+  { href: "/drop", label: "Drop & Nearby Devices", icon: Inbox },
+  { href: "/", label: "Vault (Encrypted Files)", icon: FolderOpen },
+  { href: "/clipboard", label: "Universal Clipboard", icon: Clipboard },
+  { href: "/room", label: "Broadcast Room", icon: Radio },
+  { href: "/nodes", label: "LAN Mesh Nodes", icon: Network },
+  { href: "/security", label: "Admin / Security & Audit", icon: ShieldCheck },
+] as const;
 
 function preferredNodeURL(urls?: string[]): string {
   if (!urls || urls.length === 0) return "";
@@ -55,15 +79,22 @@ function preferredNodeURL(urls?: string[]): string {
 }
 
 function AuthGate() {
-  const { loginWithTokens } = useAuth();
+  const { loginWithTokens, setupStatus, mobileClaimError, clearMobileClaimError } = useAuth();
   const { selfNode } = useMesh();
   const [email, setEmail] = React.useState("");
   const [name, setName] = React.useState("");
   const [password, setPassword] = React.useState("");
+  const [emailError, setEmailError] = React.useState("");
+  const [passwordError, setPasswordError] = React.useState("");
+  const [formError, setFormError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [unreachable, setUnreachable] = React.useState(false);
   const [localhostURL, setLocalhostURL] = React.useState("");
   const [currentHost, setCurrentHost] = React.useState("");
+  const [isHTTPS, setIsHTTPS] = React.useState(false);
+  const [fallbackTrustHref, setFallbackTrustHref] = React.useState("/trust");
+
+  const registrationOpen = setupStatus ? setupStatus.registration_open : false;
 
   const probeReachability = React.useCallback(async () => {
     try {
@@ -77,6 +108,9 @@ function AuthGate() {
   React.useEffect(() => {
     if (typeof window !== "undefined") {
       setCurrentHost(window.location.host);
+      const https = window.location.protocol === "https:";
+      setIsHTTPS(https);
+      setFallbackTrustHref(https ? `http://${window.location.hostname}:8080/trust` : "/trust");
       if (window.location.hostname.toLowerCase().endsWith(".local")) {
         const portSuffix = window.location.port ? `:${window.location.port}` : "";
         setLocalhostURL(`${window.location.protocol}//localhost${portSuffix}`);
@@ -89,11 +123,30 @@ function AuthGate() {
     void probeReachability();
   }, [selfNode, probeReachability]);
 
+  // Fix Catch-22 CA trust link: derive from setup-status.trust_url or plain-HTTP :8080/trust fallback
+  const trustHref = setupStatus?.trust_url || fallbackTrustHref;
+  const showTrustLink = Boolean(
+    setupStatus?.trust_url || setupStatus?.tls_mode === "auto" || selfNode?.tls || isHTTPS
+  );
+
   const handleSubmit = async (mode: "login" | "register") => {
-    if (!email.trim() || !password) {
-      toast.error("Email and password are required");
-      return;
+    setEmailError("");
+    setPasswordError("");
+    setFormError("");
+    let bad = false;
+    if (!email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+      setEmailError("Enter a valid email address");
+      bad = true;
     }
+    if (!password) {
+      setPasswordError("Password is required");
+      bad = true;
+    } else if (mode === "register" && password.length < 8) {
+      setPasswordError("Password must be at least 8 characters");
+      bad = true;
+    }
+    if (bad) return;
+
     setBusy(true);
     try {
       const res =
@@ -101,10 +154,12 @@ function AuthGate() {
           ? await api.login(email.trim(), password)
           : await api.register(email.trim(), name.trim(), password);
       setUnreachable(false);
-      loginWithTokens(res.user, res.tokens);
+      loginWithTokens(res.user, res.tokens, res.sudo_token);
       toast.success(`Signed in as ${res.user.email}`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Authentication failed");
+      const msg = err instanceof Error ? err.message : "Authentication failed";
+      setFormError(msg);
+      toast.error(msg);
     } finally {
       setBusy(false);
     }
@@ -112,14 +167,39 @@ function AuthGate() {
 
   return (
     <div className="flex min-h-[100svh] flex-col items-center justify-center bg-background px-4 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[calc(1.5rem+env(safe-area-inset-top,0px))]">
-      <div className="w-full max-w-[360px] space-y-7">
+      <div className="w-full max-w-[360px] space-y-6">
         <div className="flex flex-col items-center text-center">
           <BrandLogo size={40} />
-          <h1 className="mt-5 text-2xl font-semibold tracking-[-0.03em]">Sign in to Go-Share</h1>
+          <h1 className="mt-5 font-display text-2xl font-semibold tracking-[-0.035em]">Sign in to Go-Share</h1>
           <p className="mt-1.5 max-w-full truncate text-sm text-muted-foreground">
-            {selfNode ? `${selfNode.name} · ${selfNode.hostname}` : "Zero-cloud encrypted LAN file mesh"}
+            {selfNode ? `${selfNode.name} · ${selfNode.hostname}` : "Private file sharing for your own network"}
           </p>
         </div>
+
+        {/* Expired Mobile QR Recovery Banner */}
+        {mobileClaimError && (
+          <div
+            role="alert"
+            className="gs-bar-enter relative flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 pr-8 text-xs text-amber-800 dark:text-amber-300"
+          >
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="space-y-0.5">
+              <p className="font-semibold">{mobileClaimError}</p>
+              <p className="text-[11px] opacity-90">
+                Click <strong>Connect Phone</strong> on your laptop to generate a fresh single-use QR, or sign in with
+                your email &amp; password below.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={clearMobileClaimError}
+              aria-label="Dismiss message"
+              className="absolute right-2.5 top-2.5 rounded p-0.5 opacity-70 hover:opacity-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
         {unreachable && !selfNode && (
           <div className="gs-bar-enter space-y-2.5 rounded-xl border border-border bg-muted/40 p-3.5 text-xs">
@@ -140,7 +220,13 @@ function AuthGate() {
                   Open localhost
                 </a>
               )}
-              <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={() => void probeReachability()}>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 px-2.5 text-xs"
+                onClick={() => void probeReachability()}
+              >
                 <RefreshCw className="mr-1.5 h-3 w-3" />
                 Retry
               </Button>
@@ -148,82 +234,167 @@ function AuthGate() {
           </div>
         )}
 
-        <Tabs defaultValue="login" className="w-full">
-          <TabsList className="grid w-full grid-cols-2">
-            <TabsTrigger value="login">Sign In</TabsTrigger>
-            <TabsTrigger value="register">Create Account</TabsTrigger>
-          </TabsList>
+        {registrationOpen ? (
+          <Tabs defaultValue="login" className="w-full">
+            <TabsList className="grid w-full grid-cols-2">
+              <TabsTrigger value="login">Sign In</TabsTrigger>
+              <TabsTrigger value="register">Create Account</TabsTrigger>
+            </TabsList>
 
-          <TabsContent value="login" className="mt-4 space-y-3">
-            <Input
-              type="email"
-              placeholder="you@lan.local"
-              autoComplete="username"
-              autoCapitalize="none"
-              autoCorrect="off"
-              enterKeyHint="next"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-            />
-            <Input
-              type="password"
-              placeholder="Password"
-              autoComplete="current-password"
-              enterKeyHint="go"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleSubmit("login")}
-            />
-            <Button className="w-full" disabled={busy} onClick={() => handleSubmit("login")}>
-              {busy ? "Signing in..." : "Continue"}
-            </Button>
-          </TabsContent>
+            <TabsContent value="login" className="mt-4 space-y-3">
+              <div className="space-y-1">
+                <Input
+                  type="email"
+                  placeholder="you@lan.local"
+                  autoComplete="username"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  enterKeyHint="next"
+                  value={email}
+                  onChange={(e) => {
+                    setEmail(e.target.value);
+                    setEmailError("");
+                    setFormError("");
+                  }}
+                />
+                {emailError && <p className="text-xs text-destructive">{emailError}</p>}
+              </div>
+              <div className="space-y-1">
+                <Input
+                  type="password"
+                  placeholder="Password"
+                  autoComplete="current-password"
+                  enterKeyHint="go"
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    setPasswordError("");
+                    setFormError("");
+                  }}
+                  onKeyDown={(e) => e.key === "Enter" && void handleSubmit("login")}
+                />
+                {passwordError && <p className="text-xs text-destructive">{passwordError}</p>}
+              </div>
+              {formError && <p role="alert" className="text-xs text-destructive">{formError}</p>}
+              <Button className="w-full" disabled={busy} onClick={() => void handleSubmit("login")}>
+                {busy ? "Signing in..." : "Continue"}
+              </Button>
+            </TabsContent>
 
-          <TabsContent value="register" className="mt-4 space-y-3">
-            <Input
-              type="email"
-              placeholder="you@lan.local"
-              autoComplete="email"
-              autoCapitalize="none"
-              autoCorrect="off"
-              enterKeyHint="next"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-            />
-            <Input
-              type="text"
-              placeholder="Display name"
-              autoComplete="name"
-              enterKeyHint="next"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-            />
-            <Input
-              type="password"
-              placeholder="Password (min 8 characters)"
-              autoComplete="new-password"
-              enterKeyHint="go"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleSubmit("register")}
-            />
-            <Button className="w-full" disabled={busy} onClick={() => handleSubmit("register")}>
-              {busy ? "Creating account..." : "Create Account"}
+            <TabsContent value="register" className="mt-4 space-y-3">
+              <div className="space-y-1">
+                <Input
+                  type="email"
+                  placeholder="you@lan.local"
+                  autoComplete="email"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  enterKeyHint="next"
+                  value={email}
+                  onChange={(e) => {
+                    setEmail(e.target.value);
+                    setEmailError("");
+                    setFormError("");
+                  }}
+                />
+                {emailError && <p className="text-xs text-destructive">{emailError}</p>}
+              </div>
+              <Input
+                type="text"
+                placeholder="Display name"
+                autoComplete="name"
+                enterKeyHint="next"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+              />
+              <div className="space-y-1">
+                <Input
+                  type="password"
+                  placeholder="Password (min 8 characters)"
+                  autoComplete="new-password"
+                  enterKeyHint="go"
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    setPasswordError("");
+                    setFormError("");
+                  }}
+                  onKeyDown={(e) => e.key === "Enter" && void handleSubmit("register")}
+                />
+                {passwordError && <p className="text-xs text-destructive">{passwordError}</p>}
+              </div>
+              {formError && <p role="alert" className="text-xs text-destructive">{formError}</p>}
+              <Button className="w-full" disabled={busy} onClick={() => void handleSubmit("register")}>
+                {busy ? "Creating account..." : "Create Account"}
+              </Button>
+            </TabsContent>
+          </Tabs>
+        ) : (
+          <form
+            className="space-y-3"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSubmit("login");
+            }}
+            noValidate
+          >
+            <div className="space-y-1">
+              <Input
+                type="email"
+                placeholder="you@lan.local"
+                autoComplete="username"
+                autoCapitalize="none"
+                autoCorrect="off"
+                enterKeyHint="next"
+                value={email}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  setEmailError("");
+                  setFormError("");
+                }}
+              />
+              {emailError && <p className="text-xs text-destructive">{emailError}</p>}
+            </div>
+            <div className="space-y-1">
+              <Input
+                type="password"
+                placeholder="Password"
+                autoComplete="current-password"
+                enterKeyHint="go"
+                value={password}
+                onChange={(e) => {
+                  setPassword(e.target.value);
+                  setPasswordError("");
+                  setFormError("");
+                }}
+              />
+              {passwordError && <p className="text-xs text-destructive">{passwordError}</p>}
+            </div>
+            {formError && (
+              <p role="alert" className="text-xs text-destructive">
+                {formError}
+              </p>
+            )}
+            <Button type="submit" className="w-full" disabled={busy}>
+              {busy ? "Signing in..." : "Sign In"}
             </Button>
-          </TabsContent>
-        </Tabs>
+          </form>
+        )}
 
         <div className="space-y-2 border-t border-border/60 pt-5 text-center text-xs text-muted-foreground">
-          <div>
-            Have a 6-digit drop PIN?{" "}
+          <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
             <Link href="/drop" className="font-medium text-foreground underline underline-offset-4">
-              Open Guest Quick-Drop
+              Quick-Drop PIN
+            </Link>
+            <span aria-hidden="true">·</span>
+            <Link href="/room" className="font-medium text-foreground underline underline-offset-4">
+              Broadcast Room
             </Link>
           </div>
-          {selfNode?.tls && (
+          {showTrustLink && (
             <div>
               New device?{" "}
-              <a href="/trust" className="font-medium text-foreground underline underline-offset-4">
+              <a href={trustHref} className="font-medium text-foreground underline underline-offset-4">
                 Trust this server (Install CA)
               </a>
             </div>
@@ -248,10 +419,14 @@ const CommandPalette = React.memo(function CommandPalette({
   open,
   onOpenChange,
   onToggleTheme,
+  onOpenAdmin,
+  onOpenConnectPhone,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onToggleTheme: () => void;
+  onOpenAdmin: () => void;
+  onOpenConnectPhone: () => void;
 }) {
   const { user, logout } = useAuth();
   const { peers, refreshPeers } = useMesh();
@@ -284,15 +459,21 @@ const CommandPalette = React.memo(function CommandPalette({
     const q = cmdQuery.trim().toLowerCase();
     const items: PaletteEntry[] = [];
 
-    for (const nav of NAV_ITEMS) {
-      if (!q || nav.label.toLowerCase().includes(q) || nav.shortLabel.toLowerCase().includes(q)) {
+    for (const nav of PALETTE_NAV_ITEMS) {
+      if (!q || nav.label.toLowerCase().includes(q) || nav.href.includes(q)) {
         const Icon = nav.icon;
         items.push({
           id: `nav:${nav.href}`,
           group: "Navigate",
           label: nav.label,
           icon: <Icon className="h-4 w-4 text-muted-foreground" />,
-          run: () => router.push(nav.href),
+          run: () => {
+            if (nav.href === "/security" && user) {
+              onOpenAdmin();
+            } else {
+              router.push(nav.href);
+            }
+          },
         });
       }
     }
@@ -331,7 +512,24 @@ const CommandPalette = React.memo(function CommandPalette({
       }
     }
 
-    const actions: PaletteEntry[] = [
+    const actions: PaletteEntry[] = [];
+    if (user) {
+      actions.push({
+        id: "act:connect-phone",
+        group: "Actions",
+        label: "Connect Phone (1-Scan QR)",
+        icon: <Smartphone className="h-4 w-4 text-emerald-500" />,
+        run: onOpenConnectPhone,
+      });
+      actions.push({
+        id: "act:admin-drawer",
+        group: "Actions",
+        label: "Open Admin & Security Drawer",
+        icon: <ShieldCheck className="h-4 w-4 text-muted-foreground" />,
+        run: onOpenAdmin,
+      });
+    }
+    actions.push(
       {
         id: "act:privacy",
         group: "Actions",
@@ -350,7 +548,7 @@ const CommandPalette = React.memo(function CommandPalette({
       {
         id: "act:theme",
         group: "Actions",
-        label: resolvedTheme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode",
+        label: resolvedTheme === "dark" ? "Switch to Light Mode (Bone)" : "Switch to Dark Mode (Obsidian)",
         icon:
           resolvedTheme === "dark" ? (
             <Sun className="h-4 w-4 text-muted-foreground" />
@@ -368,26 +566,26 @@ const CommandPalette = React.memo(function CommandPalette({
           void refreshPeers();
           toast.success("Refreshed LAN mesh peers");
         },
-      },
-    ];
+      }
+    );
     if (user) {
-      actions.push({
-        id: "act:lock",
-        group: "Actions",
-        label: "Lock Vault",
-        meta: "⇧⌘L",
-        icon: <Lock className="h-4 w-4 text-foreground" />,
-        run: () => {
-          lockVault();
+      actions.push(
+        {
+          id: "act:lock",
+          group: "Actions",
+          label: "Lock Vault",
+          meta: "⇧⌘L",
+          icon: <Lock className="h-4 w-4 text-foreground" />,
+          run: lockVault,
         },
-      });
-      actions.push({
-        id: "act:logout",
-        group: "Actions",
-        label: "Sign Out",
-        icon: <LogOut className="h-4 w-4 text-destructive" />,
-        run: logout,
-      });
+        {
+          id: "act:logout",
+          group: "Actions",
+          label: "Sign Out",
+          icon: <LogOut className="h-4 w-4 text-destructive" />,
+          run: logout,
+        }
+      );
     }
     for (const act of actions) {
       if (!q || act.label.toLowerCase().includes(q)) {
@@ -403,6 +601,8 @@ const CommandPalette = React.memo(function CommandPalette({
     peers,
     resolvedTheme,
     onToggleTheme,
+    onOpenAdmin,
+    onOpenConnectPhone,
     refreshPeers,
     user,
     logout,
@@ -416,7 +616,6 @@ const CommandPalette = React.memo(function CommandPalette({
     setCmdIndex(0);
   }, [cmdQuery]);
 
-  // Keep active keyboard-selected item scrolled into view inside the palette list.
   React.useEffect(() => {
     if (!open || !listRef.current) return;
     const activeEl = listRef.current.querySelector<HTMLElement>(`[data-palette-idx="${cmdIndex}"]`);
@@ -442,7 +641,7 @@ const CommandPalette = React.memo(function CommandPalette({
             autoFocus
             type="text"
             enterKeyHint="go"
-            placeholder="Jump to workspace, file, LAN node, or action..."
+            placeholder="Jump to Drop, Vault, Clipboard, Room, Mesh, or action..."
             value={cmdQuery}
             onChange={(e) => setCmdQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -529,19 +728,41 @@ export function AppShell({
   children: React.ReactNode;
   allowGuest?: boolean;
 }) {
-  const { user, authLoading, logout } = useAuth();
-  const { selfNode, peers } = useMesh();
+  const { user, isAdmin, authLoading, setupStatus, logout } = useAuth();
+  const { selfNode } = useMesh();
   const { sseStatus, eventTick } = useSSE();
   const { privacyMode, togglePrivacyMode, vaultLocked, lockVault, unlockVaultWithPassword } = useSecurityUX();
   const { uploads } = useUploads();
   const pathname = usePathname();
   const { resolvedTheme, setTheme } = useTheme();
   const [cmdOpen, setCmdOpen] = React.useState(false);
+  const [adminOpen, setAdminOpen] = React.useState(false);
+  const [connectPhoneOpen, setConnectPhoneOpen] = React.useState(false);
+  const [wizardActive, setWizardActive] = React.useState(false);
   const [storage, setStorage] = React.useState<StorageSummary | null>(null);
 
   const fileCreatedTick = eventTick["file.created"] || 0;
   const fileDeletedTick = eventTick["file.deleted"] || 0;
   const dropReceivedTick = eventTick["drop.received"] || 0;
+
+  React.useEffect(() => {
+    if (!user && setupStatus?.needs_setup) {
+      setWizardActive(true);
+    }
+  }, [user, setupStatus?.needs_setup]);
+
+  // Allow any child page/component (e.g. Empty Vault or NearbyDevicesStrip) to open Connect Phone or Admin Drawer
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onOpenPhone = () => setConnectPhoneOpen(true);
+    const onOpenAdmin = () => setAdminOpen(true);
+    window.addEventListener("goshare:open-connect-phone", onOpenPhone);
+    window.addEventListener("goshare:open-admin-drawer", onOpenAdmin);
+    return () => {
+      window.removeEventListener("goshare:open-connect-phone", onOpenPhone);
+      window.removeEventListener("goshare:open-admin-drawer", onOpenAdmin);
+    };
+  }, []);
 
   React.useEffect(() => {
     if (!user) {
@@ -560,10 +781,10 @@ export function AppShell({
     };
   }, [user, fileCreatedTick, fileDeletedTick, dropReceivedTick]);
 
-  // Keep mobile status bar theme-color synced when user toggles theme manually
+  // Keep mobile status bar theme-color synced with Brand Book Bone/Obsidian palette
   React.useEffect(() => {
     if (typeof document === "undefined" || !resolvedTheme) return;
-    const color = resolvedTheme === "dark" ? "#09090b" : "#fcfcfc";
+    const color = resolvedTheme === "dark" ? "#09090b" : "#f3f1ec";
     let tag = document.querySelector('meta[name="theme-color"]:not([media])');
     if (!tag) {
       tag = document.createElement("meta");
@@ -601,8 +822,6 @@ export function AppShell({
     setTheme(resolvedTheme === "dark" ? "light" : "dark");
   }, [resolvedTheme, setTheme]);
 
-  const onlinePeers = React.useMemo(() => peers.filter((p) => p.online).length, [peers]);
-
   if (authLoading) {
     return (
       <div className="flex min-h-[100dvh] items-center justify-center bg-background">
@@ -614,6 +833,11 @@ export function AppShell({
     );
   }
 
+  // First-run Setup Wizard (keeps Step 2 Connect Phone open right after Step 1 creates admin user)
+  if (!allowGuest && (wizardActive || (!user && setupStatus?.needs_setup))) {
+    return <SetupWizard onFinished={() => setWizardActive(false)} />;
+  }
+
   if (!user && !allowGuest) {
     return <AuthGate />;
   }
@@ -622,8 +846,6 @@ export function AppShell({
     (u) => u.status === "uploading" || u.status === "queued" || u.status === "paused"
   ).length;
 
-  // When the vault is locked, unmount page children completely so decrypted clipboard/files
-  // are never present in the DOM while background uploads continue safely inside AppStateProvider.
   if (user && vaultLocked) {
     return (
       <VaultLockScreen
@@ -644,13 +866,13 @@ export function AppShell({
 
   return (
     <div className="flex min-h-[100dvh] bg-background">
-      {/* Desktop Minimal Monochrome Sidebar */}
+      {/* Desktop Minimal Brand-Aligned Sidebar (3 Core Actions + Admin) */}
       <aside className="sticky top-0 hidden h-[100dvh] w-56 shrink-0 flex-col border-r border-border/60 bg-background px-3 py-4 lg:flex">
         <Link href="/" className="mb-6 px-2">
           <BrandWordmark size={24} />
         </Link>
 
-        <nav className="flex-1 space-y-0.5">
+        <nav className="flex-1 space-y-1">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = pathname === item.href || (item.href === "/" && pathname === "/app");
@@ -659,7 +881,7 @@ export function AppShell({
                 key={item.href}
                 href={item.href}
                 className={cn(
-                  "flex items-center justify-between rounded-md px-2.5 py-2 text-[13px] font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
+                  "flex items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
                   active
                     ? "bg-secondary text-foreground"
                     : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground"
@@ -669,15 +891,22 @@ export function AppShell({
                   <Icon className={cn("h-4 w-4", active ? "text-foreground" : "text-muted-foreground")} />
                   {item.label}
                 </span>
-                {item.href === "/nodes" && onlinePeers > 0 && (
-                  <span className="inline-flex items-center gap-1 font-mono text-[11px] text-muted-foreground tabular-nums">
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                    {onlinePeers}
-                  </span>
-                )}
               </Link>
             );
           })}
+
+          {user && (
+            <div className="pt-4">
+              <button
+                type="button"
+                onClick={() => setConnectPhoneOpen(true)}
+                className="flex w-full items-center gap-2.5 rounded-lg border border-border/80 bg-card px-2.5 py-2 text-[13px] font-medium text-foreground transition-[background-color,border-color,transform] duration-150 ease-out-quint hover:bg-secondary/60 active:scale-[0.98]"
+              >
+                <Smartphone className="h-4 w-4 text-emerald-500" />
+                <span>Connect Phone</span>
+              </button>
+            </div>
+          )}
         </nav>
 
         {/* Quiet Borderless Footer */}
@@ -717,49 +946,27 @@ export function AppShell({
                   />
                 </div>
               )}
-              {storage.reclaimable_bytes > 0 && (
-                <p className="truncate font-mono text-[10px] text-muted-foreground tabular-nums">
-                  {formatBytes(storage.reclaimable_bytes)} safely replicated
-                </p>
-              )}
             </div>
           )}
 
           {user && (
-            <div className="flex items-center justify-between gap-1 pt-0.5">
-              <span className={cn("truncate text-[11px] text-muted-foreground", privacyMode && "blur-[4px] select-none")}>
-                {user.email}
+            <button
+              type="button"
+              onClick={() => setAdminOpen(true)}
+              className="flex w-full items-center justify-between rounded-md px-1.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground"
+            >
+              <span className="flex items-center gap-1.5">
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
+                {isAdmin ? "Admin & Security" : "Settings & Trust"}
               </span>
-              <div className="flex shrink-0 items-center gap-0.5">
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-7 w-7 text-muted-foreground hover:text-foreground"
-                  onClick={lockVault}
-                  title="Lock Vault (⇧⌘L)"
-                  aria-label="Lock Vault"
-                >
-                  <Lock className="h-3.5 w-3.5" />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-7 w-7 text-muted-foreground hover:text-foreground"
-                  onClick={logout}
-                  title="Sign Out"
-                  aria-label="Sign Out"
-                >
-                  <LogOut className="h-3.5 w-3.5" />
-                </Button>
-              </div>
-            </div>
+            </button>
           )}
         </div>
       </aside>
 
       {/* Main Content Column */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="glass-chrome sticky top-0 z-30 flex min-h-[3.25rem] items-center justify-between gap-3 border-b border-border/60 pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[env(safe-area-inset-top,0px)] lg:px-8">
+        <header className="glass-chrome sticky top-0 z-30 flex min-h-[3.25rem] items-center justify-between gap-2 border-b border-border/60 pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[env(safe-area-inset-top,0px)] lg:px-8">
           <div className="flex min-w-0 items-center gap-3">
             <Link href="/" className="shrink-0 lg:hidden">
               <BrandWordmark size={22} />
@@ -768,10 +975,10 @@ export function AppShell({
             <button
               type="button"
               onClick={() => setCmdOpen(true)}
-              className="hidden h-8 w-56 items-center justify-between rounded-md border border-border/80 bg-secondary/40 px-2.5 text-xs text-muted-foreground transition-[background-color,border-color,transform] duration-150 ease-out-quint hover:bg-secondary/80 active:scale-[0.98] sm:flex md:w-64"
+              className="hidden h-8 w-52 items-center justify-between rounded-md border border-border/80 bg-secondary/40 px-2.5 text-xs text-muted-foreground transition-[background-color,border-color,transform] duration-150 ease-out-quint hover:bg-secondary/80 active:scale-[0.98] sm:flex md:w-64"
             >
               <span className="flex min-w-0 items-center gap-2 truncate">
-                <Search className="h-3.5 w-3.5 shrink-0" /> <span className="truncate">Search files, nodes, actions...</span>
+                <Search className="h-3.5 w-3.5 shrink-0" /> <span className="truncate">Search vault, rooms, mesh...</span>
               </span>
               <kbd className="shrink-0 rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
                 ⌘K
@@ -790,102 +997,114 @@ export function AppShell({
               <Search className="h-4 w-4" />
             </Button>
 
+            {/* Show Privacy badge in header ONLY when Privacy Mode is active */}
+            {privacyMode && (
+              <Button
+                variant="secondary"
+                size="sm"
+                className="h-8 gap-1.5 border border-amber-500/40 bg-amber-500/10 px-2 text-xs text-amber-600 hover:bg-amber-500/20 dark:text-amber-400"
+                onClick={() => {
+                  togglePrivacyMode();
+                  toast.info("Privacy Mode off");
+                }}
+                title="Disable Privacy Mode (⇧⌘P)"
+              >
+                <EyeOff className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Private</span>
+              </Button>
+            )}
+
             {user ? (
-              <span className="inline-flex items-center gap-1.5 px-1.5 text-xs text-muted-foreground sm:px-2">
-                <span
-                  className={cn(
-                    "h-1.5 w-1.5 rounded-full",
-                    sseStatus === "connected" ? "bg-emerald-500" : "animate-pulse bg-amber-500 motion-reduce:animate-none"
-                  )}
-                />
-                <span className="hidden sm:inline">{sseStatus === "connected" ? "Live" : "Connecting"}</span>
-              </span>
+              <>
+                <ConnectedDevicesPopover onConnectPhone={() => setConnectPhoneOpen(true)} />
+
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="hidden h-8 gap-1.5 text-xs sm:inline-flex"
+                  onClick={() => setConnectPhoneOpen(true)}
+                >
+                  <Smartphone className="h-3.5 w-3.5 text-emerald-500" />
+                  <span>Connect Phone</span>
+                </Button>
+
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                  onClick={() => setAdminOpen(true)}
+                  title={isAdmin ? "Admin & Security Drawer" : "Settings & Device Trust"}
+                  aria-label={isAdmin ? "Open Admin & Security" : "Open Settings & Device Trust"}
+                >
+                  <ShieldCheck className="h-4 w-4" />
+                </Button>
+
+                {/* Decluttered Account & Security Menu */}
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-8 w-8 rounded-full border border-border/70 bg-secondary/50 text-foreground"
+                      title="Account & Security"
+                      aria-label="Account & Security menu"
+                    >
+                      <UserIcon className="h-3.5 w-3.5" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-56">
+                    <DropdownMenuLabel className="font-normal">
+                      <p className="truncate text-xs font-semibold text-foreground">{user.name || "Vault User"}</p>
+                      <p className={cn("truncate font-mono text-[11px] text-muted-foreground", privacyMode && "blur-[4px]")}>
+                        {user.email}
+                      </p>
+                    </DropdownMenuLabel>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem onClick={() => setConnectPhoneOpen(true)}>
+                      <Smartphone className="h-3.5 w-3.5 text-emerald-500" /> Connect Phone
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onClick={() => {
+                        togglePrivacyMode();
+                        toast.info(!privacyMode ? "Privacy Mode on — sensitive data masked" : "Privacy Mode off");
+                      }}
+                    >
+                      {privacyMode ? <Eye className="h-3.5 w-3.5 text-amber-500" /> : <EyeOff className="h-3.5 w-3.5 text-muted-foreground" />}
+                      <span>{privacyMode ? "Disable Privacy Mask" : "Privacy Mask"}</span>
+                      <span className="ml-auto font-mono text-[10px] text-muted-foreground">⇧⌘P</span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onClick={lockVault}>
+                      <Lock className="h-3.5 w-3.5 text-muted-foreground" />
+                      <span>Lock Vault</span>
+                      <span className="ml-auto font-mono text-[10px] text-muted-foreground">⇧⌘L</span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onClick={toggleTheme}>
+                      {isDark ? <Sun className="h-3.5 w-3.5 text-muted-foreground" /> : <Moon className="h-3.5 w-3.5 text-muted-foreground" />}
+                      <span>{isDark ? "Light Theme (Bone)" : "Dark Theme (Obsidian)"}</span>
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem className="text-destructive focus:text-destructive" onClick={logout}>
+                      <LogOut className="h-3.5 w-3.5" /> Sign Out
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </>
             ) : (
-              <Button size="sm" variant="outline" asChild>
-                <Link href="/">Sign In</Link>
-              </Button>
-            )}
-
-            <Button
-              variant={privacyMode ? "secondary" : "ghost"}
-              size="sm"
-              className={cn(
-                "h-8 gap-1.5 px-2 text-xs",
-                privacyMode
-                  ? "border border-amber-500/40 bg-amber-500/10 text-amber-600 hover:bg-amber-500/20 dark:text-amber-400"
-                  : "text-muted-foreground hover:text-foreground"
-              )}
-              onClick={() => {
-                togglePrivacyMode();
-                toast.info(!privacyMode ? "Privacy Mode on — sensitive data masked" : "Privacy Mode off");
-              }}
-              title="Privacy / Screen-Share Mode (⇧⌘P)"
-              aria-label={privacyMode ? "Disable Privacy Mode" : "Enable Privacy Mode"}
-              aria-pressed={privacyMode}
-            >
-              {privacyMode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-              <span className="hidden md:inline">{privacyMode ? "Private" : "Mask"}</span>
-            </Button>
-
-            {user && (
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-8 w-8 text-muted-foreground hover:text-foreground"
-                onClick={lockVault}
-                title="Lock Vault (⇧⌘L)"
-                aria-label="Lock Vault"
-              >
-                <Lock className="h-4 w-4" />
-              </Button>
-            )}
-
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-8 w-8 text-muted-foreground hover:text-foreground lg:hidden"
-              title="Security & Root CA"
-              aria-label="Security & Root CA"
-              asChild
-            >
-              <Link href="/security">
-                <ShieldCheck className={cn("h-4 w-4", pathname === "/security" && "text-foreground")} />
-              </Link>
-            </Button>
-
-            <Button
-              variant="ghost"
-              size="icon"
-              className="relative h-8 w-8 text-muted-foreground hover:text-foreground"
-              onClick={toggleTheme}
-              title="Toggle theme"
-              aria-label="Toggle theme"
-            >
-              <Sun
-                className={cn(
-                  "h-4 w-4 transition-[transform,opacity] duration-150 ease-out-quint",
-                  isDark ? "-rotate-45 scale-75 opacity-0" : "rotate-0 scale-100 opacity-100"
-                )}
-              />
-              <Moon
-                className={cn(
-                  "absolute h-4 w-4 transition-[transform,opacity] duration-150 ease-out-quint",
-                  isDark ? "rotate-0 scale-100 opacity-100" : "rotate-45 scale-75 opacity-0"
-                )}
-              />
-            </Button>
-
-            {user && (
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-8 w-8 text-muted-foreground hover:text-foreground lg:hidden"
-                onClick={logout}
-                title="Sign Out"
-                aria-label="Sign Out"
-              >
-                <LogOut className="h-4 w-4" />
-              </Button>
+              <>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                  onClick={toggleTheme}
+                  title="Toggle theme"
+                  aria-label="Toggle theme"
+                >
+                  {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+                </Button>
+                <Button size="sm" variant="outline" asChild>
+                  <Link href="/">Sign In</Link>
+                </Button>
+              </>
             )}
           </div>
         </header>
@@ -895,18 +1114,15 @@ export function AppShell({
         </main>
       </div>
 
-      {/* Mobile Native-Style Frosted Bottom Tab Bar */}
+      {/* Mobile Native-Style Frosted Bottom Tab Bar (Drop / Vault / Clipboard + Admin Shield) */}
       <nav
         aria-label="Primary navigation"
         className="glass-chrome fixed inset-x-0 bottom-0 z-30 border-t border-border/60 pb-[env(safe-area-inset-bottom,0px)] pl-[max(0.5rem,env(safe-area-inset-left,0px))] pr-[max(0.5rem,env(safe-area-inset-right,0px))] pt-1 lg:hidden"
       >
-        <div className="mx-auto grid max-w-md grid-cols-5 gap-1">
-          {MOBILE_NAV_ITEMS.map((item) => {
+        <div className={cn("mx-auto grid max-w-md gap-1", user ? "grid-cols-4" : "grid-cols-3")}>
+          {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
-            const active =
-              pathname === item.href ||
-              (item.href === "/" && pathname === "/app") ||
-              (item.href === "/room" && pathname.startsWith("/room"));
+            const active = pathname === item.href || (item.href === "/" && pathname === "/app");
             return (
               <Link
                 key={item.href}
@@ -916,22 +1132,43 @@ export function AppShell({
                   active ? "text-foreground" : "text-muted-foreground"
                 )}
               >
-                <span className="relative">
-                  <Icon className={cn("h-5 w-5", active && "stroke-[2.25]")} />
-                  {item.href === "/nodes" && onlinePeers > 0 && (
-                    <span className="absolute -right-1.5 -top-0.5 h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-background" />
-                  )}
-                </span>
+                <Icon className={cn("h-5 w-5", active && "stroke-[2.25]")} />
                 <span className="truncate">{item.shortLabel}</span>
               </Link>
             );
           })}
+          {user && (
+            <button
+              type="button"
+              onClick={() => setAdminOpen(true)}
+              className={cn(
+                "relative flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-lg px-1 py-1.5 text-[11px] font-medium transition-[transform,color] duration-150 ease-out-quint active:scale-[0.94]",
+                adminOpen ? "text-foreground" : "text-muted-foreground"
+              )}
+            >
+              <ShieldCheck className={cn("h-5 w-5", adminOpen && "stroke-[2.25] text-emerald-500")} />
+              <span className="truncate">{isAdmin ? "Admin" : "Trust"}</span>
+            </button>
+          )}
         </div>
       </nav>
 
       <UploadDock />
 
-      <CommandPalette open={cmdOpen} onOpenChange={setCmdOpen} onToggleTheme={toggleTheme} />
+      {user && (
+        <>
+          <AdminDrawer open={adminOpen} onOpenChange={setAdminOpen} />
+          <ConnectPhoneDialog open={connectPhoneOpen} onOpenChange={setConnectPhoneOpen} />
+        </>
+      )}
+
+      <CommandPalette
+        open={cmdOpen}
+        onOpenChange={setCmdOpen}
+        onToggleTheme={toggleTheme}
+        onOpenAdmin={() => setAdminOpen(true)}
+        onOpenConnectPhone={() => setConnectPhoneOpen(true)}
+      />
     </div>
   );
 }

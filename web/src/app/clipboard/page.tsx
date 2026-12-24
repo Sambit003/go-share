@@ -3,6 +3,7 @@
 import * as React from "react";
 import dynamic from "next/dynamic";
 import {
+  AlertTriangle,
   Check,
   ClipboardPaste,
   Code2,
@@ -28,7 +29,8 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
-import { useMesh, useSecurityUX, useSSE, useUploadActions } from "@/components/providers";
+import { useAuth, useMesh, useSecurityUX, useSSE, useUploadActions } from "@/components/providers";
+import { SecureContextPrompt } from "@/components/tls-upgrade-banner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { HoldButton } from "@/components/ui/hold-button";
@@ -49,36 +51,54 @@ const MAX_BYTES = 128 * 1024;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const TEXT_ENCODER = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
 
-async function copyImageBlobToOS(blob: Blob): Promise<boolean> {
+async function blobToPNG(blob: Blob): Promise<Blob> {
+  if (blob.type === "image/png") return blob;
+  const bmp = await createImageBitmap(blob);
+  const canvas = document.createElement("canvas");
+  canvas.width = bmp.width;
+  canvas.height = bmp.height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    bmp.close();
+    throw new Error("Canvas 2D unavailable");
+  }
+  ctx.drawImage(bmp, 0, 0);
+  bmp.close();
+  const converted = await new Promise<Blob | null>((res) => canvas.toBlob(res, "image/png"));
+  if (!converted) throw new Error("PNG conversion failed");
+  return converted;
+}
+
+/**
+ * Safari-safe synchronous ClipboardItem write:
+ * Calls navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlobPromise })])
+ * SYNCHRONOUSLY inside the user click handler with ZERO await beforehand so Safari
+ * preserves the user-gesture activation token.
+ */
+function writeImagePromiseSyncToOS(blobPromise: Promise<Blob>): Promise<boolean> {
   if (typeof navigator === "undefined" || !navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
-    return false;
+    return Promise.resolve(false);
   }
   try {
-    // Browsers require image/png for ClipboardItem; convert JPEG/WebP via canvas if needed.
-    let pngBlob = blob;
-    if (blob.type !== "image/png") {
-      const bmp = await createImageBitmap(blob);
-      const canvas = document.createElement("canvas");
-      canvas.width = bmp.width;
-      canvas.height = bmp.height;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return false;
-      ctx.drawImage(bmp, 0, 0);
-      bmp.close();
-      const converted = await new Promise<Blob | null>((res) => canvas.toBlob(res, "image/png"));
-      if (!converted) return false;
-      pngBlob = converted;
-    }
-    await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
-    return true;
+    const pngBlobPromise = blobPromise.then(blobToPNG);
+    return navigator.clipboard
+      .write([new ClipboardItem({ "image/png": pngBlobPromise })])
+      .then(() => true)
+      .catch(() => false);
   } catch {
-    return false;
+    return Promise.resolve(false);
   }
+}
+
+function detectIsMacOS(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
 }
 
 const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
   item,
   privacyMode,
+  maskAll,
   originLabel,
   onPin,
   onDelete,
@@ -86,12 +106,14 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
 }: {
   item: ClipboardSnippet;
   privacyMode: boolean;
+  maskAll: boolean;
   originLabel: string;
   onPin: (item: ClipboardSnippet) => void;
   onDelete: (item: ClipboardSnippet) => void;
   onSaveToVault: (item: ClipboardSnippet, blob?: Blob) => void;
 }) {
-  const [revealed, setRevealed] = React.useState(false);
+  const autoMasked = Boolean(privacyMode || maskAll || item.sensitive || item.category === "secret");
+  const [revealed, setRevealed] = React.useState(!autoMasked);
   const [copied, setCopied] = React.useState(false);
   const [imgURL, setImgURL] = React.useState("");
   const [imgBlob, setImgBlob] = React.useState<Blob | null>(null);
@@ -100,8 +122,12 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
   imgURLRef.current = imgURL;
 
   React.useEffect(() => {
-    if (privacyMode) setRevealed(false);
-  }, [privacyMode]);
+    if (privacyMode || maskAll) {
+      setRevealed(false);
+    } else if (!item.sensitive && item.category !== "secret") {
+      setRevealed(true);
+    }
+  }, [privacyMode, maskAll, item.sensitive, item.category]);
 
   React.useEffect(() => {
     return () => {
@@ -110,7 +136,6 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
     };
   }, []);
 
-  // Lazily fetch decrypted image blob for image cards, revoking cleanly on unmount/change.
   React.useEffect(() => {
     if (item.kind !== "image") return;
     const ctrl = new AbortController();
@@ -133,28 +158,33 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
   const isImage = item.kind === "image";
   const safeLink = !isImage && item.category === "link" && isSafeHTTPURL(item.text.trim()) ? item.text.trim() : "";
 
-  const handleCopy = async () => {
-    let ok = false;
+  // Synchronous click handler for Safari ClipboardItem user-gesture compliance!
+  const handleCopy = () => {
     if (isImage) {
-      const blob = imgBlob || (await api.fetchClipboardItemBlob(item.id).catch(() => null));
-      if (blob) {
-        ok = await copyImageBlobToOS(blob);
-      }
-      if (!ok) {
-        toast.error("Browser blocked image copy — use Save to Vault or reveal & save");
-        return;
-      }
-    } else {
-      ok = await safeCopyText(item.text || "");
+      const blobPromise = imgBlob ? Promise.resolve(imgBlob) : api.fetchClipboardItemBlob(item.id);
+      void writeImagePromiseSyncToOS(blobPromise).then((ok) => {
+        if (!ok) {
+          toast.error("Browser blocked image copy — use Save to Vault or enable HTTPS trust");
+          return;
+        }
+        setCopied(true);
+        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
+        toast.success("Copied image to OS clipboard");
+      });
+      return;
+    }
+
+    void safeCopyText(item.text || "").then((ok) => {
       if (!ok) {
         toast.error("Clipboard unavailable on this origin");
         return;
       }
-    }
-    setCopied(true);
-    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
-    toast.success(isImage ? "Copied image to OS clipboard" : "Copied without revealing");
+      setCopied(true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
+      toast.success(isMasked ? "Copied without revealing" : "Copied to clipboard");
+    });
   };
 
   const categoryBadge = () => {
@@ -206,9 +236,10 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
               <Pin className="h-2.5 w-2.5" /> Pinned
             </Badge>
           )}
+          <Badge variant="outline" className="max-w-[170px] truncate text-[10px] font-normal">
+            {originLabel}
+          </Badge>
           <span className="font-mono">{formatBytes(item.size)}</span>
-          <span aria-hidden="true">·</span>
-          <span className="truncate">{originLabel}</span>
           <span aria-hidden="true">·</span>
           <span>{item.pinned ? "RAM until restart" : `Expires ${formatDateTime(item.expires_at)}`}</span>
         </div>
@@ -219,8 +250,8 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
             variant="secondary"
             size="sm"
             className="h-7 gap-1 px-2 text-xs"
-            onClick={() => void handleCopy()}
-            title="Copy without revealing"
+            onClick={handleCopy}
+            title={isMasked ? "Copy without revealing" : "Copy"}
           >
             {copied ? <Check className="gs-check-pop h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
             Copy
@@ -232,8 +263,8 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
               size="icon"
               className="h-7 w-7 text-muted-foreground hover:text-foreground"
               onClick={() => setRevealed((v) => !v)}
-              title={revealed ? "Hide" : "Reveal"}
-              aria-label={revealed ? "Hide item" : "Reveal item"}
+              title={revealed ? "Mask" : "Reveal"}
+              aria-label={revealed ? "Mask item" : "Reveal item"}
             >
               {revealed ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
             </Button>
@@ -324,7 +355,7 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
             <span>
               {privacyMode
                 ? "Hidden in Privacy Mode"
-                : item.sensitive
+                : item.sensitive || item.category === "secret"
                 ? "Detected secret auto-masked · click Copy or Reveal"
                 : "Masked in RAM · click Copy without revealing"}
             </span>
@@ -362,6 +393,7 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
 });
 
 function ClipboardWorkspace() {
+  const { setupStatus } = useAuth();
   const { peers, peerDisplayName } = useMesh();
   const { eventTick } = useSSE();
   const { privacyMode } = useSecurityUX();
@@ -377,9 +409,12 @@ function ClipboardWorkspace() {
   const [ttl, setTtl] = React.useState("300");
   const [gossip, setGossip] = React.useState(true);
   const [targetNodeId, setTargetNodeId] = React.useState<string>("all");
+  const [maskAll, setMaskAll] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [dragActive, setDragActive] = React.useState(false);
   const [shortcutOpen, setShortcutOpen] = React.useState(false);
+  const [isMac, setIsMac] = React.useState(false);
+  const [insecureContext, setInsecureContext] = React.useState(false);
 
   const imageInputRef = React.useRef<HTMLInputElement>(null);
   const stagedURLRef = React.useRef("");
@@ -388,10 +423,19 @@ function ClipboardWorkspace() {
   const pairedPeers = React.useMemo(() => peers.filter((p) => p.paired), [peers]);
 
   React.useEffect(() => {
+    setIsMac(detectIsMacOS());
+    if (typeof window !== "undefined") {
+      setInsecureContext(!window.isSecureContext);
+    }
     return () => {
       if (stagedURLRef.current) URL.revokeObjectURL(stagedURLRef.current);
     };
   }, []);
+
+  const copyKey = isMac ? "⌘C" : "Ctrl+C";
+  const pasteKey = isMac ? "⌘V" : "Ctrl+V";
+  const screenshotKey = isMac ? "⌃⇧⌘4" : "Win+Shift+S";
+  const submitKey = isMac ? "⌘Enter" : "Ctrl+Enter";
 
   const stageImageFile = React.useCallback((file: File | Blob) => {
     if (file.size > MAX_IMAGE_BYTES) {
@@ -448,7 +492,6 @@ function ClipboardWorkspace() {
     return () => controller.abort();
   }, [loadHistory, loadBridge, clipTick]);
 
-  // Client-side expiry refresh so expired cards disappear promptly from RAM view.
   const nextExpiryMs = React.useMemo(() => {
     let soonest = Number.POSITIVE_INFINITY;
     for (const it of history) {
@@ -484,7 +527,7 @@ function ClipboardWorkspace() {
       setBridge(st);
       toast.success(
         enabled
-          ? `Native OS clipboard bridge live (${st.adapter}) — Ctrl+C auto-syncs across LAN`
+          ? `Native OS clipboard bridge live (${st.adapter}) — ${copyKey} auto-syncs across LAN`
           : "OS clipboard auto-sync paused"
       );
     } catch (err) {
@@ -532,18 +575,33 @@ function ClipboardWorkspace() {
     }
   };
 
-  // 1-Tap Mobile & Desktop "Paste From Device" supporting both images and text!
+  /**
+   * Safari-safe single Paste prompt:
+   * Reads BOTH image/* and text/plain from ONE navigator.clipboard.read() call
+   * before ever falling back to navigator.clipboard.readText().
+   */
   const handleOneTapPaste = async () => {
+    if (typeof window !== "undefined" && !window.isSecureContext) {
+      setInsecureContext(true);
+      toast.error("Enable HTTPS trust (/trust) for 1-tap device paste, or paste directly into the box below.");
+      return;
+    }
     if (typeof navigator === "undefined" || !navigator.clipboard) {
-      toast.error("Device clipboard read requires HTTPS — paste directly into the box below");
+      toast.error("Device clipboard unavailable — paste directly into the box below");
       return;
     }
     setBusy(true);
     const ttlSec = parseInt(ttl, 10) || 300;
     try {
       if (typeof navigator.clipboard.read === "function") {
+        let items: ClipboardItems | null = null;
         try {
-          const items = await navigator.clipboard.read();
+          items = await navigator.clipboard.read();
+        } catch {
+          items = null;
+        }
+        if (items) {
+          let foundText = "";
           for (const ci of items) {
             const imgType = ci.types.find((t) => t === "image/png" || t === "image/jpeg" || t === "image/webp");
             if (imgType) {
@@ -553,11 +611,23 @@ function ClipboardWorkspace() {
               void loadHistory();
               return;
             }
+            if (!foundText && ci.types.includes("text/plain")) {
+              const textBlob = await ci.getType("text/plain");
+              foundText = await textBlob.text();
+            }
           }
-        } catch {
-          // fall back to readText
+          if (foundText) {
+            await api.setClipboard(foundText, ttlSec, gossip, resolvedTarget);
+            toast.success("Pasted from device & synced across LAN");
+            void loadHistory();
+            return;
+          }
+          toast.info("Device clipboard is empty");
+          return;
         }
       }
+
+      // Fallback ONLY when navigator.clipboard.read() is unsupported or failed
       const clipText = await navigator.clipboard.readText();
       if (!clipText) {
         toast.info("Device clipboard is empty");
@@ -573,21 +643,25 @@ function ClipboardWorkspace() {
     }
   };
 
-  const handleCopyLatest = async () => {
+  // Synchronous click handler for Safari ClipboardItem compliance
+  const handleCopyLatest = () => {
     const latest = history[0];
     if (!latest) return;
     if (latest.kind === "image") {
-      const blob = await api.fetchClipboardItemBlob(latest.id).catch(() => null);
-      if (blob && (await copyImageBlobToOS(blob))) {
-        toast.success("Copied latest screenshot to OS clipboard");
-      } else {
-        toast.error("Browser blocked image copy — use Save to Vault on the card");
-      }
+      const blobPromise = api.fetchClipboardItemBlob(latest.id);
+      void writeImagePromiseSyncToOS(blobPromise).then((ok) => {
+        if (ok) {
+          toast.success("Copied latest screenshot to OS clipboard");
+        } else {
+          toast.error("Browser blocked image copy — use Save to Vault on the card");
+        }
+      });
       return;
     }
-    const ok = await safeCopyText(latest.text || "");
-    if (ok) toast.success("Copied latest snippet without revealing");
-    else toast.error("Clipboard unavailable on this origin");
+    void safeCopyText(latest.text || "").then((ok) => {
+      if (ok) toast.success("Copied latest snippet");
+      else toast.error("Clipboard unavailable on this origin");
+    });
   };
 
   const handleWipeAll = async () => {
@@ -687,7 +761,7 @@ function ClipboardWorkspace() {
       {/* Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-5">
         <div className="min-w-0">
-          <h1 className="text-2xl font-semibold tracking-[-0.03em]">Universal Clipboard</h1>
+          <h1 className="font-display text-2xl font-semibold tracking-[-0.035em]">Universal Clipboard</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             AES-256-GCM volatile RAM ring · text &amp; screenshots · password-manager safe · mesh-wide wipe
           </p>
@@ -697,53 +771,78 @@ function ClipboardWorkspace() {
             <Smartphone className="h-3.5 w-3.5" /> Mobile Shortcuts
           </Button>
           <span className="hidden items-center gap-1.5 text-xs text-muted-foreground sm:inline-flex">
-            <Lock className="h-3.5 w-3.5" /> Zero-Disk RAM
+            <Lock className="h-3.5 w-3.5 text-emerald-500" /> Zero-Disk RAM
           </span>
         </div>
       </div>
 
-      {/* Native OS Clipboard Bridge Strip */}
-      {bridge?.available && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/80 bg-card px-4 py-3">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <Monitor className="h-4 w-4 shrink-0 text-muted-foreground" />
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-foreground">
-                <span
-                  className={cn(
-                    "h-2 w-2 shrink-0 rounded-full",
-                    bridgeActive ? "bg-emerald-500" : "bg-muted-foreground/40"
-                  )}
-                />
-                <span className="truncate">OS Auto-Sync · {bridge.adapter}</span>
-                {bridge.skipped_concealed > 0 && (
-                  <Badge variant="outline" className="text-[10px] font-normal tabular-nums">
-                    {bridge.skipped_concealed} password-manager skip{bridge.skipped_concealed === 1 ? "" : "s"}
-                  </Badge>
-                )}
-              </div>
-              <p className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
-                {bridgeActive
-                  ? `Ctrl+C / Win+Shift+S syncs automatically (${bridge.synced_out} out · ${bridge.synced_in} in)`
-                  : "Paused — toggle on for live zero-subprocess OS clipboard sync on this machine"}
-              </p>
-            </div>
-          </div>
-          <Switch
-            checked={bridgeActive}
-            disabled={bridgeBusy}
-            onCheckedChange={(on) => void handleToggleBridge(on)}
-            aria-label="Toggle live OS clipboard sync"
-          />
-        </div>
+      {/* Contextual HTTPS Upgrade Prompt on plain HTTP */}
+      {insecureContext && (
+        <SecureContextPrompt
+          feature="1-Tap Device Clipboard & Image Copy"
+          description="Browsers restrict direct clipboard read & image write on plain HTTP. Trust this node's local Root CA once to unlock seamless 1-tap paste and screenshot copy."
+          trustUrl={setupStatus?.trust_url}
+        />
       )}
+
+      {/* Native OS Clipboard Bridge Strip & Actionable Error Callout */}
+      {bridge?.available ? (
+        <div className="space-y-2 rounded-xl border border-border/80 bg-card px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <Monitor className="h-4 w-4 shrink-0 text-muted-foreground" />
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-foreground">
+                  <span
+                    className={cn(
+                      "h-2 w-2 shrink-0 rounded-full",
+                      bridgeActive ? "bg-emerald-500" : "bg-muted-foreground/40"
+                    )}
+                  />
+                  <span className="truncate">OS Auto-Sync · {bridge.adapter}</span>
+                  {bridge.skipped_concealed > 0 && (
+                    <Badge variant="outline" className="text-[10px] font-normal tabular-nums">
+                      {bridge.skipped_concealed} password-manager skip{bridge.skipped_concealed === 1 ? "" : "s"}
+                    </Badge>
+                  )}
+                </div>
+                <p className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
+                  {bridgeActive
+                    ? `${copyKey} / ${screenshotKey} syncs automatically (${bridge.synced_out} out · ${bridge.synced_in} in)`
+                    : "Paused — toggle on for live OS clipboard sync on this machine"}
+                </p>
+              </div>
+            </div>
+            <Switch
+              checked={bridgeActive}
+              disabled={bridgeBusy}
+              onCheckedChange={(on) => void handleToggleBridge(on)}
+              aria-label="Toggle live OS clipboard sync"
+            />
+          </div>
+          {bridge.last_error && (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="min-w-0 break-words">OS Bridge diagnostic: {bridge.last_error}</span>
+            </div>
+          )}
+        </div>
+      ) : bridge?.last_error ? (
+        <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-300">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div className="min-w-0 space-y-0.5">
+            <p className="font-semibold">Native OS Clipboard Bridge Unavailable</p>
+            <p className="text-[11px] opacity-90">{bridge.last_error}</p>
+          </div>
+        </div>
+      ) : null}
 
       {/* 1-Tap Mobile / Quick Action Bar */}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
         <Button type="button" variant="default" size="sm" disabled={busy} onClick={() => void handleOneTapPaste()}>
           <ClipboardPaste className="h-3.5 w-3.5" /> Paste From Device
         </Button>
-        <Button type="button" variant="outline" size="sm" disabled={history.length === 0} onClick={() => void handleCopyLatest()}>
+        <Button type="button" variant="outline" size="sm" disabled={history.length === 0} onClick={handleCopyLatest}>
           <Copy className="h-3.5 w-3.5" /> Copy Latest
         </Button>
         <Button
@@ -757,7 +856,7 @@ function ClipboardWorkspace() {
         </Button>
       </div>
 
-      {/* Instant Composer (Text + Ctrl+V / Drag-Drop Image) */}
+      {/* Instant Composer (Text + Paste / Drag-Drop Image + Cmd/Ctrl+Enter submit) */}
       <div
         className={cn(
           "overflow-hidden rounded-xl border bg-card transition-colors",
@@ -803,13 +902,21 @@ function ClipboardWorkspace() {
         ) : (
           <Textarea
             rows={4}
-            placeholder="Paste text, code, links, or press Ctrl+V with a screenshot to broadcast to your LAN..."
+            placeholder={`Paste text, code, links, or press ${pasteKey} with a screenshot · ${submitKey} to sync…`}
             className={cn(
               "min-h-[7rem] resize-none rounded-none border-0 bg-transparent p-4 font-mono text-sm leading-relaxed shadow-none focus-visible:ring-0",
               privacyMode && text.length > 0 && "blur-[5px]"
             )}
             value={text}
             onPaste={handlePasteEvent}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                e.preventDefault();
+                if (!busy && (stagedImage || (text && !overLimit))) {
+                  void handleSave();
+                }
+              }
+            }}
             onChange={(e) => setText(e.target.value)}
           />
         )}
@@ -887,14 +994,17 @@ function ClipboardWorkspace() {
 
       {/* Encrypted RAM History Ring */}
       <section className="space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold tracking-tight">
             RAM History Ring{" "}
             <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">
               {history.length} / 20
             </span>
           </h2>
-          <p className="text-[11px] text-muted-foreground">Masked by default · never written to disk</p>
+          <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+            <span>Mask all items</span>
+            <Switch checked={maskAll} onCheckedChange={setMaskAll} aria-label="Mask all clipboard items" />
+          </label>
         </div>
 
         {history.length === 0 ? (
@@ -904,17 +1014,25 @@ function ClipboardWorkspace() {
           </div>
         ) : (
           <div className="space-y-2.5">
-            {history.map((item) => (
-              <ClipboardHistoryCard
-                key={item.id}
-                item={item}
-                privacyMode={privacyMode}
-                originLabel={item.origin_node_id ? peerDisplayName(item.origin_node_id) : "This Node"}
-                onPin={(it) => void handlePinItem(it)}
-                onDelete={(it) => void handleDeleteItem(it)}
-                onSaveToVault={(it, blob) => void handleSaveToVault(it, blob)}
-              />
-            ))}
+            {history.map((item) => {
+              const origin = item.origin_device_name
+                ? `From ${item.origin_device_name}`
+                : item.origin_node_id
+                ? peerDisplayName(item.origin_node_id)
+                : "This Node";
+              return (
+                <ClipboardHistoryCard
+                  key={item.id}
+                  item={item}
+                  privacyMode={privacyMode}
+                  maskAll={maskAll}
+                  originLabel={origin}
+                  onPin={(it) => void handlePinItem(it)}
+                  onDelete={(it) => void handleDeleteItem(it)}
+                  onSaveToVault={(it, blob) => void handleSaveToVault(it, blob)}
+                />
+              );
+            })}
           </div>
         )}
       </section>

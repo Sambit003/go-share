@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { Camera, ImageUp, Loader2, ShieldAlert } from "lucide-react";
+import { SecureContextPrompt } from "@/components/tls-upgrade-banner";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -247,15 +248,15 @@ export const QRScannerDialog = React.memo(function QRScannerDialog({
         </DialogHeader>
 
         <div className="space-y-3">
-          {status === "insecure" || status === "error" ? (
+          {status === "insecure" ? (
+            <SecureContextPrompt
+              feature="Live Camera QR Scanner"
+              description="Browsers require HTTPS to open the live camera. Enable HTTPS trust once or scan from a photo below."
+            />
+          ) : status === "error" ? (
             <div className="rounded-xl border border-border/80 bg-secondary/40 p-5 text-center">
               <ShieldAlert className="mx-auto h-7 w-7 text-muted-foreground" />
               <p className="mt-2.5 text-xs leading-relaxed text-muted-foreground">{errorMsg}</p>
-              {status === "insecure" && (
-                <Button variant="outline" size="sm" className="mt-3" asChild>
-                  <a href="/trust">Open HTTPS /trust Setup</a>
-                </Button>
-              )}
             </div>
           ) : (
             <div className="relative overflow-hidden rounded-xl border border-border bg-black">

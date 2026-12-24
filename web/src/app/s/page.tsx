@@ -75,11 +75,12 @@ export default function PublicSharePage() {
     };
   }, []);
 
-  const fetchDecryptedBlob = async (): Promise<Blob> => {
+  const fetchDecryptedBlob = async (isPreview = false): Promise<{ blob: Blob; remainingDownloads: number | null }> => {
     dlAbortRef.current?.abort();
     const controller = new AbortController();
     dlAbortRef.current = controller;
-    const resp = await fetch(`/api/v1/s/${encodeURIComponent(token)}/download`, {
+    const qs = isPreview ? "?preview=1" : "";
+    const resp = await fetch(`/api/v1/s/${encodeURIComponent(token)}/download${qs}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -92,7 +93,11 @@ export default function PublicSharePage() {
       const err = await resp.json().catch(() => ({}));
       throw new Error(err.error || `Download failed (HTTP ${resp.status})`);
     }
-    return resp.blob();
+    const remHeader = resp.headers.get("X-GoShare-Remaining-Downloads");
+    const parsedRem = remHeader !== null && remHeader !== "" ? Number(remHeader) : Number.NaN;
+    const remainingDownloads = Number.isFinite(parsedRem) && parsedRem >= 0 ? parsedRem : null;
+    const blob = await resp.blob();
+    return { blob, remainingDownloads };
   };
 
   const handleDownload = async () => {
@@ -109,13 +114,17 @@ export default function PublicSharePage() {
         a.click();
         a.remove();
       } else {
-        const blob = await fetchDecryptedBlob();
+        const { blob, remainingDownloads } = await fetchDecryptedBlob(false);
         downloadBlobSafely(blob, preview.file_name);
-        setPreview((prev) =>
-          prev && typeof prev.remaining_downloads === "number"
+        setPreview((prev) => {
+          if (!prev) return prev;
+          if (remainingDownloads !== null) {
+            return { ...prev, remaining_downloads: remainingDownloads };
+          }
+          return typeof prev.remaining_downloads === "number"
             ? { ...prev, remaining_downloads: Math.max(0, prev.remaining_downloads - 1) }
-            : prev
-        );
+            : prev;
+        });
       }
       setLinkPassword("");
       setPassphrase("");
@@ -132,12 +141,15 @@ export default function PublicSharePage() {
     if (!token || !preview) return;
     setPreviewBusy(true);
     try {
-      const blob = await fetchDecryptedBlob();
+      const { blob, remainingDownloads } = await fetchDecryptedBlob(true);
       const url = URL.createObjectURL(blob);
       setMediaURL((prev) => {
         if (prev) URL.revokeObjectURL(prev);
         return url;
       });
+      if (remainingDownloads !== null) {
+        setPreview((prev) => (prev ? { ...prev, remaining_downloads: remainingDownloads } : prev));
+      }
       setLinkPassword("");
       setPassphrase("");
     } catch (err) {

@@ -4,20 +4,132 @@ export interface User {
   id: string;
   email: string;
   name: string;
+  role?: "admin" | "member" | string;
   created_at: string;
   updated_at: string;
 }
 
 export interface TokenPair {
   access_token: string;
-  refresh_token: string;
-  token_type: string;
+  refresh_token?: string;
+  token_type?: string;
   expires_in: number;
 }
 
 export interface AuthResult {
   user: User;
   tokens: TokenPair;
+  sudo_token?: string;
+  access_token?: string;
+  expires_in?: number;
+}
+
+export interface SetupStatus {
+  needs_setup: boolean;
+  registration_open: boolean;
+  quick_mode: boolean;
+  tls_mode: "auto" | "off" | "custom" | string;
+  wan_mode: "off" | "overlay" | "tsnet" | "guest-funnel" | string;
+  trust_url?: string;
+  quick_drop_url?: string;
+}
+
+export interface DiscoveryTelemetry {
+  mdns_active: boolean;
+  backend: "bonjour" | "multicast" | "off" | string;
+  hostname?: string;
+  interface?: string;
+  ip?: string;
+  last_error?: string;
+}
+
+export interface ConnectedDevice {
+  id?: string;
+  device_id: string;
+  device_name: string;
+  platform: string;
+  ip?: string;
+  connected_at?: string;
+  last_seen?: string;
+  tabs?: number;
+  online?: boolean;
+}
+
+export interface NearbyDevice {
+  id: string;
+  kind: "mesh_node" | "client_device" | "localsend_device";
+  name: string;
+  platform?: string;
+  os?: string;
+  paired?: boolean;
+  online: boolean;
+  url?: string;
+  ip?: string;
+  transport?: "lan" | "overlay" | "lan_direct" | "wan_overlay" | string;
+  last_seen?: string;
+}
+
+export interface NearbyResponse {
+  discovery?: DiscoveryTelemetry;
+  devices: NearbyDevice[];
+}
+
+export interface MobileQRHandoff {
+  handoff_id: string;
+  claim_url: string;
+  trust_claim_url?: string;
+  qr_svg?: string;
+  trust_qr_svg?: string;
+  expires_at: string;
+  ttl_seconds?: number;
+}
+
+export interface MobileClaimResult {
+  access_token: string;
+  expires_in: number;
+  tokens?: TokenPair;
+  user: User;
+  device_id?: string;
+}
+
+export interface QuickStagedFile {
+  id: string;
+  name: string;
+  size_bytes: number;
+}
+
+export interface QuickSessionInfo {
+  active: boolean;
+  host_name: string;
+  verification_code?: string;
+  expires_at?: string;
+  staged_files?: QuickStagedFile[];
+}
+
+export interface QuickVerifyResult {
+  token: string;
+  expires_at?: string;
+  staged_files?: QuickStagedFile[];
+}
+
+export interface DropReceivedFile {
+  id: string;
+  filename: string;
+  size_bytes: number;
+  sender_name?: string;
+  created_at: string;
+}
+
+export interface DropPinInfo {
+  session_id: string;
+  host_name: string;
+  description?: string;
+  folder_path?: string;
+  remaining_files: number;
+  remaining_bytes: number;
+  max_file_bytes: number;
+  expires_at: string;
+  drop_token: string;
 }
 
 export type EncryptionMode = "none" | "managed" | "passphrase" | "pqc";
@@ -64,6 +176,7 @@ export interface NodeInfo {
   paired?: boolean;
   online?: boolean;
   last_seen_at?: string;
+  discovery?: DiscoveryTelemetry;
 }
 
 export interface PairingOffer {
@@ -148,6 +261,9 @@ export interface ShareLink {
   download_count: number;
   revoked_at?: string;
   created_at: string;
+  url?: string;
+  token?: string;
+  scope?: "lan" | "overlay" | "public" | string;
 }
 
 export interface PublicLinkPreview {
@@ -175,6 +291,7 @@ export interface ClipboardSnippet {
   size: number;
   sha256?: string;
   origin_node_id?: string;
+  origin_device_name?: string;
   seq?: number;
   updated_at_ms?: number;
   created_at: string;
@@ -208,12 +325,15 @@ export interface DropSession {
   owner_id: string;
   pin?: string;
   description?: string;
+  folder_path?: string;
   max_files: number;
   uploaded: number;
   expires_at: string;
   created_at: string;
   drop_url?: string;
   qr_svg?: string;
+  received_files?: DropReceivedFile[];
+  scope?: "lan" | "overlay" | "public" | string;
 }
 
 export interface RoomItem {
@@ -296,6 +416,105 @@ const LEGACY_ACCESS_TOKEN_KEY = "goshare_access_token";
 const LEGACY_REFRESH_TOKEN_KEY = "goshare_refresh_token";
 const LEGACY_SESSION_TOKEN_KEY = "goshare_token";
 const LOGOUT_SYNC_KEY = "goshare_logout_at";
+const CLIENT_DEVICE_ID_KEY = "goshare_device_id";
+
+export interface ClientDeviceInfo {
+  deviceId: string;
+  deviceName: string;
+  platform: string;
+}
+
+function generateUUID(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export function getOrCreateClientDeviceInfo(): ClientDeviceInfo {
+  if (typeof window === "undefined") {
+    return { deviceId: "web-ssr", deviceName: "Browser", platform: "web" };
+  }
+  let deviceId = "";
+  try {
+    deviceId = localStorage.getItem(CLIENT_DEVICE_ID_KEY) || "";
+    if (!deviceId) {
+      deviceId = generateUUID();
+      localStorage.setItem(CLIENT_DEVICE_ID_KEY, deviceId);
+    }
+  } catch {
+    deviceId = generateUUID();
+  }
+
+  const ua = navigator.userAgent || "";
+  let platform = "web";
+  let deviceLabel = "Browser";
+  if (/iPhone/i.test(ua)) {
+    platform = "ios";
+    deviceLabel = "iPhone";
+  } else if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1)) {
+    platform = "ios";
+    deviceLabel = "iPad";
+  } else if (/Android/i.test(ua)) {
+    platform = "android";
+    deviceLabel = "Android";
+  } else if (/Macintosh|Mac OS X/i.test(ua)) {
+    platform = "macos";
+    deviceLabel = "Mac";
+  } else if (/Windows/i.test(ua)) {
+    platform = "windows";
+    deviceLabel = "Windows";
+  } else if (/Linux/i.test(ua)) {
+    platform = "linux";
+    deviceLabel = "Linux";
+  }
+
+  let browser = "Browser";
+  if (/Edg\//i.test(ua)) browser = "Edge";
+  else if (/FxiOS|Firefox/i.test(ua)) browser = "Firefox";
+  else if (/CriOS|Chrome/i.test(ua)) browser = "Chrome";
+  else if (/Safari/i.test(ua)) browser = "Safari";
+
+  return {
+    deviceId,
+    deviceName: `${deviceLabel} · ${browser}`,
+    platform,
+  };
+}
+
+function normalizeAuthResult(raw: Record<string, unknown>): AuthResult {
+  const user = raw.user as User;
+  const nested = raw.tokens as TokenPair | undefined;
+  const accessToken =
+    (nested && typeof nested.access_token === "string" && nested.access_token) ||
+    (typeof raw.access_token === "string" ? raw.access_token : "");
+  const expiresIn =
+    (nested && typeof nested.expires_in === "number" ? nested.expires_in : undefined) ??
+    (typeof raw.expires_in === "number" ? raw.expires_in : 900);
+  const tokens: TokenPair = nested?.access_token
+    ? nested
+    : {
+        access_token: accessToken,
+        token_type: "Bearer",
+        expires_in: expiresIn,
+      };
+  return {
+    user,
+    tokens,
+    access_token: accessToken,
+    expires_in: expiresIn,
+    sudo_token: typeof raw.sudo_token === "string" ? raw.sudo_token : undefined,
+  };
+}
 
 // Keep short-lived access tokens strictly in JS memory; long-lived refresh tokens
 // live exclusively in an HttpOnly, SameSite=Strict cookie set by /api/v1/auth/*.
@@ -403,8 +622,13 @@ async function tryRefreshTokens(): Promise<boolean> {
         return false;
       }
       const data = await resp.json();
-      if (data?.tokens?.access_token) {
-        saveTokens(data.tokens);
+      const accessTok = data?.tokens?.access_token || data?.access_token;
+      if (accessTok) {
+        saveTokens(
+          data?.tokens?.access_token
+            ? data.tokens
+            : { access_token: accessTok, token_type: "Bearer", expires_in: data?.expires_in || 900 }
+        );
         return true;
       }
       return false;
@@ -491,26 +715,175 @@ export async function apiJSON<T>(path: string, init: RequestInit = {}): Promise<
 }
 
 export const api = {
-  // Public node identity
-  getSelfNode: () => fetch("/api/v1/mesh/self").then((r) => (r.ok ? (r.json() as Promise<NodeInfo>) : null)),
+  // Public node identity & setup status
+  getSelfNode: () =>
+    fetch("/api/v1/mesh/self")
+      .then((r) => (r.ok ? (r.json() as Promise<NodeInfo>) : null))
+      .catch(() => null),
+  getSetupStatus: (signal?: AbortSignal) =>
+    fetch("/api/v1/auth/setup-status", { signal })
+      .then((r) => (r.ok ? (r.json() as Promise<SetupStatus>) : null))
+      .catch(() => null),
 
   // Auth
-  login: (email: string, password: string) =>
-    apiJSON<AuthResult>("/api/v1/auth/login", {
+  login: async (email: string, password: string): Promise<AuthResult> => {
+    const raw = await apiJSON<Record<string, unknown>>("/api/v1/auth/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, password }),
-    }),
-  register: (email: string, name: string, password: string) =>
-    apiJSON<AuthResult>("/api/v1/auth/register", {
+    });
+    return normalizeAuthResult(raw);
+  },
+  register: async (email: string, name: string, password: string): Promise<AuthResult> => {
+    const raw = await apiJSON<Record<string, unknown>>("/api/v1/auth/register", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, name, password }),
-    }),
+    });
+    return normalizeAuthResult(raw);
+  },
   me: async (): Promise<User> => {
     const res = await apiJSON<{ user: User } | User>("/api/v1/auth/me");
     return "user" in res ? res.user : res;
   },
+
+  // Admin User Management
+  listAdminUsers: (signal?: AbortSignal) =>
+    apiJSON<{ items: User[] }>("/api/v1/admin/users", { signal }),
+  createAdminUser: (payload: { email: string; name: string; password: string; role: "admin" | "member" }) =>
+    apiJSON<User>("/api/v1/admin/users", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  updateAdminUserRole: (id: string, role: "admin" | "member") =>
+    apiJSON<User>(`/api/v1/admin/users/${encodeURIComponent(id)}/role`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ role }),
+    }),
+
+  // Mobile QR Sign-In & Connected Devices
+  createMobileQR: (forTrustOnboarding = false) =>
+    apiJSON<MobileQRHandoff>("/api/v1/auth/mobile-qr", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ for_trust_onboarding: forTrustOnboarding }),
+    }),
+  claimMobileQR: async (payload: {
+    token: string;
+    device_id: string;
+    device_name: string;
+    platform: string;
+  }): Promise<AuthResult & { device_id?: string }> => {
+    const resp = await fetch("/api/v1/auth/mobile-claim", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-GoShare-Client": "web" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new APIError(resp.status, data.code || "claim_error", data.error || `HTTP ${resp.status}`);
+    }
+    return {
+      ...normalizeAuthResult(data),
+      device_id: typeof data.device_id === "string" ? data.device_id : payload.device_id,
+    };
+  },
+  cancelMobileQR: (handoffId: string) =>
+    apiJSON<void>(`/api/v1/auth/mobile-qr/${encodeURIComponent(handoffId)}`, { method: "DELETE" }),
+  listConnectedDevices: (signal?: AbortSignal) =>
+    apiJSON<{ devices?: ConnectedDevice[]; items?: ConnectedDevice[] }>("/api/v1/devices", { signal }).then(
+      (res) => res.devices || res.items || []
+    ),
+  disconnectDevice: (deviceId: string) =>
+    apiJSON<void>(`/api/v1/devices/${encodeURIComponent(deviceId)}`, { method: "DELETE" }),
+  beamFileToDevice: (deviceId: string, fileId: string) =>
+    apiJSON<{ offered?: boolean; download_url?: string }>(
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/beam-file`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file_id: fileId }),
+      }
+    ),
+
+  // Unified Nearby Devices & Discovery
+  getNearby: (signal?: AbortSignal) => apiJSON<NearbyResponse>("/api/v1/nearby", { signal }),
+  scanNearby: () => apiJSON<NearbyResponse>("/api/v1/nearby/scan", { method: "POST" }),
+
+  // Zero-CA Quick Drop (--quick)
+  getQuickInfo: async (nonce: string, signal?: AbortSignal): Promise<QuickSessionInfo> => {
+    const resp = await fetch(`/api/v1/quick/info?s=${encodeURIComponent(nonce)}`, { signal });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new APIError(resp.status, data.code || "quick_error", data.error || `HTTP ${resp.status}`);
+    return data as QuickSessionInfo;
+  },
+  verifyQuickPin: async (nonce: string, pin: string): Promise<QuickVerifyResult> => {
+    const resp = await fetch("/api/v1/quick/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ nonce, pin }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new APIError(resp.status, data.code || "quick_verify_error", data.error || `HTTP ${resp.status}`);
+    return data as QuickVerifyResult;
+  },
+  uploadQuickFile: (
+    quickToken: string,
+    file: File,
+    onProgress?: (loaded: number, total: number) => void,
+    signal?: AbortSignal
+  ): Promise<FileRecord> =>
+    new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/v1/quick/upload", true);
+      xhr.setRequestHeader("X-GoShare-Quick-Token", quickToken);
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && onProgress) onProgress(ev.loaded, ev.total);
+      };
+      const onAbort = () => xhr.abort();
+      if (signal) {
+        if (signal.aborted) {
+          xhr.abort();
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      xhr.onload = () => {
+        signal?.removeEventListener("abort", onAbort);
+        let data: Record<string, unknown> = {};
+        try {
+          data = JSON.parse(xhr.responseText || "{}");
+        } catch {
+          // ignore
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(data as unknown as FileRecord);
+        } else {
+          reject(
+            new APIError(
+              xhr.status,
+              String(data.code || "quick_upload_error"),
+              String(data.error || `Upload failed (HTTP ${xhr.status})`)
+            )
+          );
+        }
+      };
+      xhr.onerror = () => {
+        signal?.removeEventListener("abort", onAbort);
+        reject(new APIError(0, "network_error", "Network error during upload"));
+      };
+      xhr.onabort = () => {
+        signal?.removeEventListener("abort", onAbort);
+        reject(new DOMException("Upload cancelled", "AbortError"));
+      };
+      const fd = new FormData();
+      fd.append("file", file, file.name);
+      xhr.send(fd);
+    }),
   logout: async (): Promise<void> => {
     try {
       await fetch("/api/v1/auth/logout", {
@@ -815,22 +1188,180 @@ export const api = {
     apiJSON<void>(`/api/v1/clipboard/shortcut-tokens/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   // Quick-Drop PIN
-  createDropSession: (ttl_seconds: number, max_files: number) =>
+  createDropSession: (ttl_seconds: number, max_files: number, description?: string) =>
     apiJSON<DropSession>("/api/v1/drop-sessions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ttl_seconds, max_files }),
+      body: JSON.stringify({
+        ttl_seconds,
+        max_files,
+        description: description?.trim() || undefined,
+      }),
     }),
   listDropSessions: (signal?: AbortSignal) => apiJSON<{ items: DropSession[] }>("/api/v1/drop-sessions", { signal }),
   closeDropSession: (id: string) =>
     apiJSON<void>(`/api/v1/drop-sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  guestDropUpload: async (pin: string, file: File): Promise<FileRecord> => {
-    const fd = new FormData();
-    fd.append("file", file, file.name);
-    const resp = await fetch(`/api/v1/drop/${encodeURIComponent(pin)}`, { method: "POST", body: fd });
+  getDropPinInfo: async (pin: string, signal?: AbortSignal): Promise<DropPinInfo> => {
+    const resp = await fetch(`/api/v1/drop/${encodeURIComponent(pin)}/info`, { signal });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new APIError(resp.status, data.code || "drop_error", data.error || `HTTP ${resp.status}`);
+    return data as DropPinInfo;
+  },
+  guestDropText: async (
+    pin: string,
+    payload: { text: string; sender_name?: string; dropToken?: string }
+  ): Promise<FileRecord> => {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (payload.dropToken) headers["X-GoShare-Drop-Token"] = payload.dropToken;
+    const resp = await fetch(`/api/v1/drop/${encodeURIComponent(pin)}/text`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        text: payload.text,
+        sender_name: payload.sender_name?.trim() || undefined,
+      }),
+    });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new APIError(resp.status, data.code || "drop_error", data.error || `HTTP ${resp.status}`);
     return data as FileRecord;
+  },
+  guestDropUpload: (
+    pin: string,
+    file: File,
+    opts?: {
+      dropToken?: string;
+      senderName?: string;
+      note?: string;
+      folderPath?: string;
+      onProgress?: (loaded: number, total: number) => void;
+      signal?: AbortSignal;
+    }
+  ): Promise<FileRecord> => {
+    const CHUNK_THRESHOLD = 4 * 1024 * 1024;
+    if (file.size > CHUNK_THRESHOLD && opts?.dropToken) {
+      return (async () => {
+        const dropHeaders: Record<string, string> = {
+          "Content-Type": "application/json",
+          "X-GoShare-Drop-Token": opts.dropToken!,
+        };
+        const initResp = await fetch(`/api/v1/drop/${encodeURIComponent(pin)}/uploads`, {
+          method: "POST",
+          headers: dropHeaders,
+          body: JSON.stringify({
+            file_name: file.name,
+            content_type: file.type || "application/octet-stream",
+            total_size: file.size,
+            sender_name: opts.senderName?.trim() || undefined,
+            note: opts.note?.trim() || undefined,
+            folder_path: opts.folderPath || undefined,
+          }),
+          signal: opts.signal,
+        });
+        const initData = await initResp.json().catch(() => ({}));
+        if (!initResp.ok) {
+          throw new APIError(initResp.status, initData.code || "drop_error", initData.error || `HTTP ${initResp.status}`);
+        }
+        const uploadId = String(initData.id || initData.upload_id || "");
+        let offset = 0;
+        while (offset < file.size) {
+          opts.signal?.throwIfAborted();
+          const end = Math.min(offset + CHUNK_THRESHOLD, file.size);
+          const chunk = file.slice(offset, end);
+          const patchResp = await fetch(
+            `/api/v1/drop/${encodeURIComponent(pin)}/uploads/${encodeURIComponent(uploadId)}`,
+            {
+              method: "PATCH",
+              headers: {
+                "Content-Type": "application/offset+octet-stream",
+                "Upload-Offset": String(offset),
+                "X-GoShare-Drop-Token": opts.dropToken!,
+              },
+              body: chunk,
+              signal: opts.signal,
+            }
+          );
+          if (patchResp.status === 409) {
+            const serverOff = parseInt(patchResp.headers.get("Upload-Offset") || "0", 10);
+            if (Number.isFinite(serverOff) && serverOff >= 0) {
+              offset = serverOff;
+              continue;
+            }
+          }
+          if (!patchResp.ok) {
+            const errData = await patchResp.json().catch(() => ({}));
+            throw new APIError(patchResp.status, errData.code || "drop_error", errData.error || `HTTP ${patchResp.status}`);
+          }
+          offset = end;
+          opts.onProgress?.(offset, file.size);
+        }
+        const doneResp = await fetch(
+          `/api/v1/drop/${encodeURIComponent(pin)}/uploads/${encodeURIComponent(uploadId)}/complete`,
+          {
+            method: "POST",
+            headers: { "X-GoShare-Drop-Token": opts.dropToken! },
+            signal: opts.signal,
+          }
+        );
+        const doneData = await doneResp.json().catch(() => ({}));
+        if (!doneResp.ok) {
+          throw new APIError(doneResp.status, doneData.code || "drop_error", doneData.error || `HTTP ${doneResp.status}`);
+        }
+        return doneData as FileRecord;
+      })();
+    }
+
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `/api/v1/drop/${encodeURIComponent(pin)}`, true);
+      if (opts?.dropToken) xhr.setRequestHeader("X-GoShare-Drop-Token", opts.dropToken);
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && opts?.onProgress) opts.onProgress(ev.loaded, ev.total);
+      };
+      const onAbort = () => xhr.abort();
+      if (opts?.signal) {
+        if (opts.signal.aborted) {
+          xhr.abort();
+          reject(new DOMException("Upload cancelled", "AbortError"));
+          return;
+        }
+        opts.signal.addEventListener("abort", onAbort, { once: true });
+      }
+      xhr.onload = () => {
+        opts?.signal?.removeEventListener("abort", onAbort);
+        let data: Record<string, unknown> = {};
+        try {
+          data = JSON.parse(xhr.responseText || "{}");
+        } catch {
+          // ignore
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          opts?.onProgress?.(file.size, file.size);
+          resolve(data as unknown as FileRecord);
+        } else {
+          reject(
+            new APIError(
+              xhr.status,
+              String(data.code || "drop_error"),
+              String(data.error || `HTTP ${xhr.status}`)
+            )
+          );
+        }
+      };
+      xhr.onerror = () => {
+        opts?.signal?.removeEventListener("abort", onAbort);
+        reject(new APIError(0, "network_error", "Network error during drop upload"));
+      };
+      xhr.onabort = () => {
+        opts?.signal?.removeEventListener("abort", onAbort);
+        reject(new DOMException("Upload cancelled", "AbortError"));
+      };
+      const fd = new FormData();
+      fd.append("file", file, file.name);
+      if (opts?.senderName?.trim()) fd.append("sender_name", opts.senderName.trim());
+      if (opts?.note?.trim()) fd.append("note", opts.note.trim());
+      if (opts?.folderPath) fd.append("folder_path", opts.folderPath);
+      xhr.send(fd);
+    });
   },
 
   // Live LAN Broadcast Rooms

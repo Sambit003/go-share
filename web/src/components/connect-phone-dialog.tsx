@@ -1,0 +1,335 @@
+"use client";
+
+import * as React from "react";
+import { useRouter } from "next/navigation";
+import {
+  Check,
+  CheckCircle2,
+  Clipboard,
+  Copy,
+  Eye,
+  EyeOff,
+  Loader2,
+  RefreshCw,
+  Send,
+  ShieldCheck,
+  Smartphone,
+} from "lucide-react";
+import { toast } from "sonner";
+import { useAuth, useDevices, useSecurityUX } from "@/components/providers";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { api, MobileQRHandoff } from "@/lib/api";
+import { safeCopyText } from "@/lib/preview";
+import { cn } from "@/lib/utils";
+
+export function ConnectPhonePanel({
+  active,
+  onDone,
+  compact = false,
+}: {
+  active: boolean;
+  onDone?: () => void;
+  compact?: boolean;
+}) {
+  const { setupStatus } = useAuth();
+  const { lastDeviceConnected, selfDeviceId } = useDevices();
+  const { privacyMode } = useSecurityUX();
+  const router = useRouter();
+
+  const tlsAuto = setupStatus?.tls_mode === "auto" || (typeof window !== "undefined" && window.location.protocol === "https:");
+  const [firstTimePhone, setFirstTimePhone] = React.useState<boolean>(tlsAuto);
+  const [handoff, setHandoff] = React.useState<MobileQRHandoff | null>(null);
+  const [loading, setLoading] = React.useState(false);
+  const [error, setError] = React.useState("");
+  const [secsLeft, setSecsLeft] = React.useState(0);
+  const [qrRevealed, setQrRevealed] = React.useState(!privacyMode);
+  const [copied, setCopied] = React.useState(false);
+  const [connectedInfo, setConnectedInfo] = React.useState<{ device_name: string; platform?: string } | null>(null);
+
+  const openedAtRef = React.useRef<number>(Date.now());
+  const handoffIdRef = React.useRef<string>("");
+
+  React.useEffect(() => {
+    setQrRevealed(!privacyMode);
+  }, [privacyMode]);
+
+  const cancelCurrent = React.useCallback((id?: string) => {
+    const target = id || handoffIdRef.current;
+    if (!target) return;
+    handoffIdRef.current = "";
+    void api.cancelMobileQR(target).catch(() => {});
+  }, []);
+
+  const mintQR = React.useCallback(
+    async (forTrust: boolean) => {
+      cancelCurrent();
+      setLoading(true);
+      setError("");
+      setConnectedInfo(null);
+      openedAtRef.current = Date.now();
+      try {
+        const res = await api.createMobileQR(forTrust);
+        handoffIdRef.current = res.handoff_id;
+        setHandoff(res);
+        setQrRevealed(!privacyMode);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Could not generate mobile sign-in QR");
+        setHandoff(null);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [cancelCurrent, privacyMode]
+  );
+
+  React.useEffect(() => {
+    if (!active) {
+      cancelCurrent();
+      setHandoff(null);
+      setConnectedInfo(null);
+      return;
+    }
+    void mintQR(firstTimePhone);
+    return () => {
+      cancelCurrent();
+    };
+  }, [active, firstTimePhone, mintQR, cancelCurrent]);
+
+  // Tick countdown cleanly
+  React.useEffect(() => {
+    if (!handoff?.expires_at || connectedInfo) {
+      setSecsLeft(0);
+      return;
+    }
+    const expMs = Date.parse(handoff.expires_at);
+    if (!Number.isFinite(expMs)) return;
+    const tick = () => {
+      const s = Math.max(0, Math.ceil((expMs - Date.now()) / 1000));
+      setSecsLeft(s);
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [handoff?.expires_at, connectedInfo]);
+
+  // Live morph when SSE device.connected fires for a newly connected phone
+  React.useEffect(() => {
+    if (!active || !lastDeviceConnected) return;
+    if (lastDeviceConnected.at < openedAtRef.current) return;
+    if (lastDeviceConnected.device_id && lastDeviceConnected.device_id === selfDeviceId) return;
+    handoffIdRef.current = ""; // Already consumed
+    setConnectedInfo({
+      device_name: lastDeviceConnected.device_name || "Phone",
+      platform: lastDeviceConnected.platform,
+    });
+  }, [active, lastDeviceConnected, selfDeviceId]);
+
+  const activeURL = firstTimePhone && handoff?.trust_claim_url ? handoff.trust_claim_url : handoff?.claim_url || "";
+  const activeSVG = firstTimePhone && handoff?.trust_qr_svg ? handoff.trust_qr_svg : handoff?.qr_svg || "";
+  const qrSrc = React.useMemo(
+    () => (activeSVG ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(activeSVG)}` : ""),
+    [activeSVG]
+  );
+  const expired = Boolean(handoff && secsLeft <= 0 && !loading && !connectedInfo);
+
+  const handleCopyLink = async () => {
+    if (!activeURL) return;
+    const ok = await safeCopyText(activeURL);
+    if (ok) {
+      setCopied(true);
+      toast.success("Copied single-use phone sign-in link");
+      window.setTimeout(() => setCopied(false), 1600);
+    }
+  };
+
+  if (connectedInfo) {
+    return (
+      <div className="gs-bar-enter flex flex-col items-center space-y-4 py-4 text-center">
+        <div className="flex h-12 w-12 items-center justify-center rounded-full border border-emerald-500/30 bg-emerald-500/15 text-emerald-500">
+          <CheckCircle2 className="gs-check-pop h-6 w-6" />
+        </div>
+        <div className="space-y-1">
+          <p className="text-base font-semibold tracking-tight text-foreground">
+            {connectedInfo.device_name} connected!
+          </p>
+          <p className="text-xs text-muted-foreground">
+            Signed in with zero typing. Your phone is now live in the header and Nearby Devices strip.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+          <Button
+            size="sm"
+            onClick={() => {
+              onDone?.();
+              router.push("/drop");
+            }}
+          >
+            <Send className="h-3.5 w-3.5" /> Send File
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              onDone?.();
+              router.push("/clipboard");
+            }}
+          >
+            <Clipboard className="h-3.5 w-3.5" /> Open Clipboard
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* Mode Toggle: First-time phone vs Already trusted */}
+      {tlsAuto && (
+        <div className="grid grid-cols-2 rounded-lg border border-border/80 bg-secondary/40 p-0.5 text-xs">
+          <button
+            type="button"
+            onClick={() => setFirstTimePhone(true)}
+            className={cn(
+              "rounded-md px-2.5 py-1.5 text-center font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
+              firstTimePhone ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            First-time phone
+          </button>
+          <button
+            type="button"
+            onClick={() => setFirstTimePhone(false)}
+            className={cn(
+              "rounded-md px-2.5 py-1.5 text-center font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
+              !firstTimePhone ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            Already trusted
+          </button>
+        </div>
+      )}
+
+      <div className="flex flex-col items-center gap-3 rounded-xl border border-border/80 bg-card p-5 text-center">
+        {loading ? (
+          <div className="flex h-44 w-44 flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
+            <Loader2 className="h-5 w-5 animate-spin motion-reduce:animate-none" />
+            <span>Generating single-use QR…</span>
+          </div>
+        ) : error ? (
+          <div className="flex h-44 flex-col items-center justify-center gap-3 px-4 text-center">
+            <p className="text-xs text-destructive">{error}</p>
+            <Button size="sm" variant="outline" onClick={() => void mintQR(firstTimePhone)}>
+              <RefreshCw className="h-3.5 w-3.5" /> Try Again
+            </Button>
+          </div>
+        ) : expired ? (
+          <div className="flex h-44 flex-col items-center justify-center gap-3 px-4 text-center">
+            <p className="text-xs font-medium text-foreground">QR code expired</p>
+            <p className="text-[11px] text-muted-foreground">
+              Single-use handoff tokens expire automatically to keep your vault safe.
+            </p>
+            <Button size="sm" onClick={() => void mintQR(firstTimePhone)}>
+              <RefreshCw className="h-3.5 w-3.5" /> Generate Fresh QR
+            </Button>
+          </div>
+        ) : qrSrc ? (
+          <div className="relative">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={qrSrc}
+              alt="Connect Phone QR code"
+              className={cn(
+                compact ? "h-40 w-40" : "h-48 w-48",
+                "rounded-xl border border-border bg-white p-2.5 shadow-sm transition-[filter] duration-150",
+                (!qrRevealed || privacyMode) && "select-none blur-md"
+              )}
+            />
+            {(!qrRevealed || privacyMode) && (
+              <button
+                type="button"
+                disabled={privacyMode}
+                onClick={() => setQrRevealed(true)}
+                className="absolute inset-0 flex flex-col items-center justify-center gap-1 rounded-xl bg-background/60 text-xs font-medium text-foreground backdrop-blur-[2px] disabled:cursor-not-allowed"
+              >
+                <Eye className="h-4 w-4" />
+                <span>{privacyMode ? "Masked in Privacy Mode" : "Reveal QR"}</span>
+              </button>
+            )}
+          </div>
+        ) : null}
+
+        {!loading && !error && !expired && handoff && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-center gap-2 text-xs text-muted-foreground">
+              <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-500 motion-reduce:animate-none" />
+              <span>Waiting for phone to scan…</span>
+            </div>
+            <p className="font-mono text-[11px] text-muted-foreground tabular-nums">
+              Single-use · expires in {Math.floor(secsLeft / 60)}:{String(secsLeft % 60).padStart(2, "0")}
+              {firstTimePhone && tlsAuto ? " · installs CA + signs in" : " · direct sign-in"}
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-1.5 pt-0.5">
+              <Button variant="outline" size="sm" className="h-7 gap-1.5 text-xs" onClick={() => void handleCopyLink()}>
+                {copied ? <Check className="gs-check-pop h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                Copy Link
+              </Button>
+              {!privacyMode && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                  onClick={() => setQrRevealed((v) => !v)}
+                >
+                  {qrRevealed ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                  {qrRevealed ? "Hide" : "Show"}
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                onClick={() => void mintQR(firstTimePhone)}
+              >
+                <RefreshCw className="h-3 w-3" /> Refresh
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <p className="flex items-start gap-2 text-[11px] leading-relaxed text-muted-foreground">
+        <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+        <span>
+          {firstTimePhone && tlsAuto
+            ? "Scan with your phone's camera. On iOS, open in Safari to install the local Root CA once, then you'll be signed in automatically."
+            : "The one-time sign-in token stays inside the URL #fragment (never logged by servers) and never grants admin Sudo privileges."}
+        </span>
+      </p>
+    </div>
+  );
+}
+
+export function ConnectPhoneDialog({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader className="min-w-0 pr-6">
+          <DialogTitle className="flex items-center gap-2">
+            <Smartphone className="h-4 w-4 text-emerald-500" /> Connect Phone
+          </DialogTitle>
+          <DialogDescription>
+            Scan once with your phone camera to sign in with zero typing and stay live on this Wi-Fi.
+          </DialogDescription>
+        </DialogHeader>
+        <ConnectPhonePanel active={open} onDone={() => onOpenChange(false)} />
+      </DialogContent>
+    </Dialog>
+  );
+}

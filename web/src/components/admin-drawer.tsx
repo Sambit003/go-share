@@ -1,0 +1,630 @@
+"use client";
+
+import * as React from "react";
+import Link from "next/link";
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  EyeOff,
+  HardDrive,
+  Lock,
+  Network,
+  RefreshCw,
+  RotateCw,
+  ShieldCheck,
+  UserPlus,
+  Users,
+} from "lucide-react";
+import { toast } from "sonner";
+import { DiscoveryStatusPill } from "@/components/nearby-devices-strip";
+import { useAuth, useMesh, useSecurityUX } from "@/components/providers";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { HoldButton } from "@/components/ui/hold-button";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Sheet, SheetContent } from "@/components/ui/sheet";
+import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { api, AuditEntry, DiscoveryTelemetry, MeshPKIStatus, StorageSummary, User } from "@/lib/api";
+import { safeCopyText } from "@/lib/preview";
+import { cn, formatBytes, formatDateTime, truncateHash } from "@/lib/utils";
+
+export function AdminDrawer({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const { user, isAdmin, setupStatus } = useAuth();
+  const { selfNode, peers } = useMesh();
+  const { privacyMode, setPrivacyMode, lockVault, idleMinutes, setIdleMinutes, sudoActive, requestSudo } =
+    useSecurityUX();
+
+  const [loading, setLoading] = React.useState(false);
+  const [error, setError] = React.useState("");
+  const [cryptoInfo, setCryptoInfo] = React.useState<Record<string, unknown> | null>(null);
+  const [netInfo, setNetInfo] = React.useState<Record<string, unknown> | null>(null);
+  const [pkiStatus, setPkiStatus] = React.useState<MeshPKIStatus | null>(null);
+  const [storage, setStorage] = React.useState<StorageSummary | null>(null);
+  const [auditEntries, setAuditEntries] = React.useState<AuditEntry[]>([]);
+  const [adminUsers, setAdminUsers] = React.useState<User[]>([]);
+  const [rotatingRoot, setRotatingRoot] = React.useState(false);
+  const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
+
+  // Add-user form state (admin only)
+  const [newEmail, setNewEmail] = React.useState("");
+  const [newName, setNewName] = React.useState("");
+  const [newPassword, setNewPassword] = React.useState("");
+  const [newRole, setNewRole] = React.useState<"member" | "admin">("member");
+  const [creatingUser, setCreatingUser] = React.useState(false);
+
+  const loadDrawerData = React.useCallback(async () => {
+    if (!user) return;
+    setLoading(true);
+    setError("");
+    try {
+      const results = await Promise.allSettled([
+        api.getCryptoInfo(),
+        api.getStorageSummary(),
+        isAdmin ? api.getNetworkInfo() : Promise.resolve(null),
+        isAdmin ? api.getPKIStatus() : Promise.resolve(null),
+        isAdmin ? api.getAuditLog(25, 0) : Promise.resolve(null),
+        isAdmin ? api.listAdminUsers() : Promise.resolve(null),
+      ]);
+
+      const [cRes, sRes, nRes, pRes, aRes, uRes] = results;
+      if (cRes.status === "fulfilled") setCryptoInfo(cRes.value);
+      if (sRes.status === "fulfilled") setStorage(sRes.value);
+      if (nRes.status === "fulfilled" && nRes.value) setNetInfo(nRes.value);
+      if (pRes.status === "fulfilled" && pRes.value) setPkiStatus(pRes.value);
+      if (aRes.status === "fulfilled" && aRes.value) setAuditEntries(aRes.value.items || []);
+      if (uRes.status === "fulfilled" && uRes.value) setAdminUsers(uRes.value.items || []);
+
+      if (cRes.status === "rejected" && sRes.status === "rejected") {
+        setError("Could not load system telemetry from this node.");
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [user, isAdmin]);
+
+  React.useEffect(() => {
+    if (open) {
+      void loadDrawerData();
+    }
+  }, [open, loadDrawerData]);
+
+  const copyItem = (key: string, val: string, label: string) => {
+    void safeCopyText(val).then((ok) => {
+      if (!ok) {
+        toast.error("Clipboard unavailable on this origin");
+        return;
+      }
+      setCopiedKey(key);
+      toast.success(label);
+      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1600);
+    });
+  };
+
+  const handleRotateRoot = async () => {
+    const sudoToken = await requestSudo({
+      title: "Confirm Password to Rotate Root CA",
+      description:
+        "Generates a new 5-year Mesh Root CA₁ and 90-day zero-downtime transition CrossCert.",
+    });
+    if (!sudoToken) return;
+    setRotatingRoot(true);
+    try {
+      const res = await api.rotateRootCA(sudoToken);
+      toast.success(`Rotated Mesh Root CA (${res.new_fingerprint_short})`);
+      await loadDrawerData();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Root CA rotation failed");
+    } finally {
+      setRotatingRoot(false);
+    }
+  };
+
+  const handleCreateUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newEmail.trim() || newPassword.length < 8) {
+      toast.error("Valid email and 8+ character password required");
+      return;
+    }
+    setCreatingUser(true);
+    try {
+      const created = await api.createAdminUser({
+        email: newEmail.trim(),
+        name: newName.trim() || newEmail.split("@")[0] || "Member",
+        password: newPassword,
+        role: newRole,
+      });
+      setAdminUsers((prev) => [...prev, created]);
+      setNewEmail("");
+      setNewName("");
+      setNewPassword("");
+      setNewRole("member");
+      toast.success(`Created ${created.role || newRole} account ${created.email}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to create user");
+    } finally {
+      setCreatingUser(false);
+    }
+  };
+
+  const handleToggleRole = async (target: User) => {
+    const nextRole: "admin" | "member" = target.role === "admin" ? "member" : "admin";
+    try {
+      const updated = await api.updateAdminUserRole(target.id, nextRole);
+      setAdminUsers((prev) => prev.map((u) => (u.id === target.id ? { ...u, role: updated.role || nextRole } : u)));
+      toast.success(`Updated ${target.email} to ${nextRole}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to change role");
+    }
+  };
+
+  const trustURL =
+    setupStatus?.trust_url ||
+    (typeof netInfo?.trust_url === "string" && netInfo.trust_url) ||
+    (typeof window !== "undefined" && window.location.protocol === "https:"
+      ? `http://${window.location.hostname}:8080/trust`
+      : "/trust");
+
+  const davURL = React.useMemo(() => {
+    const urls = Array.isArray(netInfo?.reachable_urls)
+      ? (netInfo.reachable_urls as string[])
+      : selfNode?.urls || [];
+    const candidate = urls.find((u) => !u.includes("localhost") && !u.includes("127.0.0.1")) || urls[0];
+    if (candidate) return `${candidate.replace(/\/+$/, "")}/dav/`;
+    if (typeof window !== "undefined") return `${window.location.origin}/dav/`;
+    return "https://localhost:8443/dav/";
+  }, [netInfo, selfNode?.urls]);
+
+  const userEmail = user?.email || "you@lan.local";
+  const winMountCmd = `net use Z: "${davURL}" /user:${userEmail} *`;
+  const discovery = (netInfo?.discovery as DiscoveryTelemetry | undefined) || selfNode?.discovery || null;
+  const pairedPeers = peers.filter((p) => p.paired);
+
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent side="right" className="w-full max-w-[95vw] sm:max-w-xl">
+        <div className="space-y-5 pr-6">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-4">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-emerald-500" />
+                <h2 className="font-display text-base font-semibold tracking-tight text-foreground">
+                  {isAdmin ? "Admin & Security" : "Settings & Device Trust"}
+                </h2>
+                <Badge variant={isAdmin ? "default" : "secondary"}>{isAdmin ? "Admin" : "Member"}</Badge>
+              </div>
+              <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                {selfNode?.name || "This Node"} · {userEmail}
+              </p>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 gap-1.5 text-xs"
+              disabled={loading}
+              onClick={() => void loadDrawerData()}
+            >
+              <RefreshCw className={cn("h-3 w-3", loading && "animate-spin motion-reduce:animate-none")} />
+              Refresh
+            </Button>
+          </div>
+
+          {error && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              <span>{error}</span>
+              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => void loadDrawerData()}>
+                Retry
+              </Button>
+            </div>
+          )}
+
+          {!isAdmin ? (
+            /* Non-admin Member view: Personal Settings, Device Trust, WebDAV & Storage only */
+            <div className="space-y-5">
+              <section className="space-y-3 rounded-xl border border-border/80 bg-card p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-foreground">Privacy &amp; Vault Lock</h3>
+                  <Button size="sm" variant="outline" className="h-7 text-xs" onClick={lockVault}>
+                    <Lock className="h-3 w-3" /> Lock Vault
+                  </Button>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-xs font-medium text-foreground">Privacy / Screen-Share Mode</p>
+                    <p className="text-[11px] text-muted-foreground">Blur filenames, PINs &amp; secrets (⇧⌘P)</p>
+                  </div>
+                  <Switch checked={privacyMode} onCheckedChange={setPrivacyMode} aria-label="Privacy Mode" />
+                </div>
+                <div className="flex items-center justify-between gap-3 border-t border-border/60 pt-3">
+                  <p className="text-xs font-medium text-foreground">Idle Auto-Lock</p>
+                  <Select value={String(idleMinutes)} onValueChange={(v) => setIdleMinutes(Number(v))}>
+                    <SelectTrigger className="h-8 w-24 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="0">Off</SelectItem>
+                      <SelectItem value="5">5 min</SelectItem>
+                      <SelectItem value="15">15 min</SelectItem>
+                      <SelectItem value="30">30 min</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </section>
+
+              <section className="space-y-3 rounded-xl border border-border/80 bg-card p-4">
+                <h3 className="text-xs font-semibold text-foreground">Device Trust &amp; WebDAV</h3>
+                <div className="flex flex-wrap gap-2">
+                  <Button size="sm" variant="outline" asChild>
+                    <a href={trustURL}>Open /trust Guide</a>
+                  </Button>
+                  <Button size="sm" asChild>
+                    <a href="/ca.crt">
+                      <Download className="h-3.5 w-3.5" /> Root CA (.crt)
+                    </a>
+                  </Button>
+                </div>
+                <div className="rounded-lg border border-border/70 bg-background/60 p-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <code className="truncate font-mono text-[11px] text-foreground">{winMountCmd}</code>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="h-7 w-7 shrink-0"
+                      onClick={() => copyItem("dav-member", winMountCmd, "Copied WebDAV mount command")}
+                    >
+                      {copiedKey === "dav-member" ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-500" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                    </Button>
+                  </div>
+                </div>
+              </section>
+
+              {storage && (
+                <section className="space-y-2 rounded-xl border border-border/80 bg-card p-4 text-xs">
+                  <p className="flex items-center gap-1.5 font-semibold text-foreground">
+                    <HardDrive className="h-3.5 w-3.5 text-muted-foreground" /> Your Vault Storage
+                  </p>
+                  <p className="font-mono text-muted-foreground tabular-nums">
+                    {formatBytes(storage.user_used_bytes)}
+                    {storage.user_quota_bytes > 0 ? ` / ${formatBytes(storage.user_quota_bytes)}` : " used"} ·{" "}
+                    {storage.local_files} local files
+                  </p>
+                </section>
+              )}
+            </div>
+          ) : (
+            /* Admin Full Tabbed Console */
+            <Tabs defaultValue="trust" className="space-y-4">
+              <TabsList className="grid w-full grid-cols-4">
+                <TabsTrigger value="trust" className="text-xs">Trust &amp; PKI</TabsTrigger>
+                <TabsTrigger value="users" className="text-xs">Users</TabsTrigger>
+                <TabsTrigger value="mesh" className="text-xs">Mesh &amp; Net</TabsTrigger>
+                <TabsTrigger value="audit" className="text-xs">Audit</TabsTrigger>
+              </TabsList>
+
+              {/* Tab 1: Trust, Dual-CA PKI, WebDAV & Privacy */}
+              <TabsContent value="trust" className="space-y-4">
+                {pkiStatus?.cloned_node_detected && (
+                  <div className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>Duplicate NodeID clone detected on LAN. Regenerate keys on any cloned VM.</span>
+                  </div>
+                )}
+
+                <div className="space-y-3 rounded-xl border border-border/80 bg-card p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className="h-4 w-4 text-emerald-500" />
+                      <span className="text-xs font-semibold text-foreground">Dual-CA &amp; PQC Posture</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {sudoActive && <Badge variant="success">Sudo Active</Badge>}
+                      <Badge variant="outline">{String(cryptoInfo?.tls_mode || setupStatus?.tls_mode || "auto")}</Badge>
+                    </div>
+                  </div>
+                  <dl className="grid grid-cols-2 gap-3 text-xs">
+                    <div>
+                      <dt className="text-[10px] uppercase tracking-wider text-muted-foreground">Cipher</dt>
+                      <dd className="font-mono text-foreground">
+                        {String(cryptoInfo?.symmetric_cipher || cryptoInfo?.stream_cipher || "—")}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10px] uppercase tracking-wider text-muted-foreground">CA SHA-256</dt>
+                      <dd className="truncate font-mono text-foreground">
+                        {pkiStatus?.cert_info?.ca_fingerprint_short || "—"}
+                      </dd>
+                    </div>
+                  </dl>
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <Button size="sm" variant="outline" className="h-7 text-xs" asChild>
+                      <a href={trustURL}>Open /trust</a>
+                    </Button>
+                    <Button size="sm" variant="outline" className="h-7 text-xs" asChild>
+                      <a href="/ca.crt">
+                        <Download className="h-3 w-3" /> .crt
+                      </a>
+                    </Button>
+                    <Button size="sm" variant="outline" className="h-7 text-xs" asChild>
+                      <a href="/ca.mobileconfig">iOS Profile</a>
+                    </Button>
+                    {pkiStatus && (
+                      <HoldButton
+                        disabled={rotatingRoot}
+                        onConfirm={handleRotateRoot}
+                        holdingLabel={
+                          <>
+                            <RotateCw className="h-3 w-3 animate-spin motion-reduce:animate-none" /> Rotating…
+                          </>
+                        }
+                      >
+                        <RotateCw className="h-3 w-3" /> Rotate Root CA
+                      </HoldButton>
+                    )}
+                  </div>
+                </div>
+
+                {/* WebDAV Mount */}
+                <div className="space-y-2.5 rounded-xl border border-border/80 bg-card p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                      <HardDrive className="h-3.5 w-3.5 text-muted-foreground" /> Network Drive (WebDAV)
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 gap-1 px-2 text-xs"
+                      onClick={() => copyItem("dav-url", davURL, "Copied WebDAV URL")}
+                    >
+                      {copiedKey === "dav-url" ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                      Copy URL
+                    </Button>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 py-2">
+                    <code className="truncate font-mono text-[11px] text-foreground">{winMountCmd}</code>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="h-6 w-6 shrink-0"
+                      onClick={() => copyItem("dav-win", winMountCmd, "Copied Windows WebDAV command")}
+                    >
+                      {copiedKey === "dav-win" ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                    </Button>
+                  </div>
+                </div>
+
+                {/* Session & Privacy */}
+                <div className="space-y-3 rounded-xl border border-border/80 bg-card p-4">
+                  <div className="flex items-center justify-between">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                      <EyeOff className="h-3.5 w-3.5 text-muted-foreground" /> Session &amp; Vault Lock
+                    </span>
+                    <Button size="sm" variant="outline" className="h-7 text-xs" onClick={lockVault}>
+                      <Lock className="h-3 w-3" /> Lock Now
+                    </Button>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-xs text-muted-foreground">Privacy / Screen-Share Mode (⇧⌘P)</span>
+                    <Switch checked={privacyMode} onCheckedChange={setPrivacyMode} aria-label="Privacy Mode" />
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-xs text-muted-foreground">Idle Auto-Lock</span>
+                    <Select value={String(idleMinutes)} onValueChange={(v) => setIdleMinutes(Number(v))}>
+                      <SelectTrigger className="h-7 w-24 text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="0">Off</SelectItem>
+                        <SelectItem value="5">5 min</SelectItem>
+                        <SelectItem value="15">15 min</SelectItem>
+                        <SelectItem value="30">30 min</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+
+                <div className="flex justify-end">
+                  <Button size="sm" variant="ghost" className="h-7 gap-1 text-xs text-muted-foreground" asChild>
+                    <Link href="/security" onClick={() => onOpenChange(false)}>
+                      Open Full Security Page <ExternalLink className="h-3 w-3" />
+                    </Link>
+                  </Button>
+                </div>
+              </TabsContent>
+
+              {/* Tab 2: Admin User Management */}
+              <TabsContent value="users" className="space-y-4">
+                <form
+                  onSubmit={(e) => void handleCreateUser(e)}
+                  className="space-y-2.5 rounded-xl border border-border/80 bg-card p-4"
+                >
+                  <p className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                    <UserPlus className="h-3.5 w-3.5 text-muted-foreground" /> Add Vault User
+                  </p>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <Input
+                      type="email"
+                      placeholder="teammate@lan.local"
+                      className="h-8 text-xs"
+                      value={newEmail}
+                      onChange={(e) => setNewEmail(e.target.value)}
+                    />
+                    <Input
+                      placeholder="Display name"
+                      className="h-8 text-xs"
+                      value={newName}
+                      onChange={(e) => setNewName(e.target.value)}
+                    />
+                  </div>
+                  <div className="flex gap-2">
+                    <Input
+                      type="password"
+                      placeholder="Password (8+ chars)"
+                      className="h-8 flex-1 text-xs"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                    />
+                    <Select value={newRole} onValueChange={(v) => setNewRole(v as "admin" | "member")}>
+                      <SelectTrigger className="h-8 w-28 text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="member">Member</SelectItem>
+                        <SelectItem value="admin">Admin</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <Button type="submit" size="sm" className="h-8 shrink-0 text-xs" disabled={creatingUser}>
+                      Add
+                    </Button>
+                  </div>
+                </form>
+
+                <div className="space-y-2">
+                  <p className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                    <Users className="h-3.5 w-3.5" /> Accounts ({adminUsers.length})
+                  </p>
+                  <div className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border/80 bg-card">
+                    {adminUsers.length === 0 ? (
+                      <p className="px-4 py-6 text-center text-xs text-muted-foreground">
+                        No additional accounts found.
+                      </p>
+                    ) : (
+                      adminUsers.map((u) => {
+                        const isSelf = u.id === user?.id;
+                        return (
+                          <div key={u.id} className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
+                            <div className="min-w-0">
+                              <p className="truncate font-medium text-foreground">
+                                {u.name || u.email} {isSelf && <span className="text-muted-foreground">(you)</span>}
+                              </p>
+                              <p className="truncate font-mono text-[11px] text-muted-foreground">{u.email}</p>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-2">
+                              <Badge variant={u.role === "admin" ? "default" : "secondary"}>
+                                {u.role || "member"}
+                              </Badge>
+                              {!isSelf && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 px-2 text-[11px]"
+                                  onClick={() => void handleToggleRole(u)}
+                                >
+                                  Make {u.role === "admin" ? "Member" : "Admin"}
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              </TabsContent>
+
+              {/* Tab 3: Mesh Nodes, Discovery & Network/WAN */}
+              <TabsContent value="mesh" className="space-y-4">
+                <div className="space-y-3 rounded-xl border border-border/80 bg-card p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                      <Network className="h-3.5 w-3.5 text-muted-foreground" /> Discovery &amp; WAN Mode
+                    </span>
+                    <Badge variant="outline">WAN: {setupStatus?.wan_mode || "off"}</Badge>
+                  </div>
+                  <DiscoveryStatusPill discovery={discovery} />
+                  <p className="text-xs text-muted-foreground tabular-nums">
+                    {pairedPeers.length} paired node{pairedPeers.length === 1 ? "" : "s"} · {peers.length} total discovered
+                  </p>
+                  <Button size="sm" variant="outline" className="w-full gap-1.5 text-xs" asChild>
+                    <Link href="/nodes" onClick={() => onOpenChange(false)}>
+                      Manage LAN Mesh Pairing &amp; Transfers <ExternalLink className="h-3 w-3" />
+                    </Link>
+                  </Button>
+                </div>
+
+                {netInfo && (
+                  <pre
+                    className={cn(
+                      "max-h-60 overflow-auto rounded-xl border border-border/80 bg-card p-3 font-mono text-[11px] text-muted-foreground",
+                      privacyMode && "select-none blur-[5px]"
+                    )}
+                  >
+                    {JSON.stringify(netInfo, null, 2)}
+                  </pre>
+                )}
+              </TabsContent>
+
+              {/* Tab 4: Storage & Audit Log */}
+              <TabsContent value="audit" className="space-y-4">
+                {storage && (
+                  <div className="grid grid-cols-2 gap-3 rounded-xl border border-border/80 bg-card p-4 text-xs tabular-nums">
+                    <div>
+                      <p className="text-[10px] uppercase tracking-wider text-muted-foreground">User Storage</p>
+                      <p className="mt-0.5 font-mono font-medium text-foreground">
+                        {formatBytes(storage.user_used_bytes)}
+                        {storage.user_quota_bytes > 0 ? ` / ${formatBytes(storage.user_quota_bytes)}` : ""}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Node Total</p>
+                      <p className="mt-0.5 font-mono font-medium text-foreground">
+                        {formatBytes(storage.node_used_bytes)} · {storage.local_files} local
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                <div className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border/80 bg-card">
+                  {auditEntries.length === 0 ? (
+                    <p className="px-4 py-8 text-center text-xs text-muted-foreground">No audit entries recorded yet.</p>
+                  ) : (
+                    auditEntries.slice(0, 15).map((e) => (
+                      <div key={e.seq} className="flex items-center justify-between gap-2 px-3.5 py-2 text-xs">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono text-[10px] text-muted-foreground">#{e.seq}</span>
+                            <Badge variant={e.action.includes("delete") || e.action.includes("unpair") ? "destructive" : "default"}>
+                              {e.action}
+                            </Badge>
+                          </div>
+                          <p className={cn("mt-0.5 truncate text-[11px] text-muted-foreground", privacyMode && "select-none blur-[4px]")}>
+                            {e.detail || (e.target_id ? truncateHash(e.target_id, 8, 6) : "—")}
+                          </p>
+                        </div>
+                        <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+                          {formatDateTime(e.timestamp)}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                <div className="flex justify-end">
+                  <Button size="sm" variant="ghost" className="h-7 gap-1 text-xs text-muted-foreground" asChild>
+                    <Link href="/security" onClick={() => onOpenChange(false)}>
+                      Full Audit Log &amp; CLI Verification <ExternalLink className="h-3 w-3" />
+                    </Link>
+                  </Button>
+                </div>
+              </TabsContent>
+            </Tabs>
+          )}
+        </div>
+      </SheetContent>
+    </Sheet>
+  );
+}

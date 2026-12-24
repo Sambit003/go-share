@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
+import { DiscoveryStatusPill } from "@/components/nearby-devices-strip";
 import { useMesh, useSecurityUX, useSSE } from "@/components/providers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -24,7 +25,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { HoldButton } from "@/components/ui/hold-button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { api, MeshPKIStatus, MeshTransferJob, PairingOffer } from "@/lib/api";
+import { api, DiscoveryTelemetry, MeshPKIStatus, MeshTransferJob, PairingOffer } from "@/lib/api";
 import { isSafeHTTPURL, safeCopyText } from "@/lib/preview";
 import { cn, formatDateTime, truncateHash } from "@/lib/utils";
 
@@ -48,8 +49,10 @@ function MeshNodesWorkspace() {
   const { eventTick } = useSSE();
   const { privacyMode, requestSudo } = useSecurityUX();
   const [offer, setOffer] = React.useState<PairingOffer | null>(null);
-  const [offerRevealed, setOfferRevealed] = React.useState(false);
+  const [offerRevealed, setOfferRevealed] = React.useState(!privacyMode);
   const [offerSecsLeft, setOfferSecsLeft] = React.useState(0);
+  const [discovery, setDiscovery] = React.useState<DiscoveryTelemetry | null>(selfNode?.discovery || null);
+  const [scanningNow, setScanningNow] = React.useState(false);
   const [cancellingOffer, setCancellingOffer] = React.useState(false);
   const [peerURL, setPeerURL] = React.useState("");
   const [pairCode, setPairCode] = React.useState("");
@@ -97,7 +100,17 @@ function MeshNodesWorkspace() {
     void refreshPeers();
     void loadTransfers();
     void loadPKI();
+    api
+      .getNearby()
+      .then((res) => {
+        if (res.discovery) setDiscovery(res.discovery);
+      })
+      .catch(() => {});
   }, [refreshPeers, loadTransfers, loadPKI]);
+
+  React.useEffect(() => {
+    if (selfNode?.discovery) setDiscovery(selfNode.discovery);
+  }, [selfNode?.discovery]);
 
   // Only refresh transfers on transfer_progress (providers.tsx already refreshes peers on mesh.peer_online)
   const transferTick = eventTick["mesh.transfer_progress"] || 0;
@@ -111,10 +124,10 @@ function MeshNodesWorkspace() {
   React.useEffect(() => {
     if (!offer?.expires_at) {
       setOfferSecsLeft(0);
-      setOfferRevealed(false);
+      setOfferRevealed(!privacyMode);
       return;
     }
-    setOfferRevealed(false);
+    setOfferRevealed(!privacyMode);
     const expiresMs = Date.parse(offer.expires_at);
     if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
       setOffer(null);
@@ -130,10 +143,10 @@ function MeshNodesWorkspace() {
     updateLeft();
     const interval = window.setInterval(updateLeft, 1000);
     return () => window.clearInterval(interval);
-  }, [offer?.expires_at]);
+  }, [offer?.expires_at, privacyMode]);
 
   React.useEffect(() => {
-    if (privacyMode) setOfferRevealed(false);
+    setOfferRevealed(!privacyMode);
   }, [privacyMode]);
 
   const offerQRSrc = React.useMemo(
@@ -166,6 +179,20 @@ function MeshNodesWorkspace() {
     }
   };
 
+  const handleScanNow = async () => {
+    setScanningNow(true);
+    try {
+      const res = await api.scanNearby();
+      if (res.discovery) setDiscovery(res.discovery);
+      await refreshPeers();
+      toast.success("Scanned LAN for Go-Share peers");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "LAN scan failed");
+    } finally {
+      setScanningNow(false);
+    }
+  };
+
   const handleStartPairing = async () => {
     const sudoToken = await requestSudo({
       title: "Confirm Password to Host Pairing Code",
@@ -177,8 +204,8 @@ function MeshNodesWorkspace() {
     try {
       const res = await api.startPairing(300, sudoToken);
       setOffer(res);
-      setOfferRevealed(false);
-      toast.success("6-digit pairing window opened (masked until revealed)");
+      setOfferRevealed(!privacyMode);
+      toast.success("6-digit pairing window opened");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to start pairing");
     } finally {
@@ -384,7 +411,9 @@ function MeshNodesWorkspace() {
               </Badge>
             )}
           </dd>
-          <p className="text-xs text-muted-foreground">mDNS + direct HTTP liveness</p>
+          <div className="pt-0.5">
+            <DiscoveryStatusPill discovery={discovery} />
+          </div>
         </div>
 
         <div className="min-w-0 space-y-1">
@@ -423,9 +452,47 @@ function MeshNodesWorkspace() {
 
         <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
           {peers.length === 0 ? (
-            <p className="px-6 py-12 text-center text-sm text-muted-foreground">
-              No other Go-Share nodes discovered on this LAN yet.
-            </p>
+            <div className="space-y-4 px-6 py-10 text-center">
+              <div className="space-y-1">
+                <p className="text-sm font-medium text-foreground">No other Go-Share nodes discovered on this Wi-Fi yet</p>
+                <p className="mx-auto max-w-md text-xs leading-relaxed text-muted-foreground">
+                  Not seeing a Mac or LAN device? Check the quick checklist below, trigger an immediate scan, or pair
+                  directly with your LAN URL.
+                </p>
+              </div>
+              <ol className="mx-auto max-w-md list-decimal space-y-1 rounded-lg border border-border/60 bg-background/50 px-5 py-3 text-left text-xs text-muted-foreground">
+                <li>
+                  <strong className="text-foreground">macOS Local Network Privacy:</strong> System Settings → Privacy &amp;
+                  Security → Local Network → allow Go-Share / your terminal.
+                </li>
+                <li>
+                  <strong className="text-foreground">Firewall:</strong> Network → Firewall → Options → allow incoming
+                  connections for <code className="font-mono">go-share</code> (disable Stealth Mode if blocked).
+                </li>
+                <li>
+                  <strong className="text-foreground">Same Wi-Fi / VLAN:</strong> Ensure guest Wi-Fi client isolation is
+                  disabled.
+                </li>
+              </ol>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <Button size="sm" variant="default" disabled={scanningNow} onClick={() => void handleScanNow()}>
+                  <RefreshCw className={cn("h-3.5 w-3.5", scanningNow && "animate-spin motion-reduce:animate-none")} />
+                  {scanningNow ? "Scanning…" : "Scan Now"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => copyValue("self-url-empty", selfLANURL, "Direct LAN URL")}
+                >
+                  {copiedKey === "self-url-empty" ? (
+                    <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  Copy Direct LAN URL
+                </Button>
+              </div>
+            </div>
           ) : (
             <div className="divide-y divide-border/60">
               {peers.map((p) => {

@@ -13,7 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { useUploads } from "@/components/providers";
+import { useAuth, useUploads } from "@/components/providers";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
@@ -109,6 +109,7 @@ const UploadRow = React.memo(function UploadRow({
 });
 
 export function UploadDock() {
+  const { setupStatus } = useAuth();
   const { uploads, togglePauseUpload, cancelUpload, clearFinishedUploads } = useUploads();
   const [collapsed, setCollapsed] = React.useState(false);
   const [copiedId, setCopiedId] = React.useState<string | null>(null);
@@ -136,11 +137,19 @@ export function UploadDock() {
       copyTimerRef.current = window.setTimeout(() => {
         setCopiedId((prev) => (prev === clientId ? null : prev));
       }, 1800);
-      toast.success(`LAN share link copied for ${fileName}`);
+      const scopeWord =
+        setupStatus?.wan_mode === "guest-funnel"
+          ? "public guest"
+          : setupStatus?.wan_mode === "overlay" || setupStatus?.wan_mode === "tsnet"
+          ? "Tailnet overlay"
+          : "LAN-only";
+      toast.success(`Copied 1h passwordless ${scopeWord} link`, {
+        description: fileName,
+      });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to create share link");
     }
-  }, []);
+  }, [setupStatus?.wan_mode]);
 
   if (uploads.length === 0) return null;
 
