@@ -8,7 +8,10 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+
+	"go-share/internal/termui"
 )
 
 // ParseLevel converts a level string ("debug", "info", "warn", "error") into a slog.Level.
@@ -109,56 +112,55 @@ func ParseEntry(rawLine string) (Entry, bool) {
 }
 
 // FormatPretty renders a structured Entry into a concise single-line terminal string.
+// When color is true, it renders using the Brand Book v0.3.3 256-color palette
+// (safe across all terminals including macOS Terminal.app). For TrueColor/detected
+// profile rendering, call FormatPrettyWithProfile directly.
 // Control characters and ANSI escape sequences in untrusted values are stripped to prevent terminal injection.
 func FormatPretty(e Entry, color bool) string {
-	const (
-		ansiReset  = "\x1b[0m"
-		ansiDim    = "\x1b[90m"
-		ansiCyan   = "\x1b[36m"
-		ansiGreen  = "\x1b[32m"
-		ansiYellow = "\x1b[33m"
-		ansiRed    = "\x1b[31m"
-		ansiBold   = "\x1b[1m"
-	)
+	if !color {
+		return FormatPrettyWithProfile(e, termui.ProfileNone)
+	}
+	return FormatPrettyWithProfile(e, termui.Profile256)
+}
 
+// FormatPrettyWithProfile renders a structured Entry into a concise single-line
+// terminal string following Brand Book v0.3.3 ("mostly monochrome, rarely green"):
+//   - Timestamp: Zinc
+//   - DBG: Zinc (zero Cyan)
+//   - INF: Bold Default foreground (zero Green, light-terminal safe)
+//   - WRN: Bold Amber
+//   - ERR: Bold Red
+//   - key=: Zinc; message & values: sanitized default foreground
+func FormatPrettyWithProfile(e Entry, profile termui.ColorProfile) string {
 	ts := "--:--:--.---"
 	if !e.Time.IsZero() {
 		ts = e.Time.Local().Format("15:04:05.000")
 	}
 
 	badge := "INF"
-	lvlColor := ansiGreen
+	tok := termui.TokenDefault
+	bold := true
 	switch strings.ToUpper(strings.TrimSpace(e.Level)) {
 	case "DEBUG", "DBG":
 		badge = "DBG"
-		lvlColor = ansiCyan
+		tok = termui.TokenZinc
+		bold = false
 	case "WARN", "WARNING", "WRN":
 		badge = "WRN"
-		lvlColor = ansiYellow
+		tok = termui.TokenAmber
+		bold = true
 	case "ERROR", "ERR":
 		badge = "ERR"
-		lvlColor = ansiRed
+		tok = termui.TokenRed
+		bold = true
 	}
 
 	var b strings.Builder
-	if color {
-		b.WriteString(ansiDim)
-		b.WriteString(ts)
-		b.WriteString(ansiReset)
-		b.WriteByte(' ')
-		b.WriteString(lvlColor)
-		b.WriteString(ansiBold)
-		b.WriteString(badge)
-		b.WriteString(ansiReset)
-		b.WriteByte(' ')
-		b.WriteString(sanitizeTerminalText(e.Message))
-	} else {
-		b.WriteString(ts)
-		b.WriteByte(' ')
-		b.WriteString(badge)
-		b.WriteByte(' ')
-		b.WriteString(sanitizeTerminalText(e.Message))
-	}
+	b.WriteString(termui.Style(profile, termui.TokenZinc, false, ts))
+	b.WriteByte(' ')
+	b.WriteString(termui.Style(profile, tok, bold, badge))
+	b.WriteByte(' ')
+	b.WriteString(termui.Sanitize(e.Message))
 
 	if len(e.Attrs) > 0 {
 		keys := make([]string, 0, len(e.Attrs))
@@ -167,20 +169,11 @@ func FormatPretty(e Entry, color bool) string {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			val := formatAttrValue(e.Attrs[k])
-			if color {
-				b.WriteByte(' ')
-				b.WriteString(ansiDim)
-				b.WriteString(sanitizeTerminalText(k))
-				b.WriteByte('=')
-				b.WriteString(ansiReset)
-				b.WriteString(sanitizeTerminalText(val))
-			} else {
-				b.WriteByte(' ')
-				b.WriteString(sanitizeTerminalText(k))
-				b.WriteByte('=')
-				b.WriteString(sanitizeTerminalText(val))
-			}
+			cleanKey := termui.Sanitize(k)
+			cleanVal := termui.Sanitize(formatAttrValue(e.Attrs[k]))
+			b.WriteByte(' ')
+			b.WriteString(termui.Style(profile, termui.TokenZinc, false, cleanKey+"="))
+			b.WriteString(cleanVal)
 		}
 	}
 	return b.String()
@@ -198,6 +191,10 @@ func formatAttrValue(v any) string {
 			return fmt.Sprintf("%d", int64(tv))
 		}
 		return fmt.Sprintf("%g", tv)
+	case time.Duration:
+		return tv.String()
+	case time.Time:
+		return tv.Format(time.RFC3339)
 	case []any, map[string]any:
 		raw, err := json.Marshal(tv)
 		if err == nil {
@@ -209,21 +206,213 @@ func formatAttrValue(v any) string {
 	}
 }
 
-// sanitizeTerminalText strips ASCII control characters (including ESC 0x1b) from rendered log output.
-func sanitizeTerminalText(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if r == '\n' || r == '\r' || r == '\t' {
-			b.WriteByte(' ')
-			continue
-		}
-		if r < 0x20 || r == 0x7f {
-			continue
-		}
-		b.WriteRune(r)
+type prettyKV struct {
+	key string
+	val any
+}
+
+// PrettySlogHandler implements slog.Handler to emit Brand Book v0.3.3 single-line
+// logs formatted via FormatPrettyWithProfile. All untrusted messages and attribute
+// keys/values are sanitized via termui.Sanitize to prevent terminal escape injection.
+type PrettySlogHandler struct {
+	mu      *sync.Mutex
+	out     io.Writer
+	level   slog.Leveler
+	profile termui.ColorProfile
+	pre     []prettyKV
+	groups  []string
+}
+
+// NewPrettySlogHandler constructs a Brand-aligned slog.Handler writing to w.
+func NewPrettySlogHandler(w io.Writer, level slog.Leveler, profile termui.ColorProfile) *PrettySlogHandler {
+	if w == nil {
+		w = io.Discard
 	}
-	return b.String()
+	if level == nil {
+		level = slog.LevelInfo
+	}
+	return &PrettySlogHandler{
+		mu:      &sync.Mutex{},
+		out:     w,
+		level:   level,
+		profile: profile,
+	}
+}
+
+func (h *PrettySlogHandler) Enabled(_ context.Context, level slog.Level) bool {
+	minLvl := slog.LevelInfo
+	if h.level != nil {
+		minLvl = h.level.Level()
+	}
+	return level >= minLvl
+}
+
+func (h *PrettySlogHandler) Handle(_ context.Context, r slog.Record) error {
+	var attrs map[string]any
+	if len(h.pre) > 0 || r.NumAttrs() > 0 {
+		attrs = make(map[string]any, len(h.pre)+r.NumAttrs())
+		for _, kv := range h.pre {
+			attrs[kv.key] = kv.val
+		}
+		prefix := strings.Join(h.groups, ".")
+		r.Attrs(func(a slog.Attr) bool {
+			collectPrettyAttr(attrs, prefix, a)
+			return true
+		})
+		if len(attrs) == 0 {
+			attrs = nil
+		}
+	}
+
+	entry := Entry{
+		Time:    r.Time,
+		Level:   slogLevelString(r.Level),
+		Message: r.Message,
+		Attrs:   attrs,
+	}
+	line := FormatPrettyWithProfile(entry, h.profile)
+
+	h.mu.Lock()
+	_, err := io.WriteString(h.out, line+"\n")
+	h.mu.Unlock()
+	return err
+}
+
+func (h *PrettySlogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	if len(attrs) == 0 {
+		return h
+	}
+	cloned := &PrettySlogHandler{
+		mu:      h.mu,
+		out:     h.out,
+		level:   h.level,
+		profile: h.profile,
+		pre:     make([]prettyKV, len(h.pre), len(h.pre)+len(attrs)),
+		groups:  append([]string(nil), h.groups...),
+	}
+	copy(cloned.pre, h.pre)
+	prefix := strings.Join(h.groups, ".")
+	tmp := make(map[string]any, len(attrs))
+	order := make([]string, 0, len(attrs))
+	for _, a := range attrs {
+		collectPrettyAttrOrdered(tmp, &order, prefix, a)
+	}
+	for _, k := range order {
+		cloned.pre = append(cloned.pre, prettyKV{key: k, val: tmp[k]})
+	}
+	return cloned
+}
+
+func (h *PrettySlogHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
+	cloned := &PrettySlogHandler{
+		mu:      h.mu,
+		out:     h.out,
+		level:   h.level,
+		profile: h.profile,
+		pre:     append([]prettyKV(nil), h.pre...),
+		groups:  append(append([]string(nil), h.groups...), name),
+	}
+	return cloned
+}
+
+func slogLevelString(l slog.Level) string {
+	switch {
+	case l < slog.LevelInfo:
+		return "DEBUG"
+	case l < slog.LevelWarn:
+		return "INFO"
+	case l < slog.LevelError:
+		return "WARN"
+	default:
+		return "ERROR"
+	}
+}
+
+func collectPrettyAttr(dst map[string]any, prefix string, a slog.Attr) {
+	a.Value = a.Value.Resolve()
+	if a.Equal(slog.Attr{}) {
+		return
+	}
+	if a.Value.Kind() == slog.KindGroup {
+		sub := a.Value.Group()
+		if len(sub) == 0 {
+			return
+		}
+		nextPrefix := prefix
+		if a.Key != "" {
+			if nextPrefix != "" {
+				nextPrefix += "." + a.Key
+			} else {
+				nextPrefix = a.Key
+			}
+		}
+		for _, child := range sub {
+			collectPrettyAttr(dst, nextPrefix, child)
+		}
+		return
+	}
+	key := a.Key
+	if prefix != "" {
+		key = prefix + "." + key
+	}
+	dst[key] = slogValueToAny(a.Value)
+}
+
+func collectPrettyAttrOrdered(dst map[string]any, order *[]string, prefix string, a slog.Attr) {
+	a.Value = a.Value.Resolve()
+	if a.Equal(slog.Attr{}) {
+		return
+	}
+	if a.Value.Kind() == slog.KindGroup {
+		sub := a.Value.Group()
+		if len(sub) == 0 {
+			return
+		}
+		nextPrefix := prefix
+		if a.Key != "" {
+			if nextPrefix != "" {
+				nextPrefix += "." + a.Key
+			} else {
+				nextPrefix = a.Key
+			}
+		}
+		for _, child := range sub {
+			collectPrettyAttrOrdered(dst, order, nextPrefix, child)
+		}
+		return
+	}
+	key := a.Key
+	if prefix != "" {
+		key = prefix + "." + key
+	}
+	if _, exists := dst[key]; !exists {
+		*order = append(*order, key)
+	}
+	dst[key] = slogValueToAny(a.Value)
+}
+
+func slogValueToAny(v slog.Value) any {
+	switch v.Kind() {
+	case slog.KindString:
+		return v.String()
+	case slog.KindInt64:
+		return v.Int64()
+	case slog.KindUint64:
+		return v.Uint64()
+	case slog.KindFloat64:
+		return v.Float64()
+	case slog.KindBool:
+		return v.Bool()
+	case slog.KindDuration:
+		return v.Duration()
+	case slog.KindTime:
+		return v.Time()
+	default:
+		return v.Any()
+	}
 }
 
 // MultiHandler fans out slog records to multiple child handlers (e.g. terminal + JSONL file + live Hub).
@@ -304,7 +493,8 @@ func NewLogger(opts BuildLoggerOptions) *slog.Logger {
 		if strings.EqualFold(strings.TrimSpace(opts.TerminalFormat), "json") {
 			handlers = append(handlers, slog.NewJSONHandler(opts.TerminalWriter, hOpts))
 		} else {
-			handlers = append(handlers, slog.NewTextHandler(opts.TerminalWriter, hOpts))
+			profile := termui.Detect(opts.TerminalWriter).Profile
+			handlers = append(handlers, NewPrettySlogHandler(opts.TerminalWriter, lvl, profile))
 		}
 	}
 
