@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"os"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -27,7 +29,154 @@ import (
 const (
 	maxCatalogTombstones = 4096
 	tombstoneRetention   = 7 * 24 * time.Hour
+	proxyDownloadCSP     = "default-src 'none'; sandbox"
 )
+
+func (s *CatalogService) allowLoopback() bool {
+	if s.pairing != nil && s.pairing.allowLoopback() {
+		return true
+	}
+	if s.registry != nil && s.registry.allowLoopback() {
+		return true
+	}
+	return isLoopbackTestAllowed()
+}
+
+func stripMeshControlChars(raw string, maxLen int) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := strings.TrimSpace(b.String())
+	if maxLen > 0 && len(out) > maxLen {
+		out = out[:maxLen]
+	}
+	return out
+}
+
+func sanitizeMeshFilename(raw, fallback string) string {
+	s := strings.ReplaceAll(raw, "\\", "/")
+	s = stripMeshControlChars(s, 0)
+	// Extract final POSIX segment so Windows/POSIX separators and leading '/' or '..' never survive.
+	parts := strings.Split(s, "/")
+	base := ""
+	for i := len(parts) - 1; i >= 0; i-- {
+		seg := strings.TrimSpace(parts[i])
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		base = seg
+		break
+	}
+	base = strings.ReplaceAll(base, "..", "")
+	clean := domain.SanitizeFilename(base)
+	if clean == "" || clean == "." || clean == ".." || strings.ContainsAny(clean, `/\`) {
+		return fallback
+	}
+	return clean
+}
+
+func sanitizeMeshFolderPath(raw string) string {
+	s := strings.ReplaceAll(raw, "\\", "/")
+	s = stripMeshControlChars(s, 0)
+	s = strings.Trim(s, "/")
+	if s == "" {
+		return ""
+	}
+	parts := strings.Split(s, "/")
+	cleanSegs := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		seg = strings.TrimSpace(seg)
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "..") || strings.ContainsRune(seg, ':') {
+			continue
+		}
+		if len(seg) > 128 {
+			seg = seg[:128]
+		}
+		cleanSegs = append(cleanSegs, seg)
+		if len(cleanSegs) >= 32 {
+			break
+		}
+	}
+	candidate := strings.Join(cleanSegs, "/")
+	if len(candidate) > 512 {
+		candidate = strings.Trim(candidate[:512], "/")
+	}
+	validated, err := domain.SanitizeFolderPath(candidate)
+	if err != nil {
+		return ""
+	}
+	return validated
+}
+
+func parseBaseMIMEType(raw string) string {
+	ct := strings.ToLower(strings.TrimSpace(raw))
+	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+		ct = strings.TrimSpace(ct[:semi])
+	}
+	return ct
+}
+
+func isForbiddenActiveMIME(raw string) bool {
+	ct := parseBaseMIMEType(raw)
+	if ct == "" {
+		return false
+	}
+	switch ct {
+	case "text/html",
+		"image/svg+xml",
+		"application/xhtml+xml",
+		"text/xml",
+		"application/xml",
+		"text/javascript",
+		"application/javascript",
+		"application/x-javascript",
+		"text/ecmascript",
+		"application/ecmascript",
+		"text/xsl",
+		"application/xslt+xml",
+		"application/x-shockwave-flash",
+		"multipart/x-mixed-replace":
+		return true
+	}
+	if strings.Contains(ct, "html") || strings.Contains(ct, "svg") || strings.Contains(ct, "script") || strings.HasSuffix(ct, "+xml") || strings.HasSuffix(ct, "/xml") {
+		return true
+	}
+	return false
+}
+
+func safePassiveProxyMIME(upstreamCT, catalogCT, safeName string) (string, bool) {
+	if isForbiddenActiveMIME(upstreamCT) || isForbiddenActiveMIME(catalogCT) {
+		return "", false
+	}
+	switch strings.ToLower(path.Ext(safeName)) {
+	case ".html", ".htm", ".xhtml", ".svg", ".svgz", ".xml", ".xsl", ".xslt", ".js", ".mjs":
+		return "", false
+	}
+
+	ct := parseBaseMIMEType(upstreamCT)
+	if ct == "" || ct == "application/octet-stream" {
+		ct = parseBaseMIMEType(catalogCT)
+	}
+
+	switch ct {
+	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif":
+		return ct, true
+	case "video/mp4", "video/webm", "video/quicktime", "video/ogg", "video/x-matroska", "video/x-m4v":
+		return ct, true
+	case "audio/mpeg", "audio/wav", "audio/x-wav", "audio/ogg", "audio/mp4", "audio/flac", "audio/aac", "audio/webm":
+		return ct, true
+	case "application/pdf":
+		return "application/pdf", true
+	case "text/plain", "text/markdown", "text/csv":
+		return "text/plain; charset=utf-8", true
+	}
+	return "", false
+}
 
 // CatalogDeleteTombstone propagates file deletions across paired LAN nodes.
 type CatalogDeleteTombstone struct {
@@ -265,9 +414,14 @@ func (s *CatalogService) PushFileToPeer(ctx context.Context, ownerID, fileID, ta
 	bodySHA384 := hex.EncodeToString(h384.Sum(nil))
 
 	// 3. Stream raw ciphertext blob to peer over ML-DSA-87 signed RPC
-	client := NewPeerHTTPClient(peer.CACertPEM, 5*time.Minute)
+	allowLoop := s.allowLoopback()
+	dialURLs := orderedDialURLsForPeer(*peer, allowLoop)
+	if len(dialURLs) == 0 && peerRequiresHTTPS(*peer) {
+		return nil, fmt.Errorf("peer %s requires HTTPS (pinned TLS/CA) and has no valid https:// URLs", peer.NodeID)
+	}
+	client := newPeerHTTPClientWithLoopback(peer.CACertPEM, 5*time.Minute, allowLoop)
 	var lastErr error
-	for _, base := range orderedDialURLs(peer.BaseURLs) {
+	for _, base := range dialURLs {
 		blobStream, err := s.fileSvc.Storage().Get(ctx, file.StorageKey)
 		if err != nil {
 			return nil, err
@@ -293,15 +447,17 @@ func (s *CatalogService) PushFileToPeer(ctx context.Context, ownerID, fileID, ta
 			lastErr = err
 			continue
 		}
-		defer resp.Body.Close()
 
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 			errMsg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
 			return nil, fmt.Errorf("peer receive-blob failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(errMsg)))
 		}
 		var updated domain.File
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&updated); err != nil {
-			return nil, fmt.Errorf("decode peer receive-blob response: %w", err)
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&updated)
+		_ = resp.Body.Close()
+		if decErr != nil {
+			return nil, fmt.Errorf("decode peer receive-blob response: %w", decErr)
 		}
 		// Record new replica locally and gossip to remaining peers
 		file.Replicas = domain.MergeReplicas(file.Replicas, updated.Replicas)
@@ -328,6 +484,13 @@ func (s *CatalogService) ReceiveBlob(ctx context.Context, meta ReceiveBlobMeta, 
 	if !domain.IsValidUUID(f.ID) || !domain.IsValidUUID(f.OwnerID) {
 		return nil, domain.NewValidationError("file", "invalid file or owner UUID")
 	}
+	f.Name = sanitizeMeshFilename(f.Name, "")
+	if f.Name == "" {
+		return nil, domain.NewValidationError("name", "must be a valid non-empty filename")
+	}
+	f.FolderPath = sanitizeMeshFolderPath(f.FolderPath)
+	f.ContentType = stripMeshControlChars(f.ContentType, 255)
+	f.Description = stripMeshControlChars(f.Description, 2000)
 	if f.Size < 0 {
 		return nil, domain.NewValidationError("size", "must be non-negative")
 	}
@@ -448,11 +611,26 @@ func (s *CatalogService) ReceiveBlob(ctx context.Context, meta ReceiveBlobMeta, 
 
 // ProxyDownload transparently streams a remote peer's file (preserving HTTP Range / 206 / 416)
 // when the file's metadata exists locally via mesh catalog but the blob resides on a paired peer.
+// Enforces TLS non-downgrade, refuses redirects, strips active Content-Type/Content-Disposition from peers,
+// and forces nosniff + sandbox CSP to prevent cross-node Stored XSS.
 func (s *CatalogService) ProxyDownload(ctx context.Context, w http.ResponseWriter, r *http.Request, actorID string, file *domain.File) error {
-	if s.pairing == nil || s.pairing.Peers() == nil || s.registry == nil {
+	if s.pairing == nil || s.pairing.Peers() == nil || s.registry == nil || file == nil {
 		return domain.ErrNotFound
 	}
+	allowLoop := s.allowLoopback()
 	selfID := s.registry.Self().NodeID
+
+	safeName := sanitizeMeshFilename(file.Name, "")
+	if safeName == "" {
+		if domain.IsValidUUID(file.ID) {
+			safeName = file.ID
+		} else {
+			safeName = "download.bin"
+		}
+	}
+	wantsInline := r != nil && r.URL != nil &&
+		(strings.HasPrefix(r.URL.Path, "/api/v1/stream/") || r.URL.Query().Get("preview") == "1")
+
 	for _, repNodeID := range file.Replicas {
 		if repNodeID == "" || strings.EqualFold(repNodeID, selfID) {
 			continue
@@ -461,21 +639,27 @@ func (s *CatalogService) ProxyDownload(ctx context.Context, w http.ResponseWrite
 		if err != nil {
 			continue
 		}
-		client := NewPeerHTTPClient(peer.CACertPEM, 5*time.Minute)
-		for _, base := range orderedDialURLs(peer.BaseURLs) {
+		dialURLs := orderedDialURLsForPeer(*peer, allowLoop)
+		if len(dialURLs) == 0 {
+			continue
+		}
+		client := newPeerHTTPClientWithLoopback(peer.CACertPEM, 5*time.Minute, allowLoop)
+		for _, base := range dialURLs {
 			target := strings.TrimRight(base, "/") + "/api/v1/mesh/rpc/files/" + file.ID + "/download"
-			method := r.Method
-			if method != http.MethodHead {
-				method = http.MethodGet
+			method := http.MethodGet
+			if r != nil && r.Method == http.MethodHead {
+				method = http.MethodHead
 			}
 			req, err := http.NewRequestWithContext(ctx, method, target, nil)
 			if err != nil {
 				continue
 			}
 			req.Header.Set(HeaderActorID, actorID)
-			for _, hdr := range []string{"Range", "If-Range", "X-File-Passphrase", "X-PQC-Decap-Key"} {
-				if v := r.Header.Get(hdr); v != "" {
-					req.Header.Set(hdr, v)
+			if r != nil {
+				for _, hdr := range []string{"Range", "If-Range", "X-File-Passphrase", "X-PQC-Decap-Key"} {
+					if v := r.Header.Get(hdr); v != "" {
+						req.Header.Set(hdr, v)
+					}
 				}
 			}
 			if err := SignPeerRequest(s.pairing.Signer(), req, nil, s.pairing.Now()); err != nil {
@@ -485,14 +669,37 @@ func (s *CatalogService) ProxyDownload(ctx context.Context, w http.ResponseWrite
 			if err != nil {
 				continue
 			}
+			// Never proxy or follow 3xx redirect responses from peers (prevents SSRF & open-redirect leaks).
+			if resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.StatusCode != http.StatusNotModified {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				continue
+			}
 			defer resp.Body.Close()
 
-			for _, hdr := range []string{"Content-Type", "Content-Disposition", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Cache-Control"} {
-				if v := resp.Header.Get(hdr); v != "" {
+			for _, hdr := range []string{"Content-Length", "Content-Range", "Accept-Ranges", "ETag"} {
+				if v := stripMeshControlChars(resp.Header.Get(hdr), 512); v != "" {
 					w.Header().Set(hdr, v)
 				}
 			}
+
+			dispType := "attachment"
+			outCT := "application/octet-stream"
+			if safeCT, ok := safePassiveProxyMIME(resp.Header.Get("Content-Type"), file.ContentType, safeName); ok {
+				outCT = safeCT
+				if wantsInline {
+					dispType = "inline"
+				}
+			}
+			disp := mime.FormatMediaType(dispType, map[string]string{"filename": safeName})
+			if disp == "" {
+				disp = "attachment"
+			}
+			w.Header().Set("Content-Type", outCT)
+			w.Header().Set("Content-Disposition", disp)
+			w.Header().Set("Content-Security-Policy", proxyDownloadCSP)
 			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("X-GoShare-Served-By", peer.NodeID)
 			w.WriteHeader(resp.StatusCode)
 			if method != http.MethodHead {
@@ -594,9 +801,13 @@ func (s *CatalogService) applyPayload(ctx context.Context, payload CatalogSyncPa
 		if deleted && !f.UpdatedAt.After(deletedAt) {
 			continue
 		}
-		// Never trust StorageKey/WrappedDEK from remote metadata gossip.
+		// Never trust StorageKey/WrappedDEK or unsanitized path/filename fields from remote metadata gossip.
 		f.StorageKey = ""
 		f.WrappedDEK = nil
+		f.Name = sanitizeMeshFilename(f.Name, f.ID)
+		f.FolderPath = sanitizeMeshFolderPath(f.FolderPath)
+		f.ContentType = stripMeshControlChars(f.ContentType, 255)
+		f.Description = stripMeshControlChars(f.Description, 2000)
 		if err := s.files.UpsertMeshMetadata(ctx, &f); err != nil {
 			return err
 		}

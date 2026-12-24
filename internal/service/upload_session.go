@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -77,6 +79,7 @@ type UploadSessionService interface {
 type UploadSessionManager struct {
 	mu             sync.Mutex
 	stagingDir     string
+	root           *os.Root
 	fileSvc        *FileService
 	maxUploadBytes int64
 	ttl            time.Duration
@@ -95,14 +98,29 @@ func NewUploadSessionManager(stagingDir string, fileSvc *FileService, maxUploadB
 	if err != nil {
 		return nil, fmt.Errorf("resolve staging directory: %w", err)
 	}
-	if err := os.MkdirAll(absDir, 0o750); err != nil {
-		return nil, fmt.Errorf("create staging directory: %w", err)
+	if isPredictableSharedTempStagingDir(absDir) {
+		absDir, err = os.MkdirTemp("", "go-share-staging-*")
+		if err != nil {
+			return nil, fmt.Errorf("create private temp staging directory: %w", err)
+		}
+	} else {
+		if err := ensurePrivateStagingDir(absDir); err != nil {
+			return nil, err
+		}
+	}
+	if err := validatePrivateStagingDir(absDir); err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(absDir)
+	if err != nil {
+		return nil, fmt.Errorf("open staging directory root: %w", err)
 	}
 	if ttl <= 0 {
 		ttl = DefaultUploadSessionTTL
 	}
 	m := &UploadSessionManager{
 		stagingDir:     absDir,
+		root:           root,
 		fileSvc:        fileSvc,
 		maxUploadBytes: maxUploadBytes,
 		ttl:            ttl,
@@ -112,6 +130,172 @@ func NewUploadSessionManager(stagingDir string, fileSvc *FileService, maxUploadB
 	}
 	m.recoverFromDisk()
 	return m, nil
+}
+
+func isPredictableSharedTempStagingDir(absDir string) bool {
+	clean := filepath.Clean(absDir)
+	candidates := []string{
+		filepath.Clean(filepath.Join(os.TempDir(), "go-share-staging")),
+		"/tmp/go-share-staging",
+		"/private/tmp/go-share-staging",
+		"/var/tmp/go-share-staging",
+	}
+	for _, c := range candidates {
+		if clean == c {
+			return true
+		}
+	}
+	return false
+}
+
+func ensurePrivateStagingDir(absDir string) error {
+	if lfi, err := os.Lstat(absDir); err == nil {
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("upload staging path %q must not be a symbolic link", absDir)
+		}
+		if !lfi.IsDir() {
+			return fmt.Errorf("upload staging path %q is not a directory", absDir)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("lstat staging directory: %w", err)
+	}
+	if err := os.MkdirAll(absDir, 0o700); err != nil {
+		return fmt.Errorf("create staging directory: %w", err)
+	}
+	return nil
+}
+
+func validatePrivateStagingDir(absDir string) error {
+	lfi, err := os.Lstat(absDir)
+	if err != nil {
+		return fmt.Errorf("inspect staging directory: %w", err)
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("upload staging path %q must not be a symbolic link", absDir)
+	}
+	if !lfi.IsDir() {
+		return fmt.Errorf("upload staging path %q is not a directory", absDir)
+	}
+	if !isOwnedByCurrentProcessUser(lfi) {
+		return fmt.Errorf("upload staging directory %q is not owned by the current user", absDir)
+	}
+	if runtime.GOOS != "windows" && lfi.Mode().Perm()&0o077 != 0 {
+		if err := os.Chmod(absDir, 0o700); err != nil {
+			return fmt.Errorf("tighten staging directory permissions: %w", err)
+		}
+		lfi2, err := os.Lstat(absDir)
+		if err != nil {
+			return fmt.Errorf("re-verify staging directory: %w", err)
+		}
+		if !os.SameFile(lfi, lfi2) || lfi2.Mode()&os.ModeSymlink != 0 || !lfi2.IsDir() {
+			return fmt.Errorf("staging directory %q changed unexpectedly during permission hardening", absDir)
+		}
+		if lfi2.Mode().Perm()&0o077 != 0 {
+			return fmt.Errorf("staging directory %q has insecure permissions %04o", absDir, lfi2.Mode().Perm())
+		}
+	}
+	return nil
+}
+
+func isOwnedByCurrentProcessUser(fi os.FileInfo) bool {
+	if runtime.GOOS == "windows" || fi == nil || fi.Sys() == nil {
+		return true
+	}
+	euid := os.Geteuid()
+	if euid < 0 {
+		return true
+	}
+	v := reflect.ValueOf(fi.Sys())
+	if v.Kind() == reflect.Ptr && !v.IsNil() {
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return true
+	}
+	uidField := v.FieldByName("Uid")
+	if !uidField.IsValid() {
+		return true
+	}
+	switch uidField.Kind() {
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return uidField.Uint() == uint64(euid)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return uidField.Int() == int64(euid)
+	default:
+		return true
+	}
+}
+
+func hasMultipleHardlinks(fi os.FileInfo) bool {
+	if runtime.GOOS == "windows" || fi == nil || fi.Sys() == nil {
+		return false
+	}
+	v := reflect.ValueOf(fi.Sys())
+	if v.Kind() == reflect.Ptr && !v.IsNil() {
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return false
+	}
+	nlinkField := v.FieldByName("Nlink")
+	if !nlinkField.IsValid() {
+		return false
+	}
+	switch nlinkField.Kind() {
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return nlinkField.Uint() > 1
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return nlinkField.Int() > 1
+	default:
+		return false
+	}
+}
+
+func validateRegularStagingFileInfo(fi os.FileInfo) error {
+	if fi == nil {
+		return errors.New("missing staging file info")
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return errors.New("staging file must not be a symbolic link")
+	}
+	if !fi.Mode().IsRegular() {
+		return errors.New("staging file must be a regular file")
+	}
+	if !isOwnedByCurrentProcessUser(fi) {
+		return errors.New("staging file is not owned by the current user")
+	}
+	if hasMultipleHardlinks(fi) {
+		return errors.New("staging file must not have multiple hard links")
+	}
+	return nil
+}
+
+func (m *UploadSessionManager) openExistingStagingFile(relName string, flag int) (*os.File, os.FileInfo, error) {
+	lfi, err := m.root.Lstat(relName)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := validateRegularStagingFileInfo(lfi); err != nil {
+		return nil, nil, err
+	}
+	f, err := m.root.OpenFile(relName, flag, 0o600)
+	if err != nil {
+		return nil, nil, err
+	}
+	ffi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if err := validateRegularStagingFileInfo(ffi); err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !os.SameFile(lfi, ffi) {
+		_ = f.Close()
+		return nil, nil, errors.New("staging file changed unexpectedly during open")
+	}
+	return f, ffi, nil
 }
 
 // SetClock overrides the time source (intended for deterministic tests).
@@ -129,34 +313,55 @@ func (m *UploadSessionManager) recoverFromDisk() {
 		return
 	}
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".meta.json") {
+		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".meta.json") {
 			continue
 		}
-		metaPath := filepath.Join(m.stagingDir, entry.Name())
-		raw, err := os.ReadFile(metaPath)
+		mf, _, err := m.openExistingStagingFile(entry.Name(), os.O_RDONLY)
 		if err != nil {
+			continue
+		}
+		raw, rErr := io.ReadAll(io.LimitReader(mf, 1<<20))
+		_ = mf.Close()
+		if rErr != nil {
 			continue
 		}
 		var sess UploadSession
 		if err := json.Unmarshal(raw, &sess); err != nil || !domain.IsValidUUID(sess.ID) {
 			continue
 		}
-		// Sync exact offset from the physical .part file on disk to recover cleanly from mid-write crashes.
-		if fi, err := os.Stat(m.partPath(sess.ID)); err == nil {
-			sess.Offset = fi.Size()
-		} else {
+		if entry.Name() != m.metaName(sess.ID) {
+			continue
+		}
+		// Sync exact offset from the verified regular .part file on disk (rejecting symlinks/hardlinks/FIFOs).
+		partInfo, pErr := m.root.Lstat(m.partName(sess.ID))
+		if pErr == nil {
+			if err := validateRegularStagingFileInfo(partInfo); err != nil {
+				continue
+			}
+			sess.Offset = partInfo.Size()
+		} else if errors.Is(pErr, os.ErrNotExist) {
 			sess.Offset = 0
+		} else {
+			continue
 		}
 		m.sessions[sess.ID] = &sess
 	}
 }
 
+func (m *UploadSessionManager) partName(sessionID string) string {
+	return sessionID + ".part"
+}
+
+func (m *UploadSessionManager) metaName(sessionID string) string {
+	return sessionID + ".meta.json"
+}
+
 func (m *UploadSessionManager) partPath(sessionID string) string {
-	return filepath.Join(m.stagingDir, sessionID+".part")
+	return filepath.Join(m.stagingDir, m.partName(sessionID))
 }
 
 func (m *UploadSessionManager) metaPath(sessionID string) string {
-	return filepath.Join(m.stagingDir, sessionID+".meta.json")
+	return filepath.Join(m.stagingDir, m.metaName(sessionID))
 }
 
 func (m *UploadSessionManager) saveMetaLocked(sess *UploadSession) error {
@@ -164,19 +369,50 @@ func (m *UploadSessionManager) saveMetaLocked(sess *UploadSession) error {
 	if err != nil {
 		return err
 	}
-	tmp := m.metaPath(sess.ID) + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.CreateTemp(m.stagingDir, ".meta-*.tmp")
+	if err != nil {
 		return err
 	}
-	_ = os.Remove(m.metaPath(sess.ID))
-	if err := os.Rename(tmp, m.metaPath(sess.ID)); err != nil {
-		_ = os.Remove(tmp)
+	tmpPath := f.Name()
+	tmpBase := filepath.Base(tmpPath)
+	closed := false
+	cleanup := true
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+		if cleanup {
+			_ = m.root.Remove(tmpBase)
+		}
+	}()
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(0o600); err != nil {
+			return err
+		}
+	}
+	if _, err := f.Write(raw); err != nil {
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	closed = true
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := m.root.Rename(tmpBase, m.metaName(sess.ID)); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }
 
 func (m *UploadSessionManager) removeFiles(sessionID string) {
+	if m.root != nil {
+		_ = m.root.Remove(m.partName(sessionID))
+		_ = m.root.Remove(m.metaName(sessionID))
+		return
+	}
 	_ = os.Remove(m.partPath(sessionID))
 	_ = os.Remove(m.metaPath(sessionID))
 }
@@ -269,7 +505,7 @@ func (m *UploadSessionManager) Create(ctx context.Context, ownerID string, req C
 		CreatedAt:      now,
 	}
 
-	f, err := os.OpenFile(m.partPath(id), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := m.root.OpenFile(m.partName(id), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("create upload staging file: %w", err)
 	}
@@ -327,7 +563,7 @@ func (m *UploadSessionManager) AppendChunk(ctx context.Context, ownerID, session
 	}
 	startOffset := sess.Offset
 	remaining := sess.TotalSize - startOffset
-	partFile := m.partPath(sessionID)
+	partName := m.partName(sessionID)
 	m.inFlight[sessionID] = true
 	m.mu.Unlock()
 
@@ -347,7 +583,7 @@ func (m *UploadSessionManager) AppendChunk(ctx context.Context, ownerID, session
 				panic(rec)
 			}
 		}()
-		f, openErr := os.OpenFile(partFile, os.O_WRONLY, 0o600)
+		f, _, openErr := m.openExistingStagingFile(partName, os.O_WRONLY)
 		if openErr != nil {
 			ioErr = fmt.Errorf("open staging file: %w", openErr)
 			return
@@ -430,7 +666,7 @@ func (m *UploadSessionManager) Complete(ctx context.Context, ownerID, sessionID,
 		return nil, domain.NewValidationError("upload", fmt.Sprintf("upload incomplete: received %d of %d bytes", got, want))
 	}
 	snap := cloneSession(sess)
-	partFile := m.partPath(sessionID)
+	partName := m.partName(sessionID)
 	m.inFlight[sessionID] = true
 	m.mu.Unlock()
 
@@ -440,9 +676,13 @@ func (m *UploadSessionManager) Complete(ctx context.Context, ownerID, sessionID,
 		m.mu.Unlock()
 	}()
 
-	f, err := os.Open(partFile)
+	f, fi, err := m.openExistingStagingFile(partName, os.O_RDONLY)
 	if err != nil {
 		return nil, fmt.Errorf("open staged upload for finalization: %w", err)
+	}
+	if fi.Size() != snap.TotalSize {
+		_ = f.Close()
+		return nil, domain.NewValidationError("upload", fmt.Sprintf("staged upload size mismatch: expected %d bytes, found %d", snap.TotalSize, fi.Size()))
 	}
 	uploaded, upErr := m.fileSvc.Upload(ctx, UploadInput{
 		OwnerID:        snap.OwnerID,

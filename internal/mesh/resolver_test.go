@@ -144,8 +144,12 @@ func startTaggedTLSServer(t *testing.T, bundle testCertBundle, tag string) strin
 }
 
 func TestLocalFirstResolverSelectsLANWithin50ms(t *testing.T) {
-	lanAddr := startTaggedEchoServer(t, "LAN_OK")
-	ovAddr := startTaggedEchoServer(t, "OVERLAY_OK")
+	lanListener := startTaggedEchoServer(t, "LAN_OK")
+	ovListener := startTaggedEchoServer(t, "OVERLAY_OK")
+	const (
+		lanAddr = "192.168.10.10:8443"
+		ovAddr  = "100.80.10.10:8443"
+	)
 
 	signer, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
 	if err != nil {
@@ -180,10 +184,13 @@ func TestLocalFirstResolverSelectsLANWithin50ms(t *testing.T) {
 				defer timer.Stop()
 				select {
 				case <-timer.C:
-					return rawDialer.DialContext(ctx, network, addr)
+					return rawDialer.DialContext(ctx, network, lanListener)
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				}
+			}
+			if addr == ovAddr {
+				return rawDialer.DialContext(ctx, network, ovListener)
 			}
 			return rawDialer.DialContext(ctx, network, addr)
 		}),
@@ -210,9 +217,12 @@ func TestLocalFirstResolverSelectsLANWithin50ms(t *testing.T) {
 }
 
 func TestLocalFirstResolverFailsOverToOverlayAt150msWhenLANBlackholes(t *testing.T) {
-	ovAddr := startTaggedEchoServer(t, "OVERLAY_OK")
-	blackholeLAN1 := "192.0.2.10:8443"
-	blackholeLAN2 := "192.0.2.11:8443"
+	ovListener := startTaggedEchoServer(t, "OVERLAY_OK")
+	const (
+		ovAddr        = "100.80.10.20:8443"
+		blackholeLAN1 = "192.168.99.10:8443"
+		blackholeLAN2 = "192.168.99.11:8443"
+	)
 
 	signer, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
 	if err != nil {
@@ -246,6 +256,9 @@ func TestLocalFirstResolverFailsOverToOverlayAt150msWhenLANBlackholes(t *testing
 				<-ctx.Done()
 				return nil, ctx.Err()
 			}
+			if addr == ovAddr {
+				return rawDialer.DialContext(ctx, network, ovListener)
+			}
 			return rawDialer.DialContext(ctx, network, addr)
 		}),
 	)
@@ -275,10 +288,24 @@ func TestLocalFirstResolverCertPinningBothPaths(t *testing.T) {
 	legit := makeTestCertBundle(t, alias)
 	rogue := makeTestCertBundle(t, alias)
 
-	legitLANAddr := startTaggedTLSServer(t, legit, "LEGIT_LAN")
-	legitOverlayAddr := startTaggedTLSServer(t, legit, "LEGIT_OVERLAY")
-	rogueLANAddr := startTaggedTLSServer(t, rogue, "ROGUE_LAN")
-	rogueOverlayAddr := startTaggedTLSServer(t, rogue, "ROGUE_OVERLAY")
+	legitLANListener := startTaggedTLSServer(t, legit, "LEGIT_LAN")
+	legitOverlayListener := startTaggedTLSServer(t, legit, "LEGIT_OVERLAY")
+	rogueLANListener := startTaggedTLSServer(t, rogue, "ROGUE_LAN")
+	rogueOverlayListener := startTaggedTLSServer(t, rogue, "ROGUE_OVERLAY")
+
+	const (
+		legitLANAddr     = "192.168.10.21:8443"
+		legitOverlayAddr = "100.80.10.21:8443"
+		rogueLANAddr     = "192.168.10.22:8443"
+		rogueOverlayAddr = "100.80.10.22:8443"
+		blackholeLANAddr = "192.168.10.99:8443"
+	)
+	addrMap := map[string]string{
+		legitLANAddr:     legitLANListener,
+		legitOverlayAddr: legitOverlayListener,
+		rogueLANAddr:     rogueLANListener,
+		rogueOverlayAddr: rogueOverlayListener,
+	}
 
 	// Trust BOTH CAs in RootCAs so standard x509 verification alone would accept rogue!
 	// Only LocalFirstResolver's CertSHA256 pin blocks the rogue server.
@@ -315,17 +342,20 @@ func TestLocalFirstResolverCertPinningBothPaths(t *testing.T) {
 		opts := []ResolverOption{
 			WithLANTimeout(80 * time.Millisecond),
 			WithOverlayTimeout(2 * time.Second),
-		}
-		if blackholeLAN {
-			opts = append(opts, WithDialFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
-				for _, la := range lanAddrs {
-					if addr == la {
-						<-ctx.Done()
-						return nil, ctx.Err()
+			WithDialFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if blackholeLAN {
+					for _, la := range lanAddrs {
+						if addr == la {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
 					}
 				}
+				if target, ok := addrMap[addr]; ok {
+					return rawDialer.DialContext(ctx, network, target)
+				}
 				return rawDialer.DialContext(ctx, network, addr)
-			}))
+			}),
 		}
 		resolver := NewLocalFirstResolver(store, opts...)
 		tr := &http.Transport{
@@ -366,7 +396,7 @@ func TestLocalFirstResolverCertPinningBothPaths(t *testing.T) {
 			}
 
 			// 3. Legit WAN overlay (with LAN blackholed) passes.
-			ovClient, ovResolver := makeClient(t, []string{"192.0.2.99:8443"}, []string{legitOverlayAddr}, p.hash, true)
+			ovClient, ovResolver := makeClient(t, []string{blackholeLANAddr}, []string{legitOverlayAddr}, p.hash, true)
 			resp, err = ovClient.Get("https://" + alias + ":8443/ping")
 			if err != nil {
 				t.Fatalf("legit overlay GET failed: %v", err)
@@ -378,7 +408,7 @@ func TestLocalFirstResolverCertPinningBothPaths(t *testing.T) {
 			}
 
 			// 4. Rogue WAN overlay fails with ErrCertPinMismatch.
-			rogueOvClient, _ := makeClient(t, []string{"192.0.2.99:8443"}, []string{rogueOverlayAddr}, p.hash, true)
+			rogueOvClient, _ := makeClient(t, []string{blackholeLANAddr}, []string{rogueOverlayAddr}, p.hash, true)
 			if _, err := rogueOvClient.Get("https://" + alias + ":8443/ping"); !errors.Is(err, ErrCertPinMismatch) {
 				t.Fatalf("expected ErrCertPinMismatch on rogue overlay cert, got %v", err)
 			}
@@ -388,21 +418,29 @@ func TestLocalFirstResolverCertPinningBothPaths(t *testing.T) {
 
 func TestLocalFirstResolverMDNSFallbackAndNonLocalPassthrough(t *testing.T) {
 	directAddr := startTaggedEchoServer(t, "DIRECT_OK")
-	mdnsAddr := startTaggedEchoServer(t, "MDNS_LAN_OK")
-	_, mdnsPortStr, _ := net.SplitHostPort(mdnsAddr)
+	mdnsListener := startTaggedEchoServer(t, "MDNS_LAN_OK")
+	_, mdnsPortStr, _ := net.SplitHostPort(mdnsListener)
 	var mdnsPort uint16
 	_, _ = fmt.Sscanf(mdnsPortStr, "%d", &mdnsPort)
+	mdnsLANTarget := net.JoinHostPort("192.168.10.55", mdnsPortStr)
+	rawDialer := &net.Dialer{Timeout: 2 * time.Second}
 
 	resolver := NewLocalFirstResolver(
 		NewPeerDirectoryStore(""),
 		WithLANTimeout(150*time.Millisecond),
 		WithMDNSFallback(true),
+		WithDialFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == mdnsLANTarget {
+				return rawDialer.DialContext(ctx, network, mdnsListener)
+			}
+			return rawDialer.DialContext(ctx, network, addr)
+		}),
 		WithBrowseFunc(func(ctx context.Context, serviceType string, timeout time.Duration) ([]mdns.DiscoveredPeer, error) {
 			return []mdns.DiscoveredPeer{{
 				InstanceName: "studio",
 				Hostname:     "goshare-mdns.local",
 				Port:         mdnsPort,
-				Addrs:        []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+				Addrs:        []netip.Addr{netip.MustParseAddr("192.168.10.55")},
 			}}, nil
 		}),
 	)
@@ -436,8 +474,14 @@ func TestLocalFirstResolverMDNSFallbackAndNonLocalPassthrough(t *testing.T) {
 }
 
 func TestLocalFirstResolverConcurrentDialsRace(t *testing.T) {
-	lanAddr := startTaggedEchoServer(t, "LAN_RACE_OK")
-	ovAddr := startTaggedEchoServer(t, "OV_RACE_OK")
+	lanListener := startTaggedEchoServer(t, "LAN_RACE_OK")
+	ovListener := startTaggedEchoServer(t, "OV_RACE_OK")
+	const (
+		deadLAN = "192.168.10.1:8443"
+		lanAddr = "192.168.10.2:8443"
+		ovAddr  = "100.80.10.2:8443"
+	)
+	rawDialer := &net.Dialer{Timeout: 2 * time.Second}
 
 	signer, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
 	if err != nil {
@@ -448,7 +492,7 @@ func TestLocalFirstResolverConcurrentDialsRace(t *testing.T) {
 	rec := PeerDirectoryRecord{
 		NodeID:       signer.KeyID(),
 		LocalAlias:   "goshare-race.local",
-		LANAddrs:     []string{"127.0.0.1:1", lanAddr}, // one refused + one healthy raced concurrently
+		LANAddrs:     []string{deadLAN, lanAddr}, // one refused + one healthy raced concurrently
 		OverlayAddrs: []string{ovAddr},
 		IssuedAt:     time.Now().UTC(),
 		ExpiresAt:    time.Now().UTC().Add(time.Hour),
@@ -460,7 +504,22 @@ func TestLocalFirstResolverConcurrentDialsRace(t *testing.T) {
 		t.Fatalf("Upsert: %v", err)
 	}
 
-	resolver := NewLocalFirstResolver(store, WithLANTimeout(150*time.Millisecond))
+	resolver := NewLocalFirstResolver(
+		store,
+		WithLANTimeout(150*time.Millisecond),
+		WithDialFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			switch addr {
+			case deadLAN:
+				return rawDialer.DialContext(ctx, network, "127.0.0.1:1")
+			case lanAddr:
+				return rawDialer.DialContext(ctx, network, lanListener)
+			case ovAddr:
+				return rawDialer.DialContext(ctx, network, ovListener)
+			default:
+				return rawDialer.DialContext(ctx, network, addr)
+			}
+		}),
+	)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 12; i++ {
@@ -499,7 +558,9 @@ func TestLocalFirstResolverRejectsUnverifiedPeerCert1CAPinInjection(t *testing.T
 		leafCert: rogue.leafCert,
 		tlsCert:  injectedCert,
 	}
-	attackerAddr := startTaggedTLSServer(t, injectedBundle, "ATTACKER_MITM")
+	attackerListener := startTaggedTLSServer(t, injectedBundle, "ATTACKER_MITM")
+	const attackerAddr = "192.168.10.66:8443"
+	rawDialer := &net.Dialer{Timeout: 2 * time.Second}
 
 	// Standard x509 chain verification trusts rogue.caPEM (simulating a system CA).
 	roots := x509.NewCertPool()
@@ -527,7 +588,16 @@ func TestLocalFirstResolverRejectsUnverifiedPeerCert1CAPinInjection(t *testing.T
 		t.Fatalf("Upsert: %v", err)
 	}
 
-	resolver := NewLocalFirstResolver(store, WithLANTimeout(150*time.Millisecond))
+	resolver := NewLocalFirstResolver(
+		store,
+		WithLANTimeout(150*time.Millisecond),
+		WithDialFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == attackerAddr {
+				return rawDialer.DialContext(ctx, network, attackerListener)
+			}
+			return rawDialer.DialContext(ctx, network, addr)
+		}),
+	)
 	tr := &http.Transport{
 		DialContext:     resolver.DialContext,
 		TLSClientConfig: resolver.TLSConfig(&tls.Config{RootCAs: roots}),
@@ -560,7 +630,9 @@ func TestLocalFirstResolverRejectsUnverifiedPeerCert1CAPinInjection(t *testing.T
 func TestLocalFirstResolverEmptyCertSHA256FailsClosed(t *testing.T) {
 	const alias = "goshare-empty-pin.local"
 	legit := makeTestCertBundle(t, alias)
-	lanAddr := startTaggedTLSServer(t, legit, "SHOULD_FAIL_CLOSED")
+	lanListener := startTaggedTLSServer(t, legit, "SHOULD_FAIL_CLOSED")
+	const lanAddr = "192.168.10.77:8443"
+	rawDialer := &net.Dialer{Timeout: 2 * time.Second}
 
 	roots := x509.NewCertPool()
 	roots.AppendCertsFromPEM(legit.caPEM)
@@ -586,7 +658,16 @@ func TestLocalFirstResolverEmptyCertSHA256FailsClosed(t *testing.T) {
 		t.Fatalf("Upsert: %v", err)
 	}
 
-	resolver := NewLocalFirstResolver(store, WithLANTimeout(150*time.Millisecond))
+	resolver := NewLocalFirstResolver(
+		store,
+		WithLANTimeout(150*time.Millisecond),
+		WithDialFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == lanAddr {
+				return rawDialer.DialContext(ctx, network, lanListener)
+			}
+			return rawDialer.DialContext(ctx, network, addr)
+		}),
+	)
 	tr := &http.Transport{
 		DialContext:     resolver.DialContext,
 		TLSClientConfig: resolver.TLSConfig(&tls.Config{RootCAs: roots}),

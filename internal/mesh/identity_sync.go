@@ -112,9 +112,14 @@ func (s *IdentitySyncService) HandleSyncUsers(ctx context.Context, incoming []Us
 }
 
 // SyncUsersWithPeer performs a signed ML-DSA-87 bidirectional user sync with a single paired peer.
+// Strictly refuses cleartext HTTP whenever the peer has a pinned CA or TLS endpoint.
 func (s *IdentitySyncService) SyncUsersWithPeer(ctx context.Context, peer domain.TrustedPeer) error {
 	if s.pairing == nil || s.pairing.Signer() == nil {
 		return nil
+	}
+	allowLoop := s.pairing.allowLoopback()
+	if peerRequiresHTTPS(peer) && len(orderedDialURLsForPeer(peer, allowLoop)) == 0 {
+		return fmt.Errorf("refusing user identity sync with TLS-paired peer %s without valid https:// URLs", peer.NodeID)
 	}
 	localRecs, err := s.exportLocalRecords(ctx)
 	if err != nil {
@@ -140,6 +145,7 @@ func (s *IdentitySyncService) SyncUsersWithPeer(ctx context.Context, peer domain
 }
 
 // BroadcastUser pushes a newly registered or updated user record to all currently paired peers.
+// Strictly skips any TLS-paired peer whose BaseURLs lack a valid https:// endpoint.
 func (s *IdentitySyncService) BroadcastUser(ctx context.Context, user domain.User) {
 	if s.pairing == nil || s.pairing.Peers() == nil {
 		return
@@ -148,12 +154,19 @@ func (s *IdentitySyncService) BroadcastUser(ctx context.Context, user domain.Use
 	if err != nil || len(peers) == 0 {
 		return
 	}
+	allowLoop := s.pairing.allowLoopback()
 	rec := s.buildRecord(ctx, user)
 	body, err := json.Marshal(UserSyncPayload{Users: []UserSyncRecord{rec}})
 	if err != nil {
 		return
 	}
 	for _, peer := range peers {
+		if peerRequiresHTTPS(peer) && len(orderedDialURLsForPeer(peer, allowLoop)) == 0 {
+			if s.logger != nil {
+				s.logger.Warn("refusing user identity gossip to TLS-paired peer without valid https:// URLs", "peer_id", peer.NodeID)
+			}
+			continue
+		}
 		resp, err := DoSignedPeerJSON(ctx, s.pairing.Signer(), peer, http.MethodPost, "/api/v1/mesh/sync/users", body, s.pairing.Now())
 		if err != nil {
 			if s.logger != nil {

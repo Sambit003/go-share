@@ -132,21 +132,36 @@ func (s *PairingService) SetCACertProvider(fn func() []byte) {
 	s.mu.Unlock()
 }
 
-// CACertPEM returns a copy of this node's active HTTPS Mesh Root CA certificate PEM (if enabled).
+// CACertPEM returns a copy of this node's active HTTPS Mesh Root CA certificate PEM (if enabled and valid).
 func (s *PairingService) CACertPEM() []byte {
 	s.mu.Lock()
 	provider := s.caCertProvider
 	fallback := s.caCertPEM
 	s.mu.Unlock()
 	if provider != nil {
-		if live := provider(); len(live) > 0 {
+		if live := provider(); isValidCertPEM(live) {
 			return append([]byte(nil), live...)
 		}
 	}
-	if len(fallback) == 0 {
+	if !isValidCertPEM(fallback) {
 		return nil
 	}
 	return append([]byte(nil), fallback...)
+}
+
+func (s *PairingService) allowLoopback() bool {
+	var signerID string
+	if s.signer != nil {
+		signerID = s.signer.KeyID()
+	}
+	if s.registry != nil && s.registry.allowLoopback() {
+		return true
+	}
+	return isLoopbackTestAllowed(signerID)
+}
+
+func (s *PairingService) isSafePeerURL(raw string) bool {
+	return isSafePeerBaseURLWithLoopback(raw, s.allowLoopback())
 }
 
 // SetCABootstrapPort overrides the plain-HTTP /ca.crt bootstrap port used during HTTPS peer pairing (intended for tests).
@@ -249,8 +264,9 @@ func (s *PairingService) StartPairing(ctx context.Context, ttlSeconds int64) (*P
 	s.mu.Unlock()
 
 	self := s.registry.Self()
+	allowLoop := s.allowLoopback()
 	primaryURL := ""
-	if dial := orderedDialURLs(self.URLs); len(dial) > 0 {
+	if dial := orderedDialURLsWithLoopback(self.URLs, allowLoop); len(dial) > 0 {
 		primaryURL = dial[0]
 	} else if len(self.URLs) > 0 {
 		primaryURL = self.URLs[0]
@@ -329,7 +345,7 @@ func (s *PairingService) CompletePairing(ctx context.Context, req PairingComplet
 	s.offer = nil
 	s.mu.Unlock()
 
-	peer, err := validateAndBuildTrustedPeer(req.Node, req.SigningAlgorithm, req.SigningPublicKey, req.CACertPEM, "", now)
+	peer, err := validateAndBuildTrustedPeer(req.Node, req.SigningAlgorithm, req.SigningPublicKey, req.CACertPEM, "", now, s.allowLoopback())
 	if err != nil {
 		return nil, err
 	}
@@ -352,6 +368,18 @@ func (s *PairingService) CompletePairing(ctx context.Context, req PairingComplet
 	}, nil
 }
 
+func isSixDigitsASCII(s string) bool {
+	if len(s) != 6 {
+		return false
+	}
+	for i := 0; i < 6; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // AcceptPairing initiates outbound mutual pairing from Node B to Node A using Node A's URL and 6-digit code.
 func (s *PairingService) AcceptPairing(ctx context.Context, in AcceptPairingInput) (*domain.TrustedPeer, error) {
 	if err := ctx.Err(); err != nil {
@@ -364,12 +392,23 @@ func (s *PairingService) AcceptPairing(ctx context.Context, in AcceptPairingInpu
 	if peerURL == "" {
 		return nil, domain.NewValidationError("peer_url", "is required")
 	}
-	if !IsSafePeerBaseURL(peerURL) {
-		return nil, domain.NewValidationError("peer_url", "must be a valid LAN http:// or https:// base URL")
+	allowLoop := s.allowLoopback()
+	if !isSafePeerBaseURLWithLoopback(peerURL, allowLoop) {
+		return nil, domain.NewValidationError("peer_url", "must be a valid LAN http:// or https:// base URL (loopback and link-local addresses are rejected)")
 	}
 	code := strings.TrimSpace(in.Code)
-	if len(code) != 6 {
+	if !isSixDigitsASCII(code) {
 		return nil, domain.NewValidationError("code", "must be a 6-digit pairing code")
+	}
+
+	if len(bytes.TrimSpace(in.PeerCACertPEM)) > 0 && !isValidCertPEM(in.PeerCACertPEM) {
+		return nil, domain.NewValidationError("peer_ca_cert_pem", "must be a valid X.509 CA certificate PEM")
+	}
+	// If PeerCACertPEM and ExpectedRootCAFP are both supplied, verify pin before dialing!
+	if len(bytes.TrimSpace(in.PeerCACertPEM)) > 0 && strings.TrimSpace(in.ExpectedRootCAFP) != "" {
+		if err := VerifyExpectedRootCAFP(in.PeerCACertPEM, in.ExpectedRootCAFP); err != nil {
+			return nil, err
+		}
 	}
 
 	self := s.registry.Self()
@@ -384,15 +423,8 @@ func (s *PairingService) AcceptPairing(ctx context.Context, in AcceptPairingInpu
 		return nil, err
 	}
 
-	// If PeerCACertPEM and ExpectedRootCAFP are both supplied, verify pin before dialing!
-	if len(in.PeerCACertPEM) > 0 && strings.TrimSpace(in.ExpectedRootCAFP) != "" {
-		if err := VerifyExpectedRootCAFP(in.PeerCACertPEM, in.ExpectedRootCAFP); err != nil {
-			return nil, err
-		}
-	}
-
 	doPairRequest := func(caPEM []byte) (*http.Response, error) {
-		client := NewPeerHTTPClient(caPEM, 15*time.Second)
+		client := newPeerHTTPClientWithLoopback(caPEM, 15*time.Second, allowLoop)
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, peerURL+"/api/v1/mesh/pair/complete", bytes.NewReader(reqBody))
 		if err != nil {
 			return nil, err
@@ -401,25 +433,38 @@ func (s *PairingService) AcceptPairing(ctx context.Context, in AcceptPairingInpu
 		return client.Do(httpReq)
 	}
 
-	var bootstrappedCA []byte
+	var (
+		bootstrappedCA []byte
+		bootstrappedAtt *CAAttestation
+	)
 	resp, err := doPairRequest(in.PeerCACertPEM)
-	if err != nil && len(in.PeerCACertPEM) == 0 && isUnknownAuthorityError(err) {
+	if err != nil && len(bytes.TrimSpace(in.PeerCACertPEM)) == 0 && isUnknownAuthorityError(err) {
 		s.mu.Lock()
 		bootstrapPort := s.caBootstrapPort
 		s.mu.Unlock()
-		if caPEM, caErr := fetchBootstrapCA(ctx, peerURL, bootstrapPort, 5*time.Second); caErr == nil {
-			// Pin check BEFORE sending the 6-digit pairing code over TLS: defeats 2-legged hostel Wi-Fi MITM!
+		caPEM, att, sigFP, caErr := fetchBootstrapCAWithAttestation(ctx, peerURL, bootstrapPort, 5*time.Second, allowLoop)
+		if caErr == nil {
+			// Pin checks BEFORE sending the 6-digit pairing code over TLS: defeats 2-legged hostel Wi-Fi MITM!
 			if strings.TrimSpace(in.ExpectedRootCAFP) != "" {
 				if pinErr := VerifyExpectedRootCAFP(caPEM, in.ExpectedRootCAFP); pinErr != nil {
 					return nil, pinErr
 				}
 			}
+			if strings.TrimSpace(in.ExpectedFingerprint) != "" && sigFP != "" {
+				if fpErr := VerifyExpectedPQCFP(sigFP, in.ExpectedFingerprint); fpErr != nil {
+					return nil, fpErr
+				}
+			}
 			bootstrappedCA = caPEM
+			bootstrappedAtt = att
 			resp, err = doPairRequest(bootstrappedCA)
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("contact peer %s: %w", peerURL, err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, domain.NewValidationError("peer_url", fmt.Sprintf("timed out contacting peer %s", peerURL))
+		}
+		return nil, domain.NewValidationError("peer_url", fmt.Sprintf("could not verify or connect to peer %s: %v", peerURL, err))
 	}
 	defer resp.Body.Close()
 
@@ -429,29 +474,36 @@ func (s *PairingService) AcceptPairing(ctx context.Context, in AcceptPairingInpu
 	if resp.StatusCode == http.StatusUnauthorized {
 		return nil, domain.ErrInvalidPassphrase
 	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, domain.NewValidationError("peer_url", fmt.Sprintf("peer returned unexpected HTTP redirect (%d); enter the peer's direct HTTPS URL", resp.StatusCode))
+	}
 	if resp.StatusCode != http.StatusOK {
-		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("peer pairing rejected (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(rawErr)))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, domain.NewValidationError("peer_url", fmt.Sprintf("peer pairing rejected (HTTP %d)", resp.StatusCode))
 	}
 
 	var pairResp PairingCompleteResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&pairResp); err != nil {
-		return nil, fmt.Errorf("decode peer pairing response: %w", err)
+		return nil, domain.NewValidationError("peer_url", "invalid pairing response from peer")
 	}
 
-	// Capture final reachable origin (e.g. if http://:8080 308-redirected to https://:8443).
-	effectiveURL := peerURL
-	if resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.Host != "" {
-		effectiveURL = resp.Request.URL.Scheme + "://" + resp.Request.URL.Host
-	}
-	pairResp.Node.URLs = prependUniqueURL(effectiveURL, pairResp.Node.URLs)
+	pairResp.Node.URLs = prependUniqueURL(peerURL, pairResp.Node.URLs)
 
 	pinnedCA := pairResp.CACertPEM
+	if len(bytes.TrimSpace(pinnedCA)) > 0 && !isValidCertPEM(pinnedCA) {
+		pinnedCA = nil
+	}
 	if len(pinnedCA) == 0 && len(bootstrappedCA) > 0 {
 		pinnedCA = bootstrappedCA
 	}
+	if len(bytes.TrimSpace(in.PeerCACertPEM)) > 0 {
+		if len(pinnedCA) > 0 && !bytes.Equal(bytes.TrimSpace(pinnedCA), bytes.TrimSpace(in.PeerCACertPEM)) {
+			return nil, domain.NewValidationError("peer_ca_cert_pem", "peer Root CA mismatch between pinned certificate and handshake response")
+		}
+		pinnedCA = in.PeerCACertPEM
+	}
 	if len(bootstrappedCA) > 0 && len(pinnedCA) > 0 && !bytes.Equal(bytes.TrimSpace(pinnedCA), bytes.TrimSpace(bootstrappedCA)) {
-		return nil, errors.New("peer pairing Root CA mismatch between bootstrap and handshake response")
+		return nil, domain.NewValidationError("peer_url", "peer pairing Root CA mismatch between TLS handshake and pairing response (possible MITM attack)")
 	}
 	if strings.TrimSpace(in.ExpectedRootCAFP) != "" {
 		if err := VerifyExpectedRootCAFP(pinnedCA, in.ExpectedRootCAFP); err != nil {
@@ -467,12 +519,18 @@ func (s *PairingService) AcceptPairing(ctx context.Context, in AcceptPairingInpu
 		pinnedCA,
 		strings.TrimSpace(in.ExpectedFingerprint),
 		now,
+		allowLoop,
 	)
 	if err != nil {
 		return nil, err
 	}
 	if strings.EqualFold(peer.NodeID, self.NodeID) {
 		return nil, domain.NewValidationError("peer_url", "cannot pair a node with itself")
+	}
+	if bootstrappedAtt != nil && len(pinnedCA) > 0 {
+		if attErr := VerifyCAAttestation(peer, bootstrappedAtt, pinnedCA, now); attErr != nil {
+			return nil, domain.NewValidationError("peer_url", fmt.Sprintf("peer ML-DSA-87 Root CA attestation failed: %v", attErr))
+		}
 	}
 
 	if err := s.peers.Upsert(ctx, peer); err != nil {
@@ -554,6 +612,68 @@ func (s *PairingService) fireAcceptPaired(peer domain.TrustedPeer) {
 	}
 }
 
+// VerifyPeerEndpoint cryptographically verifies that candidateURL belongs to the already-paired peer
+// before allowing an unauthenticated mDNS discovery event to add candidateURL to TrustedPeer.BaseURLs.
+// Enforces TLS non-downgrade (rejecting http:// when peerRequiresHTTPS(peer)), pinned TLS 1.3 Root CA,
+// signed ML-DSA-87 RPC ping, and ML-DSA-87 CAAttestation verification when peer.CACertPEM is present.
+func (s *PairingService) VerifyPeerEndpoint(ctx context.Context, peer domain.TrustedPeer, candidateURL string) error {
+	if s.signer == nil {
+		return errors.New("ML-DSA signer is required")
+	}
+	u := strings.TrimRight(strings.TrimSpace(candidateURL), "/")
+	allowLoop := s.allowLoopback()
+	if !isSafePeerBaseURLWithLoopback(u, allowLoop) {
+		return fmt.Errorf("unsafe candidate peer URL %q", u)
+	}
+	if peerRequiresHTTPS(peer) && !strings.HasPrefix(strings.ToLower(u), "https://") {
+		return fmt.Errorf("refusing cleartext HTTP candidate URL %q for TLS-paired peer %s", u, peer.NodeID)
+	}
+
+	body := []byte(`{"ping":true}`)
+	now := s.Now()
+	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(pctx, http.MethodPost, u+"/api/v1/mesh/rpc/ping", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if err := SignPeerRequest(s.signer, req, body, now); err != nil {
+		return err
+	}
+
+	client := newPeerHTTPClientWithLoopback(peer.CACertPEM, 3*time.Second, allowLoop)
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("candidate endpoint ping failed with HTTP %d", resp.StatusCode)
+	}
+
+	var out struct {
+		Caller string   `json:"caller"`
+		Node   NodeInfo `json:"node"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+		return err
+	}
+	if !strings.EqualFold(strings.TrimSpace(out.Node.NodeID), strings.TrimSpace(peer.NodeID)) {
+		return fmt.Errorf("candidate endpoint node_id %q does not match paired peer %q", out.Node.NodeID, peer.NodeID)
+	}
+	if peer.FingerprintSHA384 != "" && out.Node.SigningKeyFP != "" && !strings.EqualFold(out.Node.SigningKeyFP, peer.FingerprintSHA384) {
+		return errors.New("candidate endpoint ML-DSA-87 fingerprint mismatch")
+	}
+	if len(bytes.TrimSpace(peer.CACertPEM)) > 0 {
+		if err := VerifyCAAttestation(&peer, out.Node.CAAttestation, peer.CACertPEM, s.Now()); err != nil {
+			return fmt.Errorf("candidate endpoint failed ML-DSA-87 CA attestation: %w", err)
+		}
+	}
+	return nil
+}
+
 func validateAndBuildTrustedPeer(
 	node NodeInfo,
 	algRaw string,
@@ -561,6 +681,7 @@ func validateAndBuildTrustedPeer(
 	caPEM []byte,
 	expectedFP string,
 	now time.Time,
+	allowLoopback bool,
 ) (*domain.TrustedPeer, error) {
 	alg, err := crypto.ParseSignAlgorithm(algRaw)
 	if err != nil {
@@ -589,6 +710,21 @@ func validateAndBuildTrustedPeer(
 		return nil, domain.NewValidationError("node_id", "node_id does not match ML-DSA public key")
 	}
 
+	validCA := caPEM
+	if len(bytes.TrimSpace(validCA)) > 0 && !isValidCertPEM(validCA) {
+		validCA = nil
+	}
+	requireHTTPS := len(bytes.TrimSpace(validCA)) > 0
+	if !requireHTTPS {
+		for _, u := range node.URLs {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(u)), "https://") {
+				requireHTTPS = true
+				break
+			}
+		}
+	}
+	cleanURLs := filterPeerURLsForTLS(filterRemotePeerURLsWithLoopback(node.URLs, allowLoopback), requireHTTPS)
+
 	name := strings.TrimSpace(node.Name)
 	if name == "" {
 		name = derivedNodeID
@@ -599,11 +735,11 @@ func validateAndBuildTrustedPeer(
 		Hostname:          node.Hostname,
 		OS:                node.OS,
 		Arch:              node.Arch,
-		BaseURLs:          filterRemotePeerURLs(node.URLs),
+		BaseURLs:          cleanURLs,
 		SigningAlgorithm:  string(alg),
 		SigningPublicKey:  append([]byte(nil), pubKey...),
 		FingerprintSHA384: fp,
-		CACertPEM:         append([]byte(nil), caPEM...),
+		CACertPEM:         append([]byte(nil), validCA...),
 		PairedAt:          now.UTC(),
 	}, nil
 }

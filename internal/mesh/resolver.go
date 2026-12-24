@@ -325,7 +325,7 @@ func (r *LocalFirstResolver) probeMDNSLANTargets(ctx context.Context, normHost, 
 		}
 		for _, ip := range p.Addrs {
 			ip = ip.Unmap()
-			if !ip.IsValid() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
+			if !ip.IsValid() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 				continue
 			}
 			hp := net.JoinHostPort(ip.String(), targetPort)

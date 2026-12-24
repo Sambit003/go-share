@@ -230,3 +230,44 @@ func TestManagerCNSA2StrictMLKEM1024AndAutoRenewal(t *testing.T) {
 		t.Fatalf("expected leaf renewal near expiry: reissued=%v old=%v new=%v", reissued, oldNotAfter, mgr.Info().NotAfter)
 	}
 }
+
+func TestFinding11_WriteAtomicUsesRandomOExclTempAndIgnoresPredictableTmpSymlink(t *testing.T) {
+	dir := t.TempDir()
+	canary := filepath.Join(dir, "canary.key")
+	if err := os.WriteFile(canary, []byte("DO-NOT-CLOBBER"), 0o600); err != nil {
+		t.Fatalf("write canary: %v", err)
+	}
+
+	dst := filepath.Join(dir, "ca.key")
+	predictableTmp := dst + ".tmp"
+	if err := os.Symlink(canary, predictableTmp); err != nil && runtime.GOOS != "windows" {
+		t.Fatalf("symlink predictable .tmp: %v", err)
+	}
+
+	secret := []byte("PRIVATE-CA-KEY-MATERIAL")
+	if err := writeAtomic(dst, secret, 0o600); err != nil {
+		t.Fatalf("writeAtomic: %v", err)
+	}
+
+	gotCanary, err := os.ReadFile(canary)
+	if err != nil || string(gotCanary) != "DO-NOT-CLOBBER" {
+		t.Fatalf("canary was modified via predictable .tmp symlink: err=%v data=%q", err, gotCanary)
+	}
+	gotDst, err := os.ReadFile(dst)
+	if err != nil || string(gotDst) != string(secret) {
+		t.Fatalf("dst mismatch: err=%v data=%q", err, gotDst)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Lstat(dst)
+		if err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 on dst, got err=%v mode=%v", err, fi.Mode())
+		}
+	}
+	_ = os.Remove(predictableTmp)
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".tmp-") {
+			t.Fatalf("leftover atomic temp file %s", e.Name())
+		}
+	}
+}

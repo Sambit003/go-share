@@ -165,11 +165,24 @@ func TestFilterRemotePeerURLsAndDialOrder(t *testing.T) {
 		t.Fatalf("orderedDialURLs = %v, want %v", gotDial, wantDial)
 	}
 
-	// Loopback-only URLs (e.g. local tests) must be preserved.
-	loopOnly := []string{"http://127.0.0.1:45678"}
-	if got := filterRemotePeerURLs(loopOnly); !reflect.DeepEqual(got, loopOnly) {
-		t.Fatalf("loopback-only URLs should be preserved, got %v", got)
+	// Loopback-only URLs MUST be dropped unconditionally by default (FINDING-04).
+	loopOnly := []string{"http://127.0.0.1:45678", "http://localhost:8080", "http://[::1]:8443"}
+	if got := filterRemotePeerURLs(loopOnly); len(got) != 0 {
+		t.Fatalf("loopback-only URLs must be rejected by default, got %v", got)
 	}
+	for _, lu := range loopOnly {
+		if IsSafePeerBaseURL(lu) {
+			t.Fatalf("expected IsSafePeerBaseURL(%q) == false by default", lu)
+		}
+	}
+
+	// Explicit test hook SetAllowLoopbackPeersForTest allows in-process httptest loopback peers when opted in.
+	restore := SetAllowLoopbackPeersForTest(true)
+	if got := filterRemotePeerURLs([]string{"http://127.0.0.1:45678"}); !reflect.DeepEqual(got, []string{"http://127.0.0.1:45678"}) {
+		restore()
+		t.Fatalf("SetAllowLoopbackPeersForTest(true) should allow loopback test URL, got %v", got)
+	}
+	restore()
 
 	// Cloud metadata (169.254.169.254), link-local IPv6, unspecified, multicast, userinfo, and non-root paths must be rejected.
 	unsafe := []string{
@@ -222,6 +235,7 @@ func TestPeerRegistryHTTPProbeMarksPairedPeerOnlineWhenMDNSBlocked(t *testing.T)
 	defer remoteSrv.Close()
 
 	reg := NewPeerRegistry(self, nil)
+	reg.SetAllowLoopbackForTest(true)
 	now := time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC)
 	reg.SetClock(func() time.Time { return now })
 	reg.SetProbeTimeout(time.Second)

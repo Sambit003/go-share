@@ -25,9 +25,20 @@ func TestQuickSessionVerifyPINRateLimitTokenScopeAndStagedFiles(t *testing.T) {
 		t.Fatalf("write staged file: %v", err)
 	}
 
-	// Directories must be rejected from --quick-file staging.
+	// Directories and symlinks must be rejected from --quick-file staging (FINDING-09).
 	if _, err := NewQuickSessionService(QuickSessionConfig{StagedFiles: []string{tmpDir}}); err == nil {
 		t.Fatal("expected directory to be rejected in StagedFiles")
+	}
+	symlinkQuick := filepath.Join(tmpDir, "symlink-secret.txt")
+	if err := os.Symlink(stagedPath, symlinkQuick); err == nil {
+		if _, sErr := NewQuickSessionService(QuickSessionConfig{StagedFiles: []string{symlinkQuick}}); !errors.Is(sErr, domain.ErrValidation) {
+			t.Fatalf("expected symlink --quick-file to be rejected with ErrValidation, got %v", sErr)
+		}
+	}
+	if _, statErr := os.Lstat("/dev/null"); statErr == nil {
+		if _, dErr := NewQuickSessionService(QuickSessionConfig{StagedFiles: []string{"/dev/null"}}); !errors.Is(dErr, domain.ErrValidation) {
+			t.Fatalf("expected device node /dev/null --quick-file to be rejected with ErrValidation, got %v", dErr)
+		}
 	}
 
 	svc, err := NewQuickSessionService(QuickSessionConfig{

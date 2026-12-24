@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -473,7 +474,12 @@ func (s *PKIService) EnrollFromPeer(ctx context.Context, peer domain.TrustedPeer
 	if s.tlsMgr == nil || s.pairing == nil || s.pairing.Signer() == nil {
 		return nil, errors.New("mesh PKI service is not configured")
 	}
-	dialURLs := orderedHTTPSDialURLs(peer.BaseURLs)
+	var signerID string
+	if s.pairing != nil && s.pairing.Signer() != nil {
+		signerID = s.pairing.Signer().KeyID()
+	}
+	allowLoopback := (s.registry != nil && s.registry.allowLoopback()) || isLoopbackTestAllowed(signerID, peer.NodeID)
+	dialURLs := orderedHTTPSDialURLsWithLoopback(peer.BaseURLs, allowLoopback)
 	if len(dialURLs) == 0 {
 		return nil, fmt.Errorf("peer %s has no HTTPS endpoints for TLS 1.3 PKI enrollment", peer.NodeID)
 	}
@@ -564,9 +570,16 @@ func (s *PKIService) enrollFromSingleBaseURL(
 		}
 	}
 
+	var signerID string
+	if s.pairing != nil && s.pairing.Signer() != nil {
+		signerID = s.pairing.Signer().KeyID()
+	}
+	allowLoopback := (s.registry != nil && s.registry.allowLoopback()) || isLoopbackTestAllowed(signerID, peer.NodeID)
+
 	// Single keep-alive connection guarantees /challenge and /enroll share identical TLS 1.3 EKM.
 	tr := &http.Transport{
 		Proxy:               nil,
+		DialContext:         newSafePeerDialContext(allowLoopback),
 		TLSClientConfig:     tlsCfg,
 		MaxConnsPerHost:     1,
 		MaxIdleConnsPerHost: 1,
@@ -575,8 +588,9 @@ func (s *PKIService) enrollFromSingleBaseURL(
 	}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{
-		Transport: tr,
-		Timeout:   20 * time.Second,
+		Transport:     tr,
+		Timeout:       20 * time.Second,
+		CheckRedirect: refusePeerRedirects,
 	}
 
 	selfID := s.pairing.Signer().KeyID()
@@ -916,6 +930,54 @@ func (s *PKIService) loadClockState() {
 	s.activeBridgeMeshID = st.ActiveBridgeMeshID
 }
 
+func writeMeshAtomicFile(dstPath string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(dstPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	closed := false
+	cleanup := true
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if perm == 0 {
+		perm = 0o600
+	}
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(perm); err != nil {
+			return err
+		}
+	}
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	closed = true
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return err
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(dstPath, perm)
+	}
+	cleanup = false
+	return nil
+}
+
 func (s *PKIService) saveClockStateLocked() {
 	p := s.clockStatePath()
 	if p == "" {
@@ -935,12 +997,7 @@ func (s *PKIService) saveClockStateLocked() {
 	if err != nil {
 		return
 	}
-	_ = os.MkdirAll(filepath.Dir(p), 0o700)
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err == nil {
-		_ = os.Remove(p)
-		_ = os.Rename(tmp, p)
-	}
+	_ = writeMeshAtomicFile(p, data, 0o600)
 }
 
 func buildPKIChallengePayload(nodeID, custodianID string, ekm, nonce []byte, custodianUTC int64, meshID string, epoch uint64, canSign bool) []byte {
@@ -1013,7 +1070,11 @@ func ComputePairingSAS(caCertPEM, pubKeyA, pubKeyB []byte) string {
 }
 
 func orderedHTTPSDialURLs(urls []string) []string {
-	ordered := orderedDialURLs(urls)
+	return orderedHTTPSDialURLsWithLoopback(urls, isLoopbackTestAllowed())
+}
+
+func orderedHTTPSDialURLsWithLoopback(urls []string, allowLoopback bool) []string {
+	ordered := orderedDialURLsWithLoopback(urls, allowLoopback)
 	out := make([]string, 0, len(ordered))
 	for _, u := range ordered {
 		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(u)), "https://") {
@@ -1078,7 +1139,7 @@ func VerifyExpectedRootCAFP(caPEM []byte, expected string) error {
 	}
 	actual := certPEMSHA256Hex(caPEM)
 	if actual == "" {
-		return errors.New("cannot verify expected_root_ca_fp: invalid peer Root CA PEM")
+		return domain.NewValidationError("expected_root_ca_fp", "peer did not present a valid Root CA certificate to verify against pin")
 	}
 	if len(norm) == len(actual) {
 		if subtle.ConstantTimeCompare([]byte(actual), []byte(norm)) != 1 {
