@@ -893,7 +893,7 @@ function FilesWorkspace() {
 
   const userEmail = user?.email || "you@lan.local";
   const cliCommand = `go-share login --url ${originURL} --email ${userEmail}`;
-  const webdavURL = `${originURL}/webdav`;
+  const webdavURL = `${originURL}/dav/`;
   const activeSortLabel =
     SORT_OPTIONS.find((o) => o.field === sortBy && o.order === sortOrder)?.label || "Newest first";
 
@@ -1678,7 +1678,7 @@ function FilesWorkspace() {
                   <code
                     className={cn(
                       "min-w-0 flex-1 break-all font-mono text-[10px] leading-relaxed text-foreground",
-                      privacyMode && quickConnectTab === "cli" && "select-none blur-[5px]"
+                      privacyMode && "select-none blur-[5px]"
                     )}
                   >
                     {quickConnectTab === "cli" ? cliCommand : webdavURL}
@@ -1973,10 +1973,19 @@ function FilesWorkspace() {
       <Dialog open={!!versionsFile} onOpenChange={(o) => !o && setVersionsFile(null)}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader className="min-w-0 pr-6">
-            <DialogTitle className="flex min-w-0 items-center gap-2 py-0.5" title={versionsFile?.name}>
+            <DialogTitle
+              className="flex min-w-0 items-center gap-2 py-0.5"
+              title={privacyMode ? undefined : versionsFile?.name}
+            >
               <History className="h-4 w-4 shrink-0" />
               <span className="shrink-0">Versions ·</span>
-              {versionsFile && <MiddleTruncate text={versionsFile.name} tailLength={14} />}
+              {versionsFile && (
+                <MiddleTruncate
+                  text={versionsFile.name}
+                  tailLength={14}
+                  className={cn(privacyMode && "select-none blur-[4px]")}
+                />
+              )}
             </DialogTitle>
           </DialogHeader>
           {versionsLoading ? (

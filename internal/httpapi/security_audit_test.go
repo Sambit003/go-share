@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/crc32"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
+	"strings"
 	"testing"
 
 	"go-share/internal/crypto"
@@ -396,5 +399,196 @@ func TestDropSessionQuotaBoundPerUser(t *testing.T) {
 	}
 	if errBody.Code != "quota_exceeded" {
 		t.Fatalf("11th drop session error code = %q, want %q", errBody.Code, "quota_exceeded")
+	}
+}
+
+func uploadFileWithContentType(t *testing.T, env *testEnv, bearer, fileName, contentType string, content []byte) *domain.File {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	h := make(textproto.MIMEHeader)
+	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, fileName))
+	h.Set("Content-Type", contentType)
+	part, err := mw.CreatePart(h)
+	if err != nil {
+		t.Fatalf("CreatePart: %v", err)
+	}
+	if _, err := part.Write(content); err != nil {
+		t.Fatalf("part.Write: %v", err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("mw.Close: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/files", &body)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	resp, err := env.server.Client().Do(req)
+	if err != nil {
+		t.Fatalf("upload Do: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload %s (%s) status = %d, want 201", fileName, contentType, resp.StatusCode)
+	}
+	var f domain.File
+	if err := json.NewDecoder(resp.Body).Decode(&f); err != nil {
+		t.Fatalf("decode uploaded file: %v", err)
+	}
+	return &f
+}
+
+func TestStreamMediaInlineAndSharePreviewBlockSpoofedPDFAndEmitCSP(t *testing.T) {
+	const wantCSP = "script-src 'none'; object-src 'self'; base-uri 'none'"
+
+	env := newTestEnv(t, 1000, 1000)
+	_, token, _ := env.registerUser(t, "inline-sec@example.com", "InlineSec", "StrongPass#12345")
+
+	spoofedCases := []struct {
+		name        string
+		fileName    string
+		contentType string
+		payload     []byte
+	}{
+		{
+			name:        "pdf extension with text/xml",
+			fileName:    "spoof-xml.pdf",
+			contentType: "text/xml",
+			payload:     []byte(`<x:script xmlns:x="http://www.w3.org/1999/xhtml">alert(1)</x:script>`),
+		},
+		{
+			name:        "pdf extension with application/xml",
+			fileName:    "spoof-appxml.pdf",
+			contentType: "application/xml",
+			payload:     []byte(`<x:script xmlns:x="http://www.w3.org/1999/xhtml">alert(1)</x:script>`),
+		},
+		{
+			name:        "pdf extension with text/html",
+			fileName:    "spoof-html.pdf",
+			contentType: "text/html",
+			payload:     []byte(`<!doctype html><script>alert(1)</script>`),
+		},
+		{
+			name:        "pdf extension with image/svg+xml",
+			fileName:    "spoof-svg.pdf",
+			contentType: "image/svg+xml",
+			payload:     []byte(`<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>`),
+		},
+		{
+			name:        "pdf extension with application/xhtml+xml",
+			fileName:    "spoof-xhtml.pdf",
+			contentType: "application/xhtml+xml",
+			payload:     []byte(`<html xmlns="http://www.w3.org/1999/xhtml"><script>alert(1)</script></html>`),
+		},
+	}
+
+	for _, tc := range spoofedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			uploaded := uploadFileWithContentType(t, env, token, tc.fileName, tc.contentType, tc.payload)
+
+			// 1. Public share link ?preview=1 MUST NOT serve inline.
+			linkResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+uploaded.ID+"/links", token, map[string]any{}, nil)
+			var link struct {
+				Token string `json:"token"`
+			}
+			_ = json.NewDecoder(linkResp.Body).Decode(&link)
+			linkResp.Body.Close()
+			if linkResp.StatusCode != http.StatusCreated {
+				t.Fatalf("create link status = %d", linkResp.StatusCode)
+			}
+
+			previewResp := env.doJSON(t, http.MethodPost, "/api/v1/s/"+link.Token+"/download?preview=1", "", map[string]any{}, nil)
+			previewResp.Body.Close()
+			if previewResp.StatusCode != http.StatusOK {
+				t.Fatalf("share preview status = %d, want 200", previewResp.StatusCode)
+			}
+			if disp := previewResp.Header.Get("Content-Disposition"); !strings.HasPrefix(disp, "attachment") {
+				t.Fatalf("share preview Content-Disposition = %q, want attachment (never inline for %s)", disp, tc.contentType)
+			}
+
+			// 2. Direct stream token (streamMediaInline) MUST fall back to attachment + application/octet-stream AND set strict CSP.
+			streamTokResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+uploaded.ID+"/stream-token", token, map[string]any{}, nil)
+			var streamOut struct {
+				StreamPath string `json:"stream_path"`
+			}
+			_ = json.NewDecoder(streamTokResp.Body).Decode(&streamOut)
+			streamTokResp.Body.Close()
+			if streamTokResp.StatusCode != http.StatusCreated {
+				t.Fatalf("create stream token status = %d", streamTokResp.StatusCode)
+			}
+
+			streamResp := env.doJSON(t, http.MethodGet, streamOut.StreamPath, "", nil, nil)
+			streamResp.Body.Close()
+			if streamResp.StatusCode != http.StatusOK {
+				t.Fatalf("stream status = %d, want 200", streamResp.StatusCode)
+			}
+			if disp := streamResp.Header.Get("Content-Disposition"); !strings.HasPrefix(disp, "attachment") {
+				t.Fatalf("streamMediaInline Content-Disposition = %q, want attachment for %s", disp, tc.contentType)
+			}
+			if ct := streamResp.Header.Get("Content-Type"); ct != "application/octet-stream" {
+				t.Fatalf("streamMediaInline Content-Type = %q, want application/octet-stream for %s", ct, tc.contentType)
+			}
+			if csp := streamResp.Header.Get("Content-Security-Policy"); csp != wantCSP {
+				t.Fatalf("streamMediaInline Content-Security-Policy = %q, want %q", csp, wantCSP)
+			}
+			if nosniff := streamResp.Header.Get("X-Content-Type-Options"); nosniff != "nosniff" {
+				t.Fatalf("X-Content-Type-Options = %q, want nosniff", nosniff)
+			}
+		})
+	}
+
+	// 3. Legitimate passive allowlisted files (application/pdf & text/markdown) DO stream inline with strict CSP.
+	validPDF := uploadFileWithContentType(t, env, token, "valid.pdf", "application/pdf", []byte("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n"))
+	linkResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+validPDF.ID+"/links", token, map[string]any{}, nil)
+	var validLink struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(linkResp.Body).Decode(&validLink)
+	linkResp.Body.Close()
+	if linkResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create valid pdf link status = %d", linkResp.StatusCode)
+	}
+
+	pdfPrev := env.doJSON(t, http.MethodPost, "/api/v1/s/"+validLink.Token+"/download?preview=1", "", map[string]any{}, nil)
+	pdfPrev.Body.Close()
+	if pdfPrev.StatusCode != http.StatusOK {
+		t.Fatalf("valid pdf share preview status = %d", pdfPrev.StatusCode)
+	}
+	if disp := pdfPrev.Header.Get("Content-Disposition"); !strings.HasPrefix(disp, "inline") {
+		t.Fatalf("valid pdf Content-Disposition = %q, want inline", disp)
+	}
+	if ct := pdfPrev.Header.Get("Content-Type"); ct != "application/pdf" {
+		t.Fatalf("valid pdf Content-Type = %q, want application/pdf", ct)
+	}
+	if csp := pdfPrev.Header.Get("Content-Security-Policy"); csp != wantCSP {
+		t.Fatalf("valid pdf Content-Security-Policy = %q, want %q", csp, wantCSP)
+	}
+
+	validMD := uploadFileWithContentType(t, env, token, "notes.md", "text/markdown", []byte("# Hello"))
+	mdTokResp := env.doJSON(t, http.MethodPost, "/api/v1/files/"+validMD.ID+"/stream-token", token, map[string]any{}, nil)
+	var mdStream struct {
+		StreamPath string `json:"stream_path"`
+	}
+	_ = json.NewDecoder(mdTokResp.Body).Decode(&mdStream)
+	mdTokResp.Body.Close()
+	if mdTokResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create md stream token status = %d", mdTokResp.StatusCode)
+	}
+	mdResp := env.doJSON(t, http.MethodGet, mdStream.StreamPath, "", nil, nil)
+	mdResp.Body.Close()
+	if mdResp.StatusCode != http.StatusOK {
+		t.Fatalf("md stream status = %d", mdResp.StatusCode)
+	}
+	if disp := mdResp.Header.Get("Content-Disposition"); !strings.HasPrefix(disp, "inline") {
+		t.Fatalf("md stream Content-Disposition = %q, want inline", disp)
+	}
+	if ct := mdResp.Header.Get("Content-Type"); ct != "text/plain; charset=utf-8" {
+		t.Fatalf("md stream Content-Type = %q, want text/plain; charset=utf-8", ct)
+	}
+	if csp := mdResp.Header.Get("Content-Security-Policy"); csp != wantCSP {
+		t.Fatalf("md stream Content-Security-Policy = %q, want %q", csp, wantCSP)
 	}
 }

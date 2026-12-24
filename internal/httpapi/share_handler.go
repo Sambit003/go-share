@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
-	"path"
 	"strconv"
 	"strings"
 
@@ -217,27 +216,8 @@ func (h *shareHandler) downloadPublicLink(w http.ResponseWriter, r *http.Request
 }
 
 func isPreviewableInlineContent(contentType, fileName string) bool {
-	ct := strings.ToLower(strings.TrimSpace(contentType))
-	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
-		ct = strings.TrimSpace(ct[:semi])
-	}
-	// Never render active HTML/SVG inline on same origin.
-	if ct == "text/html" || ct == "image/svg+xml" || ct == "application/xhtml+xml" {
-		return false
-	}
-	switch {
-	case ct == "image/png" || ct == "image/jpeg" || ct == "image/gif" || ct == "image/webp" || ct == "image/avif":
-		return true
-	case strings.HasPrefix(ct, "video/") || strings.HasPrefix(ct, "audio/"):
-		return true
-	case ct == "application/pdf" || ct == "text/plain" || ct == "text/markdown" || ct == "text/csv" || ct == "application/json":
-		return true
-	}
-	switch strings.ToLower(path.Ext(fileName)) {
-	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".mp4", ".webm", ".mov", ".mp3", ".wav", ".ogg", ".m4a", ".pdf", ".txt", ".md", ".csv", ".json":
-		return true
-	}
-	return false
+	_, ok := safeInlineContentType(contentType, fileName)
+	return ok
 }
 
 func (h *shareHandler) shareWithUser(w http.ResponseWriter, r *http.Request) {

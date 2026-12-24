@@ -903,9 +903,37 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
       if (!resp.ok) throw new Error(`Download failed (HTTP ${resp.status})`);
       const blob = await resp.blob();
       if (previewInTab) {
-        const url = URL.createObjectURL(blob);
-        window.open(url, "_blank", "noopener,noreferrer");
-        window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+        const rawMime = (resp.headers.get("Content-Type") || blob.type || "")
+          .toLowerCase()
+          .split(";")[0]
+          .trim();
+        let safeBlob: Blob | null = null;
+        if (
+          rawMime === "image/png" ||
+          rawMime === "image/jpeg" ||
+          rawMime === "image/gif" ||
+          rawMime === "image/webp" ||
+          rawMime === "image/avif"
+        ) {
+          safeBlob = new Blob([blob], { type: rawMime });
+        } else if (rawMime === "application/pdf") {
+          const header = await blob.slice(0, 5).text();
+          if (header.startsWith("%PDF-")) {
+            safeBlob = new Blob([blob], { type: "application/pdf" });
+          }
+        } else if (rawMime === "text/plain") {
+          safeBlob = new Blob([blob], { type: "text/plain;charset=utf-8" });
+        }
+
+        if (safeBlob) {
+          const url = URL.createObjectURL(safeBlob);
+          window.open(url, "_blank", "noopener,noreferrer");
+          window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+        } else {
+          // Never open untrusted HTML/SVG/XML/active blobs on same origin.
+          downloadBlobSafely(blob, f.filename);
+          toast.info(`Downloaded ${f.filename} — browser preview disabled for this file type`);
+        }
       } else {
         downloadBlobSafely(blob, f.filename);
         toast.success(`Downloaded ${f.filename}`);
@@ -1712,17 +1740,33 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                               "min-w-0 truncate font-medium text-foreground",
                               privacyMode && "select-none blur-[4px]"
                             )}
-                            title={f.filename}
+                            title={privacyMode ? undefined : f.filename}
                           >
                             {truncateFilenameMiddle(f.filename, 40)}
                           </p>
                           <p className="truncate font-mono text-[11px] text-muted-foreground tabular-nums">
                             {formatBytes(f.size_bytes)}
-                            {f.sender_name ? ` · from ${f.sender_name}` : ""}
+                            {f.sender_name && (
+                              <>
+                                {" · from "}
+                                <span
+                                  className={cn(privacyMode && "select-none blur-[4px]")}
+                                  title={privacyMode ? undefined : f.sender_name}
+                                >
+                                  {f.sender_name}
+                                </span>
+                              </>
+                            )}
                             {f.created_at ? ` · ${formatDateTime(f.created_at)}` : ""}
                           </p>
                           {f.note && (
-                            <p className="break-words text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
+                            <p
+                              className={cn(
+                                "break-words text-[11px] text-muted-foreground [overflow-wrap:anywhere]",
+                                privacyMode && "select-none blur-[4px]"
+                              )}
+                              title={privacyMode ? undefined : f.note}
+                            >
                               Note: {f.note}
                             </p>
                           )}

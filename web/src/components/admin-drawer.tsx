@@ -390,8 +390,12 @@ export function AdminDrawer({
           </h2>
           <Badge variant={isAdmin ? "default" : "secondary"}>{isAdmin ? "Admin" : "Member"}</Badge>
         </div>
-        <p className="mt-0.5 truncate text-xs text-muted-foreground" title={`${selfNode?.name || "This Node"} · ${userEmail}`}>
-          {selfNode?.name || "This Node"} · {userEmail}
+        <p
+          className="mt-0.5 truncate text-xs text-muted-foreground"
+          title={privacyMode ? undefined : `${selfNode?.name || "This Node"} · ${userEmail}`}
+        >
+          {selfNode?.name || "This Node"} ·{" "}
+          <span className={cn(privacyMode && "select-none blur-[4px]")}>{userEmail}</span>
         </p>
       </div>
       <Button
@@ -489,7 +493,13 @@ export function AdminDrawer({
               </div>
               <div className="rounded-lg border border-border/70 bg-background/60 p-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <code className="truncate font-mono text-[11px] text-foreground" title={winMountCmd}>
+                  <code
+                    className={cn(
+                      "truncate font-mono text-[11px] text-foreground",
+                      privacyMode && "select-none blur-[4px]"
+                    )}
+                    title={privacyMode ? undefined : winMountCmd}
+                  >
                     {winMountCmd}
                   </code>
                   <Button
@@ -638,7 +648,13 @@ export function AdminDrawer({
                     </Button>
                   </div>
                   <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 py-2">
-                    <code className="truncate font-mono text-[11px] text-foreground" title={winMountCmd}>
+                    <code
+                      className={cn(
+                        "truncate font-mono text-[11px] text-foreground",
+                        privacyMode && "select-none blur-[4px]"
+                      )}
+                      title={privacyMode ? undefined : winMountCmd}
+                    >
                       {winMountCmd}
                     </code>
                     <Button
@@ -768,14 +784,20 @@ export function AdminDrawer({
                           >
                             <div className="min-w-0 flex-1">
                               <p
-                                className="truncate font-medium text-foreground"
-                                title={u.name || u.email}
+                                className={cn(
+                                  "truncate font-medium text-foreground",
+                                  privacyMode && "select-none blur-[4px]"
+                                )}
+                                title={privacyMode ? undefined : u.name || u.email}
                               >
                                 {u.name || u.email} {isSelf && <span className="text-muted-foreground">(you)</span>}
                               </p>
                               <p
-                                className="break-all font-mono text-[11px] text-muted-foreground sm:truncate"
-                                title={u.email}
+                                className={cn(
+                                  "break-all font-mono text-[11px] text-muted-foreground sm:truncate",
+                                  privacyMode && "select-none blur-[4px]"
+                                )}
+                                title={privacyMode ? undefined : u.email}
                               >
                                 {u.email}
                               </p>
@@ -907,8 +929,11 @@ export function AdminDrawer({
                         </div>
                       </div>
                       <code
-                        className="block truncate font-mono text-[11px] text-foreground"
-                        title={funnelStatus.public_url}
+                        className={cn(
+                          "block truncate font-mono text-[11px] text-foreground",
+                          privacyMode && "select-none blur-[4px]"
+                        )}
+                        title={privacyMode ? undefined : funnelStatus.public_url}
                       >
                         {funnelStatus.public_url}
                       </code>

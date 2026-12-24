@@ -37,24 +37,48 @@ type InlinePreviewKind = "image" | "video" | "audio" | "pdf" | "text";
 const MAX_INLINE_TEXT_BYTES = 512 * 1024;
 const AUTO_PREVIEW_MAX_BYTES = 2 * 1024 * 1024;
 
+const SAFE_INLINE_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "image/avif",
+]);
+
 function previewMediaType(preview: PublicLinkPreview): InlinePreviewKind | null {
   const ct = (preview.content_type || "").toLowerCase().split(";")[0].trim();
   const ext = (preview.file_name.split(".").pop() || "").toLowerCase();
-  if (ct === "text/html" || ct === "image/svg+xml" || ct === "application/xhtml+xml") {
+  if (
+    ct === "text/html" ||
+    ct === "image/svg+xml" ||
+    ct === "application/xhtml+xml" ||
+    ct === "text/xml" ||
+    ct === "application/xml" ||
+    ct.endsWith("+xml")
+  ) {
     return null;
   }
-  if ((ct.startsWith("image/") && !ct.includes("svg")) || ["png", "jpg", "jpeg", "gif", "webp", "avif"].includes(ext)) {
+  if (
+    SAFE_INLINE_IMAGE_MIMES.has(ct) ||
+    ((!ct || ct === "application/octet-stream") && ["png", "jpg", "jpeg", "gif", "webp", "avif"].includes(ext))
+  ) {
     return "image";
   }
-  if (ct.startsWith("video/") || ["mp4", "webm", "mov", "m4v"].includes(ext)) return "video";
-  if (ct.startsWith("audio/") || ["mp3", "wav", "ogg", "m4a", "flac"].includes(ext)) return "audio";
-  if (ct === "application/pdf" || ext === "pdf") return "pdf";
+  if (ct.startsWith("video/") || ((!ct || ct === "application/octet-stream") && ["mp4", "webm", "mov", "m4v"].includes(ext))) {
+    return "video";
+  }
+  if (ct.startsWith("audio/") || ((!ct || ct === "application/octet-stream") && ["mp3", "wav", "ogg", "m4a", "flac"].includes(ext))) {
+    return "audio";
+  }
+  if (ct === "application/pdf" || ((!ct || ct === "application/octet-stream") && ext === "pdf")) {
+    return "pdf";
+  }
   if (
     ct === "text/plain" ||
     ct === "text/markdown" ||
     ct === "text/csv" ||
     ct === "application/json" ||
-    ["txt", "md", "csv", "json"].includes(ext)
+    ((!ct || ct === "application/octet-stream") && ["txt", "md", "csv", "json"].includes(ext))
   ) {
     return "text";
   }
@@ -251,27 +275,56 @@ export default function PublicSharePage() {
         const consumedDownload = requiresLinkPassword;
         previewConsumedDownloadRef.current = consumedDownload;
 
+        if (remainingDownloads !== null) {
+          setPreview((prev) => (prev ? { ...prev, remaining_downloads: remainingDownloads } : prev));
+        }
+
         if (mediaType === "text") {
           const slice = blob.size > MAX_INLINE_TEXT_BYTES ? blob.slice(0, MAX_INLINE_TEXT_BYTES) : blob;
           const decoded = await slice.text();
           setTextPreview(decoded);
           setTextTruncated(blob.size > MAX_INLINE_TEXT_BYTES);
-          const url = URL.createObjectURL(blob);
+          const safeTextBlob = new Blob([blob], { type: "text/plain;charset=utf-8" });
+          const url = URL.createObjectURL(safeTextBlob);
+          setMediaURL((prev) => {
+            if (prev) URL.revokeObjectURL(prev);
+            return url;
+          });
+        } else if (mediaType === "pdf") {
+          const header = await blob.slice(0, 5).text();
+          if (!header.startsWith("%PDF-")) {
+            setMediaURL((prev) => {
+              if (prev) URL.revokeObjectURL(prev);
+              return "";
+            });
+            const msg = "Invalid PDF signature — download to inspect locally.";
+            if (!silentErrors) {
+              setFormError(msg);
+              toast.error(msg);
+            }
+            return;
+          }
+          // Force application/pdf so an uploaded HTML/XML/SVG file named *.pdf can never
+          // execute same-origin script inside the preview <iframe> or "Open PDF" tab.
+          const safeBlob = new Blob([blob], { type: "application/pdf" });
+          const url = URL.createObjectURL(safeBlob);
           setMediaURL((prev) => {
             if (prev) URL.revokeObjectURL(prev);
             return url;
           });
         } else {
-          const url = URL.createObjectURL(blob);
+          const blobMime = (blob.type || "").toLowerCase().split(";")[0].trim();
+          const safeBlob =
+            mediaType === "image" && !SAFE_INLINE_IMAGE_MIMES.has(blobMime)
+              ? new Blob([blob], { type: "application/octet-stream" })
+              : blob;
+          const url = URL.createObjectURL(safeBlob);
           setMediaURL((prev) => {
             if (prev) URL.revokeObjectURL(prev);
             return url;
           });
         }
 
-        if (remainingDownloads !== null) {
-          setPreview((prev) => (prev ? { ...prev, remaining_downloads: remainingDownloads } : prev));
-        }
         if (!silentErrors) {
           setLinkPassword("");
           setPassphrase("");

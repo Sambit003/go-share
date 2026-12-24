@@ -415,6 +415,23 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   const lockVault = React.useCallback(() => {
     clearSudo();
     clearThumbnailCache();
+    // Scrub retryable File handles and plaintext zero-knowledge passphrases from memory on lock.
+    const scrubUploads = (items: QueuedUploadItem[]): QueuedUploadItem[] =>
+      items.map((it) => {
+        if (it.status === "error" || it.status === "completed" || it.status === "cancelled") {
+          return { ...it, file: undefined, passphrase: "" };
+        }
+        if (it.status === "paused" || it.status === "queued") {
+          return { ...it, passphrase: "" };
+        }
+        return it;
+      });
+    uploadsRef.current = scrubUploads(uploadsRef.current);
+    setUploads((prev) => {
+      const next = scrubUploads(prev);
+      uploadsRef.current = next;
+      return next;
+    });
     setVaultLockedState(true);
     try {
       sessionStorage.setItem(VAULT_LOCKED_KEY, "1");
@@ -1156,6 +1173,10 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
       const current = uploadsRef.current.find((u) => u.clientId === clientId);
       if (!current) return;
       if (pausedRef.current.has(clientId)) {
+        if (current.encryptionMode === "passphrase" && !current.passphrase) {
+          toast.error("Passphrase was cleared when the vault locked — please re-upload this file.");
+          return;
+        }
         pausedRef.current.delete(clientId);
         void runItem({ ...current, status: "uploading" });
       } else {

@@ -361,9 +361,11 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
           <Badge
             variant="outline"
             className="max-w-[170px] overflow-hidden text-[10px] font-normal"
-            title={originLabel}
+            title={privacyMode ? undefined : originLabel}
           >
-            <span className="min-w-0 truncate">{originLabel}</span>
+            <span className={cn("min-w-0 truncate", privacyMode && "select-none blur-[4px]")}>
+              {originLabel}
+            </span>
           </Badge>
           <span className="whitespace-nowrap font-mono">{formatBytes(item.size)}</span>
           <span className="whitespace-nowrap" title={timestampTitle}>
@@ -1533,9 +1535,11 @@ function ClipboardWorkspace() {
                   <Badge
                     variant="outline"
                     className="max-w-[200px] overflow-hidden text-[10px] font-normal"
-                    title={lightbox.originLabel}
+                    title={privacyMode ? undefined : lightbox.originLabel}
                   >
-                    <span className="min-w-0 truncate">{lightbox.originLabel}</span>
+                    <span className={cn("min-w-0 truncate", privacyMode && "select-none blur-[4px]")}>
+                      {lightbox.originLabel}
+                    </span>
                   </Badge>
                 </DialogTitle>
                 <DialogDescription className="text-xs tabular-nums">
@@ -1551,7 +1555,10 @@ function ClipboardWorkspace() {
                 <img
                   src={lightbox.url}
                   alt="Full-size encrypted RAM clipboard image"
-                  className="max-h-[61dvh] max-w-full rounded object-contain"
+                  className={cn(
+                    "max-h-[61dvh] max-w-full rounded object-contain",
+                    privacyMode && "select-none blur-[12px]"
+                  )}
                 />
               </div>
 

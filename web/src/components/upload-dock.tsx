@@ -15,17 +15,18 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { MiddleTruncate } from "@/components/middle-truncate";
-import { useAuth, useUploads } from "@/components/providers";
+import { useAuth, useSecurityUX, useUploads } from "@/components/providers";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
 import { safeCopyText } from "@/lib/preview";
 import type { QueuedUploadItem } from "@/lib/uploader";
-import { formatBytes } from "@/lib/utils";
+import { cn, formatBytes } from "@/lib/utils";
 
 const UploadRow = React.memo(function UploadRow({
   item,
   copied,
+  privacyMode,
   scopeLabel,
   onCopyLink,
   onTogglePause,
@@ -35,6 +36,7 @@ const UploadRow = React.memo(function UploadRow({
 }: {
   item: QueuedUploadItem;
   copied: boolean;
+  privacyMode: boolean;
   scopeLabel: string;
   onCopyLink: (
     clientId: string,
@@ -64,7 +66,12 @@ const UploadRow = React.memo(function UploadRow({
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0 flex-1">
           <div className="text-xs font-medium text-foreground">
-            <MiddleTruncate text={fullDisplayName} tailLength={14} title={fullDisplayName} />
+            <MiddleTruncate
+              text={fullDisplayName}
+              tailLength={14}
+              className={cn(privacyMode && "select-none blur-[4px]")}
+              title={privacyMode ? undefined : fullDisplayName}
+            />
           </div>
           <p className="truncate text-[11px] text-muted-foreground tabular-nums">
             {item.status === "completed" && `Encrypted · ${formatBytes(item.totalSize)}`}
@@ -172,6 +179,7 @@ const UploadRow = React.memo(function UploadRow({
 
 export function UploadDock() {
   const { setupStatus } = useAuth();
+  const { privacyMode } = useSecurityUX();
   const { uploads, togglePauseUpload, cancelUpload, retryUpload, dismissUpload, clearFinishedUploads } = useUploads();
   const [collapsed, setCollapsed] = React.useState(false);
   const [copiedId, setCopiedId] = React.useState<string | null>(null);
@@ -327,6 +335,7 @@ export function UploadDock() {
               key={item.clientId}
               item={item}
               copied={copiedId === item.clientId}
+              privacyMode={privacyMode}
               scopeLabel={scopeLabel}
               onCopyLink={quickCopyShareLink}
               onTogglePause={togglePauseUpload}

@@ -7,7 +7,9 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"path"
 	"strconv"
+	"strings"
 	"time"
 
 	"go-share/internal/domain"
@@ -123,15 +125,113 @@ func decodeJSON(r *http.Request, dst any, maxBytes int64) error {
 	return nil
 }
 
+const inlineMediaCSP = "script-src 'none'; object-src 'self'; base-uri 'none'"
+
+// safeInlineContentType enforces a strict allowlist of passive MIME types permitted
+// for Content-Disposition: inline responses. Active document types (HTML, SVG, XML)
+// and unknown types are rejected so callers fall back to attachment + octet-stream.
+func safeInlineContentType(contentType, fileName string) (string, bool) {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+		ct = strings.TrimSpace(ct[:semi])
+	}
+
+	// Never serve active HTML/SVG/XML inline on the same origin, even when a
+	// filename spoofs a safe extension (e.g., report.pdf with text/xml).
+	switch ct {
+	case "text/html", "image/svg+xml", "application/xhtml+xml", "text/xml", "application/xml":
+		return "", false
+	}
+	if strings.HasSuffix(ct, "+xml") {
+		return "", false
+	}
+
+	switch {
+	case ct == "image/png" || ct == "image/jpeg" || ct == "image/gif" || ct == "image/webp" || ct == "image/avif":
+		return ct, true
+	case isSafeMediaTypePrefix(ct, "video/") || isSafeMediaTypePrefix(ct, "audio/"):
+		return ct, true
+	case ct == "application/pdf":
+		return "application/pdf", true
+	case ct == "text/plain" || ct == "text/markdown" || ct == "text/csv" || ct == "application/json":
+		return "text/plain; charset=utf-8", true
+	}
+
+	// Only infer a canonical passive MIME from the extension when no specific
+	// Content-Type was provided (empty or generic application/octet-stream).
+	if ct != "" && ct != "application/octet-stream" {
+		return "", false
+	}
+	switch strings.ToLower(path.Ext(fileName)) {
+	case ".png":
+		return "image/png", true
+	case ".jpg", ".jpeg":
+		return "image/jpeg", true
+	case ".gif":
+		return "image/gif", true
+	case ".webp":
+		return "image/webp", true
+	case ".avif":
+		return "image/avif", true
+	case ".mp4", ".m4v":
+		return "video/mp4", true
+	case ".webm":
+		return "video/webm", true
+	case ".mov":
+		return "video/quicktime", true
+	case ".mkv":
+		return "video/x-matroska", true
+	case ".mp3":
+		return "audio/mpeg", true
+	case ".wav":
+		return "audio/wav", true
+	case ".ogg":
+		return "audio/ogg", true
+	case ".m4a":
+		return "audio/mp4", true
+	case ".flac":
+		return "audio/flac", true
+	case ".pdf":
+		return "application/pdf", true
+	case ".txt", ".md", ".csv", ".json":
+		return "text/plain; charset=utf-8", true
+	}
+	return "", false
+}
+
+func isSafeMediaTypePrefix(ct, prefix string) bool {
+	if !strings.HasPrefix(ct, prefix) || len(ct) <= len(prefix) {
+		return false
+	}
+	sub := ct[len(prefix):]
+	for i := 0; i < len(sub); i++ {
+		c := sub[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func streamDownload(w http.ResponseWriter, r *http.Request, logger *slog.Logger, res *service.DownloadResult) {
-	streamWithDisposition(w, r, logger, res, "attachment")
+	contentType := res.File.ContentType
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	streamWithDisposition(w, r, logger, res, "attachment", contentType)
 }
 
 func streamMediaInline(w http.ResponseWriter, r *http.Request, logger *slog.Logger, res *service.DownloadResult) {
-	streamWithDisposition(w, r, logger, res, "inline")
+	w.Header().Set("Content-Security-Policy", inlineMediaCSP)
+	if safeCT, ok := safeInlineContentType(res.File.ContentType, res.File.Name); ok {
+		streamWithDisposition(w, r, logger, res, "inline", safeCT)
+		return
+	}
+	streamWithDisposition(w, r, logger, res, "attachment", "application/octet-stream")
 }
 
-func streamWithDisposition(w http.ResponseWriter, r *http.Request, logger *slog.Logger, res *service.DownloadResult, dispType string) {
+func streamWithDisposition(w http.ResponseWriter, r *http.Request, logger *slog.Logger, res *service.DownloadResult, dispType, contentType string) {
 	defer res.Reader.Close()
 
 	// Clear server WriteTimeout so multi-GB downloads over slower LAN/Wi-Fi links
@@ -142,7 +242,6 @@ func streamWithDisposition(w http.ResponseWriter, r *http.Request, logger *slog.
 	if disposition == "" {
 		disposition = dispType
 	}
-	contentType := res.File.ContentType
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}

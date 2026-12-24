@@ -648,8 +648,11 @@ export const ShareDialog = React.memo(function ShareDialog({
         <DialogHeader className="min-w-0 pr-6">
           <DialogTitle>Share</DialogTitle>
           <p
-            className="min-w-0 max-w-full truncate font-mono text-xs text-muted-foreground"
-            title={file.name}
+            className={cn(
+              "min-w-0 max-w-full truncate font-mono text-xs text-muted-foreground",
+              privacyMode && "select-none blur-[4px]"
+            )}
+            title={privacyMode ? undefined : file.name}
           >
             {truncateFilenameMiddle(file.name, 46)}
           </p>
