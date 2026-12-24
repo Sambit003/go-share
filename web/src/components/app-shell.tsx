@@ -239,7 +239,7 @@ function AuthGate() {
           </div>
         )}
 
-        <div className="rounded-2xl border border-border/80 bg-card p-5 shadow-sm sm:p-6">
+        <div className="rounded-xl border border-border bg-card p-5 sm:p-6">
           {registrationOpen ? (
             <Tabs defaultValue="login" className="w-full">
               <TabsList className="grid w-full grid-cols-2">
@@ -562,7 +562,7 @@ const CommandPalette = React.memo(function CommandPalette({
         id: "act:connect-phone",
         group: "Actions",
         label: "Connect Phone (1-Scan QR)",
-        icon: <Smartphone className="h-4 w-4 text-emerald-500" />,
+        icon: <Smartphone className="h-4 w-4 text-muted-foreground" />,
         run: onOpenConnectPhone,
       });
       actions.push({
@@ -745,10 +745,12 @@ const CommandPalette = React.memo(function CommandPalette({
                       {typeof entry.online === "boolean" && (
                         <span
                           className={cn(
-                            "h-1.5 w-1.5 rounded-full",
-                            entry.online ? "bg-emerald-500" : "bg-muted-foreground/40"
+                            "font-mono text-[11px]",
+                            entry.online ? "text-foreground" : "text-muted-foreground"
                           )}
-                        />
+                        >
+                          {entry.online ? "Online" : "Offline"}
+                        </span>
                       )}
                     </span>
                   </button>
@@ -983,11 +985,13 @@ export function AppShell({
                 </span>
                 <span
                   className={cn(
-                    "h-1.5 w-1.5 shrink-0 rounded-full",
-                    sseStatus === "connected" ? "bg-emerald-500" : "bg-amber-500"
+                    "shrink-0 font-mono text-[10px] font-medium",
+                    sseStatus === "connected" ? "text-signal-ink" : "text-amber-600 dark:text-amber-400"
                   )}
                   title={sseStatus === "connected" ? "Live mesh connected" : "Reconnecting..."}
-                />
+                >
+                  {sseStatus === "connected" ? "Live" : "Offline"}
+                </span>
               </div>
               <p className="truncate font-mono text-[11px] text-muted-foreground" title={selfNode.hostname}>
                 {selfNode.hostname}
@@ -1024,7 +1028,7 @@ export function AppShell({
               className="flex w-full items-center justify-between rounded-md px-1.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary/60 hover:text-foreground active:scale-[0.98]"
             >
               <span className="flex items-center gap-1.5">
-                <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
+                <ShieldCheck className="h-3.5 w-3.5 text-muted-foreground" />
                 {isAdmin ? "Admin & Security" : "Settings & Trust"}
               </span>
             </button>
@@ -1092,7 +1096,7 @@ export function AppShell({
                   className="hidden h-8 shrink-0 gap-1.5 text-xs sm:inline-flex lg:hidden"
                   onClick={() => setConnectPhoneOpen(true)}
                 >
-                  <Smartphone className="h-3.5 w-3.5 text-emerald-500" />
+                  <Smartphone className="h-3.5 w-3.5 text-muted-foreground" />
                   <span>Connect Phone</span>
                 </Button>
 
@@ -1134,7 +1138,7 @@ export function AppShell({
                     </DropdownMenuLabel>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem onClick={() => setConnectPhoneOpen(true)}>
-                      <Smartphone className="h-3.5 w-3.5 text-emerald-500" /> Connect Phone
+                      <Smartphone className="h-3.5 w-3.5 text-muted-foreground" /> Connect Phone
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       onClick={() => {
@@ -1190,7 +1194,7 @@ export function AppShell({
             className="gs-bar-enter flex items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 py-1.5 pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] text-xs text-amber-800 dark:text-amber-300 lg:hidden"
           >
             <span className="flex min-w-0 items-center gap-2">
-              <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-amber-500 motion-reduce:animate-none" />
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
               <span className="truncate font-medium">
                 {!isOnline
                   ? "Offline — waiting for Wi-Fi…"
@@ -1249,7 +1253,7 @@ export function AppShell({
                 adminOpen ? "text-foreground" : "text-muted-foreground"
               )}
             >
-              <ShieldCheck className={cn("h-5 w-5", adminOpen && "stroke-[2.25] text-emerald-500")} />
+              <ShieldCheck className={cn("h-5 w-5", adminOpen && "stroke-[2.25]")} />
               <span className="truncate">{isAdmin ? "Admin" : "Trust"}</span>
             </button>
           )}

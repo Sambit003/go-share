@@ -58,33 +58,44 @@
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
+@font-face {
+  font-family: "Doto Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("./fonts/doto-latin-wght-normal.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
 @layer base {
   :root {
-    /* Go-Share Brand Book — Bone paper light ground, Obsidian ink, Signal emerald */
-    --background: 43 22% 95%;
+    /* Go-Share Brand Book v0.3.3 — Bone (#F3F1EC) paper ground, Obsidian (#09090B) ink, Signal (#10B981) */
+    --background: 43 22.6% 93.9%;
     --foreground: 240 10% 3.9%;
-    --card: 0 0% 100%;
+    --card: 48 26.3% 96.3%;
     --card-foreground: 240 10% 3.9%;
     --popover: 0 0% 100%;
     --popover-foreground: 240 10% 3.9%;
     --primary: 240 10% 3.9%;
     --primary-foreground: 0 0% 98%;
-    --secondary: 43 16% 90.5%;
+    --secondary: 44 23.4% 90.8%;
     --secondary-foreground: 240 10% 3.9%;
-    --muted: 43 15% 91.5%;
+    --muted: 45 18.8% 89%;
     --muted-foreground: 220 7% 41%;
-    --accent: 43 16% 89%;
+    --accent: 45 18.8% 87.5%;
     --accent-foreground: 240 10% 3.9%;
     --destructive: 0 72% 51%;
     --destructive-foreground: 0 0% 99%;
-    --border: 42 13% 83%;
-    --input: 42 13% 80%;
+    --border: 43 15.2% 82%;
+    --input: 43 15.2% 79%;
     --ring: 240 10% 15%;
     --radius: 0.6rem;
 
-    /* Brand tokens */
-    --gs-signal: 160 84% 39%;
-    --gs-signal-deep: 161 94% 30%;
+    /* Brand Signal tokens (Signal #10B981, Signal Deep #059669, Bone AA ink #047857, Obsidian ink on fill) */
+    --gs-signal: 160 84.1% 39.4%;
+    --gs-signal-deep: 161 93.5% 30.4%;
+    --gs-signal-ink: 161 93.5% 24.1%;
+    --gs-signal-foreground: 240 10% 3.9%;
 
     /* Motion tokens */
     --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
@@ -93,26 +104,29 @@
   }
 
   .dark {
-    /* Go-Share Brand Book — Obsidian (#09090B), Surface (#0E0F12), Graphite (#14171C), Zinc (#8A8F98), Signal (#10B981) */
+    /* Go-Share Brand Book v0.3.3 — Obsidian (#09090B), Surface (#0E0F12), Graphite (#14171C/+1 #1D2129), Hairline (#27272A), Zinc (#8A8F98), Porcelain (#FAFAFA) */
     --background: 240 10% 3.9%;
     --foreground: 0 0% 98%;
-    --card: 225 12% 6.3%;
+    --card: 225 12.5% 6.3%;
     --card-foreground: 0 0% 98%;
-    --popover: 218 17% 8.5%;
+    --popover: 218 16.7% 9.4%;
     --popover-foreground: 0 0% 98%;
     --primary: 0 0% 98%;
     --primary-foreground: 240 10% 3.9%;
-    --secondary: 218 17% 10.5%;
+    --secondary: 218 16.7% 9.4%;
     --secondary-foreground: 0 0% 98%;
     --muted: 218 14% 11%;
-    --muted-foreground: 219 7% 57%;
-    --accent: 218 15% 13.5%;
+    --muted-foreground: 219 6.4% 56.9%;
+    --accent: 220 17.1% 13.7%;
     --accent-foreground: 0 0% 98%;
     --destructive: 0 68% 52%;
     --destructive-foreground: 0 0% 99%;
-    --border: 240 4% 15.5%;
-    --input: 240 4% 18%;
+    --border: 240 3.7% 15.9%;
+    --input: 240 4% 19%;
     --ring: 0 0% 80%;
+
+    /* Brand Signal ink on Obsidian (#10B981, 7.8:1) */
+    --gs-signal-ink: 160 84.1% 39.4%;
   }
 }
 
@@ -135,7 +149,10 @@
   }
 
   h1,
-  h2,
+  h2 {
+    letter-spacing: -0.03em;
+  }
+
   h3 {
     letter-spacing: -0.025em;
   }

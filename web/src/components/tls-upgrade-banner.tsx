@@ -92,7 +92,7 @@ export function TlsUpgradeBanner({
   return (
     <div
       className={cn(
-        "gs-bar-enter relative rounded-xl border border-emerald-500/25 bg-card p-4 text-left shadow-sm",
+        "gs-bar-enter relative rounded-xl border border-border bg-card p-4 text-left",
         className
       )}
     >
@@ -106,7 +106,7 @@ export function TlsUpgradeBanner({
       </button>
 
       <div className="flex items-start gap-3 pr-8">
-        <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+        <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
           <ShieldCheck className="h-4 w-4" />
         </div>
         <div className="min-w-0 flex-1 space-y-2">
@@ -139,7 +139,7 @@ export function TlsUpgradeBanner({
                 className="hidden h-9 gap-1.5 font-mono text-[11px] sm:inline-flex sm:h-7"
                 onClick={() => void handleCopyCLI()}
               >
-                {copied ? <Check className="gs-check-pop h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                {copied ? <Check className="gs-check-pop h-3 w-3 text-signal-ink" /> : <Copy className="h-3 w-3" />}
                 go-share trust-ca
               </Button>
             )}
@@ -169,12 +169,12 @@ export function SecureContextPrompt({
   return (
     <div
       className={cn(
-        "rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-4 text-left",
+        "rounded-xl border border-border bg-card p-4 text-left",
         className
       )}
     >
       <div className="flex items-start gap-3">
-        <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+        <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
           <Lock className="h-4 w-4" />
         </div>
         <div className="min-w-0 flex-1 space-y-2.5">

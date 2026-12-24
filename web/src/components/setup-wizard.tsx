@@ -68,9 +68,8 @@ export function SetupWizard({ onFinished }: { onFinished: () => void }) {
       <div className="w-full max-w-md space-y-6">
         <div className="flex flex-col items-center text-center">
           <BrandLogo size={42} />
-          <div className="mt-4 inline-flex items-center gap-2 rounded-full border border-border/80 bg-card px-3 py-1 font-mono text-[11px] text-muted-foreground tabular-nums">
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-            <span>Step {step} of 2</span>
+          <div className="mt-4 inline-flex items-center gap-2 rounded-md border border-border bg-card px-2.5 py-1 font-mono text-[11px] text-muted-foreground tabular-nums">
+            <span className="font-medium text-foreground">0{step}/02</span>
             <span aria-hidden="true">·</span>
             <span>{step === 1 ? "Create Admin Vault" : "Connect Phone (Optional)"}</span>
           </div>
@@ -86,7 +85,7 @@ export function SetupWizard({ onFinished }: { onFinished: () => void }) {
           </p>
         </div>
 
-        <div className="rounded-2xl border border-border/80 bg-card p-5 shadow-sm sm:p-6">
+        <div className="rounded-xl border border-border bg-card p-5 sm:p-6">
           <div key={step} className="gs-bar-enter">
             {step === 1 ? (
               <form className="space-y-4" onSubmit={(e) => void handleCreateAdmin(e)} noValidate>
@@ -174,10 +173,10 @@ export function SetupWizard({ onFinished }: { onFinished: () => void }) {
 
                 <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 pt-1 text-[11px] text-muted-foreground">
                   <span className="inline-flex items-center gap-1">
-                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" /> AES-256-GCM at rest
+                    <ShieldCheck className="h-3.5 w-3.5 text-signal-ink" /> AES-256-GCM at rest
                   </span>
                   <span className="inline-flex items-center gap-1">
-                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" /> ML-DSA-87 signed
+                    <CheckCircle2 className="h-3.5 w-3.5 text-signal-ink" /> ML-DSA-87 signed
                   </span>
                 </div>
               </form>

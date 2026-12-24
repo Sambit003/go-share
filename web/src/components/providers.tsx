@@ -4,6 +4,7 @@ import * as React from "react";
 import { usePathname } from "next/navigation";
 import { ThemeProvider, useTheme } from "next-themes";
 import { Toaster, toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { clearThumbnailCache } from "@/components/file-thumbnail";
 import { SudoConfirmDialog, SudoPromptState } from "@/components/security-dialogs";
@@ -267,24 +268,21 @@ function LocalSendIncomingToast({
   const metaParts = [senderModel, senderIp].filter(Boolean);
 
   return (
-    <div className="w-[340px] max-w-[calc(100vw-2rem)] rounded-xl border border-emerald-500/35 bg-card p-3.5 text-card-foreground shadow-lg">
+    <div className="w-[340px] max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-card p-3.5 text-card-foreground shadow-lg">
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
-          <div className="flex items-center gap-1.5">
-            <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
-            <p className="truncate text-xs font-semibold text-foreground">
-              LocalSend from {senderAlias}
-            </p>
-          </div>
+          <p className="truncate text-xs font-semibold text-foreground">
+            LocalSend from {senderAlias}
+          </p>
           {metaParts.length > 0 && (
             <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
               {metaParts.join(" · ")}
             </p>
           )}
         </div>
-        <span className="shrink-0 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+        <Badge variant="outline" className="shrink-0 px-1.5 py-0.5 font-mono text-[10px]">
           LocalSend
-        </span>
+        </Badge>
       </div>
 
       <p className="mt-2 text-xs text-muted-foreground tabular-nums">
@@ -312,7 +310,7 @@ function LocalSendIncomingToast({
           type="button"
           disabled={submitting !== null}
           onClick={() => void handleDecision(true)}
-          className="inline-flex h-7 items-center justify-center rounded-md bg-emerald-600 px-3 text-xs font-medium text-white transition-[background-color,transform] duration-150 ease-out-quint hover:bg-emerald-500 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50"
+          className="inline-flex h-7 items-center justify-center rounded-md bg-signal px-3 text-xs font-semibold text-signal-foreground transition-[background-color,transform] duration-150 ease-out-quint hover:bg-signal/90 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50"
         >
           {submitting === "accept" ? "Accepting…" : "Accept"}
         </button>

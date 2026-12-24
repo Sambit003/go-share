@@ -109,8 +109,8 @@ export function SudoConfirmDialog({
     >
       <DialogContent className="max-w-sm">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-base">
-            <ShieldCheck className="h-4 w-4 text-emerald-500" />
+          <DialogTitle className="flex items-center gap-2 font-display text-base tracking-[-0.025em]">
+            <ShieldCheck className="h-4 w-4 text-muted-foreground" />
             <span>{state.title || "Confirm Password"}</span>
           </DialogTitle>
           <DialogDescription className="text-xs">
@@ -217,7 +217,7 @@ export function VaultLockScreen({
         <div className="flex flex-col items-center text-center">
           <div className="relative">
             <BrandLogo size={40} />
-            <span className="absolute -bottom-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full border border-border bg-card text-foreground shadow-sm">
+            <span className="absolute -bottom-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full border border-border bg-card text-foreground">
               <Lock className="h-3 w-3" />
             </span>
           </div>
