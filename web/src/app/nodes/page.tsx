@@ -228,9 +228,9 @@ function MeshNodesWorkspace() {
 
   const handleStartPairing = async () => {
     const sudoToken = await requestSudo({
-      title: "Confirm Password to Host Pairing Code",
+      title: "Confirm Password to Show Pairing Code",
       description:
-        "Anyone who scans this 6-digit pairing code can join your LAN mesh, enroll a Sub-CA, and sync vault accounts.",
+        "Anyone who enters this 6-digit code can connect their device and sync with your account.",
     });
     if (!sudoToken) return;
     setBusy(true);
@@ -281,7 +281,7 @@ function MeshNodesWorkspace() {
       setPeerURL("");
       setExpectedFP("");
       setExpectedRootCAFP("");
-      toast.success(`Paired with ${paired.name || paired.node_id} (auto-enrolling mesh Sub-CA)`);
+      toast.success(`Connected to ${paired.name || paired.node_id}`);
       await Promise.all([refreshPeers(), loadPKI()]);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Pairing failed");
@@ -316,8 +316,8 @@ function MeshNodesWorkspace() {
   const handleUnpair = React.useCallback(
     async (nodeId: string, name: string) => {
       const sudoToken = await requestSudo({
-        title: `Confirm Password to Unpair ${name}`,
-        description: "Revoking this node removes its ML-DSA-87 peer trust and stops encrypted LAN sync.",
+        title: `Confirm Password to Disconnect ${name}`,
+        description: "Disconnecting this device stops syncing files and clipboard with it.",
       });
       if (!sudoToken) return;
       try {
@@ -369,13 +369,13 @@ function MeshNodesWorkspace() {
       });
       if (res.delivered.length > 0) {
         toast.success(
-          `Beamed to ${res.delivered.length} paired node${res.delivered.length === 1 ? "" : "s"}`
+          `Sent to ${res.delivered.length} device${res.delivered.length === 1 ? "" : "s"}`
         );
         setBeamURL("");
         setBeamNote("");
         setBeamOpen(false);
       } else {
-        toast.error(res.failed[0]?.error || "No paired nodes reachable to receive beam");
+        toast.error(res.failed[0]?.error || "None of your other devices are reachable right now");
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Beam failed");
@@ -393,15 +393,15 @@ function MeshNodesWorkspace() {
       {/* Canvas Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-5">
         <div className="min-w-0">
-          <h1 className="font-display text-2xl font-semibold tracking-[-0.03em]">LAN Mesh</h1>
+          <h1 className="font-display text-2xl font-semibold tracking-[-0.03em]">My Devices</h1>
           <p className="mt-1 truncate text-sm text-muted-foreground">
-            {selfNode?.name || "This Node"} · {selfNode?.os}/{selfNode?.arch} · {selfNode?.version || "dev"}
+            {selfNode?.name || "This Device"} · {selfNode?.os}/{selfNode?.arch} · {selfNode?.version || "dev"}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {pairedPeers.length > 0 && (
             <Button size="sm" onClick={() => openBeamModal("*")}>
-              <Send className="h-3.5 w-3.5" /> Beam URL
+              <Send className="h-3.5 w-3.5" /> Send Link
             </Button>
           )}
           <Button variant="outline" size="sm" disabled={refreshing} onClick={() => void handleManualRefresh()}>
@@ -411,76 +411,94 @@ function MeshNodesWorkspace() {
       </div>
 
       {/* Borderless Hairline Identity Strip */}
-      <dl className="grid grid-cols-1 gap-6 border-b border-border/60 pb-8 sm:grid-cols-3">
-        <div className="min-w-0 space-y-1">
-          <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Direct LAN</dt>
-          <dd className="flex items-center gap-1.5">
-            <span className="min-w-0 truncate font-mono text-sm font-medium text-foreground">{selfLANURL || "—"}</span>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
-              aria-label="Copy Direct LAN URL"
-              title="Copy Direct LAN URL"
-              onClick={() => copyValue("self-url", selfLANURL, "Direct LAN URL")}
-            >
-              {copiedKey === "self-url" ? (
-                <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
-              )}
-            </Button>
-          </dd>
-          <p className="truncate font-mono text-xs text-muted-foreground">{selfNode?.hostname || "—"}</p>
-        </div>
-
-        <div className="min-w-0 space-y-1">
-          <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Node ID</dt>
-          <dd className="flex flex-wrap items-center gap-2">
-            <span className="truncate font-mono text-sm font-medium text-foreground">{selfNode?.node_id || "—"}</span>
-            {pkiStatus && (
-              <Badge variant={pkiStatus.role === "founder" ? "default" : pkiStatus.role === "standby" ? "success" : "secondary"}>
-                {pkiStatus.role === "founder" ? "Founder CA₁" : pkiStatus.role === "standby" ? "Standby CA₂" : "Member"}
-              </Badge>
-            )}
-          </dd>
-          <div className="pt-0.5">
-            <DiscoveryStatusPill discovery={discovery} />
+      <div className="space-y-4 border-b border-border/60 pb-8">
+        <dl className="grid grid-cols-1 gap-6 sm:grid-cols-3">
+          <div className="min-w-0 space-y-1">
+            <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Wi-Fi Address</dt>
+            <dd className="flex items-center gap-1.5">
+              <span className="min-w-0 truncate font-mono text-sm font-medium text-foreground">{selfLANURL || "—"}</span>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
+                aria-label="Copy Wi-Fi address"
+                title="Copy Wi-Fi address"
+                onClick={() => copyValue("self-url", selfLANURL, "Wi-Fi address")}
+              >
+                {copiedKey === "self-url" ? (
+                  <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+              </Button>
+            </dd>
+            <p className="truncate font-mono text-xs text-muted-foreground">{selfNode?.hostname || "—"}</p>
           </div>
-        </div>
 
-        <div className="min-w-0 space-y-1">
-          <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">ML-DSA-87 Key</dt>
-          <dd className="flex items-center gap-1.5">
-            <span className="min-w-0 truncate font-mono text-sm font-medium text-foreground">
-              {truncateHash(selfNode?.signing_key_fp, 12, 8)}
-            </span>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
-              aria-label="Copy ML-DSA-87 Fingerprint"
-              title="Copy ML-DSA-87 Fingerprint"
-              onClick={() => copyValue("self-fp", selfNode?.signing_key_fp || "", "Fingerprint")}
-            >
-              {copiedKey === "self-fp" ? (
-                <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
+          <div className="min-w-0 space-y-1">
+            <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">This Device</dt>
+            <dd className="flex flex-wrap items-center gap-2">
+              <span className="truncate text-sm font-medium text-foreground">{selfNode?.name || "This Device"}</span>
+              {pkiStatus && (
+                <Badge variant={pkiStatus.role === "founder" ? "default" : pkiStatus.role === "standby" ? "success" : "secondary"}>
+                  {pkiStatus.role === "founder" ? "Primary" : pkiStatus.role === "standby" ? "Backup" : "Device"}
+                </Badge>
               )}
-            </Button>
-          </dd>
-          <p className="text-xs text-muted-foreground">FIPS 204 verified identity</p>
-        </div>
-      </dl>
+            </dd>
+            <div className="pt-0.5">
+              <DiscoveryStatusPill discovery={discovery} />
+            </div>
+          </div>
 
-      {/* Peers Section */}
+          <div className="min-w-0 space-y-1">
+            <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Device Identity</dt>
+            <dd className="text-sm font-medium text-foreground">Verified &amp; tamper-checked</dd>
+            <p className="text-xs text-muted-foreground">Protected across your Wi-Fi</p>
+          </div>
+        </dl>
+
+        <details className="group border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
+          <summary className="flex min-h-[36px] cursor-pointer list-none items-center justify-between gap-2 font-medium hover:text-foreground sm:min-h-[28px]">
+            <span>Technical details</span>
+            <span className="font-mono text-[10px] opacity-70 group-open:hidden">Show</span>
+            <span className="hidden font-mono text-[10px] opacity-70 group-open:inline">Hide</span>
+          </summary>
+          <dl className="mt-2 grid grid-cols-1 gap-2 pb-1 font-mono text-[11px] sm:grid-cols-2">
+            <div className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-card/50 px-2.5 py-1.5">
+              <dt className="shrink-0 text-muted-foreground">Node ID</dt>
+              <dd className="min-w-0 truncate text-foreground">{selfNode?.node_id || "—"}</dd>
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-card/50 px-2.5 py-1.5">
+              <dt className="shrink-0 text-muted-foreground">ML-DSA-87 Key</dt>
+              <dd className="flex min-w-0 items-center gap-1">
+                <span className="min-w-0 truncate text-foreground">{truncateHash(selfNode?.signing_key_fp, 10, 6)}</span>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
+                  aria-label="Copy ML-DSA-87 Fingerprint"
+                  title="Copy FIPS 204 ML-DSA-87 Fingerprint"
+                  onClick={() => copyValue("self-fp", selfNode?.signing_key_fp || "", "Fingerprint")}
+                >
+                  {copiedKey === "self-fp" ? (
+                    <Check className="gs-check-pop h-3 w-3 text-signal-ink" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                </Button>
+              </dd>
+            </div>
+          </dl>
+        </details>
+      </div>
+
+      {/* Connected Devices Section */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h2 className="font-display text-sm font-semibold tracking-[-0.025em] text-foreground">
-            Peers <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">{peers.length}</span>
+            Connected Devices <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">{peers.length}</span>
           </h2>
-          <p className="text-xs text-muted-foreground">Shared accounts, catalogs &amp; encrypted pushes</p>
+          <p className="text-xs text-muted-foreground">Devices that share your files and clipboard</p>
         </div>
 
         <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
@@ -558,14 +576,14 @@ function MeshNodesWorkspace() {
                           {p.online ? "Online" : "Offline"}
                         </span>
                         {transportKind === "lan" && (
-                          <Badge variant="outline" className="font-mono text-[10px]">
-                            LAN Direct
+                          <Badge variant="outline" className="text-[10px]">
+                            Same Wi-Fi
                           </Badge>
                         )}
                         {transportKind === "overlay" && (
-                          <Badge variant="outline" className="font-mono text-[10px]">
+                          <Badge variant="outline" className="text-[10px]">
                             <Globe className="h-2.5 w-2.5 shrink-0" />
-                            WAN Overlay
+                            Private VPN
                           </Badge>
                         )}
                       </div>
@@ -606,9 +624,9 @@ function MeshNodesWorkspace() {
                             size="sm"
                             variant="outline"
                             onClick={() => openBeamModal(p.node_id)}
-                            title={`Beam a URL or note to ${p.name || p.node_id}`}
+                            title={`Send a link or note to ${p.name || p.node_id}`}
                           >
-                            <Send className="h-3.5 w-3.5" /> Beam
+                            <Send className="h-3.5 w-3.5" /> Send Link
                           </Button>
                           <HoldButton
                             onConfirm={() => handleUnpair(p.node_id, p.name || p.node_id)}
@@ -648,9 +666,9 @@ function MeshNodesWorkspace() {
       <section className="grid grid-cols-1 gap-8 border-t border-border/60 pt-8 lg:grid-cols-2 lg:gap-12">
         <div className="min-w-0 space-y-4">
           <div>
-            <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Host a Pairing Code</h2>
+            <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Show Pairing Code</h2>
             <p className="mt-1 text-xs text-muted-foreground">
-              Open a 5-minute one-time pairing window on this machine.
+              Open a 5-minute one-time code to connect another computer or device.
             </p>
           </div>
           <Button variant="outline" size="sm" onClick={handleStartPairing} disabled={busy}>
@@ -752,9 +770,9 @@ function MeshNodesWorkspace() {
         <div className="min-w-0 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="min-w-0 flex-1">
-              <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Pair With Another Node</h2>
+              <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Connect Another Device</h2>
               <p className="mt-1 text-xs text-muted-foreground">
-                Scan the other node&apos;s QR code or enter its LAN URL and 6-digit code.
+                Scan the other device&apos;s QR code or enter its Wi-Fi address and 6-digit code.
               </p>
             </div>
             <Button variant="outline" size="sm" className="shrink-0" onClick={() => setScannerOpen(true)}>
@@ -785,7 +803,7 @@ function MeshNodesWorkspace() {
                 onKeyDown={(e) => e.key === "Enter" && handleAcceptPairing()}
               />
               <Button onClick={() => handleAcceptPairing()} disabled={busy} className="shrink-0">
-                Pair Node
+                Connect
               </Button>
             </div>
             {(expectedRootCAFP || expectedFP) && (
@@ -806,14 +824,26 @@ function MeshNodesWorkspace() {
                 </button>
               </div>
             )}
-            <Input
-              autoCapitalize="none"
-              autoCorrect="off"
-              placeholder="Optional: Peer Root CA SHA-256 prefix (anti-MITM pin on shared Wi-Fi)"
-              className="font-mono text-base sm:text-xs"
-              value={expectedRootCAFP}
-              onChange={(e) => setExpectedRootCAFP(e.target.value)}
-            />
+            <details className="group border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
+              <summary className="flex min-h-[36px] cursor-pointer list-none items-center justify-between gap-2 font-medium hover:text-foreground sm:min-h-[28px]">
+                <span>Advanced verification (optional)</span>
+                <span className="font-mono text-[10px] opacity-70 group-open:hidden">Show</span>
+                <span className="hidden font-mono text-[10px] opacity-70 group-open:inline">Hide</span>
+              </summary>
+              <div className="mt-2 space-y-1.5 pb-1">
+                <label className="block text-[11px] text-muted-foreground">
+                  Extra safety code (optional)
+                </label>
+                <Input
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  placeholder="SHA-256 prefix from the other device"
+                  className="font-mono text-base sm:text-xs"
+                  value={expectedRootCAFP}
+                  onChange={(e) => setExpectedRootCAFP(e.target.value)}
+                />
+              </div>
+            </details>
           </div>
         </div>
       </section>
@@ -970,10 +1000,10 @@ function MeshNodesWorkspace() {
         <DialogContent className="sm:max-w-md">
           <DialogHeader className="min-w-0 pr-6">
             <DialogTitle className="truncate">
-              Beam to {beamTargetId === "*" ? `All Paired Nodes (${pairedPeers.length})` : peerDisplayName(beamTargetId)}
+              Send Link to {beamTargetId === "*" ? `All Devices (${pairedPeers.length})` : peerDisplayName(beamTargetId)}
             </DialogTitle>
             <DialogDescription>
-              Sends an ML-DSA-87 signed link or note that pops a 1-click Open notification on the receiving device.
+              Sends a verified link or note that pops up on the other device right away.
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleBeamSubmit} className="space-y-3">

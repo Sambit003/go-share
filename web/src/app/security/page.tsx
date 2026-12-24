@@ -227,9 +227,9 @@ function SecurityAuditWorkspace() {
       {/* Canvas Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-5">
         <div className="min-w-0">
-          <h1 className="font-display text-2xl font-semibold tracking-[-0.03em]">Security &amp; Audit</h1>
+          <h1 className="font-display text-2xl font-semibold tracking-[-0.03em]">Security &amp; Activity</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            CNSA 2.0 post-quantum posture, local Root CA trust, and ML-DSA-87 hash-chained audit trail
+            Connection privacy, device setup profiles, and activity history.
           </p>
         </div>
         <Button variant="outline" size="sm" disabled={refreshing} onClick={() => void loadAll()}>
@@ -257,36 +257,60 @@ function SecurityAuditWorkspace() {
         </div>
       )}
 
-      {/* Borderless Hairline Metric Strip */}
-      <dl className="grid grid-cols-2 gap-4 border-b border-border/60 pb-8 sm:gap-6 lg:grid-cols-4">
-        <div className="min-w-0 space-y-1">
-          <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">PQC Profile</dt>
-          <dd className="break-words font-mono text-sm font-medium text-foreground">
-            {cryptoInfo ? String(cryptoInfo.profile || cryptoInfo.pqc_profile || "—") : "Unavailable"}
-          </dd>
+      {/* Calm Summary + Expandable Technical Security Details */}
+      <div className="space-y-3 border-b border-border/60 pb-8">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-sm text-foreground">
+          <span className="inline-flex items-center gap-1.5 font-medium">
+            <ShieldCheck className="h-4 w-4 text-signal-ink" />
+            Encryption: {cryptoInfo ? "Active" : "Checking"}
+          </span>
+          <span aria-hidden="true" className="text-muted-foreground">·</span>
+          <span className="text-muted-foreground">
+            Private HTTPS: <strong className="font-medium text-foreground">{isTLSAuto ? "On" : "Off"}</strong>
+          </span>
+          <span aria-hidden="true" className="text-muted-foreground">·</span>
+          <span className="text-muted-foreground">
+            Sign-in protection: <strong className="font-medium text-foreground">On</strong>
+          </span>
         </div>
-        <div className="min-w-0 space-y-1">
-          <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Stream Cipher</dt>
-          <dd className="break-words font-mono text-sm font-medium text-foreground">
-            {cryptoInfo ? String(cryptoInfo.symmetric_cipher || cryptoInfo.stream_cipher || "—") : "Unavailable"}
-          </dd>
-        </div>
-        <div className="min-w-0 space-y-1">
-          <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">JWT Signature</dt>
-          <dd className="break-words font-mono text-sm font-medium text-foreground">
-            {cryptoInfo ? String(cryptoInfo.jwt_algorithm || cryptoInfo.jwt_alg || "—") : "Unavailable"}
-          </dd>
-        </div>
-        <div className="min-w-0 space-y-1">
-          <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">TLS Transport</dt>
-          <dd className="break-words font-mono text-sm font-medium text-foreground">
-            {cryptoInfo ? tlsMode : "Unavailable"}
-            {tlsCurve ? (
-              <span className="ml-1.5 inline-block break-all text-xs font-normal text-muted-foreground">({tlsCurve})</span>
-            ) : null}
-          </dd>
-        </div>
-      </dl>
+
+        <details className="group border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
+          <summary className="flex min-h-[36px] cursor-pointer list-none items-center justify-between gap-2 font-medium hover:text-foreground sm:min-h-[28px]">
+            <span>Technical details (Cryptography)</span>
+            <span className="font-mono text-[10px] opacity-70 group-open:hidden">Show</span>
+            <span className="hidden font-mono text-[10px] opacity-70 group-open:inline">Hide</span>
+          </summary>
+          <dl className="mt-3 grid grid-cols-2 gap-4 pb-1 sm:gap-6 lg:grid-cols-4">
+            <div className="min-w-0 space-y-1">
+              <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">PQC Profile</dt>
+              <dd className="break-words font-mono text-sm font-medium text-foreground">
+                {cryptoInfo ? String(cryptoInfo.profile || cryptoInfo.pqc_profile || "—") : "Unavailable"}
+              </dd>
+            </div>
+            <div className="min-w-0 space-y-1">
+              <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Stream Cipher</dt>
+              <dd className="break-words font-mono text-sm font-medium text-foreground">
+                {cryptoInfo ? String(cryptoInfo.symmetric_cipher || cryptoInfo.stream_cipher || "—") : "Unavailable"}
+              </dd>
+            </div>
+            <div className="min-w-0 space-y-1">
+              <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">JWT Signature</dt>
+              <dd className="break-words font-mono text-sm font-medium text-foreground">
+                {cryptoInfo ? String(cryptoInfo.jwt_algorithm || cryptoInfo.jwt_alg || "—") : "Unavailable"}
+              </dd>
+            </div>
+            <div className="min-w-0 space-y-1">
+              <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">TLS Transport</dt>
+              <dd className="break-words font-mono text-sm font-medium text-foreground">
+                {cryptoInfo ? tlsMode : "Unavailable"}
+                {tlsCurve ? (
+                  <span className="ml-1.5 inline-block break-all text-xs font-normal text-muted-foreground">({tlsCurve})</span>
+                ) : null}
+              </dd>
+            </div>
+          </dl>
+        </details>
+      </div>
 
       {discovery && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-card px-4 py-3 text-xs">
@@ -302,12 +326,18 @@ function SecurityAuditWorkspace() {
           className="flex items-start gap-3 rounded-xl border border-destructive/50 bg-destructive/10 px-4 py-3.5 text-sm text-destructive"
         >
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-          <div className="min-w-0 space-y-0.5">
-            <p className="font-semibold">Duplicate NodeID Clone Detected on LAN</p>
+          <div className="min-w-0 space-y-1">
+            <p className="font-semibold">Security warning: duplicate device detected</p>
             <p className="text-xs text-destructive/90">
-              Another host announced this node&apos;s exact ML-DSA-87 NodeID with a different ephemeral boot nonce
-              (copied signing key or cloned VM). Inspect the audit log and regenerate signing keys on any cloned machine.
+              Another device on your Wi-Fi appears to be using a copied identity from this machine. If you cloned this
+              computer, generate fresh keys before continuing.
             </p>
+            <details className="text-[11px] text-destructive/85">
+              <summary className="cursor-pointer font-medium">Technical details</summary>
+              <p className="mt-1 font-mono">
+                Duplicate NodeID announced with a different ephemeral boot nonce (matching ML-DSA-87 signing key).
+              </p>
+            </details>
           </div>
         </div>
       )}
@@ -318,16 +348,16 @@ function SecurityAuditWorkspace() {
           <div className="min-w-0 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <Lock className="h-4 w-4 shrink-0 text-muted-foreground" />
-              <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Session, Privacy &amp; Vault Lock</h2>
-              <Badge variant="success">HttpOnly Cookie</Badge>
-              {sudoActive && <Badge variant="outline">Password Verified (3m)</Badge>}
+              <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Session, Privacy &amp; App Lock</h2>
+              <Badge variant="success">Protected Sign-In</Badge>
+              {sudoActive && <Badge variant="outline">Unlocked (3m)</Badge>}
             </div>
             <p className="text-xs text-muted-foreground">
-              Refresh tokens stay in an HttpOnly SameSite=Strict cookie (never in localStorage). Sensitive PKI &amp; pairing actions require password confirmation.
+              Your sign-in stays hidden from webpage scripts. Important security changes ask for your password first.
             </p>
           </div>
           <Button variant="outline" size="sm" onClick={lockVault}>
-            <Lock className="h-3.5 w-3.5" /> Lock Vault Now
+            <Lock className="h-3.5 w-3.5" /> Lock App
           </Button>
         </div>
 
@@ -381,14 +411,43 @@ function SecurityAuditWorkspace() {
         </div>
       </section>
 
-      {/* Dual-CA & Per-Node Sub-CA Mesh PKI Panel */}
+      {/* Multi-Device Security Panel (raw PKI details collapsed by default) */}
       {pkiStatus && isTLSAuto && (
         <section className="space-y-4 border-b border-border/60 pb-8">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
                 <ShieldCheck className="h-4 w-4 shrink-0 text-muted-foreground" />
-                <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Mesh PKI &amp; Dual-CA Status</h2>
+                <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Multi-Device Security</h2>
+                <Badge variant={pkiStatus.role === "founder" ? "default" : pkiStatus.role === "standby" ? "success" : "secondary"}>
+                  {pkiStatus.role === "founder" ? "Primary Device" : pkiStatus.role === "standby" ? "Backup Device" : "Connected Device"}
+                </Badge>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Primary / Backup device status, automatic renewal date, and safety fingerprint.
+              </p>
+            </div>
+            <HoldButton
+              disabled={rotatingRoot}
+              onConfirm={handleRotateRoot}
+              holdingLabel={
+                <>
+                  <RotateCw className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" /> Rotating...
+                </>
+              }
+            >
+              <RotateCw className="h-3.5 w-3.5" /> Renew Security Key
+            </HoldButton>
+          </div>
+
+          <details className="group rounded-xl border border-border/80 bg-card p-3.5 text-[11px] text-muted-foreground">
+            <summary className="flex min-h-[36px] cursor-pointer list-none items-center justify-between gap-2 font-medium hover:text-foreground sm:min-h-[28px]">
+              <span>Technical details (Certificates &amp; Multi-Device Trust)</span>
+              <span className="font-mono text-[10px] opacity-70 group-open:hidden">Show</span>
+              <span className="hidden font-mono text-[10px] opacity-70 group-open:inline">Hide</span>
+            </summary>
+            <div className="mt-3 space-y-3 border-t border-border/60 pt-3">
+              <div className="flex flex-wrap items-center gap-2">
                 <Badge variant={pkiStatus.role === "founder" ? "default" : pkiStatus.role === "standby" ? "success" : "secondary"}>
                   {pkiRoleLabel}
                 </Badge>
@@ -397,100 +456,85 @@ function SecurityAuditWorkspace() {
                 </Badge>
                 <span className="font-mono text-xs text-muted-foreground tabular-nums">epoch #{pkiStatus.epoch}</span>
               </div>
-              <p className="text-xs text-muted-foreground">
-                3-tier Name-Constrained LAN PKI — trust once on mobile, auto-enrolls paired nodes &amp; survives Founder offline via Standby CA₂.
-              </p>
-            </div>
-            <HoldButton
-              disabled={rotatingRoot}
-              onConfirm={handleRotateRoot}
-              holdingLabel={
-                <>
-                  <RotateCw className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" /> Rotating Root CA...
-                </>
-              }
-            >
-              <RotateCw className="h-3.5 w-3.5" /> Hold to Rotate Root CA
-            </HoldButton>
-          </div>
-
-          <dl className="grid grid-cols-1 gap-4 rounded-xl border border-border/80 bg-card p-4 sm:grid-cols-2 lg:grid-cols-4">
-            <div className="min-w-0 space-y-1">
-              <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                Verify (OS) CA SHA-256
-              </dt>
-              <dd className="flex items-center gap-1.5">
-                <code className="truncate font-mono text-xs font-semibold text-foreground">
-                  {pkiStatus.cert_info?.ca_fingerprint_short || "—"}
-                </code>
-                {pkiStatus.cert_info?.ca_fingerprint_sha256 && (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="h-9 w-9 shrink-0 text-muted-foreground hover:text-foreground sm:h-7 sm:w-7"
-                    onClick={() =>
-                      copyCommand(
-                        "ca-fp-full",
-                        pkiStatus.cert_info?.ca_fingerprint_sha256 || "",
-                        "Copied full Root CA SHA-256"
-                      )
-                    }
-                    aria-label="Copy Root CA SHA-256"
-                    title="Copy full Root CA SHA-256"
-                  >
-                    {copiedKey === "ca-fp-full" ? (
-                      <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" />
+              <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                <div className="min-w-0 space-y-1">
+                  <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                    Verify (OS) CA SHA-256
+                  </dt>
+                  <dd className="flex items-center gap-1.5">
+                    <code className="truncate font-mono text-xs font-semibold text-foreground">
+                      {pkiStatus.cert_info?.ca_fingerprint_short || "—"}
+                    </code>
+                    {pkiStatus.cert_info?.ca_fingerprint_sha256 && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-9 w-9 shrink-0 text-muted-foreground hover:text-foreground sm:h-7 sm:w-7"
+                        onClick={() =>
+                          copyCommand(
+                            "ca-fp-full",
+                            pkiStatus.cert_info?.ca_fingerprint_sha256 || "",
+                            "Copied full Root CA SHA-256"
+                          )
+                        }
+                        aria-label="Copy Root CA SHA-256"
+                        title="Copy full Root CA SHA-256"
+                      >
+                        {copiedKey === "ca-fp-full" ? (
+                          <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                      </Button>
                     )}
-                  </Button>
-                )}
-              </dd>
-              <p className="text-[11px] text-muted-foreground">Match against iOS/Android OS cert prompt</p>
-            </div>
+                  </dd>
+                  <p className="text-[11px] text-muted-foreground">Match against iOS/Android OS cert prompt</p>
+                </div>
 
-            <div className="min-w-0 space-y-1">
-              <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Per-Node Sub-CA</dt>
-              <dd className="font-mono text-xs font-medium text-foreground tabular-nums">
-                {pkiStatus.cert_info?.subca_not_after
-                  ? `Expires ${formatDateTime(pkiStatus.cert_info.subca_not_after)}`
-                  : pkiStatus.cert_info?.legacy_v1_root
-                  ? "Legacy v1 (rotate to enable)"
-                  : "Auto-managed"}
-              </dd>
-              <p className="text-[11px] text-muted-foreground">
-                {pkiStatus.needs_renewal ? "Renewal queued (<=15d left)" : "Critical LAN Name Constraints"}
-              </p>
-            </div>
+                <div className="min-w-0 space-y-1">
+                  <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Per-Node Sub-CA</dt>
+                  <dd className="font-mono text-xs font-medium text-foreground tabular-nums">
+                    {pkiStatus.cert_info?.subca_not_after
+                      ? `Expires ${formatDateTime(pkiStatus.cert_info.subca_not_after)}`
+                      : pkiStatus.cert_info?.legacy_v1_root
+                      ? "Legacy v1 (rotate to enable)"
+                      : "Auto-managed"}
+                  </dd>
+                  <p className="text-[11px] text-muted-foreground">
+                    {pkiStatus.needs_renewal ? "Renewal queued (<=15d left)" : "Critical LAN Name Constraints"}
+                  </p>
+                </div>
 
-            <div className="min-w-0 space-y-1">
-              <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Standby / CrossCert</dt>
-              <dd className="font-mono text-xs font-medium text-foreground tabular-nums">
-                {pkiStatus.has_standby_cross_cert && pkiStatus.standby_cross_not_after
-                  ? `CA₂ active · ${formatDateTime(pkiStatus.standby_cross_not_after)}`
-                  : pkiStatus.standby_node_id
-                  ? `Standby ${pkiStatus.standby_node_id.slice(0, 10)}…`
-                  : pkiStatus.cert_info?.has_cross_cert
-                  ? "Transition CrossCert active"
-                  : "Single node (pair for CA₂)"}
-              </dd>
-              <p className="text-[11px] text-muted-foreground">
-                {pkiStatus.can_sign_subca ? "Can sign peer Sub-CAs" : "Enrolls from CA₁ / CA₂"}
-              </p>
-            </div>
+                <div className="min-w-0 space-y-1">
+                  <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Standby / CrossCert</dt>
+                  <dd className="font-mono text-xs font-medium text-foreground tabular-nums">
+                    {pkiStatus.has_standby_cross_cert && pkiStatus.standby_cross_not_after
+                      ? `CA₂ active · ${formatDateTime(pkiStatus.standby_cross_not_after)}`
+                      : pkiStatus.standby_node_id
+                      ? `Standby ${pkiStatus.standby_node_id.slice(0, 10)}…`
+                      : pkiStatus.cert_info?.has_cross_cert
+                      ? "Transition CrossCert active"
+                      : "Single node (pair for CA₂)"}
+                  </dd>
+                  <p className="text-[11px] text-muted-foreground">
+                    {pkiStatus.can_sign_subca ? "Can sign peer Sub-CAs" : "Enrolls from CA₁ / CA₂"}
+                  </p>
+                </div>
 
-            <div className="min-w-0 space-y-1">
-              <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Mesh ID &amp; Clock</dt>
-              <dd className="truncate font-mono text-xs font-medium text-foreground">
-                {pkiStatus.mesh_id || "—"}
-              </dd>
-              <p className="text-[11px] text-muted-foreground tabular-nums">
-                {pkiStatus.clock_offset_sec !== 0
-                  ? `RTC offset ${pkiStatus.clock_offset_sec > 0 ? "+" : ""}${pkiStatus.clock_offset_sec}s`
-                  : "Clock synced"}
-              </p>
+                <div className="min-w-0 space-y-1">
+                  <dt className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Mesh ID &amp; Clock</dt>
+                  <dd className="truncate font-mono text-xs font-medium text-foreground">
+                    {pkiStatus.mesh_id || "—"}
+                  </dd>
+                  <p className="text-[11px] text-muted-foreground tabular-nums">
+                    {pkiStatus.clock_offset_sec !== 0
+                      ? `RTC offset ${pkiStatus.clock_offset_sec > 0 ? "+" : ""}${pkiStatus.clock_offset_sec}s`
+                      : "Clock synced"}
+                  </p>
+                </div>
+              </dl>
             </div>
-          </dl>
+          </details>
         </section>
       )}
 
@@ -498,11 +542,11 @@ function SecurityAuditWorkspace() {
       <section className="space-y-4 border-b border-border/60 pb-8">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
-            <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Local HTTPS Root CA &amp; Verification Keys</h2>
+            <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Private HTTPS Setup (One-Time)</h2>
             <p className="mt-0.5 text-xs text-muted-foreground">
               {isTLSAuto
-                ? "Install the local Root CA once on each device for padlock-trusted Hybrid PQC TLS 1.3 across your LAN."
-                : "Upgrade to enforced HTTPS-first LAN TLS anytime with `go-share tls enable && go-share trust-ca`."}
+                ? "Install the safe connection profile once on each phone or computer to unlock the browser padlock, camera QR scanner, and 1-tap clipboard."
+                : "Turn on Private HTTPS anytime with `go-share tls enable && go-share trust-ca`."}
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -588,11 +632,11 @@ function SecurityAuditWorkspace() {
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <HardDrive className="h-4 w-4 shrink-0 text-muted-foreground" />
-              <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Mount as Native Network Drive (WebDAV)</h2>
-              <Badge variant="outline">RFC 4918</Badge>
+              <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Open as a Computer Drive</h2>
+              <Badge variant="outline" title="RFC 4918 WebDAV">WebDAV</Badge>
             </div>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              Browse, edit, and drag files natively in Windows Explorer, macOS Finder, Linux Files, or iOS Files using your Go-Share email &amp; password.
+              Connect in Finder, Windows Explorer, or iPhone Files using your Go-Share email &amp; password.
             </p>
           </div>
           <Button
@@ -642,13 +686,13 @@ function SecurityAuditWorkspace() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
               <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">
-                Signed Audit Log{" "}
+                Activity History{" "}
                 <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">
                   {auditTotal}
                 </span>
               </h2>
               <p className="mt-0.5 text-xs text-muted-foreground">
-                SHA-384 hash-chained · signed with FIPS 204 ML-DSA-87
+                Tamper-checked log of actions on this device.
               </p>
             </div>
             <Button

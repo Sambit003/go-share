@@ -272,8 +272,8 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
     : relativeExpiry || `Expires ${formatDateTime(item.expires_at)}`;
 
   const timestampTitle = item.pinned
-    ? `Created ${formatDateTime(item.created_at)} · Pinned in volatile RAM until restart`
-    : `Created ${formatDateTime(item.created_at)} · Expires ${formatDateTime(item.expires_at)}`;
+    ? `Created ${formatDateTime(item.created_at)} · Kept in memory until you restart (never saved to disk)`
+    : `Created ${formatDateTime(item.created_at)} · Clears ${formatDateTime(item.expires_at)}`;
 
   // Synchronous click handler for Safari ClipboardItem user-gesture compliance!
   const handleCopy = () => {
@@ -666,7 +666,15 @@ function ClipboardWorkspace() {
   const [lightbox, setLightbox] = React.useState<LightboxState | null>(null);
   const [lightboxCopied, setLightboxCopied] = React.useState(false);
   const [platform, setPlatform] = React.useState<ClientPlatform>("windows");
+  const [isMobileClient, setIsMobileClient] = React.useState(false);
+  const [isLocalHost, setIsLocalHost] = React.useState(true);
   const [insecureContext, setInsecureContext] = React.useState(false);
+  const [photoStatus, setPhotoStatus] = React.useState<{
+    state: "idle" | "uploading" | "done" | "error";
+    name?: string;
+    size?: number;
+    message?: string;
+  }>({ state: "idle" });
   const [nowMs, setNowMs] = React.useState<number>(() => Date.now());
 
   const imageInputRef = React.useRef<HTMLInputElement>(null);
@@ -675,6 +683,7 @@ function ClipboardWorkspace() {
   const hasLoadedOnceRef = React.useRef(false);
   const knownIdsRef = React.useRef<Set<string>>(new Set());
   const arrivalTimersRef = React.useRef<number[]>([]);
+  const photoStatusTimerRef = React.useRef<number | null>(null);
   const lightboxCopyTimerRef = React.useRef<number | null>(null);
   const stagedURLRef = React.useRef("");
   stagedURLRef.current = stagedImageURL;
@@ -685,6 +694,16 @@ function ClipboardWorkspace() {
     setPlatform(detectPlatform());
     if (typeof window !== "undefined") {
       setInsecureContext(!window.isSecureContext);
+      const ua = navigator.userAgent || "";
+      const coarse = typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
+      setIsMobileClient(/iPhone|iPad|iPod|Android|Mobile/i.test(ua) || coarse);
+      const host = (window.location.hostname || "").toLowerCase();
+      setIsLocalHost(host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]");
+      try {
+        localStorage.setItem("goshare.onboard.v1.clipboard", "1");
+      } catch {
+        // ignore storage errors
+      }
     }
     const tickId = window.setInterval(() => setNowMs(Date.now()), 30_000);
     const arrivalTimers = arrivalTimersRef.current;
@@ -692,6 +711,7 @@ function ClipboardWorkspace() {
       window.clearInterval(tickId);
       if (stagedURLRef.current) URL.revokeObjectURL(stagedURLRef.current);
       if (lightboxCopyTimerRef.current !== null) window.clearTimeout(lightboxCopyTimerRef.current);
+      if (photoStatusTimerRef.current !== null) window.clearTimeout(photoStatusTimerRef.current);
       arrivalTimers.forEach((id) => window.clearTimeout(id));
     };
   }, []);
@@ -836,15 +856,72 @@ function ClipboardWorkspace() {
       setBridge(st);
       toast.success(
         enabled
-          ? `Native OS clipboard bridge live (${st.adapter}) — ${copyKey} auto-syncs across LAN`
-          : "OS clipboard auto-sync paused"
+          ? `Computer clipboard sync is on — ${copyKey} now syncs with your other devices`
+          : "Computer clipboard sync paused",
+        { id: "gs-clipboard-action" }
       );
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not toggle OS clipboard bridge");
+      toast.error(err instanceof Error ? err.message : "Could not toggle computer clipboard sync", {
+        id: "gs-clipboard-action",
+      });
     } finally {
       setBridgeBusy(false);
     }
   };
+
+  const markClipboardUsed = React.useCallback(() => {
+    try {
+      localStorage.setItem("goshare.onboard.v1.clipboard", "1");
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const uploadImageNow = React.useCallback(
+    async (file: File) => {
+      if (file.size > MAX_IMAGE_BYTES) {
+        const msg = "Image is too large (max 8 MB).";
+        setPhotoStatus({ state: "error", name: file.name, message: msg });
+        return;
+      }
+      if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+        const msg = "Only PNG, JPEG, and WebP images are supported.";
+        setPhotoStatus({ state: "error", name: file.name, message: msg });
+        return;
+      }
+      if (photoStatusTimerRef.current !== null) {
+        window.clearTimeout(photoStatusTimerRef.current);
+        photoStatusTimerRef.current = null;
+      }
+      const ttlSec = parseInt(ttl, 10) || 300;
+      setBusy(true);
+      setPhotoStatus({ state: "uploading", name: file.name, size: file.size });
+      try {
+        await api.setClipboardImage(file, ttlSec, gossip, resolvedTarget);
+        markClipboardUsed();
+        setPhotoStatus({
+          state: "done",
+          name: file.name,
+          size: file.size,
+          message: gossip ? "Sent & synced to your devices" : "Saved to Shared Clipboard",
+        });
+        photoStatusTimerRef.current = window.setTimeout(() => {
+          setPhotoStatus({ state: "idle" });
+          photoStatusTimerRef.current = null;
+        }, 4000);
+        void loadHistory();
+      } catch (err) {
+        setPhotoStatus({
+          state: "error",
+          name: file.name,
+          message: err instanceof Error ? err.message : "Could not send photo. Please try again.",
+        });
+      } finally {
+        setBusy(false);
+      }
+    },
+    [ttl, gossip, resolvedTarget, loadHistory, markClipboardUsed]
+  );
 
   const handleSave = React.useCallback(async () => {
     const ttlSec = parseInt(ttl, 10) || 300;
@@ -853,10 +930,15 @@ function ClipboardWorkspace() {
       try {
         await api.setClipboardImage(stagedImage, ttlSec, gossip, resolvedTarget);
         clearStagedImage();
-        toast.success(gossip ? "Image encrypted in RAM & synced to LAN" : "Image encrypted in local RAM");
+        markClipboardUsed();
+        toast.success(gossip ? "Image added & synced to your devices" : "Image saved to Shared Clipboard", {
+          id: "gs-clipboard-action",
+        });
         void loadHistory();
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Image clipboard sync failed");
+        toast.error(err instanceof Error ? err.message : "Could not send image", {
+          id: "gs-clipboard-action",
+        });
       } finally {
         setBusy(false);
       }
@@ -864,25 +946,30 @@ function ClipboardWorkspace() {
     }
 
     if (!text) {
-      toast.error("Paste text or a screenshot first");
+      toast.error("Paste text or a photo first", { id: "gs-clipboard-action" });
       return;
     }
     if (overLimit) {
-      toast.error("Clipboard snippet exceeds 128 KiB limit");
+      toast.error("Text is too long (max 128 KB)", { id: "gs-clipboard-action" });
       return;
     }
     setBusy(true);
     try {
       await api.setClipboard(text, ttlSec, gossip, resolvedTarget);
       setText("");
-      toast.success(gossip ? "Encrypted in RAM & synced across LAN" : "Encrypted in local RAM");
+      markClipboardUsed();
+      toast.success(gossip ? "Copied & synced to your devices" : "Saved to Shared Clipboard", {
+        id: "gs-clipboard-action",
+      });
       void loadHistory();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to sync clipboard");
+      toast.error(err instanceof Error ? err.message : "Failed to sync clipboard", {
+        id: "gs-clipboard-action",
+      });
     } finally {
       setBusy(false);
     }
-  }, [ttl, stagedImage, gossip, resolvedTarget, clearStagedImage, loadHistory, text, overLimit]);
+  }, [ttl, stagedImage, gossip, resolvedTarget, clearStagedImage, loadHistory, text, overLimit, markClipboardUsed]);
 
   const handleSaveRef = React.useRef(handleSave);
   handleSaveRef.current = handleSave;
@@ -985,7 +1072,8 @@ function ClipboardWorkspace() {
             if (imgType) {
               const blob = await ci.getType(imgType);
               await api.setClipboardImage(blob, ttlSec, gossip, resolvedTarget);
-              toast.success("Pasted screenshot from device & synced to LAN");
+              markClipboardUsed();
+              toast.success("Screenshot added & synced to your devices", { id: "gs-clipboard-action" });
               void loadHistory();
               return;
             }
@@ -996,11 +1084,12 @@ function ClipboardWorkspace() {
           }
           if (foundText) {
             await api.setClipboard(foundText, ttlSec, gossip, resolvedTarget);
-            toast.success("Pasted from device & synced across LAN");
+            markClipboardUsed();
+            toast.success("Pasted & synced to your devices", { id: "gs-clipboard-action" });
             void loadHistory();
             return;
           }
-          toast.info("Device clipboard is empty");
+          toast.info("Device clipboard is empty", { id: "gs-clipboard-action" });
           return;
         }
       }
@@ -1008,11 +1097,12 @@ function ClipboardWorkspace() {
       // Fallback ONLY when navigator.clipboard.read() is unsupported or failed
       const clipText = await navigator.clipboard.readText();
       if (!clipText) {
-        toast.info("Device clipboard is empty");
+        toast.info("Device clipboard is empty", { id: "gs-clipboard-action" });
         return;
       }
       await api.setClipboard(clipText, ttlSec, gossip, resolvedTarget);
-      toast.success("Pasted from device & synced across LAN");
+      markClipboardUsed();
+      toast.success("Pasted & synced to your devices", { id: "gs-clipboard-action" });
       void loadHistory();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Clipboard permission denied — tap the input box & paste");
@@ -1080,7 +1170,7 @@ function ClipboardWorkspace() {
     try {
       const updated = await api.pinClipboardItem(item.id, !item.pinned);
       setHistory((prev) => prev.map((it) => (it.id === item.id ? { ...it, pinned: updated.pinned } : it)));
-      toast.success(updated.pinned ? "Pinned in volatile RAM" : "Unpinned");
+      toast.success(updated.pinned ? "Pinned — stays until restart" : "Unpinned", { id: "gs-clipboard-action" });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to update pin");
     }
@@ -1195,9 +1285,9 @@ function ClipboardWorkspace() {
               <ImagePlus className="h-6 w-6" />
             </div>
             <p className="font-display text-base font-semibold tracking-tight text-foreground">
-              Drop image to stage for LAN Clipboard
+              Drop image to add to Shared Clipboard
             </p>
-            <p className="text-xs text-muted-foreground">PNG, JPEG, WebP · max 8 MiB · AES-256-GCM RAM</p>
+            <p className="text-xs text-muted-foreground">PNG, JPEG, or WebP · up to 8 MB · never saved to disk</p>
           </div>
         </div>
       )}
@@ -1209,7 +1299,7 @@ function ClipboardWorkspace() {
         className="hidden"
         onChange={(e) => {
           const f = e.target.files?.[0];
-          if (f) stageImageFile(f);
+          if (f) void uploadImageNow(f);
           e.target.value = "";
         }}
       />
@@ -1217,17 +1307,17 @@ function ClipboardWorkspace() {
       {/* Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-5">
         <div className="min-w-0">
-          <h1 className="font-display text-2xl font-semibold tracking-[-0.035em]">Universal Clipboard</h1>
+          <h1 className="font-display text-2xl font-semibold tracking-[-0.035em]">Shared Clipboard</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Volatile AES-256-GCM RAM clipboard for text and screenshots.
+            Copy on one device, paste on another. Clears automatically — never saved to disk.
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <Button type="button" variant="outline" size="sm" onClick={() => setShortcutOpen(true)}>
-            <Smartphone className="h-3.5 w-3.5" /> Mobile Shortcuts
+            <Smartphone className="h-3.5 w-3.5" /> Phone Shortcuts
           </Button>
           <span className="hidden items-center gap-1.5 text-xs text-muted-foreground sm:inline-flex">
-            <Lock className="h-3.5 w-3.5 text-muted-foreground" /> Zero-Disk RAM
+            <Lock className="h-3.5 w-3.5 text-muted-foreground" /> Never saved to disk
           </span>
         </div>
       </div>
@@ -1235,22 +1325,22 @@ function ClipboardWorkspace() {
       {/* Contextual HTTPS Upgrade Prompt on plain HTTP */}
       {insecureContext && (
         <SecureContextPrompt
-          feature="1-Tap Device Clipboard & Image Copy"
-          description="Browsers restrict direct clipboard read & image write on plain HTTP. Trust this node's local Root CA once to unlock seamless 1-tap paste and screenshot copy."
+          feature="1-Tap Paste & Screenshot Copy"
+          description="Your browser needs private HTTPS for 1-tap paste and copying screenshots. Complete the quick one-time setup to turn it on."
           trustUrl={setupStatus?.trust_url}
         />
       )}
 
-      {/* Native OS Clipboard Bridge Strip & Actionable Error Callout (admin-only) */}
-      {isAdmin && bridge?.available ? (
+      {/* Desktop-only Computer Clipboard Sync Strip (hidden on phones/iPhones & remote hosts) */}
+      {!isMobileClient && isLocalHost && isAdmin && bridge?.available ? (
         <div className="space-y-2 rounded-xl border border-border/80 bg-card px-4 py-3">
           <div className="flex items-start justify-between gap-3">
             <div className="flex min-w-0 flex-1 items-start gap-2.5">
               <Monitor className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-medium text-foreground">
-                  <span className="min-w-0 max-w-full truncate" title={`OS Auto-Sync · ${bridge.adapter}`}>
-                    OS Auto-Sync · {bridge.adapter}
+                  <span className="min-w-0 max-w-full truncate" title={`Adapter: ${bridge.adapter}`}>
+                    Computer Clipboard Sync
                   </span>
                   {bridgeActive && (
                     <Tooltip>
@@ -1276,7 +1366,7 @@ function ClipboardWorkspace() {
                 <p className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
                   {bridgeActive
                     ? `${copyKey} / ${screenshotKey} syncs automatically (${bridge.synced_out} out · ${bridge.synced_in} in)`
-                    : "Paused — toggle on for live OS clipboard sync on this machine"}
+                    : "Paused — turn on to auto-sync copies from this computer"}
                 </p>
               </div>
             </div>
@@ -1285,44 +1375,91 @@ function ClipboardWorkspace() {
               checked={bridgeActive}
               disabled={bridgeBusy}
               onCheckedChange={(on) => void handleToggleBridge(on)}
-              aria-label="Toggle live OS clipboard sync"
+              aria-label="Toggle computer clipboard sync"
             />
           </div>
           {bridge.last_error && (
-            <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
-              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span className="min-w-0 break-words">OS Bridge diagnostic: {bridge.last_error}</span>
-            </div>
+            <details className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+              <summary className="flex cursor-pointer list-none items-center gap-2 font-medium">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>Couldn&apos;t sync with your computer&apos;s clipboard</span>
+              </summary>
+              <p className="mt-1.5 break-words pl-5 font-mono text-[10px] opacity-90">{bridge.last_error}</p>
+            </details>
           )}
         </div>
-      ) : isAdmin && bridge?.last_error ? (
-        <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-300">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-          <div className="min-w-0 space-y-0.5">
-            <p className="font-semibold">Native OS Clipboard Bridge Unavailable</p>
-            <p className="text-[11px] opacity-90">{bridge.last_error}</p>
-          </div>
-        </div>
+      ) : !isMobileClient && isLocalHost && isAdmin && bridge?.last_error ? (
+        <details className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-300">
+          <summary className="flex cursor-pointer list-none items-center gap-2.5 font-semibold">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>Couldn&apos;t sync with your computer&apos;s clipboard</span>
+          </summary>
+          <p className="mt-1.5 break-words pl-6 font-mono text-[11px] opacity-90">{bridge.last_error}</p>
+        </details>
       ) : null}
 
       {/* 1-Tap Mobile / Quick Action Bar */}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-        <Button type="button" variant="default" size="sm" disabled={busy} onClick={() => void handleOneTapPaste()}>
+        <Button type="button" variant="default" size="sm" className="min-h-[44px] sm:min-h-[34px]" disabled={busy} onClick={() => void handleOneTapPaste()}>
           <ClipboardPaste className="h-3.5 w-3.5" /> Paste From Device
         </Button>
-        <Button type="button" variant="outline" size="sm" disabled={history.length === 0} onClick={handleCopyLatest}>
+        <Button type="button" variant="outline" size="sm" className="min-h-[44px] sm:min-h-[34px]" disabled={history.length === 0} onClick={handleCopyLatest}>
           <Copy className="h-3.5 w-3.5" /> Copy Latest
         </Button>
         <Button
           type="button"
           variant="outline"
           size="sm"
-          className="col-span-2 sm:col-span-1"
+          disabled={busy}
+          className="col-span-2 min-h-[44px] sm:col-span-1 sm:min-h-[34px]"
           onClick={() => imageInputRef.current?.click()}
         >
-          <ImagePlus className="h-3.5 w-3.5" /> Send Screenshot
+          <ImagePlus className="h-3.5 w-3.5" />
+          <span>{photoStatus.state === "uploading" ? "Sending Photo…" : "Send Photo / Screenshot"}</span>
         </Button>
       </div>
+
+      {/* Inline 1-Click Photo Upload Progress / Confirmation (no overlapping mobile toasts) */}
+      {photoStatus.state !== "idle" && (
+        <div
+          role={photoStatus.state === "error" ? "alert" : "status"}
+          aria-live="polite"
+          className={cn(
+            "gs-bar-enter flex items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs",
+            photoStatus.state === "done"
+              ? "border-signal/35 bg-signal/10 text-foreground"
+              : photoStatus.state === "error"
+              ? "border-destructive/35 bg-destructive/10 text-destructive"
+              : "border-border bg-card text-foreground"
+          )}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            {photoStatus.state === "done" ? (
+              <Check className="gs-check-pop h-3.5 w-3.5 shrink-0 text-signal-ink" />
+            ) : photoStatus.state === "error" ? (
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <ImagePlus className="h-3.5 w-3.5 shrink-0 text-signal-ink" />
+            )}
+            <span className="min-w-0 truncate">
+              {photoStatus.state === "uploading" &&
+                `Sending ${photoStatus.name || "photo"}${photoStatus.size ? ` (${formatBytes(photoStatus.size)})` : ""}…`}
+              {photoStatus.state === "done" && `${photoStatus.message || "Sent"}`}
+              {photoStatus.state === "error" && (photoStatus.message || "Could not send photo.")}
+            </span>
+          </div>
+          {photoStatus.state !== "uploading" && (
+            <button
+              type="button"
+              onClick={() => setPhotoStatus({ state: "idle" })}
+              aria-label="Dismiss photo status"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:text-foreground sm:h-6 sm:w-6"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Instant Composer (Text + Paste / Drag-Drop Image + Cmd/Ctrl+Enter submit) */}
       <div
@@ -1364,7 +1501,11 @@ function ClipboardWorkspace() {
           <Textarea
             ref={textareaRef}
             rows={4}
-            placeholder={`Paste text, code, links, or press ${pasteKey} anywhere with a screenshot · ${submitKey} to sync…`}
+            placeholder={
+              isMobileClient
+                ? "Paste text, code, or links here…"
+                : `Paste text, code, links, or press ${pasteKey} anywhere with a screenshot · ${submitKey} to sync…`
+            }
             className={cn(
               "min-h-[7rem] resize-none rounded-none border-0 bg-transparent p-4 font-mono text-base leading-relaxed shadow-none focus-visible:ring-0 sm:text-sm",
               privacyMode && text.length > 0 && "blur-[5px]"
@@ -1422,45 +1563,47 @@ function ClipboardWorkspace() {
               )}
               <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
                 <Switch checked={gossip} onCheckedChange={setGossip} />
-                <span>Sync to LAN</span>
+                <span>Share with my devices</span>
               </label>
             </div>
 
             <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:items-center">
               <HoldButton
-                className="h-9 w-full sm:h-8 sm:w-auto"
+                className="min-h-[44px] w-full sm:min-h-[32px] sm:h-8 sm:w-auto"
                 disabled={busy || (history.length === 0 && !text && !stagedImage)}
                 onConfirm={handleWipeAll}
                 holdingLabel={
                   <>
-                    <Flame className="h-3.5 w-3.5" /> Wiping Mesh...
+                    <Flame className="h-3.5 w-3.5" /> Clearing...
                   </>
                 }
               >
-                <Flame className="h-3.5 w-3.5" /> Hold to Wipe All
+                <Flame className="h-3.5 w-3.5" /> Hold to Clear All
               </HoldButton>
               <Button
                 size="sm"
-                className="h-9 w-full gap-1.5 sm:h-8 sm:w-auto"
+                className="min-h-[44px] w-full gap-1.5 sm:min-h-[32px] sm:h-8 sm:w-auto"
                 onClick={() => void handleSave()}
                 disabled={busy || (!stagedImage && (!text || overLimit))}
               >
                 <Send className="h-3.5 w-3.5" />
-                <span>{gossip ? "Encrypt & Sync" : "Save"}</span>
-                <kbd className="hidden rounded border border-primary-foreground/25 bg-primary-foreground/10 px-1 py-0.5 font-mono text-[10px] font-normal leading-none sm:inline-flex">
-                  {submitKey}
-                </kbd>
+                <span>{gossip ? "Send" : "Save"}</span>
+                {!isMobileClient && (
+                  <kbd className="hidden rounded border border-primary-foreground/25 bg-primary-foreground/10 px-1 py-0.5 font-mono text-[10px] font-normal leading-none sm:inline-flex">
+                    {submitKey}
+                  </kbd>
+                )}
               </Button>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Encrypted RAM History Ring */}
+      {/* Recent Clips History */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="font-display text-sm font-semibold tracking-tight">
-            RAM History Ring{" "}
+            Recent Clips{" "}
             <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">
               {history.length} / 20
             </span>
@@ -1473,16 +1616,8 @@ function ClipboardWorkspace() {
 
         {history.length === 0 ? (
           <div className="rounded-xl border border-dashed border-border/80 px-6 py-12 text-center text-xs text-muted-foreground">
-            {isAdmin && bridge?.available ? (
-              <>
-                Clipboard ring is empty. Paste text or a screenshot above, tap <strong>Paste From Device</strong>, or
-                enable <strong>OS Auto-Sync</strong>.
-              </>
-            ) : (
-              <>
-                Clipboard ring is empty. Paste text or a screenshot above, or tap <strong>Paste From Device</strong>.
-              </>
-            )}
+            Nothing here yet. Paste text or a screenshot above, or tap <strong>Paste From Device</strong> — it shows up
+            on your other devices in seconds.
           </div>
         ) : (
           <div className="space-y-2.5">
@@ -1523,7 +1658,7 @@ function ClipboardWorkspace() {
               <DialogHeader className="min-w-0 pr-8">
                 <DialogTitle className="flex flex-wrap items-center gap-2 text-base">
                   <ImageIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
-                  <span>Encrypted RAM Screenshot</span>
+                  <span>Shared Screenshot</span>
                   <Badge
                     variant="outline"
                     className="max-w-[200px] overflow-hidden text-[10px] font-normal"
@@ -1537,7 +1672,7 @@ function ClipboardWorkspace() {
                 <DialogDescription className="text-xs tabular-nums">
                   {formatBytes(lightbox.item.size)} ·{" "}
                   {lightbox.item.pinned
-                    ? "Pinned in volatile RAM until restart"
+                    ? "Kept in memory until you restart (never saved to disk)"
                     : `${formatRelativeAge(lightbox.item.created_at, nowMs) || formatDateTime(lightbox.item.created_at)} · ${formatRelativeExpiry(lightbox.item.expires_at, nowMs)}`}
                 </DialogDescription>
               </DialogHeader>

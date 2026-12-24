@@ -46,38 +46,65 @@ const DOWNLOAD_LIMIT_PRESETS = [
   { key: "five", label: "5", value: "5" },
 ] as const;
 
+// 256-word everyday dictionary (8 bits/word). 5 words + 4 digits = 40 + 13.29 = 53.29 bits CSPRNG entropy.
 const PASSPHRASE_WORDS = [
-  "amber",
-  "cedar",
-  "cobalt",
-  "ember",
-  "flint",
-  "grove",
-  "harbor",
-  "linen",
-  "maple",
-  "onyx",
-  "pine",
-  "quartz",
-  "river",
-  "slate",
-  "spruce",
-  "timber",
+  "acorn", "agate", "alder", "amber", "anchor", "apple", "apron", "arch",
+  "aspen", "atlas", "attic", "autumn", "badge", "baker", "bamboo", "banjo",
+  "barge", "barrel", "basin", "basket", "beacon", "beaver", "beech", "bench",
+  "berry", "birch", "bison", "blanket", "blossom", "board", "boulder", "branch",
+  "brass", "bread", "breeze", "brick", "bridge", "brook", "broom", "brush",
+  "bucket", "bugle", "cabin", "cactus", "cairn", "candle", "canoe", "canyon",
+  "canvas", "cape", "cedar", "cellar", "chalk", "cherry", "chime", "cider",
+  "circle", "clam", "cliff", "clock", "cloud", "clover", "coach", "coast",
+  "cobalt", "comet", "compass", "copper", "coral", "cottage", "cotton", "crane",
+  "crate", "creek", "crest", "crisp", "crown", "daisy", "dawn", "deer",
+  "delta", "denim", "desert", "desk", "diamond", "dock", "dome", "dove",
+  "drift", "drum", "dune", "eagle", "earth", "echo", "ember", "fable",
+  "falcon", "farm", "feather", "fence", "fern", "ferry", "field", "fig",
+  "finch", "fjord", "flame", "flannel", "flask", "flax", "flint", "flock",
+  "flute", "fog", "forest", "forge", "fountain", "fox", "frost", "garden",
+  "garnet", "gate", "gecko", "ginger", "glacier", "glass", "glen", "globe",
+  "grain", "grape", "gravel", "grove", "gull", "harbor", "harp", "hawk",
+  "hazel", "hearth", "heather", "hedge", "heron", "hill", "hollow", "honey",
+  "horizon", "hound", "island", "ivory", "ivy", "jacket", "jade", "jasmine",
+  "jasper", "jetty", "juniper", "kayak", "kettle", "kite", "knoll", "ladder",
+  "lagoon", "lake", "lamp", "lantern", "larch", "lark", "laurel", "leaf",
+  "ledge", "lemon", "lichen", "lilac", "lily", "lime", "linden", "linen",
+  "locket", "lodge", "loom", "lotus", "lute", "maple", "marble", "marsh",
+  "meadow", "melon", "mesa", "mill", "mint", "mirror", "mist", "moon",
+  "moss", "moth", "mount", "music", "nectar", "nest", "nettle", "noble",
+  "north", "nutmeg", "oak", "oasis", "oat", "ocean", "olive", "onyx",
+  "opal", "orange", "orchid", "oriole", "otter", "owl", "paddle", "palm",
+  "panel", "paper", "park", "path", "peach", "pebble", "pelican", "pencil",
+  "peony", "pepper", "perch", "petal", "pewter", "piano", "pillow", "pine",
+  "plover", "plum", "pocket", "pond", "poplar", "porch", "prairie", "prism",
+  "quartz", "quill", "quilt", "rabbit", "rain", "raven", "reed", "ridge",
+  "river", "robin", "rock", "roof", "rose", "rowan", "ruby", "sage",
 ] as const;
 
-function generateMemorablePassword(): string {
-  const bytes = new Uint32Array(3);
-  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
-    crypto.getRandomValues(bytes);
-  } else {
-    bytes[0] = Math.floor(Math.random() * 10000);
-    bytes[1] = Math.floor(Math.random() * 10000);
-    bytes[2] = Math.floor(Math.random() * 10000);
+function randomUintBelow(max: number): number {
+  if (typeof crypto === "undefined" || typeof crypto.getRandomValues !== "function") {
+    throw new Error("Secure random generator unavailable in this browser.");
   }
-  const w1 = PASSPHRASE_WORDS[bytes[0] % PASSPHRASE_WORDS.length];
-  const w2 = PASSPHRASE_WORDS[bytes[1] % PASSPHRASE_WORDS.length];
-  const num = (bytes[2] % 90) + 10;
-  return `${w1}-${w2}-${num}`;
+  const range = 0x100000000;
+  const limit = Math.floor(range / max) * max;
+  const buf = new Uint32Array(1);
+  let val = 0;
+  do {
+    crypto.getRandomValues(buf);
+    val = buf[0];
+  } while (val >= limit);
+  return val % max;
+}
+
+function generateMemorablePassword(): string {
+  const wordCount = 5;
+  const words: string[] = [];
+  for (let i = 0; i < wordCount; i++) {
+    words.push(PASSPHRASE_WORDS[randomUintBelow(PASSPHRASE_WORDS.length)]);
+  }
+  const pin = String(randomUintBelow(10000)).padStart(4, "0");
+  return `${words.join("-")}-${pin}`;
 }
 
 function truncateFilenameMiddle(name: string, maxChars = 40): string {
@@ -137,7 +164,7 @@ function maskShareURL(rawURL: string): string {
 }
 
 const FUNNEL_BANDWIDTH_NOTE =
-  "Tailscale Funnel is best for quick guest drops/links; use Tailnet Overlay for multi-GB builds.";
+  "Public web links are best for quick sharing and smaller files. For multi-GB files, use a Private VPN.";
 
 function resolveLinkScope(
   scope?: string,
@@ -154,7 +181,7 @@ function resolveLinkScope(
     mode === "guest-funnel" ||
     (isTsNetURL && mode !== "overlay" && mode !== "tsnet")
   ) {
-    return { kind: "public", label: "Public Internet Guest Link (Funnel)" };
+    return { kind: "public", label: "Public web link" };
   }
   if (
     s === "overlay" ||
@@ -162,9 +189,9 @@ function resolveLinkScope(
     mode === "tsnet" ||
     (url && (/\.ts\.net\b|\.internal\b/i.test(url) || /\/\/100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(url)))
   ) {
-    return { kind: "overlay", label: "Tailnet Overlay" };
+    return { kind: "overlay", label: "Private VPN" };
   }
-  return { kind: "lan", label: "Same Wi-Fi / LAN Only" };
+  return { kind: "lan", label: "Same Wi-Fi only" };
 }
 
 function HoldRevokeButton({
@@ -477,11 +504,15 @@ export const ShareDialog = React.memo(function ShareDialog({
 
   const renderCreationForm = () => (
     <div className="space-y-3.5">
+      <p className="text-xs leading-relaxed text-muted-foreground">
+        Anyone with this link can download the file until it expires or hits the download limit — no account needed.
+      </p>
+
       {setupStatus?.wan_mode === "guest-funnel" && !shareURL && (
         <div className="space-y-1 rounded-xl border border-amber-500/30 bg-amber-500/5 px-3.5 py-2.5">
           <Badge variant="warning" className="gap-1">
             <Globe className="h-3 w-3" />
-            Public Internet Guest Link (Funnel)
+            Public web link
           </Badge>
           <p className="text-[11px] leading-relaxed text-muted-foreground">
             {FUNNEL_BANDWIDTH_NOTE}
@@ -608,12 +639,16 @@ export const ShareDialog = React.memo(function ShareDialog({
           <button
             type="button"
             onClick={() => {
-              setPassword(generateMemorablePassword());
-              setShowPassword(true);
+              try {
+                setPassword(generateMemorablePassword());
+                setShowPassword(true);
+              } catch (err) {
+                toast.error(err instanceof Error ? err.message : "Could not generate a secure password");
+              }
             }}
-            className="inline-flex min-h-[28px] items-center gap-1 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+            className="inline-flex min-h-[36px] items-center gap-1 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground sm:min-h-[28px]"
           >
-            <Sparkles className="h-3 w-3 text-muted-foreground" /> Generate
+            <Sparkles className="h-3 w-3 text-muted-foreground" /> Suggest strong password
           </button>
         </div>
         <div className="relative">
@@ -636,8 +671,8 @@ export const ShareDialog = React.memo(function ShareDialog({
         </div>
       </div>
 
-      <Button onClick={() => void handleCreateLink()} disabled={busy} className="h-10 w-full sm:h-9">
-        <QrCode className="h-4 w-4" /> Generate Share Link &amp; QR Code
+      <Button onClick={() => void handleCreateLink()} disabled={busy} className="min-h-[44px] w-full sm:min-h-[36px]">
+        <QrCode className="h-4 w-4" /> Create Share Link &amp; QR
       </Button>
     </div>
   );
@@ -657,7 +692,7 @@ export const ShareDialog = React.memo(function ShareDialog({
             {truncateFilenameMiddle(file.name, 46)}
           </p>
           <DialogDescription className="sr-only">
-            Create expiring QR links, share with LAN accounts, or inspect the FIPS 204 ML-DSA-87 signature.
+            Create expiring QR links, share with other accounts, or inspect the file&apos;s verification details.
           </DialogDescription>
         </DialogHeader>
 
@@ -673,7 +708,7 @@ export const ShareDialog = React.memo(function ShareDialog({
             </TabsTrigger>
             <TabsTrigger value="manifest" className="h-9 gap-1.5 px-2 text-xs sm:h-8 sm:px-3">
               <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-              <span>Signature</span>
+              <span>Details</span>
             </TabsTrigger>
           </TabsList>
 
@@ -774,6 +809,10 @@ export const ShareDialog = React.memo(function ShareDialog({
                   </Button>
                 </div>
 
+                <p className="w-full text-center text-[11px] text-muted-foreground">
+                  Share this link or let them scan the QR. You can revoke it anytime right below.
+                </p>
+
                 {createdPassword && (
                   <div className="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-background/70 px-3 py-2 text-xs">
                     <div className="flex min-w-0 items-center gap-1.5">
@@ -849,7 +888,7 @@ export const ShareDialog = React.memo(function ShareDialog({
                               #{l.id.slice(0, 6)}
                             </span>
                             <Badge variant={linkScope.kind === "public" ? "warning" : "outline"} className="text-[10px]">
-                              {linkScope.kind === "lan" ? "LAN" : linkScope.kind === "overlay" ? "Overlay" : "Public"}
+                              {linkScope.kind === "lan" ? "Wi-Fi" : linkScope.kind === "overlay" ? "VPN" : "Public"}
                             </Badge>
                             {l.has_password && <Badge variant="secondary">Password</Badge>}
                             {!hasReconstructible && (
@@ -911,7 +950,7 @@ export const ShareDialog = React.memo(function ShareDialog({
 
           <TabsContent value="users" className="space-y-3">
             <p className="text-xs text-muted-foreground">
-              Grant direct access to another account registered on this node or any paired LAN node.
+              Share directly with someone else who has an account on your devices.
             </p>
             <div className="flex flex-col gap-2 sm:flex-row">
               <Input
@@ -938,57 +977,75 @@ export const ShareDialog = React.memo(function ShareDialog({
 
           <TabsContent value="manifest" className="space-y-3">
             {manifest ? (
-              <div className="space-y-2.5 rounded-lg border bg-muted/30 p-3.5 font-mono text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="shrink-0 text-muted-foreground">Algorithm</span>
-                  <Badge variant="success" className="shrink-0">{manifest.algorithm}</Badge>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="shrink-0 text-muted-foreground">Key ID</span>
-                  <span className="min-w-0 truncate" title={manifest.key_id}>{manifest.key_id}</span>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="shrink-0 text-muted-foreground">SHA-384</span>
-                  <div className="flex min-w-0 items-center gap-1">
-                    <span className="min-w-0 truncate" title={manifest.sha384 || manifest.sha256}>
-                      {truncateHash(manifest.sha384 || manifest.sha256, 12, 10)}
-                    </span>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8 shrink-0"
-                      onClick={() => void copyValue("manifest-sha", manifest.sha384 || manifest.sha256, "Copied SHA-384")}
-                      aria-label="Copy SHA-384 digest"
-                      title="Copy SHA-384"
-                    >
-                      {copiedId === "manifest-sha" ? (
-                        <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                    </Button>
+              <div className="space-y-3 rounded-lg border bg-muted/30 p-3.5 text-xs">
+                <div className="flex items-start gap-2.5">
+                  <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-signal-ink" />
+                  <div className="min-w-0 space-y-0.5">
+                    <p className="font-medium text-foreground">Verified authentic</p>
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      Tamper-check confirmed — this file hasn&apos;t been modified since it was saved.
+                    </p>
                   </div>
                 </div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="shrink-0 text-muted-foreground">Signed At</span>
-                  <span className="min-w-0 truncate tabular-nums">{formatDateTime(manifest.signed_at)}</span>
-                </div>
-                <Separator />
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="h-10 w-full sm:h-9"
-                  onClick={() => {
-                    const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: "application/json" });
-                    downloadBlobSafely(blob, `${file.name}.manifest.json`);
-                  }}
-                >
-                  Download Signed Manifest (.json)
-                </Button>
+                <details className="group border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
+                  <summary className="flex min-h-[36px] cursor-pointer list-none items-center justify-between gap-2 font-medium hover:text-foreground sm:min-h-[28px]">
+                    <span>Technical details</span>
+                    <span className="font-mono text-[10px] opacity-70 group-open:hidden">Show</span>
+                    <span className="hidden font-mono text-[10px] opacity-70 group-open:inline">Hide</span>
+                  </summary>
+                  <div className="mt-2 space-y-2.5 pb-1 font-mono text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="shrink-0 text-muted-foreground">Algorithm</span>
+                      <Badge variant="success" className="shrink-0">FIPS 204 {manifest.algorithm}</Badge>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="shrink-0 text-muted-foreground">Key ID</span>
+                      <span className="min-w-0 truncate text-foreground" title={manifest.key_id}>{manifest.key_id}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="shrink-0 text-muted-foreground">SHA-384</span>
+                      <div className="flex min-w-0 items-center gap-1">
+                        <span className="min-w-0 truncate text-foreground" title={manifest.sha384 || manifest.sha256}>
+                          {truncateHash(manifest.sha384 || manifest.sha256, 12, 10)}
+                        </span>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 shrink-0"
+                          onClick={() => void copyValue("manifest-sha", manifest.sha384 || manifest.sha256, "Copied SHA-384")}
+                          aria-label="Copy SHA-384 digest"
+                          title="Copy SHA-384"
+                        >
+                          {copiedId === "manifest-sha" ? (
+                            <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                        </Button>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="shrink-0 text-muted-foreground">Signed At</span>
+                      <span className="min-w-0 truncate text-foreground tabular-nums">{formatDateTime(manifest.signed_at)}</span>
+                    </div>
+                    <Separator />
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-10 w-full font-sans sm:h-9"
+                      onClick={() => {
+                        const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: "application/json" });
+                        downloadBlobSafely(blob, `${file.name}.manifest.json`);
+                      }}
+                    >
+                      Download Verification Receipt (.json)
+                    </Button>
+                  </div>
+                </details>
               </div>
             ) : (
-              <p className="text-xs text-muted-foreground">Manifest unavailable for this file.</p>
+              <p className="text-xs text-muted-foreground">Verification details unavailable for this file.</p>
             )}
           </TabsContent>
         </Tabs>

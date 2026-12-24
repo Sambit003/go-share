@@ -72,9 +72,9 @@ export function ClipboardShortcutDialog({
 
   const handleCreate = async () => {
     const sudoToken = await requestSudo({
-      title: "Confirm Password for Shortcut Token",
+      title: "Confirm Password to Create Shortcut Key",
       description:
-        "Creates a revocable clipboard-only token (gsc_...) for iOS Shortcuts or Android quick tiles. It cannot access files, mesh pairing, or PKI.",
+        "Creates a key for Apple Shortcuts or Android quick buttons. It can only access your Shared Clipboard — never your files or settings.",
     });
     if (!sudoToken) return;
     setBusy(true);
@@ -83,9 +83,9 @@ export function ClipboardShortcutDialog({
       setCreatedToken(res.token);
       setRevealed(false);
       setTokens((prev) => [res.item, ...prev]);
-      toast.success("Scoped clipboard shortcut token created");
+      toast.success("Shortcut key created");
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to create shortcut token");
+      toast.error(err instanceof Error ? err.message : "Failed to create shortcut key");
     } finally {
       setBusy(false);
     }
@@ -113,21 +113,20 @@ export function ClipboardShortcutDialog({
         <DialogHeader className="min-w-0 pr-6">
           <DialogTitle className="flex flex-wrap items-center gap-2 text-base">
             <Smartphone className="h-4 w-4 shrink-0 text-muted-foreground" />
-            <span>Mobile Clipboard Shortcuts</span>
-            <Badge variant="outline" className="shrink-0 font-mono text-[10px]">
-              Clipboard-Only Scope
+            <span>Phone Shortcut Setup</span>
+            <Badge variant="outline" className="shrink-0 text-[10px]">
+              Clipboard only
             </Badge>
           </DialogTitle>
           <DialogDescription className="text-xs">
-            Trigger instant Phone ↔ PC clipboard pushes with iPhone Back-Tap, Action Button, or Android HTTP Shortcuts.
-            Tokens are scoped strictly to RAM clipboard endpoints and can be revoked anytime.
+            Trigger instant copy/paste from iPhone Back-Tap or an Android button. Turn off anytime.
           </DialogDescription>
         </DialogHeader>
 
         <div className="space-y-5">
           {/* Create Token Row */}
           <div className="space-y-2.5 rounded-xl border border-border/80 bg-card p-3.5">
-            <p className="text-xs font-medium text-foreground">Mint Scoped Shortcut Token</p>
+            <p className="text-xs font-medium text-foreground">Create a Shortcut Key</p>
             <div className="flex flex-col gap-2 sm:flex-row">
               <Input
                 value={label}
@@ -251,7 +250,7 @@ export function ClipboardShortcutDialog({
                 </li>
                 <li>
                   Body: <code className="font-mono text-foreground">{`{"text":"{{clipboard}}","gossip":true}`}</code> (or use PWA{" "}
-                  <strong>Share → Go-Share → Send to LAN Clipboard</strong> for screenshots &amp; links!).
+                  <strong>Share → Go-Share → Send to Clipboard</strong> for screenshots &amp; links!).
                 </li>
               </ol>
             </TabsContent>
@@ -293,11 +292,11 @@ export function ClipboardShortcutDialog({
           {/* Active Tokens List */}
           <div className="space-y-2">
             <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-              Active Shortcut Tokens ({tokens.length})
+              Active Shortcut Keys ({tokens.length})
             </p>
             {tokens.length === 0 ? (
               <p className="rounded-lg border border-dashed border-border/80 px-4 py-5 text-center text-xs text-muted-foreground">
-                No active mobile shortcut tokens yet.
+                No active shortcut keys yet.
               </p>
             ) : (
               <div className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border/80 bg-card">

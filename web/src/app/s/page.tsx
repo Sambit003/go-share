@@ -257,7 +257,7 @@ export default function PublicSharePage() {
       return false;
     }
     if (requiresFilePassphrase && !passphrase) {
-      setFormError("Enter the zero-knowledge decryption passphrase to unlock this file.");
+      setFormError("Enter the passphrase from the sender to unlock this file.");
       return false;
     }
     setFormError("");
@@ -471,10 +471,10 @@ export default function PublicSharePage() {
                 <div className="space-y-1 rounded-xl border border-amber-500/30 bg-amber-500/5 px-3 py-2">
                   <Badge variant="warning" className="gap-1">
                     <Globe className="h-3 w-3" />
-                    Public Internet Guest Link (Funnel)
+                    Public web link
                   </Badge>
                   <p className="text-[11px] leading-relaxed text-muted-foreground">
-                    Tailscale Funnel is best for quick guest drops/links; use Tailnet Overlay for multi-GB builds.
+                    Best for quick sharing and smaller files. Very large files transfer faster over a Private VPN.
                   </p>
                 </div>
               )}
@@ -493,8 +493,15 @@ export default function PublicSharePage() {
                   {preview.encryption_mode !== "none" && (
                     <>
                       <span aria-hidden="true">·</span>
-                      <span className="inline-flex shrink-0 items-center gap-1 capitalize">
-                        <Lock className="h-3 w-3" /> {preview.encryption_mode}
+                      <span className="inline-flex shrink-0 items-center gap-1">
+                        <Lock className="h-3 w-3" />{" "}
+                        {preview.encryption_mode === "managed"
+                          ? "Auto-Encrypted"
+                          : preview.encryption_mode === "passphrase"
+                          ? "Passphrase-Locked"
+                          : preview.encryption_mode === "pqc"
+                          ? "Quantum-Locked"
+                          : preview.encryption_mode}
                       </span>
                     </>
                   )}
@@ -569,57 +576,34 @@ export default function PublicSharePage() {
                 </div>
               )}
 
-              <dl className="divide-y divide-border/60 border-y border-border/60 text-xs tabular-nums">
-                <div className="flex items-center justify-between gap-2 py-2.5">
-                  <dt className="shrink-0 text-muted-foreground">SHA-384</dt>
-                  <dd className="flex min-w-0 items-center gap-1">
-                    <span className="min-w-0 truncate font-mono text-foreground" title={digest}>
-                      {truncateHash(digest, 12, 8)}
-                    </span>
-                    {digest && (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
-                        onClick={() => void copyWithFeedback("sha384", digest, "Copied SHA-384 digest")}
-                        aria-label="Copy SHA-384 digest"
-                        title="Copy SHA-384"
-                      >
-                        {copiedKey === "sha384" ? (
-                          <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
+              {(preview.expires_at || typeof preview.remaining_downloads === "number") && (
+                <dl className="divide-y divide-border/60 border-y border-border/60 text-xs tabular-nums">
+                  {preview.expires_at && (
+                    <div className="flex items-center justify-between gap-3 py-2.5">
+                      <dt className="shrink-0 text-muted-foreground">Expires</dt>
+                      <dd className="min-w-0 truncate text-foreground">{formatDateTime(preview.expires_at)}</dd>
+                    </div>
+                  )}
+                  {typeof preview.remaining_downloads === "number" && (
+                    <div className="flex items-center justify-between gap-3 py-2.5">
+                      <dt className="shrink-0 text-muted-foreground">Downloads remaining</dt>
+                      <dd className="shrink-0">
+                        {preview.remaining_downloads <= 0 ? (
+                          <Badge variant="destructive" className="font-mono text-[10px]">
+                            0 remaining — exhausted
+                          </Badge>
+                        ) : preview.remaining_downloads === 1 ? (
+                          <Badge variant="warning" className="gap-1 font-mono text-[10px]">
+                            <Flame className="h-3 w-3" /> Final download
+                          </Badge>
                         ) : (
-                          <Copy className="h-3.5 w-3.5" />
+                          <span className="font-mono text-foreground">{preview.remaining_downloads}</span>
                         )}
-                      </Button>
-                    )}
-                  </dd>
-                </div>
-                {preview.expires_at && (
-                  <div className="flex items-center justify-between gap-3 py-2.5">
-                    <dt className="shrink-0 text-muted-foreground">Expires</dt>
-                    <dd className="min-w-0 truncate text-foreground">{formatDateTime(preview.expires_at)}</dd>
-                  </div>
-                )}
-                {typeof preview.remaining_downloads === "number" && (
-                  <div className="flex items-center justify-between gap-3 py-2.5">
-                    <dt className="shrink-0 text-muted-foreground">Downloads remaining</dt>
-                    <dd className="shrink-0">
-                      {preview.remaining_downloads <= 0 ? (
-                        <Badge variant="destructive" className="font-mono text-[10px]">
-                          0 remaining — exhausted
-                        </Badge>
-                      ) : preview.remaining_downloads === 1 ? (
-                        <Badge variant="warning" className="gap-1 font-mono text-[10px]">
-                          <Flame className="h-3 w-3" /> Final download
-                        </Badge>
-                      ) : (
-                        <span className="font-mono text-foreground">{preview.remaining_downloads}</span>
-                      )}
-                    </dd>
-                  </div>
-                )}
-              </dl>
+                      </dd>
+                    </div>
+                  )}
+                </dl>
+              )}
 
               {isExhausted ? (
                 <div className="gs-bar-enter space-y-2 rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-center">
@@ -668,7 +652,7 @@ export default function PublicSharePage() {
                     <div className="relative">
                       <Input
                         type={showPassphrase ? "text" : "password"}
-                        placeholder="Zero-knowledge decryption passphrase"
+                        placeholder="File passphrase (from sender)"
                         enterKeyHint="go"
                         className="h-10 pr-10 text-base sm:text-sm"
                         value={passphrase}
@@ -698,24 +682,24 @@ export default function PublicSharePage() {
 
                   {mediaType && !hasLoadedPreview && requiresLinkPassword && typeof preview.remaining_downloads === "number" && (
                     <p className="text-[11px] text-muted-foreground">
-                      Note: previewing a password-protected link consumes 1 download.
+                      Note: previewing a password-protected link uses 1 download.
                     </p>
                   )}
 
                   <div className="flex flex-wrap items-center gap-2">
-                    <Button type="submit" className="h-10 min-w-[130px] flex-1" disabled={busy || isExhausted}>
+                    <Button type="submit" className="min-h-[44px] min-w-[130px] flex-1 sm:min-h-[40px]" disabled={busy || isExhausted}>
                       {busy ? (
                         <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
                       ) : (
                         <Download className="h-4 w-4" />
                       )}
-                      {busy ? "Decrypting…" : "Download"}
+                      {busy ? "Preparing…" : "Download"}
                     </Button>
                     {mediaType && !hasLoadedPreview && (
                       <Button
                         type="button"
                         variant="outline"
-                        className="h-10 shrink-0 gap-1.5 px-3 text-xs"
+                        className="min-h-[44px] shrink-0 gap-1.5 px-3 text-xs sm:min-h-[40px]"
                         disabled={previewBusy || isExhausted}
                         onClick={() => void loadInlinePreview(false)}
                       >
@@ -731,7 +715,7 @@ export default function PublicSharePage() {
                       type="button"
                       variant="outline"
                       size="icon"
-                      className="h-10 w-10 shrink-0"
+                      className="h-11 w-11 shrink-0 sm:h-10 sm:w-10"
                       onClick={() => void handleNativeShare()}
                       title="Share link"
                       aria-label="Share link"
@@ -742,7 +726,7 @@ export default function PublicSharePage() {
                       type="button"
                       variant="outline"
                       size="icon"
-                      className="h-10 w-10 shrink-0"
+                      className="h-11 w-11 shrink-0 sm:h-10 sm:w-10"
                       onClick={() => setShowQR((v) => !v)}
                       title="Show QR"
                       aria-label="Show QR"
@@ -750,6 +734,9 @@ export default function PublicSharePage() {
                       <QrCode className="h-4 w-4" />
                     </Button>
                   </div>
+                  <p className="text-center text-[11px] text-muted-foreground">
+                    Private direct transfer — verified intact before download.
+                  </p>
                 </form>
               )}
 
@@ -765,21 +752,21 @@ export default function PublicSharePage() {
                 </div>
               )}
 
-              {manifest && (
+              {(manifest || digest) && (
                 <div className="rounded-xl border border-border/60 bg-background/50">
                   <button
                     type="button"
                     onClick={() => setShowProvenance((v) => !v)}
-                    className="flex min-h-[40px] w-full items-center justify-between gap-2 px-3 py-2 text-left text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+                    className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3 py-2 text-left text-[11px] text-muted-foreground transition-colors hover:text-foreground sm:min-h-[40px]"
                   >
                     <span className="inline-flex min-w-0 items-center gap-1.5">
                       <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-signal-ink" />
                       <span className="truncate font-medium text-foreground">
-                        {manifest.algorithm} signed
+                        {manifest ? "Verified authentic" : "Integrity check"}
                       </span>
                     </span>
-                    <span className="inline-flex shrink-0 items-center gap-1.5 font-mono">
-                      <span>{manifest.key_id.slice(0, 10)}</span>
+                    <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px]">
+                      <span>Technical details</span>
                       <ChevronDown
                         className={cn(
                           "h-3.5 w-3.5 transition-transform duration-150",
@@ -791,39 +778,68 @@ export default function PublicSharePage() {
 
                   {showProvenance && (
                     <div className="gs-bar-enter space-y-2 border-t border-border/60 px-3 py-3 font-mono text-[11px]">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="shrink-0 text-muted-foreground">Algorithm</span>
-                        <span className="truncate text-foreground">
-                          FIPS 204 {manifest.algorithm}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="shrink-0 text-muted-foreground">Key ID</span>
-                        <span className="min-w-0 truncate text-foreground" title={manifest.key_id}>
-                          {manifest.key_id}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="shrink-0 text-muted-foreground">Signed At</span>
-                        <span className="truncate text-foreground tabular-nums">
-                          {formatDateTime(manifest.signed_at)}
-                        </span>
-                      </div>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="mt-1 h-9 w-full font-sans text-xs"
-                        onClick={() => {
-                          const blob = new Blob([JSON.stringify(manifest, null, 2)], {
-                            type: "application/json",
-                          });
-                          downloadBlobSafely(blob, `${preview.file_name}.manifest.json`);
-                          toast.success("Downloaded signed manifest");
-                        }}
-                      >
-                        <Download className="h-3.5 w-3.5" /> Download .manifest.json
-                      </Button>
+                      {digest && (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="shrink-0 text-muted-foreground">SHA-384</span>
+                          <div className="flex min-w-0 items-center gap-1">
+                            <span className="min-w-0 truncate text-foreground" title={digest}>
+                              {truncateHash(digest, 12, 8)}
+                            </span>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
+                              onClick={() => void copyWithFeedback("sha384", digest, "Copied SHA-384 digest")}
+                              aria-label="Copy SHA-384 digest"
+                              title="Copy SHA-384"
+                            >
+                              {copiedKey === "sha384" ? (
+                                <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                      {manifest && (
+                        <>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="shrink-0 text-muted-foreground">Algorithm</span>
+                            <span className="truncate text-foreground">
+                              FIPS 204 {manifest.algorithm}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="shrink-0 text-muted-foreground">Key ID</span>
+                            <span className="min-w-0 truncate text-foreground" title={manifest.key_id}>
+                              {manifest.key_id}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="shrink-0 text-muted-foreground">Signed At</span>
+                            <span className="truncate text-foreground tabular-nums">
+                              {formatDateTime(manifest.signed_at)}
+                            </span>
+                          </div>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="mt-1 h-9 w-full font-sans text-xs"
+                            onClick={() => {
+                              const blob = new Blob([JSON.stringify(manifest, null, 2)], {
+                                type: "application/json",
+                              });
+                              downloadBlobSafely(blob, `${preview.file_name}.manifest.json`);
+                              toast.success("Downloaded verification receipt");
+                            }}
+                          >
+                            <Download className="h-3.5 w-3.5" /> Download .manifest.json
+                          </Button>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>

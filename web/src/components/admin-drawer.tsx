@@ -50,15 +50,15 @@ import { cn, formatBytes, formatDateTime, truncateHash } from "@/lib/utils";
 function formatWanModeLabel(mode?: string): string {
   switch ((mode || "off").toLowerCase()) {
     case "off":
-      return "Pure LAN (off)";
+      return "Wi-Fi Only";
     case "overlay":
-      return "Tailnet Overlay";
+      return "Private VPN";
     case "tsnet":
-      return "Embedded tsnet";
+      return "Built-in VPN";
     case "guest-funnel":
-      return "Guest Funnel";
+      return "Public Guest Links";
     default:
-      return mode || "Pure LAN (off)";
+      return mode || "Wi-Fi Only";
   }
 }
 
@@ -298,11 +298,11 @@ export function AdminDrawer({
       broadcastLocalSendStatus(updated);
       toast.success(
         updated.enabled
-          ? `LocalSend Bridge started on port ${updated.port || 53317}`
-          : "LocalSend Bridge stopped"
+          ? `Nearby LocalSend Apps turned on (port ${updated.port || 53317})`
+          : "Nearby LocalSend Apps turned off"
       );
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to toggle LocalSend Bridge");
+      toast.error(err instanceof Error ? err.message : "Couldn't turn on LocalSend");
     } finally {
       setLsSaving(false);
     }
@@ -336,7 +336,7 @@ export function AdminDrawer({
       });
       broadcastLocalSendStatus(updated);
       setLsPinInput("");
-      toast.success("Saved LocalSend Bridge settings");
+      toast.success("Saved LocalSend settings");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to save LocalSend settings");
     } finally {
@@ -386,7 +386,7 @@ export function AdminDrawer({
         <div className="flex items-center gap-2">
           <ShieldCheck className="h-4 w-4 shrink-0 text-foreground" />
           <h2 className="truncate font-display text-base font-semibold tracking-tight text-foreground">
-            {isAdmin ? "Admin & Security" : "Settings & Device Trust"}
+            {isAdmin ? "Settings & Security" : "Settings & Phone Setup"}
           </h2>
           <Badge variant={isAdmin ? "default" : "secondary"}>{isAdmin ? "Admin" : "Member"}</Badge>
         </div>
@@ -435,9 +435,9 @@ export function AdminDrawer({
 
             <section className="space-y-3 rounded-xl border border-border/80 bg-card p-4">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="font-display text-xs font-semibold text-foreground">Privacy &amp; Vault Lock</h3>
+                <h3 className="font-display text-xs font-semibold text-foreground">Privacy &amp; App Lock</h3>
                 <Button size="sm" variant="outline" className="h-8 text-xs sm:h-7" onClick={lockVault}>
-                  <Lock className="h-3 w-3" /> Lock Vault
+                  <Lock className="h-3 w-3" /> Lock App
                 </Button>
               </div>
               <div className="flex items-center justify-between gap-3">
@@ -465,7 +465,7 @@ export function AdminDrawer({
 
             <section className="space-y-3 rounded-xl border border-border/80 bg-card p-4">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="font-display text-xs font-semibold text-foreground">Device Trust &amp; WebDAV</h3>
+                <h3 className="font-display text-xs font-semibold text-foreground">Phone Setup &amp; Computer Drive</h3>
                 <Button
                   type="button"
                   size="sm"
@@ -544,18 +544,16 @@ export function AdminDrawer({
               {headerRow}
               <TabsList className="grid w-full grid-cols-4">
                 <TabsTrigger value="trust" className="px-1.5 text-[11px] sm:px-3 sm:text-xs">
-                  <span className="sm:hidden">PKI</span>
-                  <span className="hidden sm:inline">Trust &amp; PKI</span>
+                  Security
                 </TabsTrigger>
                 <TabsTrigger value="users" className="px-1.5 text-[11px] sm:px-3 sm:text-xs">
-                  Users
+                  People
                 </TabsTrigger>
                 <TabsTrigger value="mesh" className="px-1.5 text-[11px] sm:px-3 sm:text-xs">
-                  <span className="sm:hidden">Mesh</span>
-                  <span className="hidden sm:inline">Mesh &amp; Net</span>
+                  Network
                 </TabsTrigger>
                 <TabsTrigger value="audit" className="px-1.5 text-[11px] sm:px-3 sm:text-xs">
-                  Audit
+                  Activity
                 </TabsTrigger>
               </TabsList>
             </div>
@@ -574,7 +572,7 @@ export function AdminDrawer({
                 {pkiStatus?.cloned_node_detected && (
                   <div className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                    <span>Duplicate NodeID clone detected on LAN. Regenerate keys on any cloned VM.</span>
+                    <span>Warning: another device is using a copied identity from this machine.</span>
                   </div>
                 )}
 
@@ -582,27 +580,34 @@ export function AdminDrawer({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <ShieldCheck className="h-4 w-4 text-muted-foreground" />
-                      <span className="font-display text-xs font-semibold text-foreground">Dual-CA &amp; PQC Posture</span>
+                      <span className="font-display text-xs font-semibold text-foreground">Private HTTPS &amp; Encryption</span>
                     </div>
                     <div className="flex items-center gap-1.5">
-                      {sudoActive && <Badge variant="success">Sudo Active</Badge>}
-                      <Badge variant="outline">{String(cryptoInfo?.tls_mode || setupStatus?.tls_mode || "auto")}</Badge>
+                      {sudoActive && <Badge variant="success">Unlocked (3m)</Badge>}
+                      <Badge variant="outline">{String(cryptoInfo?.tls_mode || setupStatus?.tls_mode || "auto") === "auto" ? "On" : "Off"}</Badge>
                     </div>
                   </div>
-                  <dl className="grid grid-cols-2 gap-3 text-xs">
-                    <div>
-                      <dt className="text-[10px] uppercase tracking-wider text-muted-foreground">Cipher</dt>
-                      <dd className="font-mono text-foreground">
-                        {String(cryptoInfo?.symmetric_cipher || cryptoInfo?.stream_cipher || "—")}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-[10px] uppercase tracking-wider text-muted-foreground">CA SHA-256</dt>
-                      <dd className="truncate font-mono text-foreground">
-                        {pkiStatus?.cert_info?.ca_fingerprint_short || "—"}
-                      </dd>
-                    </div>
-                  </dl>
+                  <details className="group border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
+                    <summary className="flex min-h-[36px] cursor-pointer list-none items-center justify-between gap-2 font-medium hover:text-foreground sm:min-h-[28px]">
+                      <span>Technical details</span>
+                      <span className="font-mono text-[10px] opacity-70 group-open:hidden">Show</span>
+                      <span className="hidden font-mono text-[10px] opacity-70 group-open:inline">Hide</span>
+                    </summary>
+                    <dl className="mt-2 grid grid-cols-2 gap-3 pb-1 text-xs">
+                      <div>
+                        <dt className="text-[10px] uppercase tracking-wider text-muted-foreground">Cipher</dt>
+                        <dd className="font-mono text-foreground">
+                          {String(cryptoInfo?.symmetric_cipher || cryptoInfo?.stream_cipher || "—")}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-[10px] uppercase tracking-wider text-muted-foreground">CA SHA-256</dt>
+                        <dd className="truncate font-mono text-foreground">
+                          {pkiStatus?.cert_info?.ca_fingerprint_short || "—"}
+                        </dd>
+                      </div>
+                    </dl>
+                  </details>
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <Button size="sm" variant="outline" className="h-7 text-xs" asChild>
                       <a href={trustURL}>Open /trust</a>
@@ -635,7 +640,7 @@ export function AdminDrawer({
                 <div className="space-y-2.5 rounded-xl border border-border/80 bg-card p-4">
                   <div className="flex items-center justify-between gap-2">
                     <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                      <HardDrive className="h-3.5 w-3.5 text-muted-foreground" /> Network Drive (WebDAV)
+                      <HardDrive className="h-3.5 w-3.5 text-muted-foreground" /> Computer Drive (WebDAV)
                     </span>
                     <Button
                       size="sm"
@@ -716,7 +721,7 @@ export function AdminDrawer({
                   className="space-y-2.5 rounded-xl border border-border/80 bg-card p-4"
                 >
                   <p className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                    <UserPlus className="h-3.5 w-3.5 text-muted-foreground" /> Add Vault User
+                    <UserPlus className="h-3.5 w-3.5 text-muted-foreground" /> Add Person
                   </p>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <Input
@@ -839,7 +844,7 @@ export function AdminDrawer({
                 <div className="space-y-3 rounded-xl border border-border/80 bg-card p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                      <Network className="h-3.5 w-3.5 text-muted-foreground" /> Discovery &amp; WAN Mode
+                      <Network className="h-3.5 w-3.5 text-muted-foreground" /> Network &amp; Reach
                     </span>
                     <Badge variant={wanModeBadgeVariant(setupStatus?.wan_mode)}>
                       {formatWanModeLabel(setupStatus?.wan_mode)}
@@ -847,16 +852,16 @@ export function AdminDrawer({
                   </div>
                   <DiscoveryStatusPill discovery={discovery} />
                   <p className="text-xs text-muted-foreground tabular-nums">
-                    {pairedPeers.length} paired node{pairedPeers.length === 1 ? "" : "s"} · {peers.length} total discovered
+                    {pairedPeers.length} connected · {peers.length} found nearby
                   </p>
                   <Button size="sm" variant="outline" className="w-full gap-1.5 text-xs" asChild>
                     <Link href="/nodes" onClick={() => onOpenChange(false)}>
-                      Manage LAN Mesh Pairing &amp; Transfers <ExternalLink className="h-3 w-3" />
+                      Manage Devices &amp; Transfers <ExternalLink className="h-3 w-3" />
                     </Link>
                   </Button>
                 </div>
 
-                {/* WAN & Guest Funnel Kill Switch (Admin Only) */}
+                {/* Public Guest Links Toggle (Admin Only) */}
                 <div className="space-y-3.5 rounded-xl border border-border/80 bg-card p-4">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 space-y-1">
@@ -868,15 +873,15 @@ export function AdminDrawer({
                               funnelStatus?.running ? "text-amber-500" : "text-muted-foreground"
                             )}
                           />
-                          WAN &amp; Guest Funnel
+                          Public Guest Links
                         </span>
                         {funnelStatus && (
                           funnelStatus.running ? (
-                            <Badge variant="warning">Funnel Live</Badge>
+                            <Badge variant="warning">Public (On)</Badge>
                           ) : funnelStatus.enabled ? (
                             <Badge variant="warning">Starting</Badge>
                           ) : (
-                            <Badge variant="secondary">Funnel Off</Badge>
+                            <Badge variant="secondary">Off</Badge>
                           )
                         )}
                       </div>
@@ -975,7 +980,7 @@ export function AdminDrawer({
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                     <span className="text-[11px] text-muted-foreground">
-                      Instant public guest exposure kill switch
+                      Quickly turn public internet sharing on or off
                     </span>
                     <Button
                       type="button"
@@ -989,41 +994,41 @@ export function AdminDrawer({
                       {funnelSaving
                         ? "Updating…"
                         : funnelStatus?.enabled
-                        ? "Disable Guest Funnel"
-                        : "Enable Guest Funnel"}
+                        ? "Turn Off Public Links"
+                        : "Turn On Public Links"}
                     </Button>
                   </div>
 
                   <p className="text-[10px] leading-relaxed text-muted-foreground">
-                    Tailscale Funnel is best for quick guest drops/links; use Tailnet Overlay for multi-GB builds.
+                    Public links are best for quick drops and smaller files. Use Private VPN for very large files.
                   </p>
                 </div>
 
-                {/* LocalSend v2 Interop Bridge (Admin Only) */}
+                {/* Nearby LocalSend Apps (Admin Only) */}
                 <div className="space-y-3.5 rounded-xl border border-border/80 bg-card p-4">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="flex items-center gap-1.5 font-display text-xs font-semibold text-foreground">
-                          <Radio className="h-3.5 w-3.5 text-muted-foreground" /> LocalSend Bridge
+                          <Radio className="h-3.5 w-3.5 text-muted-foreground" /> Nearby LocalSend Apps
                         </span>
                         {lsStatus?.running ? (
-                          <Badge variant="success">Running · :{lsStatus.port || 53317}</Badge>
+                          <Badge variant="success">On</Badge>
                         ) : lsStatus?.enabled ? (
-                          <Badge variant="warning">Starting · :{lsStatus.port || 53317}</Badge>
+                          <Badge variant="warning">Starting</Badge>
                         ) : (
-                          <Badge variant="secondary">Disabled</Badge>
+                          <Badge variant="secondary">Off</Badge>
                         )}
                       </div>
                       <p className="text-[11px] leading-relaxed text-muted-foreground">
-                        Receive &amp; send via LocalSend v2 on Wi-Fi (UDP/HTTPS :53317) straight into your encrypted vault.
+                        Let phones &amp; laptops using the LocalSend app send files straight to you over Wi-Fi.
                       </p>
                     </div>
                     <Switch
                       checked={Boolean(lsStatus?.enabled)}
                       disabled={lsSaving || !lsStatus}
                       onCheckedChange={(checked) => void handleToggleLocalSend(checked)}
-                      aria-label="Enable LocalSend Bridge"
+                      aria-label="Enable Nearby LocalSend Apps"
                     />
                   </div>
 
@@ -1039,51 +1044,58 @@ export function AdminDrawer({
 
                   {lsStatus && (
                     <>
-                      <dl className="grid grid-cols-1 gap-3 rounded-lg border border-border/60 bg-background/50 p-2.5 text-xs sm:grid-cols-2">
-                        <div className="min-w-0">
-                          <dt className="text-[10px] uppercase tracking-wider text-muted-foreground">
-                            Active Alias &amp; Port
-                          </dt>
-                          <dd
-                            className="mt-0.5 flex min-w-0 items-baseline font-mono text-[11px] text-foreground"
-                            title={`${lsStatus.alias || "Go-Share"}:${lsStatus.port || 53317}`}
-                          >
-                            <span className="min-w-0 truncate">{lsStatus.alias || "Go-Share"}</span>
-                            <span className="shrink-0 text-muted-foreground">:{lsStatus.port || 53317}</span>
-                          </dd>
-                        </div>
-                        <div className="min-w-0">
-                          <dt className="text-[10px] uppercase tracking-wider text-muted-foreground">
-                            SHA-256 Fingerprint
-                          </dt>
-                          <dd className="mt-0.5 flex items-center justify-between gap-1 sm:justify-start">
-                            <span
-                              className="min-w-0 truncate font-mono text-[11px] text-foreground"
-                              title={lsStatus.fingerprint || undefined}
+                      <details className="group rounded-lg border border-border/60 bg-background/50 px-3 py-2 text-[11px] text-muted-foreground">
+                        <summary className="flex min-h-[32px] cursor-pointer list-none items-center justify-between gap-2 font-medium hover:text-foreground sm:min-h-[24px]">
+                          <span>Technical details</span>
+                          <span className="font-mono text-[10px] opacity-70 group-open:hidden">Show</span>
+                          <span className="hidden font-mono text-[10px] opacity-70 group-open:inline">Hide</span>
+                        </summary>
+                        <dl className="mt-2 grid grid-cols-1 gap-3 border-t border-border/60 pt-2 text-xs sm:grid-cols-2">
+                          <div className="min-w-0">
+                            <dt className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                              Active Alias &amp; Port (UDP/HTTPS)
+                            </dt>
+                            <dd
+                              className="mt-0.5 flex min-w-0 items-baseline font-mono text-[11px] text-foreground"
+                              title={`${lsStatus.alias || "Go-Share"}:${lsStatus.port || 53317}`}
                             >
-                              {lsStatus.fingerprint ? truncateHash(lsStatus.fingerprint, 6, 4) : "—"}
-                            </span>
-                            {lsStatus.fingerprint && (
-                              <Button
-                                type="button"
-                                size="icon"
-                                variant="ghost"
-                                className="h-9 w-9 shrink-0 sm:h-6 sm:w-6"
-                                aria-label="Copy LocalSend fingerprint"
-                                onClick={() =>
-                                  copyItem("ls-fp", lsStatus.fingerprint, "Copied LocalSend SHA-256 fingerprint")
-                                }
+                              <span className="min-w-0 truncate">{lsStatus.alias || "Go-Share"}</span>
+                              <span className="shrink-0 text-muted-foreground">:{lsStatus.port || 53317}</span>
+                            </dd>
+                          </div>
+                          <div className="min-w-0">
+                            <dt className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                              SHA-256 Fingerprint
+                            </dt>
+                            <dd className="mt-0.5 flex items-center justify-between gap-1 sm:justify-start">
+                              <span
+                                className="min-w-0 truncate font-mono text-[11px] text-foreground"
+                                title={lsStatus.fingerprint || undefined}
                               >
-                                {copiedKey === "ls-fp" ? (
-                                  <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink sm:h-3 sm:w-3" />
-                                ) : (
-                                  <Copy className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
-                                )}
-                              </Button>
-                            )}
-                          </dd>
-                        </div>
-                      </dl>
+                                {lsStatus.fingerprint ? truncateHash(lsStatus.fingerprint, 6, 4) : "—"}
+                              </span>
+                              {lsStatus.fingerprint && (
+                                <Button
+                                  type="button"
+                                  size="icon"
+                                  variant="ghost"
+                                  className="h-9 w-9 shrink-0 sm:h-6 sm:w-6"
+                                  aria-label="Copy LocalSend fingerprint"
+                                  onClick={() =>
+                                    copyItem("ls-fp", lsStatus.fingerprint, "Copied LocalSend SHA-256 fingerprint")
+                                  }
+                                >
+                                  {copiedKey === "ls-fp" ? (
+                                    <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink sm:h-3 sm:w-3" />
+                                  ) : (
+                                    <Copy className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
+                                  )}
+                                </Button>
+                              )}
+                            </dd>
+                          </div>
+                        </dl>
+                      </details>
 
                       {/* Receive Policy Segmented Toggle */}
                       <div className="space-y-1.5">
@@ -1206,14 +1218,21 @@ export function AdminDrawer({
                 </div>
 
                 {netInfo && (
-                  <pre
-                    className={cn(
-                      "max-h-60 overflow-auto rounded-xl border border-border/80 bg-card p-3 font-mono text-[11px] text-muted-foreground",
-                      privacyMode && "select-none blur-[5px]"
-                    )}
-                  >
-                    {JSON.stringify(netInfo, null, 2)}
-                  </pre>
+                  <details className="group rounded-xl border border-border/80 bg-card px-3.5 py-2.5 text-[11px] text-muted-foreground">
+                    <summary className="flex min-h-[32px] cursor-pointer list-none items-center justify-between gap-2 font-medium hover:text-foreground sm:min-h-[24px]">
+                      <span>Technical details (Raw network JSON)</span>
+                      <span className="font-mono text-[10px] opacity-70 group-open:hidden">Show</span>
+                      <span className="hidden font-mono text-[10px] opacity-70 group-open:inline">Hide</span>
+                    </summary>
+                    <pre
+                      className={cn(
+                        "mt-2 max-h-60 overflow-auto rounded-lg border border-border/60 bg-background/60 p-3 font-mono text-[11px] text-muted-foreground",
+                        privacyMode && "select-none blur-[5px]"
+                      )}
+                    >
+                      {JSON.stringify(netInfo, null, 2)}
+                    </pre>
+                  </details>
                 )}
               </TabsContent>
 
