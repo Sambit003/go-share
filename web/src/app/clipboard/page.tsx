@@ -5,6 +5,8 @@ import dynamic from "next/dynamic";
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   ClipboardPaste,
   Code2,
   Copy,
@@ -21,11 +23,15 @@ import {
   Palette,
   Pin,
   PinOff,
+  RotateCw,
   Send,
   ShieldAlert,
+  ShieldCheck,
   Smartphone,
   Trash2,
+  WrapText,
   X,
+  ZoomIn,
 } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
@@ -33,11 +39,13 @@ import { useAuth, useMesh, useSecurityUX, useSSE, useUploadActions } from "@/com
 import { SecureContextPrompt } from "@/components/tls-upgrade-banner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { HoldButton } from "@/components/ui/hold-button";
 import { Progress } from "@/components/ui/progress";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, ClipboardBridgeStatus, ClipboardSnippet } from "@/lib/api";
 import { isSafeHTTPURL, safeCopyText } from "@/lib/preview";
 import { cn, formatBytes, formatDateTime } from "@/lib/utils";
@@ -49,7 +57,62 @@ const ClipboardShortcutDialog = dynamic(
 
 const MAX_BYTES = 128 * 1024;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const CLAMP_LINE_THRESHOLD = 6;
+const CLAMP_CHAR_THRESHOLD = 420;
 const TEXT_ENCODER = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+
+const CHECKERBOARD_STYLE: React.CSSProperties = {
+  backgroundImage:
+    "linear-gradient(45deg, rgba(128,128,128,0.22) 25%, transparent 25%), linear-gradient(-45deg, rgba(128,128,128,0.22) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, rgba(128,128,128,0.22) 75%), linear-gradient(-45deg, transparent 75%, rgba(128,128,128,0.22) 75%)",
+  backgroundSize: "8px 8px",
+  backgroundPosition: "0 0, 0 4px, 4px -4px, -4px 0",
+};
+
+type ClientPlatform = "mac" | "linux" | "windows";
+
+function detectPlatform(): ClientPlatform {
+  if (typeof navigator === "undefined") return "windows";
+  const raw = `${navigator.platform || ""} ${navigator.userAgent || ""}`;
+  if (/Mac|iPhone|iPad|iPod/i.test(raw)) return "mac";
+  if (/Linux|X11|CrOS/i.test(raw)) return "linux";
+  return "windows";
+}
+
+function isEditableElement(el: Element | null): boolean {
+  if (!el || !(el instanceof HTMLElement)) return false;
+  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+    return true;
+  }
+  return el.isContentEditable || Boolean(el.closest('[contenteditable="true"]'));
+}
+
+function hasOpenDialog(): boolean {
+  if (typeof document === "undefined") return false;
+  return Boolean(document.querySelector('[role="dialog"], [role="alertdialog"]'));
+}
+
+function formatRelativeAge(iso: string | undefined, nowMs: number): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const diffSec = Math.max(0, Math.floor((nowMs - ms) / 1000));
+  if (diffSec < 45) return "just now";
+  if (diffSec < 3600) return `${Math.max(1, Math.round(diffSec / 60))}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return `${Math.floor(diffSec / 86400)}d ago`;
+}
+
+function formatRelativeExpiry(iso: string | undefined, nowMs: number): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return `Expires ${formatDateTime(iso)}`;
+  const remSec = Math.floor((ms - nowMs) / 1000);
+  if (remSec <= 0) return "expiring soon";
+  if (remSec < 60) return "expires in <1m";
+  if (remSec < 3600) return `expires in ${Math.ceil(remSec / 60)}m`;
+  if (remSec < 86400) return `expires in ${Math.ceil(remSec / 3600)}h`;
+  return `expires in ${Math.ceil(remSec / 86400)}d`;
+}
 
 async function blobToPNG(blob: Blob): Promise<Blob> {
   if (blob.type === "image/png") return blob;
@@ -90,9 +153,11 @@ function writeImagePromiseSyncToOS(blobPromise: Promise<Blob>): Promise<boolean>
   }
 }
 
-function detectIsMacOS(): boolean {
-  if (typeof navigator === "undefined") return false;
-  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+interface LightboxState {
+  item: ClipboardSnippet;
+  url: string;
+  blob?: Blob;
+  originLabel: string;
 }
 
 const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
@@ -100,24 +165,37 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
   privacyMode,
   maskAll,
   originLabel,
+  nowMs,
+  isNewArrival,
   onPin,
   onDelete,
   onSaveToVault,
+  onOpenLightbox,
 }: {
   item: ClipboardSnippet;
   privacyMode: boolean;
   maskAll: boolean;
   originLabel: string;
+  nowMs: number;
+  isNewArrival: boolean;
   onPin: (item: ClipboardSnippet) => void;
   onDelete: (item: ClipboardSnippet) => void;
   onSaveToVault: (item: ClipboardSnippet, blob?: Blob) => void;
+  onOpenLightbox: (item: ClipboardSnippet, url: string, blob?: Blob) => void;
 }) {
   const autoMasked = Boolean(privacyMode || maskAll || item.sensitive || item.category === "secret");
   const [revealed, setRevealed] = React.useState(!autoMasked);
+  const [revealBlur, setRevealBlur] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
+  const [expanded, setExpanded] = React.useState(false);
+  const [codeWrap, setCodeWrap] = React.useState(false);
   const [imgURL, setImgURL] = React.useState("");
   const [imgBlob, setImgBlob] = React.useState<Blob | null>(null);
+  const [imgError, setImgError] = React.useState(false);
+  const [imgRetryKey, setImgRetryKey] = React.useState(0);
+
   const copyTimerRef = React.useRef<number | null>(null);
+  const blurRafRef = React.useRef<number | null>(null);
   const imgURLRef = React.useRef("");
   imgURLRef.current = imgURL;
 
@@ -132,6 +210,7 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
   React.useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (blurRafRef.current !== null) window.cancelAnimationFrame(blurRafRef.current);
       if (imgURLRef.current) URL.revokeObjectURL(imgURLRef.current);
     };
   }, []);
@@ -139,24 +218,62 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
   React.useEffect(() => {
     if (item.kind !== "image") return;
     const ctrl = new AbortController();
+    setImgError(false);
     api
       .fetchClipboardItemBlob(item.id, ctrl.signal)
       .then((blob) => {
         if (ctrl.signal.aborted) return;
         const url = URL.createObjectURL(blob);
         setImgBlob(blob);
+        setImgError(false);
         setImgURL((prev) => {
           if (prev) URL.revokeObjectURL(prev);
           return url;
         });
       })
-      .catch(() => {});
+      .catch(() => {
+        if (ctrl.signal.aborted) return;
+        setImgError(true);
+      });
     return () => ctrl.abort();
-  }, [item.id, item.kind]);
+  }, [item.id, item.kind, imgRetryKey]);
+
+  const triggerRevealTransition = React.useCallback((next: boolean) => {
+    setRevealBlur(true);
+    setRevealed(next);
+    if (blurRafRef.current !== null) window.cancelAnimationFrame(blurRafRef.current);
+    blurRafRef.current = window.requestAnimationFrame(() => {
+      blurRafRef.current = window.requestAnimationFrame(() => {
+        setRevealBlur(false);
+        blurRafRef.current = null;
+      });
+    });
+  }, []);
 
   const isMasked = privacyMode || !revealed;
   const isImage = item.kind === "image";
   const safeLink = !isImage && item.category === "link" && isSafeHTTPURL(item.text.trim()) ? item.text.trim() : "";
+
+  const lineCount = React.useMemo(() => (item.text ? item.text.split("\n").length : 0), [item.text]);
+  const shouldClamp =
+    !isImage &&
+    item.category !== "code" &&
+    item.category !== "color" &&
+    (lineCount > CLAMP_LINE_THRESHOLD || (item.text?.length || 0) > CLAMP_CHAR_THRESHOLD);
+
+  const relativeAge = formatRelativeAge(item.created_at, nowMs);
+  const relativeExpiry = formatRelativeExpiry(item.expires_at, nowMs);
+  const timestampSummary = item.pinned
+    ? relativeAge
+      ? `Pinned · ${relativeAge}`
+      : "RAM until restart"
+    : relativeAge && relativeExpiry
+    ? `${relativeAge} · ${relativeExpiry}`
+    : relativeExpiry || `Expires ${formatDateTime(item.expires_at)}`;
+
+  const timestampTitle = item.pinned
+    ? `Created ${formatDateTime(item.created_at)} · Pinned in volatile RAM until restart`
+    : `Created ${formatDateTime(item.created_at)} · Expires ${formatDateTime(item.expires_at)}`;
 
   // Synchronous click handler for Safari ClipboardItem user-gesture compliance!
   const handleCopy = () => {
@@ -191,35 +308,35 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
     if (isImage) {
       return (
         <Badge variant="secondary" className="gap-1 text-[10px]">
-          <ImageIcon className="h-2.5 w-2.5" /> Image
+          <ImageIcon className="h-2.5 w-2.5 shrink-0" /> Image
         </Badge>
       );
     }
     if (item.sensitive || item.category === "secret") {
       return (
         <Badge variant="warning" className="gap-1 text-[10px]">
-          <ShieldAlert className="h-2.5 w-2.5" /> Secret
+          <ShieldAlert className="h-2.5 w-2.5 shrink-0" /> Secret
         </Badge>
       );
     }
     if (item.category === "link") {
       return (
         <Badge variant="outline" className="gap-1 text-[10px]">
-          <Link2 className="h-2.5 w-2.5" /> Link
+          <Link2 className="h-2.5 w-2.5 shrink-0" /> Link
         </Badge>
       );
     }
     if (item.category === "code") {
       return (
         <Badge variant="outline" className="gap-1 text-[10px]">
-          <Code2 className="h-2.5 w-2.5" /> Code
+          <Code2 className="h-2.5 w-2.5 shrink-0" /> Code
         </Badge>
       );
     }
     if (item.category === "color") {
       return (
         <Badge variant="outline" className="gap-1 text-[10px]">
-          <Palette className="h-2.5 w-2.5" /> Color
+          <Palette className="h-2.5 w-2.5 shrink-0" /> Color
         </Badge>
       );
     }
@@ -227,42 +344,55 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
   };
 
   return (
-    <div className="space-y-2.5 rounded-xl border border-border/80 bg-card p-3.5 transition-colors hover:border-border">
+    <div
+      className={cn(
+        "space-y-2.5 rounded-xl border border-border/80 bg-card p-3.5 transition-colors hover:border-border",
+        isNewArrival && "gs-bar-enter"
+      )}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground tabular-nums">
           {categoryBadge()}
           {item.pinned && (
             <Badge variant="default" className="gap-1 text-[10px]">
-              <Pin className="h-2.5 w-2.5" /> Pinned
+              <Pin className="h-2.5 w-2.5 shrink-0" /> Pinned
             </Badge>
           )}
-          <Badge variant="outline" className="max-w-[170px] truncate text-[10px] font-normal">
-            {originLabel}
+          <Badge
+            variant="outline"
+            className="max-w-[170px] overflow-hidden text-[10px] font-normal"
+            title={originLabel}
+          >
+            <span className="min-w-0 truncate">{originLabel}</span>
           </Badge>
-          <span className="font-mono">{formatBytes(item.size)}</span>
-          <span aria-hidden="true">·</span>
-          <span>{item.pinned ? "RAM until restart" : `Expires ${formatDateTime(item.expires_at)}`}</span>
+          <span className="whitespace-nowrap font-mono">{formatBytes(item.size)}</span>
+          <span className="whitespace-nowrap" title={timestampTitle}>
+            {timestampSummary}
+          </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto sm:flex-nowrap">
           <Button
             type="button"
             variant="secondary"
             size="sm"
-            className="h-7 gap-1 px-2 text-xs"
+            className={cn(
+              "h-9 justify-center gap-1.5 px-3 text-xs sm:h-7 sm:px-2",
+              isImage ? "min-w-[104px]" : "min-w-[68px]"
+            )}
             onClick={handleCopy}
-            title={isMasked ? "Copy without revealing" : "Copy"}
+            title={isMasked ? "Copy without revealing" : isImage ? "Copy image to OS clipboard" : "Copy"}
           >
             {copied ? <Check className="gs-check-pop h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-            Copy
+            <span>{copied ? "Copied" : isImage ? "Copy Image" : "Copy"}</span>
           </Button>
           {!privacyMode && (
             <Button
               type="button"
               variant="ghost"
               size="icon"
-              className="h-7 w-7 text-muted-foreground hover:text-foreground"
-              onClick={() => setRevealed((v) => !v)}
+              className="h-9 w-9 text-muted-foreground hover:text-foreground sm:h-7 sm:w-7"
+              onClick={() => triggerRevealTransition(!revealed)}
               title={revealed ? "Mask" : "Reveal"}
               aria-label={revealed ? "Mask item" : "Reveal item"}
             >
@@ -274,7 +404,7 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
               type="button"
               variant="ghost"
               size="icon"
-              className="h-7 w-7 text-muted-foreground hover:text-foreground"
+              className="h-9 w-9 text-muted-foreground hover:text-foreground sm:h-7 sm:w-7"
               asChild
               title="Open link"
             >
@@ -287,7 +417,10 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
             type="button"
             variant="ghost"
             size="icon"
-            className={cn("h-7 w-7", item.pinned ? "text-foreground" : "text-muted-foreground hover:text-foreground")}
+            className={cn(
+              "h-9 w-9 sm:h-7 sm:w-7",
+              item.pinned ? "text-foreground" : "text-muted-foreground hover:text-foreground"
+            )}
             onClick={() => onPin(item)}
             title={item.pinned ? "Unpin from RAM" : "Pin in RAM"}
             aria-label={item.pinned ? "Unpin item" : "Pin item"}
@@ -298,96 +431,209 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
             type="button"
             variant="ghost"
             size="icon"
-            className="h-7 w-7 text-muted-foreground hover:text-foreground"
+            className="h-9 w-9 text-muted-foreground hover:text-foreground sm:h-7 sm:w-7"
             onClick={() => onSaveToVault(item, imgBlob || undefined)}
             title="Save permanently to Vault"
             aria-label="Save to Vault"
           >
             <FolderDown className="h-3.5 w-3.5" />
           </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 text-muted-foreground hover:text-destructive"
-            onClick={() => onDelete(item)}
-            title="Delete across LAN mesh"
-            aria-label="Delete item"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </Button>
+          <div className="ml-auto flex items-center gap-1.5 sm:ml-0">
+            <span aria-hidden="true" className="h-4 w-px bg-border/70" />
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-9 w-9 text-muted-foreground hover:text-destructive sm:h-7 sm:w-7"
+              onClick={() => onDelete(item)}
+              title="Delete across LAN mesh"
+              aria-label="Delete item"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
+          </div>
         </div>
       </div>
 
-      {isImage ? (
-        <div className="relative overflow-hidden rounded-lg border border-border/60 bg-background/60 p-2">
-          {imgURL ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={imgURL}
-              alt="Encrypted RAM clipboard image"
-              className={cn(
-                "mx-auto max-h-56 rounded object-contain transition-[filter] duration-150",
-                isMasked && "select-none blur-xl"
-              )}
-            />
-          ) : (
-            <div className="flex h-28 items-center justify-center text-xs text-muted-foreground">
-              Loading encrypted RAM image...
-            </div>
-          )}
-          {isMasked && (
-            <div className="absolute inset-0 flex items-center justify-center bg-background/45 backdrop-blur-[2px]">
-              {!privacyMode ? (
-                <Button type="button" size="sm" variant="outline" onClick={() => setRevealed(true)}>
-                  <Eye className="h-3.5 w-3.5" /> Reveal Image
-                </Button>
+      <div
+        className={cn(
+          "transition-[filter,opacity] ease-out-quint motion-reduce:transition-none",
+          revealBlur && "opacity-75 blur-[2px] motion-reduce:opacity-100 motion-reduce:blur-0"
+        )}
+        style={{ transitionDuration: "160ms" }}
+      >
+        {isImage ? (
+          <div className="relative overflow-hidden rounded-lg border border-border/60 bg-background/60 p-2">
+            {imgURL ? (
+              !isMasked ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenLightbox(item, imgURL, imgBlob || undefined)}
+                  className="group relative mx-auto block w-full cursor-zoom-in rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  aria-label="Inspect full-size clipboard image"
+                >
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={imgURL}
+                    alt="Encrypted RAM clipboard image"
+                    className="mx-auto max-h-56 rounded object-contain"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-md border border-border/60 bg-background/85 px-2 py-1 text-[11px] font-medium text-foreground opacity-0 shadow-sm backdrop-blur-sm transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100"
+                  >
+                    <ZoomIn className="h-3 w-3" /> Zoom
+                  </span>
+                </button>
               ) : (
-                <span className="text-xs font-medium text-muted-foreground">Masked in Privacy Mode</span>
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={imgURL}
+                  alt="Encrypted RAM clipboard image"
+                  className="mx-auto max-h-56 select-none rounded object-contain blur-xl"
+                />
+              )
+            ) : imgError ? (
+              <div className="flex h-28 flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
+                <span>Failed to load encrypted RAM image</span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-8 gap-1.5 text-xs"
+                  onClick={() => setImgRetryKey((k) => k + 1)}
+                >
+                  <RotateCw className="h-3.5 w-3.5" /> Retry
+                </Button>
+              </div>
+            ) : (
+              <div className="flex h-28 items-center justify-center text-xs text-muted-foreground">
+                Loading encrypted RAM image...
+              </div>
+            )}
+            {isMasked && (
+              <div className="absolute inset-0 flex items-center justify-center bg-background/45 backdrop-blur-[2px]">
+                {!privacyMode ? (
+                  <Button type="button" size="sm" variant="outline" onClick={() => triggerRevealTransition(true)}>
+                    <Eye className="h-3.5 w-3.5" /> Reveal Image
+                  </Button>
+                ) : (
+                  <span className="text-xs font-medium text-muted-foreground">Masked in Privacy Mode</span>
+                )}
+              </div>
+            )}
+          </div>
+        ) : isMasked ? (
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-border/50 bg-background/40 px-3 py-2 text-xs text-muted-foreground">
+            <span className="flex min-w-0 items-center gap-1.5">
+              <EyeOff className="h-3.5 w-3.5 shrink-0" />
+              <span className="min-w-0 break-words">
+                {privacyMode
+                  ? "Hidden in Privacy Mode"
+                  : item.sensitive || item.category === "secret"
+                  ? "Detected secret auto-masked · click Copy or Reveal"
+                  : "Masked in RAM · click Copy without revealing"}
+              </span>
+            </span>
+            {!privacyMode && (
+              <button
+                type="button"
+                onClick={() => triggerRevealTransition(true)}
+                className="shrink-0 font-medium text-foreground underline underline-offset-4"
+              >
+                Reveal
+              </button>
+            )}
+          </div>
+        ) : item.category === "code" ? (
+          <div className="overflow-hidden rounded-lg border border-border/60 bg-secondary/40">
+            <div className="flex items-center justify-between border-b border-border/50 bg-secondary/60 px-3 py-1 text-[11px] text-muted-foreground">
+              <span className="font-mono tabular-nums">
+                {lineCount} {lineCount === 1 ? "line" : "lines"}
+              </span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-8 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground sm:h-6"
+                onClick={() => setCodeWrap((w) => !w)}
+                aria-pressed={codeWrap}
+                title={codeWrap ? "Switch to horizontal scroll" : "Wrap long code lines"}
+              >
+                <WrapText className="h-3 w-3" />
+                {codeWrap ? "Scroll" : "Wrap"}
+              </Button>
+            </div>
+            <pre
+              className={cn(
+                "max-h-52 overflow-auto overscroll-contain p-3 font-mono text-xs leading-relaxed text-foreground",
+                codeWrap ? "whitespace-pre-wrap break-words [overflow-wrap:anywhere]" : "whitespace-pre"
+              )}
+            >
+              <code>{item.text}</code>
+            </pre>
+          </div>
+        ) : item.category === "color" ? (
+          <div className="flex items-center gap-2.5 rounded-lg border border-border/50 bg-background/40 p-3">
+            <span
+              className="relative h-6 w-6 shrink-0 overflow-hidden rounded-md ring-1 ring-inset ring-black/15 dark:ring-white/15"
+              style={CHECKERBOARD_STYLE}
+              aria-hidden="true"
+            >
+              <span className="absolute inset-0" style={{ backgroundColor: item.text.trim() }} />
+            </span>
+            <span className="min-w-0 flex-1 break-all [overflow-wrap:anywhere] font-mono text-xs font-medium text-foreground">
+              {item.text.trim()}
+            </span>
+          </div>
+        ) : (
+          <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-sm text-foreground">
+            <div className={cn("relative", shouldClamp && !expanded && "max-h-40 overflow-hidden")}>
+              {safeLink ? (
+                <a
+                  href={safeLink}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="block min-w-0 break-all [overflow-wrap:anywhere] font-mono text-xs leading-relaxed text-foreground underline decoration-border underline-offset-4 transition-colors hover:decoration-foreground"
+                >
+                  {item.text.trim()}
+                </a>
+              ) : (
+                <p className="min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] font-mono text-xs leading-relaxed">
+                  {item.text}
+                </p>
+              )}
+              {shouldClamp && !expanded && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-card/95 via-card/70 to-transparent"
+                />
               )}
             </div>
-          )}
-        </div>
-      ) : isMasked ? (
-        <div className="flex items-center justify-between gap-2 rounded-lg border border-border/50 bg-background/40 px-3 py-2 text-xs text-muted-foreground">
-          <span className="flex items-center gap-1.5">
-            <EyeOff className="h-3.5 w-3.5 shrink-0" />
-            <span>
-              {privacyMode
-                ? "Hidden in Privacy Mode"
-                : item.sensitive || item.category === "secret"
-                ? "Detected secret auto-masked · click Copy or Reveal"
-                : "Masked in RAM · click Copy without revealing"}
-            </span>
-          </span>
-          {!privacyMode && (
-            <button
-              type="button"
-              onClick={() => setRevealed(true)}
-              className="shrink-0 font-medium text-foreground underline underline-offset-4"
-            >
-              Reveal
-            </button>
-          )}
-        </div>
-      ) : item.category === "code" ? (
-        <pre className="max-h-52 overflow-auto rounded-lg border border-border/60 bg-secondary/40 p-3 font-mono text-xs leading-relaxed text-foreground">
-          <code>{item.text}</code>
-        </pre>
-      ) : (
-        <div className="flex items-start gap-2 rounded-lg border border-border/50 bg-background/40 p-3 text-sm text-foreground">
-          {item.category === "color" && (
-            <span
-              className="mt-0.5 h-4 w-4 shrink-0 rounded border border-border"
-              style={{ backgroundColor: item.text.trim() }}
-              aria-hidden="true"
-            />
-          )}
-          <p className="min-w-0 flex-1 whitespace-pre-wrap break-words font-mono text-xs leading-relaxed">
-            {item.text}
-          </p>
-        </div>
-      )}
+            {shouldClamp && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="mt-2 h-8 w-full justify-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+                onClick={() => setExpanded((v) => !v)}
+                aria-expanded={expanded}
+              >
+                {expanded ? (
+                  <>
+                    <ChevronUp className="h-3.5 w-3.5" /> Collapse
+                  </>
+                ) : (
+                  <>
+                    <ChevronDown className="h-3.5 w-3.5" /> Show all ({lineCount}{" "}
+                    {lineCount === 1 ? "line" : "lines"} · {formatBytes(item.size)})
+                  </>
+                )}
+              </Button>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 });
@@ -401,6 +647,7 @@ function ClipboardWorkspace() {
   const { enqueueUploads } = useUploadActions();
 
   const [history, setHistory] = React.useState<ClipboardSnippet[]>([]);
+  const [newItemIds, setNewItemIds] = React.useState<Set<string>>(() => new Set());
   const [bridge, setBridge] = React.useState<ClipboardBridgeStatus | null>(null);
   const [bridgeBusy, setBridgeBusy] = React.useState(false);
 
@@ -414,28 +661,53 @@ function ClipboardWorkspace() {
   const [busy, setBusy] = React.useState(false);
   const [dragActive, setDragActive] = React.useState(false);
   const [shortcutOpen, setShortcutOpen] = React.useState(false);
-  const [isMac, setIsMac] = React.useState(false);
+  const [lightbox, setLightbox] = React.useState<LightboxState | null>(null);
+  const [lightboxCopied, setLightboxCopied] = React.useState(false);
+  const [platform, setPlatform] = React.useState<ClientPlatform>("windows");
   const [insecureContext, setInsecureContext] = React.useState(false);
+  const [nowMs, setNowMs] = React.useState<number>(() => Date.now());
 
   const imageInputRef = React.useRef<HTMLInputElement>(null);
+  const textareaRef = React.useRef<HTMLTextAreaElement>(null);
+  const dragDepthRef = React.useRef(0);
+  const hasLoadedOnceRef = React.useRef(false);
+  const knownIdsRef = React.useRef<Set<string>>(new Set());
+  const arrivalTimersRef = React.useRef<number[]>([]);
+  const lightboxCopyTimerRef = React.useRef<number | null>(null);
   const stagedURLRef = React.useRef("");
   stagedURLRef.current = stagedImageURL;
 
   const pairedPeers = React.useMemo(() => peers.filter((p) => p.paired), [peers]);
 
   React.useEffect(() => {
-    setIsMac(detectIsMacOS());
+    setPlatform(detectPlatform());
     if (typeof window !== "undefined") {
       setInsecureContext(!window.isSecureContext);
     }
+    const tickId = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    const arrivalTimers = arrivalTimersRef.current;
     return () => {
+      window.clearInterval(tickId);
       if (stagedURLRef.current) URL.revokeObjectURL(stagedURLRef.current);
+      if (lightboxCopyTimerRef.current !== null) window.clearTimeout(lightboxCopyTimerRef.current);
+      arrivalTimers.forEach((id) => window.clearTimeout(id));
     };
   }, []);
 
+  React.useEffect(() => {
+    if (privacyMode) setLightbox(null);
+  }, [privacyMode]);
+
+  React.useEffect(() => {
+    if (lightbox && !history.some((h) => h.id === lightbox.item.id)) {
+      setLightbox(null);
+    }
+  }, [history, lightbox]);
+
+  const isMac = platform === "mac";
   const copyKey = isMac ? "⌘C" : "Ctrl+C";
   const pasteKey = isMac ? "⌘V" : "Ctrl+V";
-  const screenshotKey = isMac ? "⌃⇧⌘4" : "Win+Shift+S";
+  const screenshotKey = isMac ? "⌃⇧⌘4" : platform === "linux" ? "PrintScreen" : "Win+Shift+S";
   const submitKey = isMac ? "⌘Enter" : "Ctrl+Enter";
 
   const stageImageFile = React.useCallback((file: File | Blob) => {
@@ -468,26 +740,52 @@ function ClipboardWorkspace() {
   const loadHistory = React.useCallback(async (signal?: AbortSignal) => {
     try {
       const res = await api.listClipboardHistory(signal);
-      if (!signal?.aborted) {
-        setHistory(res.items || []);
+      if (signal?.aborted) return;
+      const items = res.items || [];
+      if (!hasLoadedOnceRef.current) {
+        hasLoadedOnceRef.current = true;
+        knownIdsRef.current = new Set(items.map((it) => it.id));
+        setHistory(items);
+        return;
+      }
+      const arrived = items.filter((it) => !knownIdsRef.current.has(it.id)).map((it) => it.id);
+      knownIdsRef.current = new Set(items.map((it) => it.id));
+      setHistory(items);
+      if (arrived.length > 0) {
+        setNewItemIds((prev) => {
+          const next = new Set(prev);
+          arrived.forEach((id) => next.add(id));
+          return next;
+        });
+        const tid = window.setTimeout(() => {
+          setNewItemIds((prev) => {
+            const next = new Set(prev);
+            arrived.forEach((id) => next.delete(id));
+            return next;
+          });
+        }, 420);
+        arrivalTimersRef.current.push(tid);
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
     }
   }, []);
 
-  const loadBridge = React.useCallback(async (signal?: AbortSignal) => {
-    if (!isAdmin) {
-      setBridge(null);
-      return;
-    }
-    try {
-      const st = await api.getClipboardBridge(signal);
-      if (!signal?.aborted) setBridge(st);
-    } catch {
-      // ignore if unavailable
-    }
-  }, [isAdmin]);
+  const loadBridge = React.useCallback(
+    async (signal?: AbortSignal) => {
+      if (!isAdmin) {
+        setBridge(null);
+        return;
+      }
+      try {
+        const st = await api.getClipboardBridge(signal);
+        if (!signal?.aborted) setBridge(st);
+      } catch {
+        // ignore if unavailable
+      }
+    },
+    [isAdmin]
+  );
 
   const clipTick = eventTick["clipboard.updated"] || 0;
   React.useEffect(() => {
@@ -546,7 +844,7 @@ function ClipboardWorkspace() {
     }
   };
 
-  const handleSave = async () => {
+  const handleSave = React.useCallback(async () => {
     const ttlSec = parseInt(ttl, 10) || 300;
     if (stagedImage) {
       setBusy(true);
@@ -582,7 +880,76 @@ function ClipboardWorkspace() {
     } finally {
       setBusy(false);
     }
-  };
+  }, [ttl, stagedImage, gossip, resolvedTarget, clearStagedImage, loadHistory, text, overLimit]);
+
+  const handleSaveRef = React.useRef(handleSave);
+  handleSaveRef.current = handleSave;
+
+  // Global paste-anywhere (Cmd+V / Ctrl+V) when not typing in an input or dialog
+  React.useEffect(() => {
+    const onWindowPaste = (e: ClipboardEvent) => {
+      if (shortcutOpen || lightbox !== null || hasOpenDialog()) return;
+      if (isEditableElement(document.activeElement)) return;
+
+      const items = e.clipboardData?.items;
+      if (items) {
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          if (it.kind === "file" && it.type.startsWith("image/")) {
+            const f = it.getAsFile();
+            if (f) {
+              e.preventDefault();
+              stageImageFile(f);
+              toast.info(`Screenshot staged — press ${submitKey} to sync`);
+              return;
+            }
+          }
+        }
+      }
+
+      const pastedText = e.clipboardData?.getData("text/plain");
+      if (pastedText) {
+        e.preventDefault();
+        clearStagedImage();
+        setText(pastedText);
+        window.requestAnimationFrame(() => textareaRef.current?.focus());
+        toast.info(`Text pasted — press ${submitKey} to sync`);
+      }
+    };
+
+    window.addEventListener("paste", onWindowPaste);
+    return () => window.removeEventListener("paste", onWindowPaste);
+  }, [shortcutOpen, lightbox, stageImageFile, clearStagedImage, submitKey]);
+
+  // Global Cmd+Enter / Ctrl+Enter push shortcut (works for BOTH text and staged screenshots)
+  React.useEffect(() => {
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.key !== "Enter") return;
+      if (shortcutOpen || lightbox !== null || hasOpenDialog()) return;
+      const active = document.activeElement;
+      if (active && active !== textareaRef.current && isEditableElement(active)) return;
+      if (busy || (!stagedImage && (!text || overLimit))) return;
+      e.preventDefault();
+      void handleSaveRef.current();
+    };
+
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => window.removeEventListener("keydown", onWindowKeyDown);
+  }, [shortcutOpen, lightbox, busy, stagedImage, text, overLimit]);
+
+  // Reset drag overlay cleanly if drag cancels outside window
+  React.useEffect(() => {
+    const resetDrag = () => {
+      dragDepthRef.current = 0;
+      setDragActive(false);
+    };
+    window.addEventListener("dragend", resetDrag);
+    window.addEventListener("blur", resetDrag);
+    return () => {
+      window.removeEventListener("dragend", resetDrag);
+      window.removeEventListener("blur", resetDrag);
+    };
+  }, []);
 
   /**
    * Safari-safe single Paste prompt:
@@ -673,6 +1040,24 @@ function ClipboardWorkspace() {
     });
   };
 
+  // Synchronous click handler for Safari ClipboardItem compliance inside Lightbox
+  const handleLightboxCopy = () => {
+    if (!lightbox) return;
+    const blobPromise = lightbox.blob
+      ? Promise.resolve(lightbox.blob)
+      : api.fetchClipboardItemBlob(lightbox.item.id);
+    void writeImagePromiseSyncToOS(blobPromise).then((ok) => {
+      if (!ok) {
+        toast.error("Browser blocked image copy — use Save to Vault or enable HTTPS trust");
+        return;
+      }
+      setLightboxCopied(true);
+      if (lightboxCopyTimerRef.current !== null) window.clearTimeout(lightboxCopyTimerRef.current);
+      lightboxCopyTimerRef.current = window.setTimeout(() => setLightboxCopied(false), 1500);
+      toast.success("Copied image to OS clipboard");
+    });
+  };
+
   const handleWipeAll = async () => {
     setBusy(true);
     try {
@@ -680,6 +1065,7 @@ function ClipboardWorkspace() {
       setText("");
       clearStagedImage();
       setHistory([]);
+      setLightbox(null);
       toast.success("Wiped RAM clipboard across all paired LAN nodes");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Wipe failed");
@@ -744,17 +1130,76 @@ function ClipboardWorkspace() {
         if (f) {
           e.preventDefault();
           stageImageFile(f);
-          toast.info("Screenshot staged — click Encrypt & Sync to send across LAN");
+          toast.info(`Screenshot staged — press ${submitKey} to sync`);
           return;
         }
       }
     }
   };
 
+  const isFileDrag = (e: React.DragEvent) => Array.from(e.dataTransfer?.types || []).includes("Files");
+
+  const handleWorkspaceDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!isFileDrag(e)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setDragActive(true);
+  };
+
+  const handleWorkspaceDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!isFileDrag(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    if (!dragActive) setDragActive(true);
+  };
+
+  const handleWorkspaceDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!isFileDrag(e)) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragActive(false);
+  };
+
+  const handleWorkspaceDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!isFileDrag(e)) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setDragActive(false);
+    const files = Array.from(e.dataTransfer.files || []);
+    const img = files.find((f) => f.type.startsWith("image/")) || files[0];
+    if (img) {
+      stageImageFile(img);
+    }
+  };
+
   const bridgeActive = Boolean(bridge?.available && bridge.running && !bridge.paused && bridge.owner_id);
 
   return (
-    <div className="mx-auto max-w-3xl space-y-6">
+    <div
+      className="relative mx-auto max-w-3xl space-y-6"
+      onDragEnter={handleWorkspaceDragEnter}
+      onDragOver={handleWorkspaceDragOver}
+      onDragLeave={handleWorkspaceDragLeave}
+      onDrop={handleWorkspaceDrop}
+    >
+      {/* Full-Workspace Drag-Drop Overlay */}
+      {dragActive && (
+        <div
+          aria-live="polite"
+          className="gs-bar-enter pointer-events-none fixed inset-4 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-emerald-500/80 bg-background/85 backdrop-blur-sm"
+        >
+          <div className="flex flex-col items-center gap-2 px-6 text-center">
+            <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-500">
+              <ImagePlus className="h-6 w-6" />
+            </div>
+            <p className="font-display text-base font-semibold tracking-tight text-foreground">
+              Drop image to stage for LAN Clipboard
+            </p>
+            <p className="text-xs text-muted-foreground">PNG, JPEG, WebP · max 8 MiB · AES-256-GCM RAM</p>
+          </div>
+        </div>
+      )}
+
       <input
         ref={imageInputRef}
         type="file"
@@ -797,22 +1242,41 @@ function ClipboardWorkspace() {
       {/* Native OS Clipboard Bridge Strip & Actionable Error Callout (admin-only) */}
       {isAdmin && bridge?.available ? (
         <div className="space-y-2 rounded-xl border border-border/80 bg-card px-4 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <Monitor className="h-4 w-4 shrink-0 text-muted-foreground" />
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-foreground">
-                  <span
-                    className={cn(
-                      "h-2 w-2 shrink-0 rounded-full",
-                      bridgeActive ? "bg-emerald-500" : "bg-muted-foreground/40"
-                    )}
-                  />
-                  <span className="truncate">OS Auto-Sync · {bridge.adapter}</span>
-                  {bridge.skipped_concealed > 0 && (
-                    <Badge variant="outline" className="text-[10px] font-normal tabular-nums">
-                      {bridge.skipped_concealed} password-manager skip{bridge.skipped_concealed === 1 ? "" : "s"}
-                    </Badge>
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex min-w-0 flex-1 items-start gap-2.5">
+              <Monitor className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-medium text-foreground">
+                  <span className="inline-flex min-w-0 max-w-full items-center gap-2">
+                    <span
+                      className={cn(
+                        "h-2 w-2 shrink-0 rounded-full",
+                        bridgeActive ? "bg-emerald-500" : "bg-muted-foreground/40"
+                      )}
+                    />
+                    <span className="truncate" title={`OS Auto-Sync · ${bridge.adapter}`}>
+                      OS Auto-Sync · {bridge.adapter}
+                    </span>
+                  </span>
+                  {bridgeActive && (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Badge
+                          variant={bridge.skipped_concealed > 0 ? "outline" : "success"}
+                          className="shrink-0 cursor-default gap-1 text-[10px] font-normal tabular-nums"
+                          title="Concealed entries from 1Password, Bitwarden, KeePassXC, and macOS Keychain are automatically ignored and never synced."
+                        >
+                          <ShieldCheck className="h-2.5 w-2.5 shrink-0" />
+                          {bridge.skipped_concealed > 0
+                            ? `${bridge.skipped_concealed} password-manager skip${bridge.skipped_concealed === 1 ? "" : "s"}`
+                            : "Password-manager safe"}
+                        </Badge>
+                      </TooltipTrigger>
+                      <TooltipContent className="max-w-xs text-balance">
+                        Concealed entries from 1Password, Bitwarden, KeePassXC, and macOS Keychain are automatically
+                        ignored and never leave this machine.
+                      </TooltipContent>
+                    </Tooltip>
                   )}
                 </div>
                 <p className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
@@ -823,6 +1287,7 @@ function ClipboardWorkspace() {
               </div>
             </div>
             <Switch
+              className="mt-0.5 shrink-0"
               checked={bridgeActive}
               disabled={bridgeBusy}
               onCheckedChange={(on) => void handleToggleBridge(on)}
@@ -869,30 +1334,23 @@ function ClipboardWorkspace() {
       <div
         className={cn(
           "overflow-hidden rounded-xl border bg-card transition-colors",
-          dragActive ? "border-foreground ring-1 ring-foreground/20" : "border-border/80"
+          dragActive ? "border-emerald-500/80 ring-1 ring-emerald-500/30" : "border-border/80"
         )}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragActive(true);
-        }}
-        onDragLeave={() => setDragActive(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setDragActive(false);
-          const f = e.dataTransfer.files?.[0];
-          if (f && f.type.startsWith("image/")) {
-            stageImageFile(f);
-          }
-        }}
       >
         {stagedImage ? (
           <div className="space-y-3 p-4">
             <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="flex items-center gap-1.5 font-medium text-foreground">
-                <ImageIcon className="h-3.5 w-3.5 text-muted-foreground" />
-                Staged Screenshot ({formatBytes(stagedImage.size)})
+              <span className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                <ImageIcon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                <span className="truncate">Staged Screenshot ({formatBytes(stagedImage.size)})</span>
               </span>
-              <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={clearStagedImage}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-8 shrink-0 px-2.5 text-xs sm:h-7 sm:px-2"
+                onClick={clearStagedImage}
+              >
                 <X className="h-3.5 w-3.5" /> Clear
               </Button>
             </div>
@@ -910,22 +1368,15 @@ function ClipboardWorkspace() {
           </div>
         ) : (
           <Textarea
+            ref={textareaRef}
             rows={4}
-            placeholder={`Paste text, code, links, or press ${pasteKey} with a screenshot · ${submitKey} to sync…`}
+            placeholder={`Paste text, code, links, or press ${pasteKey} anywhere with a screenshot · ${submitKey} to sync…`}
             className={cn(
-              "min-h-[7rem] resize-none rounded-none border-0 bg-transparent p-4 font-mono text-sm leading-relaxed shadow-none focus-visible:ring-0",
+              "min-h-[7rem] resize-none rounded-none border-0 bg-transparent p-4 font-mono text-base leading-relaxed shadow-none focus-visible:ring-0 sm:text-sm",
               privacyMode && text.length > 0 && "blur-[5px]"
             )}
             value={text}
             onPaste={handlePasteEvent}
-            onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                e.preventDefault();
-                if (!busy && (stagedImage || (text && !overLimit))) {
-                  void handleSave();
-                }
-              }
-            }}
             onChange={(e) => setText(e.target.value)}
           />
         )}
@@ -981,8 +1432,9 @@ function ClipboardWorkspace() {
               </label>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:items-center">
               <HoldButton
+                className="h-9 w-full sm:h-8 sm:w-auto"
                 disabled={busy || (history.length === 0 && !text && !stagedImage)}
                 onConfirm={handleWipeAll}
                 holdingLabel={
@@ -993,8 +1445,17 @@ function ClipboardWorkspace() {
               >
                 <Flame className="h-3.5 w-3.5" /> Hold to Wipe All
               </HoldButton>
-              <Button size="sm" onClick={() => void handleSave()} disabled={busy || (!stagedImage && (!text || overLimit))}>
-                <Send className="h-3.5 w-3.5" /> {gossip ? "Encrypt & Sync" : "Save"}
+              <Button
+                size="sm"
+                className="h-9 w-full gap-1.5 sm:h-8 sm:w-auto"
+                onClick={() => void handleSave()}
+                disabled={busy || (!stagedImage && (!text || overLimit))}
+              >
+                <Send className="h-3.5 w-3.5" />
+                <span>{gossip ? "Encrypt & Sync" : "Save"}</span>
+                <kbd className="hidden rounded border border-primary-foreground/25 bg-primary-foreground/10 px-1 py-0.5 font-mono text-[10px] font-normal leading-none sm:inline-flex">
+                  {submitKey}
+                </kbd>
               </Button>
             </div>
           </div>
@@ -1018,8 +1479,16 @@ function ClipboardWorkspace() {
 
         {history.length === 0 ? (
           <div className="rounded-xl border border-dashed border-border/80 px-6 py-12 text-center text-xs text-muted-foreground">
-            Clipboard ring is empty. Paste text or a screenshot above, tap <strong>Paste From Device</strong>, or enable{" "}
-            <strong>OS Auto-Sync</strong>.
+            {isAdmin && bridge?.available ? (
+              <>
+                Clipboard ring is empty. Paste text or a screenshot above, tap <strong>Paste From Device</strong>, or
+                enable <strong>OS Auto-Sync</strong>.
+              </>
+            ) : (
+              <>
+                Clipboard ring is empty. Paste text or a screenshot above, or tap <strong>Paste From Device</strong>.
+              </>
+            )}
           </div>
         ) : (
           <div className="space-y-2.5">
@@ -1036,15 +1505,85 @@ function ClipboardWorkspace() {
                   privacyMode={privacyMode}
                   maskAll={maskAll}
                   originLabel={origin}
+                  nowMs={nowMs}
+                  isNewArrival={newItemIds.has(item.id)}
                   onPin={(it) => void handlePinItem(it)}
                   onDelete={(it) => void handleDeleteItem(it)}
                   onSaveToVault={(it, blob) => void handleSaveToVault(it, blob)}
+                  onOpenLightbox={(it, url, blob) => {
+                    setLightboxCopied(false);
+                    setLightbox({ item: it, url, blob, originLabel: origin });
+                  }}
                 />
               );
             })}
           </div>
         )}
       </section>
+
+      {/* Click-to-Zoom Image Lightbox Dialog */}
+      <Dialog open={Boolean(lightbox)} onOpenChange={(o) => { if (!o) setLightbox(null); }}>
+        <DialogContent className="max-h-[92dvh] max-w-4xl overflow-hidden p-4 sm:p-5">
+          {lightbox && (
+            <>
+              <DialogHeader className="min-w-0 pr-8">
+                <DialogTitle className="flex flex-wrap items-center gap-2 text-base">
+                  <ImageIcon className="h-4 w-4 shrink-0 text-emerald-500" />
+                  <span>Encrypted RAM Screenshot</span>
+                  <Badge
+                    variant="outline"
+                    className="max-w-[200px] overflow-hidden text-[10px] font-normal"
+                    title={lightbox.originLabel}
+                  >
+                    <span className="min-w-0 truncate">{lightbox.originLabel}</span>
+                  </Badge>
+                </DialogTitle>
+                <DialogDescription className="text-xs tabular-nums">
+                  {formatBytes(lightbox.item.size)} ·{" "}
+                  {lightbox.item.pinned
+                    ? "Pinned in volatile RAM until restart"
+                    : `${formatRelativeAge(lightbox.item.created_at, nowMs) || formatDateTime(lightbox.item.created_at)} · ${formatRelativeExpiry(lightbox.item.expires_at, nowMs)}`}
+                </DialogDescription>
+              </DialogHeader>
+
+              <div className="flex max-h-[65dvh] items-center justify-center overflow-auto overscroll-contain rounded-lg border border-border/60 bg-background/60 p-2">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={lightbox.url}
+                  alt="Full-size encrypted RAM clipboard image"
+                  className="max-h-[61dvh] max-w-full rounded object-contain"
+                />
+              </div>
+
+              <DialogFooter className="flex-row flex-wrap items-center justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-9 gap-1.5 sm:h-8"
+                  onClick={() => void handleSaveToVault(lightbox.item, lightbox.blob)}
+                >
+                  <FolderDown className="h-3.5 w-3.5" /> Save to Vault
+                </Button>
+                <Button
+                  type="button"
+                  variant="default"
+                  size="sm"
+                  className="h-9 min-w-[116px] justify-center gap-1.5 sm:h-8"
+                  onClick={handleLightboxCopy}
+                >
+                  {lightboxCopied ? (
+                    <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  <span>{lightboxCopied ? "Copied" : "Copy Image"}</span>
+                </Button>
+              </DialogFooter>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
 
       {shortcutOpen && <ClipboardShortcutDialog open={shortcutOpen} onOpenChange={setShortcutOpen} />}
     </div>
