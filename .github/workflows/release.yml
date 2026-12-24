@@ -7,11 +7,17 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   verify:
     runs-on: ubuntu-latest
+    outputs:
+      has_apple_signing: ${{ steps.integrations.outputs.has_apple_signing }}
+      has_win_signing: ${{ steps.integrations.outputs.has_win_signing }}
+      has_homebrew_token: ${{ steps.integrations.outputs.has_homebrew_token }}
+      has_scoop_token: ${{ steps.integrations.outputs.has_scoop_token }}
+      has_winget_token: ${{ steps.integrations.outputs.has_winget_token }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -32,8 +38,45 @@ jobs:
         run: |
           go vet ./...
           go test -race ./...
+      - name: Validate installer scripts and packaging templates
+        run: |
+          set -euo pipefail
+          sh -n scripts/install.sh
+          bash -n scripts/install.sh
+          python3 -c 'import json; json.load(open("packaging/scoop/go-share.json.tmpl"))'
+          ruby -ryaml -e 'YAML.safe_load(File.read("packaging/winget/Sambit003.GoShare.yaml.tmpl"))'
+      - name: Detect optional signing and package-manager secrets
+        id: integrations
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_P12_PASSWORD: ${{ secrets.APPLE_CERT_P12_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          AZURE_TRUSTED_SIGNING_PROFILE: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
+          WIN_CERT_PFX: ${{ secrets.WIN_CERT_PFX }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${APPLE_CERT_P12:-}" ] && [ -n "${APPLE_CERT_P12_PASSWORD:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            echo "has_apple_signing=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "has_apple_signing=false" >> "${GITHUB_OUTPUT}"
+          fi
 
-  build-and-publish:
+          if { [ -n "${AZURE_TRUSTED_SIGNING_ENDPOINT:-}" ] && [ -n "${AZURE_TRUSTED_SIGNING_ACCOUNT:-}" ] && [ -n "${AZURE_TRUSTED_SIGNING_PROFILE:-}" ]; } || [ -n "${WIN_CERT_PFX:-}" ]; then
+            echo "has_win_signing=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "has_win_signing=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+          [ -n "${HOMEBREW_TAP_TOKEN:-}" ] && echo "has_homebrew_token=true" >> "${GITHUB_OUTPUT}" || echo "has_homebrew_token=false" >> "${GITHUB_OUTPUT}"
+          [ -n "${SCOOP_BUCKET_TOKEN:-}" ] && echo "has_scoop_token=true" >> "${GITHUB_OUTPUT}" || echo "has_scoop_token=false" >> "${GITHUB_OUTPUT}"
+          [ -n "${WINGET_TOKEN:-}" ] && echo "has_winget_token=true" >> "${GITHUB_OUTPUT}" || echo "has_winget_token=false" >> "${GITHUB_OUTPUT}"
+
+  build-binaries:
     needs: verify
     runs-on: ubuntu-latest
     steps:
@@ -51,8 +94,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.27"
-
-      - name: Cross-compile release binaries
+      - name: Cross-compile all 6 release targets (CGO_ENABLED=0)
         env:
           VERSION: ${{ github.ref_name }}
           COMMIT: ${{ github.sha }}
@@ -62,7 +104,7 @@ jobs:
           SHORT_COMMIT="${COMMIT:0:7}"
           LDFLAGS="-s -w -X go-share/internal/buildinfo.Version=${VERSION} -X go-share/internal/buildinfo.Commit=${SHORT_COMMIT} -X go-share/internal/buildinfo.Date=${BUILD_DATE}"
 
-          mkdir -p dist
+          mkdir -p staging
 
           targets=(
             "linux amd64"
@@ -70,6 +112,7 @@ jobs:
             "darwin amd64"
             "darwin arm64"
             "windows amd64"
+            "windows arm64"
           )
 
           for target in "${targets[@]}"; do
@@ -78,19 +121,242 @@ jobs:
             if [ "${GOOS}" = "windows" ]; then
               EXT=".exe"
             fi
-            PKG_DIR="dist/go-share_${VERSION}_${GOOS}_${GOARCH}"
-            mkdir -p "${PKG_DIR}"
-
+            OUT_DIR="staging/${GOOS}_${GOARCH}"
+            mkdir -p "${OUT_DIR}"
             echo "Building ${GOOS}/${GOARCH}..."
             CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
-              go build -trimpath -ldflags "${LDFLAGS}" -o "${PKG_DIR}/go-share${EXT}" ./cmd/server
+              go build -trimpath -ldflags "${LDFLAGS}" -o "${OUT_DIR}/go-share${EXT}" ./cmd/server
+          done
+      - name: Upload compiled binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiled-binaries
+          path: staging/
+          retention-days: 1
+
+  sign-macos:
+    needs: [verify, build-binaries]
+    if: needs.verify.outputs.has_apple_signing == 'true'
+    runs-on: macos-latest
+    steps:
+      - name: Download compiled binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: compiled-binaries
+          path: staging/
+      - name: Sign and notarize macOS binaries (amd64 & arm64)
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_P12_PASSWORD: ${{ secrets.APPLE_CERT_P12_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="${RUNNER_TEMP}/go-share-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
+
+          printf '%s' "${APPLE_CERT_P12}" | base64 --decode > "${CERT_PATH}"
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security import "${CERT_PATH}" -P "${APPLE_CERT_P12_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security list-keychain -d user -s "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+
+          for arch in amd64 arm64; do
+            BIN="staging/darwin_${arch}/go-share"
+            chmod 0755 "${BIN}"
+            codesign --force --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${BIN}"
+            codesign --verify --verbose=2 --strict "${BIN}"
+
+            if [ -n "${APPLE_NOTARY_KEY:-}" ] && [ -n "${APPLE_NOTARY_KEY_ID:-}" ] && [ -n "${APPLE_NOTARY_ISSUER_ID:-}" ]; then
+              NOTARY_KEY_FILE="${RUNNER_TEMP}/AuthKey.p8"
+              printf '%s' "${APPLE_NOTARY_KEY}" | base64 --decode > "${NOTARY_KEY_FILE}"
+              ZIP_TMP="${RUNNER_TEMP}/go-share-darwin-${arch}.zip"
+              ditto -c -k --keepParent "${BIN}" "${ZIP_TMP}"
+              xcrun notarytool submit "${ZIP_TMP}" \
+                --key "${NOTARY_KEY_FILE}" \
+                --key-id "${APPLE_NOTARY_KEY_ID}" \
+                --issuer "${APPLE_NOTARY_ISSUER_ID}" \
+                --wait
+              rm -f "${ZIP_TMP}" "${NOTARY_KEY_FILE}"
+            elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]; then
+              ZIP_TMP="${RUNNER_TEMP}/go-share-darwin-${arch}.zip"
+              ditto -c -k --keepParent "${BIN}" "${ZIP_TMP}"
+              xcrun notarytool submit "${ZIP_TMP}" \
+                --apple-id "${APPLE_ID}" \
+                --team-id "${APPLE_TEAM_ID}" \
+                --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+                --wait
+              rm -f "${ZIP_TMP}"
+            else
+              echo "Notarization secrets not configured; binary signed with hardened runtime."
+            fi
+          done
+      - name: Clean up temporary macOS signing keychain
+        if: always()
+        run: |
+          security delete-keychain "${RUNNER_TEMP}/go-share-signing.keychain-db" 2>/dev/null || true
+          rm -f "${RUNNER_TEMP}/developer-id.p12" "${RUNNER_TEMP}/AuthKey.p8"
+      - name: Upload signed macOS binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-darwin-binaries
+          path: |
+            staging/darwin_amd64/
+            staging/darwin_arm64/
+          retention-days: 1
+
+  sign-windows:
+    needs: [verify, build-binaries]
+    if: needs.verify.outputs.has_win_signing == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Download compiled binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: compiled-binaries
+          path: staging/
+      - name: Detect Windows signing provider
+        id: detect
+        shell: pwsh
+        env:
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          AZURE_TRUSTED_SIGNING_PROFILE: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
+        run: |
+          if ($env:AZURE_TRUSTED_SIGNING_ENDPOINT -and $env:AZURE_TRUSTED_SIGNING_ACCOUNT -and $env:AZURE_TRUSTED_SIGNING_PROFILE) {
+            "use_azure=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "use_azure=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+      - name: Sign Windows binaries with Azure Trusted Signing (if configured)
+        if: steps.detect.outputs.use_azure == 'true'
+        uses: azure/trusted-signing-action@v0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
+          files-folder: staging
+          files-folder-filter: go-share.exe
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Sign Windows binaries with PFX Authenticode certificate (fallback)
+        if: steps.detect.outputs.use_azure != 'true'
+        shell: pwsh
+        env:
+          WIN_CERT_PFX: ${{ secrets.WIN_CERT_PFX }}
+          WIN_CERT_PFX_PASSWORD: ${{ secrets.WIN_CERT_PFX_PASSWORD }}
+        run: |
+          if (-not $env:WIN_CERT_PFX) {
+            Write-Host "WIN_CERT_PFX not configured; skipping."
+            exit 0
+          }
+          $certPath = Join-Path $env:RUNNER_TEMP "win-codesign.pfx"
+          try {
+            [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WIN_CERT_PFX))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) { throw "signtool.exe not found on Windows runner." }
+            foreach ($arch in @("amd64", "arm64")) {
+              $exe = "staging\windows_$arch\go-share.exe"
+              & $signtool.FullName sign /f $certPath /p $env:WIN_CERT_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $exe
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $exe" }
+            }
+          } finally {
+            Remove-Item -LiteralPath $certPath -Force -ErrorAction SilentlyContinue
+          }
+      - name: Upload signed Windows binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-windows-binaries
+          path: |
+            staging/windows_amd64/
+            staging/windows_arm64/
+          retention-days: 1
+
+  package-and-release:
+    needs: [verify, build-binaries, sign-macos, sign-windows]
+    if: >-
+      always() &&
+      needs.verify.result == 'success' &&
+      needs.build-binaries.result == 'success' &&
+      (needs.sign-macos.result == 'success' || needs.sign-macos.result == 'skipped') &&
+      (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download compiled binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: compiled-binaries
+          path: staging/
+      - name: Overlay signed macOS binaries
+        if: needs.sign-macos.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: signed-darwin-binaries
+          path: staging/
+      - name: Overlay signed Windows binaries
+        if: needs.sign-windows.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: signed-windows-binaries
+          path: staging/
+
+      - name: Package release archives with bundled docs & deploy templates
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          targets=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+            "windows arm64"
+          )
+
+          for target in "${targets[@]}"; do
+            read -r GOOS GOARCH <<< "${target}"
+            EXT=""
+            if [ "${GOOS}" = "windows" ]; then
+              EXT=".exe"
+            fi
+            PKG_NAME="go-share_${VERSION}_${GOOS}_${GOARCH}"
+            PKG_DIR="dist/${PKG_NAME}"
+            mkdir -p "${PKG_DIR}/docs"
+
+            cp "staging/${GOOS}_${GOARCH}/go-share${EXT}" "${PKG_DIR}/go-share${EXT}"
+            if [ "${GOOS}" != "windows" ]; then
+              chmod 0755 "${PKG_DIR}/go-share${EXT}"
+            fi
 
             cp README.md LICENSE "${PKG_DIR}/"
+            cp docs/GUIDE.md "${PKG_DIR}/docs/"
+            cp -R deploy "${PKG_DIR}/deploy"
 
             if [ "${GOOS}" = "windows" ]; then
-              (cd dist && zip -qr "go-share_${VERSION}_${GOOS}_${GOARCH}.zip" "go-share_${VERSION}_${GOOS}_${GOARCH}")
+              (cd dist && zip -qr "${PKG_NAME}.zip" "${PKG_NAME}")
             else
-              tar -C dist -czf "dist/go-share_${VERSION}_${GOOS}_${GOARCH}.tar.gz" "go-share_${VERSION}_${GOOS}_${GOARCH}"
+              tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
             fi
             rm -rf "${PKG_DIR}"
           done
@@ -110,11 +376,29 @@ jobs:
             echo "RELEASE_SIGNING_KEY_JSON not configured; skipping ML-DSA-87 release manifest signing."
             exit 0
           fi
-          go build -o /tmp/go-share-host ./cmd/server
+          chmod 0755 staging/linux_amd64/go-share
           printf '%s' "${RELEASE_SIGNING_KEY_JSON}" > /tmp/release-mldsa87.key
           chmod 600 /tmp/release-mldsa87.key
-          /tmp/go-share-host sign-file --file dist/SHA384SUMS.txt --key /tmp/release-mldsa87.key --out dist/SHA384SUMS.manifest.json
-          rm -f /tmp/release-mldsa87.key /tmp/go-share-host
+          staging/linux_amd64/go-share sign-file --file dist/SHA384SUMS.txt --key /tmp/release-mldsa87.key --out dist/SHA384SUMS.manifest.json
+          rm -f /tmp/release-mldsa87.key
+
+      - name: Generate SLSA Build Provenance Attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS.txt
+            dist/SHA384SUMS.txt
+
+      - name: Upload checksums artifact for package managers
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: |
+            dist/SHA256SUMS.txt
+            dist/SHA384SUMS.txt
+          retention-days: 1
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -124,3 +408,251 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" dist/* \
             --title "Go-Share ${GITHUB_REF_NAME}" \
             --generate-notes
+
+  docker:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set lowercased GHCR image name and release metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          REPO_LOWER="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          SHORT_COMMIT="${GITHUB_SHA:0:7}"
+          echo "image=ghcr.io/${REPO_LOWER}" >> "${GITHUB_OUTPUT}"
+          echo "version=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "commit=${SHORT_COMMIT}" >> "${GITHUB_OUTPUT}"
+          echo "build_date=${BUILD_DATE}" >> "${GITHUB_OUTPUT}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "push=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "push=false" >> "${GITHUB_OUTPUT}"
+          fi
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        if: steps.meta.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push default multi-arch image (CGO_ENABLED=0, zero-dep)
+        id: build-default
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ steps.meta.outputs.push == 'true' }}
+          tags: |
+            ${{ steps.meta.outputs.image }}:latest
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            COMMIT=${{ steps.meta.outputs.commit }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
+            BUILD_TAGS=
+          labels: |
+            org.opencontainers.image.title=Go-Share
+            org.opencontainers.image.description=Single-binary, post-quantum encrypted LAN/mesh file vault, WebDAV drive, and RAM clipboard
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.licenses=GPL-3.0-only
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Attest default container image provenance
+        if: steps.meta.outputs.push == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.build-default.outputs.digest }}
+          push-to-registry: true
+      - name: Build and push PostgreSQL multi-arch image (BUILD_TAGS=postgres)
+        id: build-postgres
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ steps.meta.outputs.push == 'true' }}
+          tags: |
+            ${{ steps.meta.outputs.image }}:latest-postgres
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}-postgres
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            COMMIT=${{ steps.meta.outputs.commit }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
+            BUILD_TAGS=postgres
+          labels: |
+            org.opencontainers.image.title=Go-Share (PostgreSQL)
+            org.opencontainers.image.description=Go-Share built with native pgx/v5 PostgreSQL driver (-tags postgres)
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}-postgres
+            org.opencontainers.image.licenses=GPL-3.0-only
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Attest PostgreSQL container image provenance
+        if: steps.meta.outputs.push == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.build-postgres.outputs.digest }}
+          push-to-registry: true
+
+  publish-homebrew:
+    needs: [verify, package-and-release]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.verify.outputs.has_homebrew_token == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download release checksums
+        uses: actions/download-artifact@v4
+        with:
+          name: release-checksums
+          path: dist/
+      - name: Render Homebrew formula and push to tap repository
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'Sambit003/homebrew-tap' }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib
+
+          tag = os.environ["TAG"]
+          version = tag.lstrip("v")
+          repo = os.environ["REPO"]
+
+          sums = {}
+          for line in pathlib.Path("dist/SHA256SUMS.txt").read_text().splitlines():
+              parts = line.strip().split()
+              if len(parts) >= 2:
+                  sums[parts[1].lstrip("*")] = parts[0].lower()
+
+          replacements = {
+              "{{VERSION}}": version,
+              "{{TAG}}": tag,
+              "{{REPO}}": repo,
+              "{{SHA256_DARWIN_ARM64}}": sums[f"go-share_{tag}_darwin_arm64.tar.gz"],
+              "{{SHA256_DARWIN_AMD64}}": sums[f"go-share_{tag}_darwin_amd64.tar.gz"],
+              "{{SHA256_LINUX_ARM64}}": sums[f"go-share_{tag}_linux_arm64.tar.gz"],
+              "{{SHA256_LINUX_AMD64}}": sums[f"go-share_{tag}_linux_amd64.tar.gz"],
+          }
+          tmpl = pathlib.Path("packaging/homebrew/go-share.rb.tmpl").read_text()
+          for k, v in replacements.items():
+              tmpl = tmpl.replace(k, v)
+          pathlib.Path("dist/go-share.rb").write_text(tmpl)
+          PY
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${HOMEBREW_TAP_REPO}.git" tap-repo
+          mkdir -p tap-repo/Formula
+          cp dist/go-share.rb tap-repo/Formula/go-share.rb
+          cd tap-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/go-share.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "go-share ${TAG}"
+            git push origin HEAD
+          fi
+
+  publish-scoop:
+    needs: [verify, package-and-release]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.verify.outputs.has_scoop_token == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download release checksums
+        uses: actions/download-artifact@v4
+        with:
+          name: release-checksums
+          path: dist/
+      - name: Render Scoop manifest and push to bucket repository
+        env:
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          SCOOP_BUCKET_REPO: ${{ vars.SCOOP_BUCKET_REPO || 'Sambit003/scoop-bucket' }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib
+
+          tag = os.environ["TAG"]
+          version = tag.lstrip("v")
+          repo = os.environ["REPO"]
+
+          sums = {}
+          for line in pathlib.Path("dist/SHA256SUMS.txt").read_text().splitlines():
+              parts = line.strip().split()
+              if len(parts) >= 2:
+                  sums[parts[1].lstrip("*")] = parts[0].lower()
+
+          replacements = {
+              "{{VERSION}}": version,
+              "{{TAG}}": tag,
+              "{{REPO}}": repo,
+              "{{SHA256_WINDOWS_AMD64}}": sums[f"go-share_{tag}_windows_amd64.zip"],
+              "{{SHA256_WINDOWS_ARM64}}": sums[f"go-share_{tag}_windows_arm64.zip"],
+          }
+          tmpl = pathlib.Path("packaging/scoop/go-share.json.tmpl").read_text()
+          for k, v in replacements.items():
+              tmpl = tmpl.replace(k, v)
+          # Validate rendered JSON before pushing
+          json.loads(tmpl)
+          pathlib.Path("dist/go-share.json").write_text(tmpl)
+          PY
+
+          git clone "https://x-access-token:${SCOOP_BUCKET_TOKEN}@github.com/${SCOOP_BUCKET_REPO}.git" scoop-repo
+          mkdir -p scoop-repo/bucket
+          cp dist/go-share.json scoop-repo/bucket/go-share.json
+          cd scoop-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/go-share.json
+          if ! git diff --cached --quiet; then
+            git commit -m "go-share: update to ${TAG}"
+            git push origin HEAD
+          fi
+
+  publish-winget:
+    needs: [verify, package-and-release]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.verify.outputs.has_winget_token == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download release checksums
+        uses: actions/download-artifact@v4
+        with:
+          name: release-checksums
+          path: dist/
+      - name: Submit Winget manifest update PR to microsoft/winget-pkgs
+        shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:TAG.TrimStart("v")
+          $amd64Url = "https://github.com/$($env:REPO)/releases/download/$($env:TAG)/go-share_$($env:TAG)_windows_amd64.zip"
+          $arm64Url = "https://github.com/$($env:REPO)/releases/download/$($env:TAG)/go-share_$($env:TAG)_windows_arm64.zip"
+
+          $wingetCreate = Join-Path $env:RUNNER_TEMP "wingetcreate.exe"
+          Invoke-WebRequest -Uri "https://aka.ms/wingetcreate/latest" -OutFile $wingetCreate -UseBasicParsing
+          & $wingetCreate update Sambit003.GoShare `
+            --version $version `
+            --urls "$amd64Url|x64" "$arm64Url|arm64" `
+            --submit `
+            --token $env:WINGET_TOKEN
+          if ($LASTEXITCODE -ne 0) {
+            throw "wingetcreate update failed with exit code $LASTEXITCODE"
+          }

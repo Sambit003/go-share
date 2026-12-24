@@ -1,0 +1,42 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.schema.json
+PackageIdentifier: Sambit003.GoShare
+PackageVersion: "{{VERSION}}"
+PackageLocale: en-US
+Publisher: Sambit003
+PublisherUrl: https://github.com/Sambit003
+PublisherSupportUrl: https://github.com/{{REPO}}/issues
+PackageName: Go-Share
+PackageUrl: https://github.com/{{REPO}}
+License: GPL-3.0-only
+LicenseUrl: https://github.com/{{REPO}}/blob/main/LICENSE
+ShortDescription: Single-binary, post-quantum encrypted LAN/mesh file vault, WebDAV drive, and RAM clipboard.
+Description: >-
+  Go-Share is a single-binary, zero-cloud, post-quantum encrypted LAN/mesh file vault,
+  WebDAV network drive, and volatile RAM clipboard with an embedded Next.js Web Portal
+  and Dual-CA Hybrid PQC TLS 1.3.
+Tags:
+  - lan
+  - file-sharing
+  - encryption
+  - post-quantum
+  - webdav
+  - clipboard
+  - self-hosted
+  - cli
+InstallerType: zip
+NestedInstallerType: portable
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/{{REPO}}/releases/download/{{TAG}}/go-share_{{TAG}}_windows_amd64.zip
+    InstallerSha256: "{{SHA256_WINDOWS_AMD64}}"
+    NestedInstallerFiles:
+      - RelativeFilePath: go-share_{{TAG}}_windows_amd64\go-share.exe
+        PortableCommandAlias: go-share
+  - Architecture: arm64
+    InstallerUrl: https://github.com/{{REPO}}/releases/download/{{TAG}}/go-share_{{TAG}}_windows_arm64.zip
+    InstallerSha256: "{{SHA256_WINDOWS_ARM64}}"
+    NestedInstallerFiles:
+      - RelativeFilePath: go-share_{{TAG}}_windows_arm64\go-share.exe
+        PortableCommandAlias: go-share
+ManifestType: singleton
+ManifestVersion: 1.6.0

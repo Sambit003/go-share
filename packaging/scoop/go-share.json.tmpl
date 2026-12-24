@@ -1,0 +1,44 @@
+{
+  "version": "{{VERSION}}",
+  "description": "Single-binary, post-quantum encrypted LAN/mesh file vault, WebDAV drive, and RAM clipboard — zero cloud.",
+  "homepage": "https://github.com/{{REPO}}",
+  "license": "GPL-3.0-only",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/{{REPO}}/releases/download/{{TAG}}/go-share_{{TAG}}_windows_amd64.zip",
+      "hash": "{{SHA256_WINDOWS_AMD64}}",
+      "extract_dir": "go-share_{{TAG}}_windows_amd64"
+    },
+    "arm64": {
+      "url": "https://github.com/{{REPO}}/releases/download/{{TAG}}/go-share_{{TAG}}_windows_arm64.zip",
+      "hash": "{{SHA256_WINDOWS_ARM64}}",
+      "extract_dir": "go-share_{{TAG}}_windows_arm64"
+    }
+  },
+  "bin": [
+    "go-share.exe"
+  ],
+  "checkver": {
+    "github": "https://github.com/{{REPO}}"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/{{REPO}}/releases/download/v$version/go-share_v$version_windows_amd64.zip",
+        "extract_dir": "go-share_v$version_windows_amd64"
+      },
+      "arm64": {
+        "url": "https://github.com/{{REPO}}/releases/download/v$version/go-share_v$version_windows_arm64.zip",
+        "extract_dir": "go-share_v$version_windows_arm64"
+      }
+    },
+    "hash": {
+      "url": "$baseurl/SHA256SUMS.txt"
+    }
+  },
+  "notes": [
+    "Instant zero-CA LAN Quick Drop:  go-share serve --quick",
+    "Full encrypted vault + WebDAV:   go-share",
+    "Trust local Root CA on desktop:  go-share trust-ca"
+  ]
+}

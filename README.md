@@ -37,11 +37,46 @@ Written in pure Go (`CGO_ENABLED=0`, zero third-party runtime dependencies) with
 
 ## Quick Start
 
-### 1. Run in One Command (Zero Config)
+### 1. Install in One Command
 
-Download a single binary from **[Releases](https://github.com/Sambit003/go-share/releases)** (or [build from source](docs/GUIDE.md#option-b-build-from-source-go-127--node-22)), then start your node:
+**macOS / Linux (verified SHA-256 installer):**
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/Sambit003/go-share/main/scripts/install.sh | sh
+```
+
+**Windows (PowerShell 5.1+ / 7+, verified SHA-256 installer):**
+
+```powershell
+irm https://raw.githubusercontent.com/Sambit003/go-share/main/scripts/install.ps1 | iex
+```
+
+**Package Managers & Containers:**
+
+```bash
+# Homebrew (macOS & Linux — includes `brew services start go-share`)
+brew install sambit003/tap/go-share
+
+# Scoop (Windows)
+scoop bucket add go-share https://github.com/Sambit003/scoop-bucket
+scoop install go-share
+
+# Winget (Windows)
+winget install Sambit003.GoShare
+
+# Docker (multi-arch linux/amd64 + linux/arm64 on GHCR; add -postgres tag for PostgreSQL)
+docker run --rm -p 8443:8443 -p 8080:8080 -v go-share-data:/var/lib/go-share ghcr.io/sambit003/go-share:latest
+```
+
+Prefer manual archives? Download pre-built binaries (`linux`, `darwin`, `windows` × `amd64`, `arm64`, with bundled `docs/GUIDE.md` & `deploy/` service templates) from **[Releases](https://github.com/Sambit003/go-share/releases)** or [build from source](docs/GUIDE.md#option-c-build-from-source-go-127--node-22).
+
+### 2. Run in One Command (Zero Config)
+
+```bash
+# Instant zero-CA LAN Quick Drop (QR + 6-digit PIN, works on any phone in 10 seconds)
+go-share serve --quick
+
+# Full post-quantum encrypted vault, WebDAV drive, and RAM clipboard
 go-share
 ```
 
@@ -49,7 +84,7 @@ go-share
 
 > **Need plain HTTP for local dev or a reverse proxy?** Run `go-share serve --insecure-http` (listens on `:8080`). For strict IaC/container setups that must not auto-initialize, pass `--auto-init=false`.
 
-### 2. Trust Once on Desktop & Phone
+### 3. Trust Once on Desktop & Phone
 
 ```bash
 # Desktop (Windows / macOS / Linux) — 1-command OS trust store install
@@ -62,7 +97,7 @@ go-share qr --trust
 
 Because Go-Share uses a **Mesh-Wide Dual-CA + Per-Node Sub-CA PKI**, you trust **one** Root CA once on your phone — every additional laptop or server you pair into your mesh is automatically trusted with a green padlock.
 
-### 3. Optional: Native Desktop Integration
+### 4. Optional: Native Desktop Integration
 
 ```bash
 go-share context-menu install   # Right-click "Send with Go-Share" (with Go-Share app icon)
@@ -125,6 +160,31 @@ Go-Share aligns with **NSA CNSA 2.0** and **NIST FIPS 203 / 204** standards with
 | **File Encryption (`GSHR` v2)** | Chunked `AES-256-GCM` + `HKDF-SHA384/512` | `O(1)` memory streaming & HTTP Range seeking; AAD binds header, chunk index, and final flag; supports Managed & Zero-Knowledge Passphrase modes |
 | **RAM Clipboard** | Ephemeral per-boot `AES-256-GCM` | Never touches disk; zeroed on expiry/eviction/wipe; honors OS password-manager concealment flags; mesh-wide signed wipe tombstones |
 | **Session & UI Hardening** | `HttpOnly; SameSite=Strict` refresh cookie + Sudo Step-Up | Zero JWTs in `localStorage`; 3-minute password step-up window with 5-attempt lockout for PKI, pairing, trash purge, and shortcut tokens |
+
+### Verifying Binaries & OS Security Prompts
+
+Every GitHub Release publishes **`SHA256SUMS.txt`**, **`SHA384SUMS.txt`**, and **GitHub SLSA Build Provenance Attestations** (plus optional ML-DSA-87 manifest signatures):
+
+```bash
+# 1. Verify archive checksums (Linux / macOS)
+sha256sum -c --ignore-missing SHA256SUMS.txt       # Linux
+shasum -a 256 -c --ignore-missing SHA256SUMS.txt   # macOS (or SHA384SUMS.txt with -a 384)
+
+# 2. Verify SLSA build provenance directly against GitHub Actions (requires GitHub CLI)
+gh attestation verify go-share_v*.tar.gz --repo Sambit003/go-share
+```
+
+```powershell
+# Windows (PowerShell) — verify downloaded archive SHA-256 against SHA256SUMS.txt
+(Get-FileHash .\go-share_v*_windows_amd64.zip -Algorithm SHA256).Hash
+```
+
+* **macOS Gatekeeper & Quarantine:** Installing via `curl | sh` or `brew install sambit003/tap/go-share` avoids browser quarantine flags. If you manually downloaded an unsigned release tarball in Safari/Chrome and macOS displays *"cannot be verified"*, verify its checksum/attestation above and clear the quarantine attribute:
+  ```bash
+  xattr -dr com.apple.quarantine "$(command -v go-share)"
+  ```
+  > **Why Apple Developer ID signing matters on macOS:** Beyond clearing Gatekeeper, signing with a stable Apple Developer ID certificate (`codesign --options runtime --timestamp` + notarization in our release pipeline) gives macOS a persistent designated requirement so **Application Firewall (`ALF`) allow rules** and **macOS Sequoia/Tahoe Local Network Privacy (TCC) permissions** persist across `go-share` updates and under background `launchd` agents instead of resetting by binary hash on every upgrade.
+* **Windows SmartScreen:** On builds prior to Authenticode certificate provisioning, Windows Defender SmartScreen may display *"Windows protected your PC"*. After verifying `SHA256SUMS.txt` or `gh attestation verify`, click **More info → Run anyway**.
 
 ---
 

@@ -1,0 +1,67 @@
+class GoShare < Formula
+  desc "Single-binary, post-quantum encrypted LAN/mesh file vault, WebDAV drive, and RAM clipboard"
+  homepage "https://github.com/{{REPO}}"
+  version "{{VERSION}}"
+  license "GPL-3.0-only"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/{{REPO}}/releases/download/{{TAG}}/go-share_{{TAG}}_darwin_arm64.tar.gz"
+      sha256 "{{SHA256_DARWIN_ARM64}}"
+    end
+    on_intel do
+      url "https://github.com/{{REPO}}/releases/download/{{TAG}}/go-share_{{TAG}}_darwin_amd64.tar.gz"
+      sha256 "{{SHA256_DARWIN_AMD64}}"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/{{REPO}}/releases/download/{{TAG}}/go-share_{{TAG}}_linux_arm64.tar.gz"
+      sha256 "{{SHA256_LINUX_ARM64}}"
+    end
+    on_intel do
+      url "https://github.com/{{REPO}}/releases/download/{{TAG}}/go-share_{{TAG}}_linux_amd64.tar.gz"
+      sha256 "{{SHA256_LINUX_AMD64}}"
+    end
+  end
+
+  def install
+    bin.install "go-share"
+    doc.install "README.md", "LICENSE"
+    doc.install "docs/GUIDE.md" if File.exist?("docs/GUIDE.md")
+    (pkgshare/"deploy").install Dir["deploy/*"] if Dir.exist?("deploy")
+  end
+
+  def post_install
+    (var/"go-share").mkpath
+    (var/"log").mkpath
+  end
+
+  service do
+    run [opt_bin/"go-share", "serve", "--auto-init", "--no-qr"]
+    keep_alive crashed: true
+    working_dir var/"go-share"
+    log_path var/"log/go-share.log"
+    error_log_path var/"log/go-share.log"
+  end
+
+  def caveats
+    <<~EOS
+      Quick start:
+        Instant zero-CA LAN Quick Drop:  go-share serve --quick
+        Full encrypted vault + WebDAV:   go-share
+        Trust local Root CA (no sudo):   go-share trust-ca
+
+      To run Go-Share in the background on login:
+        brew services start go-share
+
+      Logs are written to:
+        #{var}/log/go-share.log
+    EOS
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/go-share version")
+  end
+end

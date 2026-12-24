@@ -21,9 +21,38 @@
 
 ## 1. Installation & First-Run Setup
 
-### Option A: Download Pre-Built Single Binary (Recommended)
+### Option A: Verified One-Line Installers & Package Managers (Recommended)
 
-Download the latest archive for your OS/architecture (`windows/amd64`, `darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`) from [GitHub Releases](https://github.com/Sambit003/go-share/releases), extract `go-share`, and place it on your `PATH`.
+The official installers download both the release archive and `SHA256SUMS.txt`, verify the SHA-256 digest before extracting (aborting on any mismatch), place `go-share` on your `PATH`, clear `com.apple.quarantine` on macOS, and offer optional desktop Root CA trust:
+
+```bash
+# macOS & Linux (POSIX sh — supports GOSHARE_VERSION, GOSHARE_INSTALL_DIR, GOSHARE_TRUST_CA=1)
+curl -fsSL https://raw.githubusercontent.com/Sambit003/go-share/main/scripts/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell 5.1+ / 7+ — installs to %LOCALAPPDATA%\go-share\bin and updates User PATH)
+irm https://raw.githubusercontent.com/Sambit003/go-share/main/scripts/install.ps1 | iex
+```
+
+**Package Managers:**
+
+```bash
+# Homebrew (macOS & Linux — includes background `brew services start go-share`)
+brew install sambit003/tap/go-share
+brew services start go-share   # Optional: run on login, logs at $(brew --prefix)/var/log/go-share.log
+
+# Scoop (Windows — supports 64bit & arm64)
+scoop bucket add go-share https://github.com/Sambit003/scoop-bucket
+scoop install go-share
+
+# Winget (Windows — supports x64 & arm64)
+winget install Sambit003.GoShare
+```
+
+### Option B: Download Pre-Built Single Binary
+
+Download the latest archive for your OS/architecture (`windows/amd64`, `windows/arm64`, `darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`) from [GitHub Releases](https://github.com/Sambit003/go-share/releases), verify against `SHA256SUMS.txt` / `SHA384SUMS.txt` (see [Verifying Binaries & OS Security Prompts](#verifying-binaries--os-security-prompts)), extract `go-share`, and place it on your `PATH`. Every release archive also bundles `README.md`, `LICENSE`, `docs/GUIDE.md`, and `deploy/` OS service templates.
 
 To upgrade an existing installation later with automatic SHA-384 verification:
 
@@ -32,7 +61,7 @@ go-share update --check
 go-share update
 ```
 
-### Option B: Build From Source (Go 1.27+ & Node 22+)
+### Option C: Build From Source (Go 1.27+ & Node 22+)
 
 ```bash
 git clone https://github.com/Sambit003/go-share.git
@@ -47,9 +76,16 @@ CGO_ENABLED=0 go build -ldflags "-s -w" -o go-share ./cmd/server
 
 > **Optional PostgreSQL build:** To compile with the native `pgx/v5` PostgreSQL driver instead of the default embedded WAL database (`DB_DRIVER=local`), run `make build-postgres` (builds with `-tags postgres` without adding third-party dependencies to default `go.mod`).
 
-### Option C: Docker & Docker Compose
+### Option D: Docker & Docker Compose (Multi-Arch GHCR)
+
+Pre-built multi-architecture (`linux/amd64` and `linux/arm64`) images are published to GitHub Container Registry on every release:
+* **`ghcr.io/sambit003/go-share:latest`** (and `:vX.Y.Z`) — default zero-dependency `CGO_ENABLED=0` (`localdb`) build
+* **`ghcr.io/sambit003/go-share:latest-postgres`** (and `:vX.Y.Z-postgres`) — built with `BUILD_TAGS=postgres`
 
 ```bash
+# Quick standalone container (cross-platform)
+docker run --rm -p 8443:8443 -p 8080:8080 -v go-share-data:/var/lib/go-share ghcr.io/sambit003/go-share:latest
+
 # Linux ONLY — Single-node LAN appliance (uses `network_mode: host` for native mDNS + real LAN IP)
 # Note: `network_mode: host` does NOT bridge mDNS multicast on macOS or Windows Docker Desktop.
 docker compose -f docker-compose.lan.yml up -d
@@ -63,9 +99,12 @@ docker compose up -d --build
 
 ### First-Run Bootstrap
 
-Go-Share needs **zero manual config** — running bare `go-share` **auto-initializes on first run**. It writes a `0600` `go-share.env` with `JWT_ALG=MLDSA87` (FIPS 204 asymmetric JWT + node identity), a random 256-bit `STORAGE_MASTER_KEY`, an absolute `AUDIT_LOG_PATH`, a `10 GiB` default `MAX_UPLOAD_BYTES`, and a **3-tier Name-Constrained LAN PKI Root CA**, then prints a scannable terminal QR code:
+Go-Share needs **zero manual config** — running `go-share serve --quick` starts an instant zero-CA LAN Quick Drop inbox in seconds, while running bare `go-share` **auto-initializes on first run**. It writes a `0600` `go-share.env` with `JWT_ALG=MLDSA87` (FIPS 204 asymmetric JWT + node identity), a random 256-bit `STORAGE_MASTER_KEY`, an absolute `AUDIT_LOG_PATH`, a `10 GiB` default `MAX_UPLOAD_BYTES`, and a **3-tier Name-Constrained LAN PKI Root CA**, then prints a scannable terminal QR code:
 
 ```bash
+# Instant zero-CA LAN Quick Drop (QR + 6-digit PIN, zero cert install on guest phones)
+go-share serve --quick
+
 # Zero-config first launch (auto-initializes on first run & starts HTTPS on :8443 + :8080 redirect)
 go-share
 
@@ -365,6 +404,44 @@ go-share audit-verify \
 go-share sign-file --file ./SHA256SUMS.txt
 ```
 
+### Verifying Binaries & OS Security Prompts
+
+Every Go-Share release on GitHub publishes `SHA256SUMS.txt`, `SHA384SUMS.txt`, and free **GitHub SLSA Build Provenance Attestations** (signed via GitHub OIDC) for all 6 binary archives and both GHCR container images:
+
+```bash
+# Verify release archive checksums on Linux
+sha256sum -c --ignore-missing SHA256SUMS.txt
+sha384sum -c --ignore-missing SHA384SUMS.txt
+
+# Verify release archive checksums on macOS
+shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+shasum -a 384 -c --ignore-missing SHA384SUMS.txt
+
+# Verify SLSA build provenance against GitHub Actions (requires GitHub CLI `gh`)
+gh attestation verify go-share_v0.4.0_darwin_arm64.tar.gz --repo Sambit003/go-share
+gh attestation verify oci://ghcr.io/sambit003/go-share:latest --repo Sambit003/go-share
+```
+
+```powershell
+# Verify downloaded archive SHA-256 on Windows PowerShell
+(Get-FileHash .\go-share_v0.4.0_windows_amd64.zip -Algorithm SHA256).Hash
+# Compare against the matching entry in SHA256SUMS.txt
+```
+
+#### macOS Gatekeeper, Quarantine & Developer ID Signing Persistence
+
+* **Avoiding Gatekeeper quarantine:** Installing via `curl -fsSL .../scripts/install.sh | sh` or `brew install sambit003/tap/go-share` avoids browser quarantine flags.
+* **Manual browser downloads:** If you downloaded an unsigned release `.tar.gz` through Safari or Chrome and macOS blocks execution (*"Apple could not verify `go-share`"*), first verify `SHA256SUMS.txt` or `gh attestation verify` above, then strip the browser quarantine extended attribute:
+  ```bash
+  xattr -dr com.apple.quarantine "$(command -v go-share)"
+  ```
+* **Apple Developer ID Signing & macOS Permissions Persistence:** When Go-Share releases are signed with an Apple Developer ID certificate (`codesign --options runtime --timestamp` + `xcrun notarytool`), macOS tracks permissions by the certificate's stable designated requirement rather than by raw binary hash. This means **macOS Application Firewall (`socketfilterfw` / ALF) allow rules** and **macOS Sequoia/Tahoe Local Network Privacy (TCC) grants** persist cleanly across `go-share` upgrades and work reliably when running under background **`launchd` agents** (`brew services start go-share` or `com.goshare.server.plist`).
+
+#### Windows SmartScreen
+
+* On unsigned Windows builds (before Authenticode / Azure Trusted Signing credentials are provisioned), Windows Defender SmartScreen may show *"Windows protected your PC"*.
+* Verify the `.zip` archive with `Get-FileHash -Algorithm SHA256` against `SHA256SUMS.txt` (or `gh attestation verify`), then click **More info → Run anyway** (or install via `scripts/install.ps1`, Scoop, or Winget).
+
 ---
 
 ## 8. Operations, Backups, OS Services & Troubleshooting
@@ -435,7 +512,7 @@ If a fresh macOS node is not discovered by other LAN peers or cannot accept inco
      ```
      *(On Apple Silicon Homebrew installs, substitute `/opt/homebrew/bin/go-share`.)*
    * **Stealth Mode:** If Firewall Stealth Mode is enabled, LAN discovery probes and port checks may silently time out — run `go-share doctor` to verify firewall and mDNS status.
-   * **Unsigned binary updates:** macOS tracks unsigned binaries by code hash. After replacing an unsigned `go-share` binary during an upgrade, re-run `--add` and `--unblockapp`.
+   * **Unsigned binary updates:** macOS tracks unsigned binaries by code hash. After replacing an unsigned `go-share` binary during an upgrade, re-run `--add` and `--unblockapp` (see [Verifying Binaries & OS Security Prompts](#verifying-binaries--os-security-prompts) for how Apple Developer ID signing persists Firewall & Local Network permissions across updates and under `launchd`).
 3. **macOS Docker Desktop (`docker-compose.lan.yml` vs `docker-compose.desktop.yml`):**
    * `docker-compose.lan.yml` is **Linux-only**: Docker Desktop on macOS (and Windows) runs containers inside a Linux VM where `network_mode: host` does **not** bridge UDP `224.0.0.251:5353` mDNS multicast to your Mac's Wi-Fi (`en0`).
    * On macOS Docker Desktop, use `docker compose -f docker-compose.desktop.yml up -d` (which publishes both `:8443` and `:8080` and uses `PUBLIC_BASE_URL`), or run the native `darwin` binary for full native Bonjour mDNS discovery.
