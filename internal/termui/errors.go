@@ -153,6 +153,14 @@ func TranslateError(err error) (FriendlyError, bool) {
 			Detail:  raw,
 		}, true
 
+	case strings.Contains(lower, "already locked by another instance") ||
+		strings.Contains(lower, "state.lock"):
+		return FriendlyError{
+			Summary: "Go-Share is already running on this computer.",
+			Hint:    "Run `go-share status` to see its link, or `go-share stop` before starting again.",
+			Detail:  raw,
+		}, true
+
 	case strings.Contains(lower, "already running"):
 		return FriendlyError{
 			Summary: "Go-Share is already running in the background.",

@@ -56,6 +56,7 @@ type updateOptions struct {
 	verifyKeySource string
 	checkOnly       bool
 	force           bool
+	verbose         bool
 	goos            string
 	goarch          string
 	currentVersion  string
@@ -73,6 +74,7 @@ func runUpdate(args []string, out, errOut io.Writer) error {
 	fs.StringVar(&opts.verifyKeySource, "verify-key", os.Getenv("GOSHARE_UPDATE_PUBKEY"), "Path or HTTPS URL to ML-DSA-87 release public key to verify SHA384SUMS.manifest.json")
 	fs.BoolVar(&opts.checkOnly, "check", false, "Check for updates without installing")
 	fs.BoolVar(&opts.force, "force", false, "Install even if already running the target version")
+	fs.BoolVar(&opts.verbose, "verbose", false, "Show technical signature and SHA-384 verification details")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -142,7 +144,7 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 				{Key: "Status", Value: fmt.Sprintf("Update available (%s -> %s)", opts.currentVersion, rel.TagName), Tone: termui.TokenSignal, Bold: true},
 			})
 			fmt.Fprintln(out)
-			ui.Hint("run `go-share update` to download, SHA-384 verify, and install.")
+			ui.Hint("run `go-share update` to download, verify, and install.")
 		}
 		return nil
 	}
@@ -192,7 +194,7 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 		return fmt.Errorf("release %s is missing SHA384SUMS.txt; refusing unverified binary update", rel.TagName)
 	}
 
-	sumsSp := termui.NewSpinner(ui, "Fetching SHA384SUMS.txt…")
+	sumsSp := termui.NewSpinner(ui, "Checking release integrity…")
 	sumsSp.Start()
 	sumsBytes, err := downloadBytes(ctx, opts.httpClient, sumsAsset.BrowserDownloadURL, 1<<20)
 	sumsSp.Stop()
@@ -237,7 +239,11 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 	if subtle.ConstantTimeCompare([]byte(strings.ToLower(gotHex)), []byte(strings.ToLower(expectedHex))) != 1 {
 		return fmt.Errorf("SHA-384 checksum mismatch for %s (expected=%s got=%s)", assetName, expectedHex, gotHex)
 	}
-	fmt.Fprintf(out, "  %s SHA-384 verified %s\n", ui.SignalBold("✓"), ui.Muted(gotHex[:24]+"…"))
+	if opts.verbose {
+		fmt.Fprintf(out, "  %s File integrity verified (SHA-384 %s)\n", ui.SignalBold("✓"), ui.Muted(gotHex[:24]+"…"))
+	} else {
+		fmt.Fprintf(out, "  %s File integrity verified\n", ui.SignalBold("✓"))
+	}
 
 	wantBinName := "go-share"
 	if opts.goos == "windows" {

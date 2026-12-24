@@ -53,12 +53,14 @@ func runBackup(args []string, out, errOut io.Writer) error {
 		configPath   string
 		dataDir      string
 		includeBlobs bool
+		verbose      bool
 	)
 	defaultOut := fmt.Sprintf("go-share-backup-%s.tar.gz", time.Now().UTC().Format("2006-01-02"))
 	fsFlags.StringVar(&outputPath, "output", defaultOut, "Output .tar.gz archive path")
 	fsFlags.StringVar(&configPath, "config", "", "Path to go-share configuration file")
 	fsFlags.StringVar(&dataDir, "data-dir", "", "Override base data directory containing state, certs, and uploads")
 	fsFlags.BoolVar(&includeBlobs, "include-blobs", true, "Include encrypted uploaded file blobs")
+	fsFlags.BoolVar(&verbose, "verbose", false, "Show technical key and integrity details")
 	if err := fsFlags.Parse(args); err != nil {
 		return err
 	}
@@ -278,7 +280,11 @@ func runBackup(args []string, out, errOut io.Writer) error {
 	}
 	ui.KV(rows)
 	fmt.Fprintln(out)
-	ui.WarningBox("SECURITY NOTE", "This archive contains configuration secrets (STORAGE_MASTER_KEY) and private signing/CA keys. Store it securely.")
+	if verbose {
+		ui.WarningBox("SECURITY NOTE", "This archive contains configuration secrets (STORAGE_MASTER_KEY) and private signing/CA keys. Store it securely.")
+	} else {
+		ui.WarningBox("SECURITY NOTE", "This backup contains your private encryption and security keys. Store it in a safe place.")
+	}
 	return nil
 }
 
@@ -290,11 +296,13 @@ func runRestore(args []string, out, errOut io.Writer) error {
 		inputPath       string
 		targetDir       string
 		force           bool
+		verbose         bool
 		maxExtractBytes int64
 	)
 	fsFlags.StringVar(&inputPath, "input", "", "Path to backup .tar.gz archive")
 	fsFlags.StringVar(&targetDir, "target-dir", "./restored-go-share", "Destination directory for restored files")
 	fsFlags.BoolVar(&force, "force", false, "Overwrite existing files in target directory")
+	fsFlags.BoolVar(&verbose, "verbose", false, "Show technical integrity hash details")
 	fsFlags.Int64Var(&maxExtractBytes, "max-extract-bytes", defaultMaxRestoreExtractBytes, "Maximum total decompressed bytes allowed during restore")
 	if err := fsFlags.Parse(args); err != nil {
 		return err
@@ -459,7 +467,7 @@ func runRestore(args []string, out, errOut io.Writer) error {
 		extractedOrder = append(extractedOrder, relArc)
 	}
 
-	sp.Update("Verifying SHA-256 integrity manifest…")
+	sp.Update("Verifying backup integrity…")
 	if manifest == nil {
 		return errors.New("backup archive is missing MANIFEST.json integrity manifest")
 	}
@@ -520,10 +528,14 @@ func runRestore(args []string, out, errOut io.Writer) error {
 		ui.Bold(fmt.Sprintf("%d", len(manifest.Files))),
 		ui.Bold(termui.Sanitize(absTarget)),
 	)
+	integritySummary := fmt.Sprintf("%d file(s) verified", len(manifest.Files))
+	if verbose {
+		integritySummary = fmt.Sprintf("%d file(s) verified (SHA-256)", len(manifest.Files))
+	}
 	ui.KV([]termui.KVRow{
 		{Key: "Target", Value: absTarget},
 		{Key: "Archive", Value: fmt.Sprintf("%s (%s)", inputPath, termui.FormatBytes(archiveSize)), Tone: termui.TokenZinc},
-		{Key: "Integrity", Value: fmt.Sprintf("%d file(s) SHA-256 verified", len(manifest.Files)), Tone: termui.TokenSignal},
+		{Key: "Integrity", Value: integritySummary, Tone: termui.TokenSignal},
 		{Key: "Created", Value: manifest.CreatedAt, Tone: termui.TokenZinc},
 		{Key: "App Version", Value: manifest.AppVersion, Tone: termui.TokenZinc},
 	})

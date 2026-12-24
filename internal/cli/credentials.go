@@ -28,6 +28,29 @@ type CredentialEntry struct {
 	AccessToken  string    `json:"access_token"`
 	RefreshToken string    `json:"refresh_token,omitempty"`
 	ExpiresAt    time.Time `json:"expires_at,omitempty"`
+	CAPath       string    `json:"ca_path,omitempty"`
+}
+
+// ValidateCAPath resolves raw to a clean absolute path and verifies it points to an
+// existing regular file. Empty input returns "", nil.
+func ValidateCAPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("resolve CA path %q: %w", raw, err)
+	}
+	clean := filepath.Clean(abs)
+	info, err := os.Stat(clean)
+	if err != nil {
+		return "", fmt.Errorf("stat CA path %q: %w", clean, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("CA path %q must be a regular file", clean)
+	}
+	return clean, nil
 }
 
 // IsValid reports whether the entry carries a non-empty access token that has not expired
@@ -155,6 +178,15 @@ func LoadStoreFrom(path string) (*CredentialStore, error) {
 		} else if norm, err := NormalizeServerURL(entry.ServerURL); err == nil {
 			entry.ServerURL = norm
 		}
+		if strings.TrimSpace(entry.CAPath) != "" {
+			if validCA, caErr := ValidateCAPath(entry.CAPath); caErr == nil {
+				entry.CAPath = validCA
+			} else {
+				entry.CAPath = ""
+			}
+		} else {
+			entry.CAPath = ""
+		}
 		store.Servers[key] = entry
 	}
 	return store, nil
@@ -199,6 +231,15 @@ func (s *CredentialStore) Set(entry CredentialEntry) error {
 	entry.Email = strings.TrimSpace(entry.Email)
 	entry.AccessToken = strings.TrimSpace(entry.AccessToken)
 	entry.RefreshToken = strings.TrimSpace(entry.RefreshToken)
+	if strings.TrimSpace(entry.CAPath) != "" {
+		validCA, caErr := ValidateCAPath(entry.CAPath)
+		if caErr != nil {
+			return caErr
+		}
+		entry.CAPath = validCA
+	} else {
+		entry.CAPath = ""
+	}
 	if !entry.ExpiresAt.IsZero() {
 		entry.ExpiresAt = entry.ExpiresAt.UTC()
 	}

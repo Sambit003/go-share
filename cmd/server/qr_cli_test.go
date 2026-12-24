@@ -13,6 +13,7 @@ import (
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/qr"
+	"go-share/internal/termui"
 )
 
 func TestDeriveTrustURLAndURLSelection(t *testing.T) {
@@ -510,5 +511,42 @@ func TestRenderConnectionCardSanitizesRemoteMetadataPreservingBrandSGR(t *testin
 	}
 	if !strings.Contains(tsOut, "\x1b[1m") || !strings.Contains(tsOut, "https://login.tailscale.com/a/ abc") {
 		t.Fatalf("renderTSNetAuthQR missing sanitized URL or Brand Bold SGR:\n%q", tsOut)
+	}
+}
+
+func TestRenderConnectionCard80ColLongMDNSNoWrap(t *testing.T) {
+	t.Setenv("COLUMNS", "80")
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+
+	longMDNS := "https://goshare-abcdefghijklmnopqrs.local:28480"
+	details := nodeRuntimeDetails{
+		Info: &mesh.NodeInfo{
+			NodeID: "9f15c03fd942b9cb",
+			Name:   "sambit-workstation",
+		},
+		PortalURL: "https://192.168.0.129:28480",
+		MDNSURL:   longMDNS,
+		TrustURL:  "http://192.168.0.129:28080/trust",
+		TLSMode:   "auto",
+		WANMode:   "off",
+	}
+
+	var buf bytes.Buffer
+	if err := renderConnectionCardWithVerbose(&buf, "Go-Share Smart Connect", details.TrustURL+"?next=portal", details, qr.TerminalCompact, true, false); err != nil {
+		t.Fatalf("renderConnectionCardWithVerbose: %v", err)
+	}
+	got := buf.String()
+	plain := termui.StripANSI(got)
+	if !strings.Contains(plain, longMDNS) {
+		t.Fatalf("expected long mDNS URL %q in rendered card:\n%s", longMDNS, plain)
+	}
+	if !strings.Contains(plain, "alt: "+longMDNS) {
+		t.Fatalf("expected long mDNS URL to wrap onto dedicated indented alt: row:\n%s", plain)
+	}
+	for _, line := range strings.Split(plain, "\n") {
+		if w := termui.VisibleWidth(line); w > 78 {
+			t.Fatalf("rendered 80-col TUI card line exceeds 78 visible cols (%d): %q", w, line)
+		}
 	}
 }

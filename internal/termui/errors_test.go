@@ -121,6 +121,18 @@ func TestTranslateErrorMatrix(t *testing.T) {
 			wantHint:    "go-share open",
 		},
 		{
+			name:        "duplicate instance localdb lock",
+			err:         errors.New("open embedded local database: localdb directory is already locked by another instance"),
+			wantSummary: "Go-Share is already running on this computer.",
+			wantHint:    "go-share status",
+		},
+		{
+			name:        "duplicate instance state.lock path",
+			err:         errors.New("lock /var/lib/go-share/state/state.lock: resource temporarily unavailable"),
+			wantSummary: "Go-Share is already running on this computer.",
+			wantHint:    "go-share stop",
+		},
+		{
 			name:        "encryption disabled",
 			err:         errors.New("create upload session failed (HTTP 503): encryption_disabled"),
 			wantSummary: "Encrypted uploads aren't turned on",

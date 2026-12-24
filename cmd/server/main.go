@@ -257,9 +257,9 @@ func printUsage(w io.Writer) {
 	}
 
 	fmt.Fprintf(w, "  %s\n", ui.Bold("Key Flags"))
-	fmt.Fprintf(w, "    %-37s %s\n", "--wan off|overlay|tsnet|guest-funnel", ui.Muted("Remote access (default: off)"))
+	fmt.Fprintf(w, "    %-37s %s\n", "--wan off|overlay|tsnet|guest-funnel", ui.Muted("Remote access (default: Wi-Fi only)"))
 	fmt.Fprintf(w, "    %-37s %s\n", "--compat localsend", ui.Muted("Accept files from LocalSend apps"))
-	fmt.Fprintf(w, "    %-37s %s\n", "--quick [--quick-ttl 30m]", ui.Muted("Temporary Wi-Fi Quick Drop PIN"))
+	fmt.Fprintf(w, "    %-37s %s\n", "--quick [--quick-ttl 30m]", ui.Muted("Temporary Wi-Fi Instant Drop PIN"))
 	fmt.Fprintf(w, "    %s\n\n", ui.Muted("-d, --detach · --no-qr · --no-banner · --insecure-http · --config"))
 
 	ui.Hint("run `go-share <command> --help` for full flag details.")
@@ -710,6 +710,45 @@ func renderTSNetAuthQR(w io.Writer, authURL string, noQR, detached, quiet bool) 
 	ui.SideBySideQR(lines, qrWidth, infoLines, allowSideBySide)
 }
 
+func shouldQuietForegroundTTY(detached, quiet, verbose, explicitLogLevel, isTTY bool, logFormat string) bool {
+	return !detached && !quiet && !verbose &&
+		isTTY &&
+		!explicitLogLevel &&
+		!strings.EqualFold(strings.TrimSpace(logFormat), "json")
+}
+
+func buildServeLogger(
+	cfg config.Config,
+	detached, quiet, verbose, explicitLogLevel bool,
+	termOut, fileWriter io.Writer,
+	isTTY bool,
+	logHub *logging.Hub,
+) (*slog.Logger, bool) {
+	quietForegroundTTY := shouldQuietForegroundTTY(detached, quiet, verbose, explicitLogLevel, isTTY, cfg.LogFormat)
+	if quietForegroundTTY {
+		// Keep full INFO/DEBUG structured JSONL logs flowing to disk & logHub while
+		// keeping the foreground TTY clean so the Smart Connect QR stays pinned in view.
+		bgLogger := logging.NewLogger(logging.BuildLoggerOptions{
+			Level:      cfg.LogLevel,
+			FileWriter: fileWriter,
+			Hub:        logHub,
+		})
+		termHandler := logging.NewPrettySlogHandler(termOut, slog.LevelWarn, termui.Detect(termOut).Profile)
+		return slog.New(logging.NewMultiHandler(termHandler, bgLogger.Handler())), true
+	}
+	var termWriter io.Writer
+	if !detached && !quiet {
+		termWriter = termOut
+	}
+	return logging.NewLogger(logging.BuildLoggerOptions{
+		Level:          cfg.LogLevel,
+		TerminalFormat: cfg.LogFormat,
+		TerminalWriter: termWriter,
+		FileWriter:     fileWriter,
+		Hub:            logHub,
+	}), false
+}
+
 func runServe(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(errOut)
@@ -749,7 +788,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 	fs.StringVar(&logFileOverride, "log-file", "", "Override rotating JSONL log file path (use 'off' to disable)")
 	fs.StringVar(&wanFlag, "wan", "", "WAN exposure mode: off (pure-LAN default), overlay (Tailscale/Headscale/NetBird), tsnet (embedded -tags tsnet), or guest-funnel (public /s & /drop only)")
 	fs.StringVar(&compatFlag, "compat", "", "Opt-in LAN compatibility bridges (comma-separated, e.g. localsend)")
-	fs.BoolVar(&quickMode, "quick", false, "Enable Zero-CA Quick Drop TOFU PIN mode on the local LAN (strictly LAN-only)")
+	fs.BoolVar(&quickMode, "quick", false, "Enable Zero-CA Instant Drop TOFU PIN mode on the local LAN (strictly LAN-only)")
 	fs.DurationVar(&quickTTL, "quick-ttl", service.DefaultQuickTTL, "Lifetime of the ephemeral --quick TOFU PIN session (default 30m)")
 	fs.Var(&quickFiles, "quick-file", "Pre-stage a local file for instant download during --quick mode (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -779,6 +818,10 @@ func runServe(args []string, out, errOut io.Writer) error {
 	if detach && !isDetachedChild() {
 		return spawnDetachedServe(configPath, dataDir, autoInit, autoInitExplicit, insecureHTTP, logFileOverride, wanFlag, noQR, noBanner, quiet, out, errOut)
 	}
+
+	// Capture BEFORE config.Load(...) loads go-share.env into the process environment
+	// (bootstrap writes LOG_LEVEL=info, which must not defeat quietForegroundTTY).
+	explicitLogLevel := strings.TrimSpace(os.Getenv("LOG_LEVEL")) != ""
 
 	cfgFile, bootstrapCreated, err := prepareServeConfigWithOptions(configPath, dataDir, autoInit, autoInitExplicit, insecureHTTP)
 	if err != nil {
@@ -853,35 +896,17 @@ func runServe(args []string, out, errOut io.Writer) error {
 	if rotWriter != nil {
 		fileWriter = rotWriter
 	}
-	quietForegroundTTY := !detached && !quiet && !verbose &&
-		isInteractiveTTY(os.Stdout) &&
-		strings.TrimSpace(os.Getenv("LOG_LEVEL")) == "" &&
-		!strings.EqualFold(strings.TrimSpace(cfg.LogFormat), "json")
-
-	var logger *slog.Logger
-	if quietForegroundTTY {
-		// Keep full INFO/DEBUG structured JSONL logs flowing to disk & logHub while
-		// keeping the foreground TTY clean so the Smart Connect QR stays pinned in view.
-		bgLogger := logging.NewLogger(logging.BuildLoggerOptions{
-			Level:      cfg.LogLevel,
-			FileWriter: fileWriter,
-			Hub:        logHub,
-		})
-		termHandler := logging.NewPrettySlogHandler(os.Stdout, slog.LevelWarn, termui.Detect(os.Stdout).Profile)
-		logger = slog.New(logging.NewMultiHandler(termHandler, bgLogger.Handler()))
-	} else {
-		var termWriter io.Writer
-		if !detached && !quiet {
-			termWriter = os.Stdout
-		}
-		logger = logging.NewLogger(logging.BuildLoggerOptions{
-			Level:          cfg.LogLevel,
-			TerminalFormat: cfg.LogFormat,
-			TerminalWriter: termWriter,
-			FileWriter:     fileWriter,
-			Hub:            logHub,
-		})
-	}
+	logger, quietForegroundTTY := buildServeLogger(
+		cfg,
+		detached,
+		quiet,
+		verbose,
+		explicitLogLevel,
+		os.Stdout,
+		fileWriter,
+		isInteractiveTTY(os.Stdout),
+		logHub,
+	)
 	slog.SetDefault(logger)
 
 	if bootstrapCreated {
@@ -1917,7 +1942,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		}
 		title, qrURL, pickErr := pickQRTargetURLWithOptions(details, false, false, false)
 		if pickErr != nil {
-			title = "Go-Share LAN Portal"
+			title = "Go-Share on Wi-Fi"
 			qrURL = details.PortalURL
 		}
 		style, _ := resolveQRStyle("", false, errOut)

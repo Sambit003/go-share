@@ -21,9 +21,12 @@ import (
 	"testing"
 	"time"
 
+	"go-share/internal/bootstrap"
 	"go-share/internal/cli"
+	"go-share/internal/config"
 	"go-share/internal/crypto"
 	"go-share/internal/domain"
+	"go-share/internal/logging"
 	"go-share/internal/mesh"
 	"go-share/internal/qr"
 	"go-share/internal/service"
@@ -686,5 +689,99 @@ func TestDoctorFriendlyLabelsMapping(t *testing.T) {
 		if got := doctorFriendlyLabel(id); got != label {
 			t.Fatalf("doctorFriendlyLabel(%q) = %q, want %q", id, got, label)
 		}
+	}
+}
+
+func TestQuietForegroundTTYNotDefeatedByEnvFileLogLevel(t *testing.T) {
+	for _, k := range []string{
+		"LOG_LEVEL", "LOG_FORMAT", "LOG_FILE", "JWT_SECRET", "STORAGE_MASTER_KEY",
+		"HTTP_ADDR", "HTTP_REDIRECT_ADDR", "TLS_MODE", "TLS_CERTS_DIR",
+		"DB_DRIVER", "DB_LOCAL_DIR", "STORAGE_DRIVER", "STORAGE_BASE_PATH",
+		"AUDIT_LOG_PATH", "SIGNING_KEY_PATH", "JWT_ALG", "PQC_PROFILE",
+	} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "go-share.env")
+	dataDir := filepath.Join(tmp, "data")
+	if _, err := bootstrap.InitConfig(bootstrap.InitOptions{
+		ConfigPath: cfgPath,
+		DataDir:    dataDir,
+	}); err != nil {
+		t.Fatalf("InitConfig: %v", err)
+	}
+
+	// Verify bootstrap actually wrote LOG_LEVEL=info into go-share.env.
+	rawEnv, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read generated env: %v", err)
+	}
+	if !strings.Contains(string(rawEnv), "LOG_LEVEL=info") {
+		t.Fatalf("expected generated go-share.env to contain LOG_LEVEL=info:\n%s", string(rawEnv))
+	}
+
+	// Capture explicitLogLevel BEFORE config.Load(cfgPath), matching runServe.
+	explicitLogLevel := strings.TrimSpace(os.Getenv("LOG_LEVEL")) != ""
+	if explicitLogLevel {
+		t.Fatal("expected explicitLogLevel=false before config.Load")
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	// config.Load populates process env with LOG_LEVEL=info from go-share.env.
+	if os.Getenv("LOG_LEVEL") != "info" {
+		t.Fatalf("expected os.Getenv(LOG_LEVEL)=info after config.Load, got %q", os.Getenv("LOG_LEVEL"))
+	}
+
+	var termBuf, fileBuf bytes.Buffer
+	hub := logging.NewHub(logging.DefaultRingCapacity)
+	defer hub.Close()
+
+	logger, quietTTY := buildServeLogger(cfg, false, false, false, explicitLogLevel, &termBuf, &fileBuf, true, hub)
+	if !quietTTY {
+		t.Fatal("expected quietForegroundTTY=true even when go-share.env sets LOG_LEVEL=info")
+	}
+	logger.Info("boot info should stay off tty", "step", "init")
+	logger.Warn("boot warning should appear on tty", "code", "w1")
+
+	if strings.Contains(termBuf.String(), "boot info should stay off tty") {
+		t.Fatalf("quietForegroundTTY leaked INFO log to foreground terminal:\n%s", termBuf.String())
+	}
+	if !strings.Contains(termBuf.String(), "boot warning should appear on tty") {
+		t.Fatalf("quietForegroundTTY suppressed WARN log from foreground terminal:\n%s", termBuf.String())
+	}
+	if !strings.Contains(fileBuf.String(), "boot info should stay off tty") || !strings.Contains(fileBuf.String(), "boot warning should appear on tty") {
+		t.Fatalf("expected full INFO+WARN JSONL in server.log fileWriter:\n%s", fileBuf.String())
+	}
+	snap := hub.Snapshot(10, logging.Filter{})
+	if len(snap) < 2 {
+		t.Fatalf("expected both INFO and WARN events in logHub, got %d", len(snap))
+	}
+
+	// Explicit LOG_LEVEL in process env BEFORE config.Load disables quietForegroundTTY.
+	termBuf.Reset()
+	fileBuf.Reset()
+	loggerExplicit, quietExplicit := buildServeLogger(cfg, false, false, false, true, &termBuf, &fileBuf, true, hub)
+	if quietExplicit {
+		t.Fatal("expected quietForegroundTTY=false when explicit LOG_LEVEL env var was set")
+	}
+	loggerExplicit.Info("explicit env info visible")
+	if !strings.Contains(termBuf.String(), "explicit env info visible") {
+		t.Fatalf("expected explicit LOG_LEVEL to print INFO to terminal:\n%s", termBuf.String())
+	}
+
+	// --verbose also disables quietForegroundTTY.
+	termBuf.Reset()
+	loggerVerbose, quietVerbose := buildServeLogger(cfg, false, false, true, false, &termBuf, &fileBuf, true, hub)
+	if quietVerbose {
+		t.Fatal("expected quietForegroundTTY=false when --verbose is passed")
+	}
+	loggerVerbose.Info("verbose flag info visible")
+	if !strings.Contains(termBuf.String(), "verbose flag info visible") {
+		t.Fatalf("expected --verbose to print INFO to terminal:\n%s", termBuf.String())
 	}
 }

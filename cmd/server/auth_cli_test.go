@@ -631,3 +631,124 @@ func TestLoginLogoutTTYHeaderCardAndHints(t *testing.T) {
 		t.Fatalf("TTY empty logout output mismatch: %q", termui.StripANSI(outBuf.String()))
 	}
 }
+
+func TestRunLoginCAPersistsForRemoteSendWithoutCA(t *testing.T) {
+	tmp := t.TempDir()
+	credsPath := filepath.Join(tmp, "client-home", "go-share", "credentials.json")
+	t.Setenv("HOME", filepath.Join(tmp, "client-home"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "client-xdg-cfg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "client-xdg-data"))
+	t.Setenv(cli.EnvCredentialsFile, credsPath)
+	t.Setenv("GOSHARE_TOKEN", "")
+	t.Setenv("GOSHARE_EMAIL", "")
+	t.Setenv("GOSHARE_PASSWORD", "")
+
+	// Isolated working directory with no local go-share.env or ./data/certs/ca.crt.
+	clientWD := filepath.Join(tmp, "wd")
+	if err := os.MkdirAll(clientWD, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origWD, _ := os.Getwd()
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := os.Chdir(clientWD); err != nil {
+		t.Fatal(err)
+	}
+
+	mem := memory.NewStore()
+	localStore, err := storage.NewLocalStorage(filepath.Join(tmp, "server-uploads"))
+	if err != nil {
+		t.Fatalf("storage.NewLocalStorage: %v", err)
+	}
+	masterKey := make([]byte, 32)
+	_, _ = rand.Read(masterKey)
+	envCipher, err := crypto.NewEnvelopeCipher(masterKey, 10000)
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher: %v", err)
+	}
+	jwtSecret := make([]byte, 32)
+	_, _ = rand.Read(jwtSecret)
+	tokens, err := auth.NewTokenManager(jwtSecret, "go-share-test", time.Hour, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	hasher := crypto.NewPasswordHasher(10000)
+	authSvc := service.NewAuthService(mem.Users(), hasher, tokens)
+	fileSvc := service.NewFileService(mem.Files(), mem.Shares(), localStore, envCipher)
+	uploadMgr, err := service.NewUploadSessionManager(filepath.Join(tmp, "server-staging"), fileSvc, 5<<20, time.Hour)
+	if err != nil {
+		t.Fatalf("NewUploadSessionManager: %v", err)
+	}
+	if _, err := authSvc.Register(t.Context(), service.RegisterInput{
+		Email:    "remote@lan.local",
+		Name:     "Remote User",
+		Password: "Password123!",
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	handler := httpapi.NewHandler(httpapi.Dependencies{
+		Tokens:         tokens,
+		AuthService:    authSvc,
+		FileService:    fileSvc,
+		UploadService:  uploadMgr,
+		DBHealth:       mem,
+		Storage:        localStore,
+		MaxUploadBytes: 5 << 20,
+		AllowedCIDRs:   lan.DefaultPrivateCIDRs(),
+		LANOnly:        true,
+	})
+	tlsSrv := httptest.NewTLSServer(handler)
+	defer tlsSrv.Close()
+
+	caFile := filepath.Join(tmp, "remote-ca.crt")
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsSrv.Certificate().Raw})
+	if err := os.WriteFile(caFile, certPEM, 0o600); err != nil {
+		t.Fatalf("write caFile: %v", err)
+	}
+
+	// 1. Login once with --ca.
+	var out, errOut bytes.Buffer
+	if err := runLoginIO(
+		[]string{"--url", tlsSrv.URL, "--email", "remote@lan.local", "--password-stdin", "--ca", caFile},
+		strings.NewReader("Password123!\n"),
+		&out,
+		&errOut,
+	); err != nil {
+		t.Fatalf("runLoginIO --ca failed: %v (stderr=%s)", err, errOut.String())
+	}
+
+	// Verify CAPath persisted as clean absolute path.
+	entry, ok, err := cli.Get(tlsSrv.URL)
+	if err != nil || !ok {
+		t.Fatalf("cli.Get after login: ok=%v err=%v", ok, err)
+	}
+	wantAbsCA, _ := filepath.Abs(caFile)
+	if entry.CAPath != wantAbsCA {
+		t.Fatalf("saved CAPath = %q, want %q", entry.CAPath, wantAbsCA)
+	}
+
+	// 2. Run `go-share send <file>` with NO --to and NO --ca -> must trust saved CAPath cleanly!
+	srcFile := filepath.Join(tmp, "photo.txt")
+	if err := os.WriteFile(srcFile, []byte("remote-https-upload"), 0o644); err != nil {
+		t.Fatalf("write srcFile: %v", err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if err := runSend([]string{srcFile}, &out, &errOut); err != nil {
+		t.Fatalf("runSend without --ca failed: %v (stderr=%s)", err, errOut.String())
+	}
+	if !strings.Contains(out.String(), "[OK] photo.txt") {
+		t.Fatalf("unexpected send output: %q", out.String())
+	}
+
+	// 3. Saved CA is scoped per server: a different untrusted TLS server MUST still fail TLS verification.
+	otherTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otherTLS.Close()
+	otherClient := newLANHTTPClientForServer(5*time.Second, otherTLS.URL)
+	if resp, err := otherClient.Get(otherTLS.URL); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected unrelated TLS server to reject connection (saved CA must stay scoped per server)")
+	}
+}

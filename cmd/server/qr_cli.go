@@ -345,7 +345,7 @@ func pickQRTargetURLWithOptions(details nodeRuntimeDetails, wantTrust, wantMDNS,
 		return "Go-Share LAN Portal", details.PortalURL, nil
 	}
 	if details.QuickURL != "" {
-		return "Go-Share Quick Share", details.QuickURL, nil
+		return "Go-Share Instant Drop", details.QuickURL, nil
 	}
 	if strings.EqualFold(strings.TrimSpace(details.TLSMode), string(tlsutil.ModeAuto)) && details.TrustURL != "" {
 		return "Go-Share Smart Connect", details.TrustURL + "?next=portal", nil
@@ -470,7 +470,7 @@ func buildConnectionInfoLinesWithVerbose(ui *termui.Renderer, title, qrURL strin
 		}
 		lines = append(lines,
 			label("Privacy", "This Wi-Fi only"+sep+"Temporary link"),
-			label("Actions", ui.Muted("Ctrl+C to end this quick share")),
+			label("Actions", ui.Muted("Ctrl+C to end this Instant Drop")),
 		)
 		if verbose {
 			lines = appendVerboseConnectionLines(lines, ui, label, sep, cleanPortal, cleanMDNS, cleanLocal, cleanTrust, cleanName, cleanNodeID, d)
@@ -501,7 +501,16 @@ func buildConnectionInfoLinesWithVerbose(ui *termui.Renderer, title, qrURL strin
 		"  " + ui.Bold(step1URL),
 	}
 	if cleanMDNS != "" && cleanMDNS != step1URL {
-		lines = append(lines, "  "+ui.Muted("or run: go-share open  (alt: "+cleanMDNS+")"))
+		inlineAlt := "or run: go-share open  (alt: " + cleanMDNS + ")"
+		// SideBySideQR adds 2-col left padding; keep total rendered width <= 78 cols.
+		if 2+2+termui.VisibleWidth(inlineAlt) <= 78 {
+			lines = append(lines, "  "+ui.Muted(inlineAlt))
+		} else {
+			lines = append(lines,
+				"  "+ui.Muted("or run: go-share open"),
+				"  "+ui.Muted("alt: "+cleanMDNS),
+			)
+		}
 	} else {
 		lines = append(lines, "  "+ui.Muted("or run: go-share open"))
 	}

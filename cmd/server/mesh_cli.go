@@ -44,6 +44,7 @@ type meshCLIOptions struct {
 	token           string
 	email           string
 	password        string
+	caPath          string
 	folderPrefix    string
 	encryptionMode  string
 	discoverTimeout time.Duration
@@ -61,6 +62,7 @@ func runSend(args []string, out, errOut io.Writer) error {
 	flags.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN; omit to use saved `go-share login` credentials)")
 	flags.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token and saved credentials are not used")
 	flags.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token and saved credentials are not used")
+	flags.StringVar(&opts.caPath, "ca", "", "Path to Root CA PEM certificate to trust (defaults to saved `go-share login --ca` certificate)")
 	flags.StringVar(&opts.folderPrefix, "folder", "", "Optional remote destination folder prefix")
 	flags.StringVar(&opts.encryptionMode, "encryption", "managed", "Encryption mode (managed or none)")
 	flags.DurationVar(&opts.discoverTimeout, "discover-timeout", 2*time.Second, "mDNS browse timeout when --to is a node name")
@@ -96,7 +98,12 @@ func runSend(args []string, out, errOut io.Writer) error {
 			return err
 		}
 	}
-	client := newUploadHTTPClient(5 * time.Minute)
+	if strings.TrimSpace(opts.caPath) != "" {
+		if _, caErr := cli.ValidateCAPath(opts.caPath); caErr != nil {
+			return fmt.Errorf("read CA certificate %s: %w", opts.caPath, caErr)
+		}
+	}
+	client := newUploadHTTPClientForServer(5*time.Minute, baseURL, opts.caPath)
 	token, err := resolveAuthToken(ctx, client, baseURL, opts)
 	if err != nil {
 		return err
@@ -117,6 +124,7 @@ func runWatch(args []string, out, errOut io.Writer) error {
 	flags.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN; omit to use saved `go-share login` credentials)")
 	flags.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token and saved credentials are not used")
 	flags.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token and saved credentials are not used")
+	flags.StringVar(&opts.caPath, "ca", "", "Path to Root CA PEM certificate to trust (defaults to saved `go-share login --ca` certificate)")
 	flags.StringVar(&opts.folderPrefix, "folder", "", "Optional remote destination folder prefix")
 	flags.StringVar(&opts.encryptionMode, "encryption", "managed", "Encryption mode (managed or none)")
 	flags.DurationVar(&opts.discoverTimeout, "discover-timeout", 2*time.Second, "mDNS browse timeout when --to is a node name")
@@ -154,7 +162,12 @@ func runWatch(args []string, out, errOut io.Writer) error {
 			return err
 		}
 	}
-	client := newUploadHTTPClient(5 * time.Minute)
+	if strings.TrimSpace(opts.caPath) != "" {
+		if _, caErr := cli.ValidateCAPath(opts.caPath); caErr != nil {
+			return fmt.Errorf("read CA certificate %s: %w", opts.caPath, caErr)
+		}
+	}
+	client := newUploadHTTPClientForServer(5*time.Minute, baseURL, opts.caPath)
 	token, err := resolveAuthToken(ctx, client, baseURL, opts)
 	if err != nil {
 		return err
@@ -693,6 +706,19 @@ func newLANHTTPClient(timeout time.Duration) *http.Client {
 	return httpClientForMesh(timeout)
 }
 
+func newLANHTTPClientForServer(timeout time.Duration, serverURL string) *http.Client {
+	return httpClientForMeshWithStoreForServer(timeout, loadCLIPeerDirectoryStore(), serverURL, "")
+}
+
+func newUploadHTTPClientForServer(timeout time.Duration, serverURL, explicitCAPath string) *http.Client {
+	client := httpClientForMeshWithStoreForServer(timeout, loadCLIPeerDirectoryStore(), serverURL, explicitCAPath)
+	if tr, ok := client.Transport.(*http.Transport); ok {
+		tr.ExpectContinueTimeout = 2 * time.Second
+	}
+	client.Transport = &rateLimitRetry{base: client.Transport}
+	return client
+}
+
 // httpClientForMesh builds the shared CLI HTTP client wired with mesh.LocalFirstResolver
 // (150ms LAN-first <node>.local resolution with verified WAN overlay failover and TLS cert pinning)
 // used by send, watch, sync, clip, and beam.
@@ -701,6 +727,10 @@ func httpClientForMesh(timeout time.Duration) *http.Client {
 }
 
 func httpClientForMeshWithStore(timeout time.Duration, store *mesh.PeerDirectoryStore) *http.Client {
+	return httpClientForMeshWithStoreForServer(timeout, store, "", "")
+}
+
+func httpClientForMeshWithStoreForServer(timeout time.Duration, store *mesh.PeerDirectoryStore, serverURL, explicitCAPath string) *http.Client {
 	resolver := mesh.NewLocalFirstResolver(
 		store,
 		mesh.WithMDNSFallback(true),
@@ -710,21 +740,49 @@ func httpClientForMeshWithStore(timeout time.Duration, store *mesh.PeerDirectory
 		Proxy:       nil, // Direct LAN/overlay transport bypasses corporate HTTP proxies.
 		DialContext: resolver.DialContext,
 	}
-	var baseTLS *tls.Config
-	if resolvedCfg := resolveExistingConfigPath(""); resolvedCfg != "" {
-		if cfg, err := config.Load(resolvedCfg); err == nil && cfg.TLSCertsDir != "" {
-			if caPEM, rErr := os.ReadFile(filepath.Join(cfg.TLSCertsDir, "ca.crt")); rErr == nil && len(caPEM) > 0 {
-				pool, _ := x509.SystemCertPool()
+	var (
+		pool         *x509.CertPool
+		addedCustom  bool
+		appendCAPEM  = func(caPEM []byte) {
+			if len(caPEM) == 0 {
+				return
+			}
+			if pool == nil {
+				pool, _ = x509.SystemCertPool()
 				if pool == nil {
 					pool = x509.NewCertPool()
 				}
-				if pool.AppendCertsFromPEM(caPEM) {
-					baseTLS = &tls.Config{
-						MinVersion: tls.VersionTLS13,
-						RootCAs:    pool,
-					}
-				}
 			}
+			if pool.AppendCertsFromPEM(caPEM) {
+				addedCustom = true
+			}
+		}
+	)
+	if resolvedCfg := resolveExistingConfigPath(""); resolvedCfg != "" {
+		if cfg, err := config.Load(resolvedCfg); err == nil && cfg.TLSCertsDir != "" {
+			if caPEM, rErr := os.ReadFile(filepath.Join(cfg.TLSCertsDir, "ca.crt")); rErr == nil {
+				appendCAPEM(caPEM)
+			}
+		}
+	}
+	extraCAPath := strings.TrimSpace(explicitCAPath)
+	if extraCAPath == "" && strings.TrimSpace(serverURL) != "" {
+		if cred, ok, cErr := cli.Get(serverURL); cErr == nil && ok && cred.CAPath != "" {
+			extraCAPath = cred.CAPath
+		}
+	}
+	if extraCAPath != "" {
+		if validCA, caErr := cli.ValidateCAPath(extraCAPath); caErr == nil {
+			if caPEM, rErr := os.ReadFile(validCA); rErr == nil {
+				appendCAPEM(caPEM)
+			}
+		}
+	}
+	var baseTLS *tls.Config
+	if addedCustom && pool != nil {
+		baseTLS = &tls.Config{
+			MinVersion: tls.VersionTLS13,
+			RootCAs:    pool,
 		}
 	}
 	tr.TLSClientConfig = resolver.TLSConfig(baseTLS)

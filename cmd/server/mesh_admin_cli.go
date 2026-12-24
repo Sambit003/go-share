@@ -52,12 +52,12 @@ func printMeshUsage(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "  %s\n", ui.Bold("Commands"))
 	ui.KV([]termui.KVRow{
-		{Key: "go-share mesh status", Value: "Inspect PKI role, CA fingerprint, and peer counts [--json]"},
-		{Key: "go-share mesh peers", Value: "List paired and discovered LAN mesh nodes [--json]"},
-		{Key: "go-share mesh pair start", Value: "Open a 6-digit + QR pairing window [--ttl 300] [--no-qr] [--json]"},
-		{Key: "go-share mesh pair accept", Value: "Accept an offer (--peer-url URL --code 123456 [--root-ca-fp HEX] [--pqc-fp HEX])"},
-		{Key: "go-share mesh unpair <id>", Value: "Revoke pairing for a node"},
-		{Key: "go-share mesh rotate-root", Value: "Live zero-downtime Root CA rotation [--json]"},
+		{Key: "go-share mesh status", Value: "Check connected devices and security status [--verbose] [--json]"},
+		{Key: "go-share mesh peers", Value: "List paired and nearby devices [--json]"},
+		{Key: "go-share mesh pair start", Value: "Show a 6-digit PIN and QR code to pair a device [--ttl 300] [--no-qr] [--verbose] [--json]"},
+		{Key: "go-share mesh pair accept", Value: "Join another device (--peer-url URL --code 123456)"},
+		{Key: "go-share mesh unpair <id>", Value: "Remove a paired device"},
+		{Key: "go-share mesh rotate-root", Value: "Renew this device's security key with zero downtime [--verbose] [--json]"},
 	})
 	fmt.Fprintln(w)
 	ui.Hint("auth flags: [--url URL] [--config PATH] [--token JWT | --email E --password P]")
@@ -72,6 +72,7 @@ type meshAdminFlags struct {
 	password      string
 	passwordStdin bool
 	jsonOut       bool
+	verbose       bool
 }
 
 func bindMeshAdminFlags(fs *flag.FlagSet, f *meshAdminFlags) {
@@ -82,6 +83,7 @@ func bindMeshAdminFlags(fs *flag.FlagSet, f *meshAdminFlags) {
 	fs.StringVar(&f.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login; also confirms pair start, unpair, and rotate-root")
 	fs.BoolVar(&f.passwordStdin, "password-stdin", false, "Read account password from stdin instead of command-line flags")
 	fs.BoolVar(&f.jsonOut, "json", false, "Emit raw JSON output")
+	fs.BoolVar(&f.verbose, "verbose", false, "Show technical PKI, certificate, and fingerprint details")
 }
 
 func resolveMeshAdminClient(ctx context.Context, f meshAdminFlags) (*http.Client, string, string, error) {
@@ -90,7 +92,7 @@ func resolveMeshAdminClient(ctx context.Context, f meshAdminFlags) (*http.Client
 	if baseURL == "" {
 		return nil, "", "", errors.New("could not determine server URL; pass --url or --config")
 	}
-	client := newLANHTTPClient(20 * time.Second)
+	client := newLANHTTPClientForServer(20*time.Second, baseURL)
 	token, err := resolveAuthToken(ctx, client, baseURL, meshCLIOptions{
 		token:    f.token,
 		email:    f.email,
@@ -240,50 +242,75 @@ func runMeshStatus(args []string, out, errOut io.Writer) error {
 	}
 
 	ui := termui.New(out)
-	ui.Header("Mesh & Dual-CA PKI", "")
+	if f.verbose {
+		ui.Header("Mesh & Dual-CA PKI", "")
+	} else {
+		ui.Header("Connected Devices", "")
+	}
 	fmt.Fprintln(out)
 
 	rows := []termui.KVRow{
-		{Key: "Node", Value: fmt.Sprintf("%s (%s)", peersResp.Self.Name, peersResp.Self.NodeID), Bold: true},
-		{Key: "Peers", Value: fmt.Sprintf("%d paired · %d online (%d discovered)", pairedCount, onlineCount, len(peersResp.Peers))},
+		{Key: "Device", Value: fmt.Sprintf("%s (%s)", peersResp.Self.Name, peersResp.Self.NodeID), Bold: true},
+		{Key: "Devices", Value: fmt.Sprintf("%d paired · %d online (%d nearby)", pairedCount, onlineCount, len(peersResp.Peers))},
 	}
 	if pkiErr == nil {
-		rows = append(rows,
-			termui.KVRow{Key: "PKI Role", Value: fmt.Sprintf("%s (epoch #%d · v%d)", pkiSt.Role, pkiSt.Epoch, pkiSt.HierarchyVersion)},
-			termui.KVRow{Key: "Mesh ID", Value: pkiSt.MeshID},
-		)
-		if pkiSt.CertInfo != nil && pkiSt.CertInfo.CAFingerprintShort != "" {
-			rows = append(rows, termui.KVRow{Key: "Verify (OS) CA", Value: pkiSt.CertInfo.CAFingerprintShort, Bold: true})
+		roleKey := "Role"
+		if f.verbose {
+			roleKey = "PKI Role"
 		}
-		if pkiSt.CertInfo != nil && pkiSt.CertInfo.SubCANotAfter != nil {
-			expStr := pkiSt.CertInfo.SubCANotAfter.UTC().Format(time.RFC3339)
+		rows = append(rows, termui.KVRow{
+			Key:   roleKey,
+			Value: fmt.Sprintf("%s (epoch #%d · v%d)", pkiSt.Role, pkiSt.Epoch, pkiSt.HierarchyVersion),
+		})
+		if pkiSt.CertInfo != nil && pkiSt.CertInfo.CAFingerprintShort != "" {
+			fpKey := "Safety code"
+			if f.verbose {
+				fpKey = "Verify (OS) CA"
+			}
+			rows = append(rows, termui.KVRow{Key: fpKey, Value: pkiSt.CertInfo.CAFingerprintShort, Bold: true})
+		}
+		if f.verbose {
+			rows = append(rows, termui.KVRow{Key: "Mesh ID", Value: pkiSt.MeshID})
+			if pkiSt.CertInfo != nil && pkiSt.CertInfo.SubCANotAfter != nil {
+				expStr := pkiSt.CertInfo.SubCANotAfter.UTC().Format(time.RFC3339)
+				if pkiSt.NeedsRenewal {
+					rows = append(rows, termui.KVRow{Key: "Sub-CA Expires", Value: expStr + " (renewal recommended)", Tone: termui.TokenAmber})
+				} else {
+					rows = append(rows, termui.KVRow{Key: "Sub-CA Expires", Value: expStr + " (healthy)"})
+				}
+			}
+			if pkiSt.HasStandbyCrossCert && pkiSt.StandbyCrossNotAfter != nil {
+				rows = append(rows, termui.KVRow{
+					Key:   "Standby CA2",
+					Value: fmt.Sprintf("active (CrossCert expires %s)", pkiSt.StandbyCrossNotAfter.UTC().Format(time.RFC3339)),
+				})
+			} else if pkiSt.StandbyNodeID != "" {
+				rows = append(rows, termui.KVRow{Key: "Standby CA2", Value: pkiSt.StandbyNodeID})
+			}
+			if pkiSt.ClockOffsetSec != 0 {
+				rows = append(rows, termui.KVRow{Key: "Clock Offset", Value: fmt.Sprintf("%+ds", pkiSt.ClockOffsetSec), Tone: termui.TokenAmber})
+			}
+		} else if pkiSt.CertInfo != nil && pkiSt.CertInfo.SubCANotAfter != nil {
 			if pkiSt.NeedsRenewal {
-				rows = append(rows, termui.KVRow{Key: "Sub-CA Expires", Value: expStr + " (renewal recommended)", Tone: termui.TokenAmber})
+				rows = append(rows, termui.KVRow{Key: "Security key", Value: "renewal recommended", Tone: termui.TokenAmber})
 			} else {
-				rows = append(rows, termui.KVRow{Key: "Sub-CA Expires", Value: expStr + " (healthy)"})
+				rows = append(rows, termui.KVRow{Key: "Security key", Value: "healthy", Tone: termui.TokenSignal})
 			}
 		}
-		if pkiSt.HasStandbyCrossCert && pkiSt.StandbyCrossNotAfter != nil {
-			rows = append(rows, termui.KVRow{
-				Key:   "Standby CA2",
-				Value: fmt.Sprintf("active (CrossCert expires %s)", pkiSt.StandbyCrossNotAfter.UTC().Format(time.RFC3339)),
-			})
-		} else if pkiSt.StandbyNodeID != "" {
-			rows = append(rows, termui.KVRow{Key: "Standby CA2", Value: pkiSt.StandbyNodeID})
-		}
-		if pkiSt.ClockOffsetSec != 0 {
-			rows = append(rows, termui.KVRow{Key: "Clock Offset", Value: fmt.Sprintf("%+ds", pkiSt.ClockOffsetSec), Tone: termui.TokenAmber})
-		}
 	} else {
-		rows = append(rows, termui.KVRow{Key: "PKI Status", Value: fmt.Sprintf("unavailable (%v)", pkiErr), Tone: termui.TokenAmber})
+		rows = append(rows, termui.KVRow{Key: "Security", Value: fmt.Sprintf("unavailable (%v)", pkiErr), Tone: termui.TokenAmber})
 	}
 	ui.KV(rows)
+	if !f.verbose && pkiErr == nil {
+		fmt.Fprintln(out)
+		ui.Hint("run `go-share mesh status --verbose` for technical PKI and certificate details.")
+	}
 
 	if pkiErr == nil && pkiSt.ClonedNodeDetected {
 		fmt.Fprintln(out)
 		alertLines := ui.Box([]string{
-			ui.DangerBold("WARNING: DUPLICATE NodeID CLONE DETECTED ON LAN"),
-			ui.Muted("Another host on your LAN is advertising this NodeID. Audit peers and rotate keys immediately."),
+			ui.DangerBold("Security warning: another device is using this computer's identity"),
+			ui.Muted("WARNING: DUPLICATE NodeID CLONE DETECTED ON LAN — review paired devices and renew your security key."),
 		})
 		for _, l := range alertLines {
 			fmt.Fprintf(out, "  %s\n", l)
@@ -405,21 +432,25 @@ func runMeshPair(args []string, out, errOut io.Writer) error {
 				style, _ := resolveQRStyle("", false, out)
 				lines, qrW := sym.RenderTerminalLines(qr.TerminalOptions{Style: style, QuietZone: 2})
 				infoLines := []string{
-					ui.BrandMark() + " " + ui.Bold("Go-Share · Pairing Offer"),
-					ui.Muted("Scan on the joining peer or enter the 6-digit PIN"),
+					ui.BrandMark() + " " + ui.Bold("Go-Share · Pair Device"),
+					ui.Muted("Scan on your other device or enter this 6-digit PIN"),
 					ui.Rule(39),
 				}
 				infoLines = append(infoLines, pinPlate...)
 				infoLines = append(infoLines,
 					"",
-					fmt.Sprintf("%s  %s", ui.Muted("Expires   "), expStr),
-					fmt.Sprintf("%s  %s", ui.Muted("URL       "), ui.Bold(termui.Sanitize(offer.URL))),
+					fmt.Sprintf("%s  %s", ui.Muted("Expires    "), expStr),
+					fmt.Sprintf("%s  %s", ui.Muted("URL        "), ui.Bold(termui.Sanitize(offer.URL))),
 				)
 				if offer.RootCAFingerprintShort != "" {
-					infoLines = append(infoLines, fmt.Sprintf("%s  %s", ui.Muted("Root CA FP"), ui.Bold(termui.Sanitize(offer.RootCAFingerprintShort))))
+					fpLabel := "Safety code"
+					if f.verbose {
+						fpLabel = "Root CA FP "
+					}
+					infoLines = append(infoLines, fmt.Sprintf("%s  %s", ui.Muted(fpLabel), ui.Bold(termui.Sanitize(offer.RootCAFingerprintShort))))
 				}
-				if len(offer.FingerprintSHA384) >= 16 {
-					infoLines = append(infoLines, fmt.Sprintf("%s  %s…", ui.Muted("ML-DSA-87 "), termui.Sanitize(offer.FingerprintSHA384[:16])))
+				if f.verbose && len(offer.FingerprintSHA384) >= 16 {
+					infoLines = append(infoLines, fmt.Sprintf("%s  %s…", ui.Muted("ML-DSA-87  "), termui.Sanitize(offer.FingerprintSHA384[:16])))
 				}
 				allowSideBySide := style == qr.TerminalCompact || style == qr.TerminalInvert
 				ui.SideBySideQR(lines, qrW, infoLines, allowSideBySide)
@@ -427,7 +458,7 @@ func runMeshPair(args []string, out, errOut io.Writer) error {
 			}
 		}
 
-		ui.Header("Pairing Offer", fmt.Sprintf("Expires %s", expStr))
+		ui.Header("Pair Device", fmt.Sprintf("Expires %s", expStr))
 		fmt.Fprintln(out)
 		for _, l := range pinPlate {
 			fmt.Fprintf(out, "  %s\n", l)
@@ -437,9 +468,13 @@ func runMeshPair(args []string, out, errOut io.Writer) error {
 			{Key: "URL", Value: offer.URL, Bold: true},
 		}
 		if offer.RootCAFingerprintShort != "" {
-			kvRows = append(kvRows, termui.KVRow{Key: "Root CA FP", Value: offer.RootCAFingerprintShort, Bold: true})
+			fpKey := "Safety code"
+			if f.verbose {
+				fpKey = "Root CA FP"
+			}
+			kvRows = append(kvRows, termui.KVRow{Key: fpKey, Value: offer.RootCAFingerprintShort, Bold: true})
 		}
-		if len(offer.FingerprintSHA384) >= 16 {
+		if f.verbose && len(offer.FingerprintSHA384) >= 16 {
 			kvRows = append(kvRows, termui.KVRow{Key: "ML-DSA-87", Value: offer.FingerprintSHA384[:16] + "…", Tone: termui.TokenZinc})
 		}
 		ui.KV(kvRows)
@@ -483,12 +518,16 @@ func runMeshPair(args []string, out, errOut io.Writer) error {
 			return enc.Encode(paired)
 		}
 		ui := termui.New(out)
-		ui.Header("Mesh Pairing", "")
+		ui.Header("Device Paired", "")
 		fmt.Fprintf(out, "  %s Paired with %s\n\n", ui.SignalBold("✓"), ui.Bold(termui.Sanitize(paired.Name)))
-		ui.KV([]termui.KVRow{
-			{Key: "Node ID", Value: paired.NodeID},
-			{Key: "Sub-CA", Value: "automatic per-node enrollment initiated", Tone: termui.TokenZinc},
-		})
+		acceptRows := []termui.KVRow{
+			{Key: "Device ID", Value: paired.NodeID},
+			{Key: "Status", Value: "connected — device security synced automatically", Tone: termui.TokenZinc},
+		}
+		if f.verbose {
+			acceptRows[1] = termui.KVRow{Key: "Sub-CA", Value: "automatic per-node enrollment initiated", Tone: termui.TokenZinc}
+		}
+		ui.KV(acceptRows)
 		return nil
 	default:
 		printMeshUsage(errOut)
@@ -555,23 +594,41 @@ func runMeshRotateRoot(args []string, out, errOut io.Writer) error {
 		return enc.Encode(res)
 	}
 	ui := termui.New(out)
-	ui.Header("Mesh Root CA Rotated", "")
-	fmt.Fprintf(out, "  %s Live Mesh Root CA rotation complete\n\n", ui.SignalBold("✓"))
-	rows := []termui.KVRow{
-		{Key: "Old SHA-256", Value: res.OldFingerprintSHA256, Tone: termui.TokenZinc},
-		{Key: "New SHA-256", Value: res.NewFingerprintSHA256},
-		{Key: "Verify (OS)", Value: res.NewFingerprintShort, Bold: true},
+	if f.verbose {
+		ui.Header("Mesh Root CA Rotated", "")
+		fmt.Fprintf(out, "  %s Live Mesh Root CA rotation complete\n\n", ui.SignalBold("✓"))
+	} else {
+		ui.Header("Security Key Renewed", "")
+		fmt.Fprintf(out, "  %s Security key renewed\n\n", ui.SignalBold("✓"))
+	}
+	var rows []termui.KVRow
+	if f.verbose {
+		rows = append(rows,
+			termui.KVRow{Key: "Old SHA-256", Value: res.OldFingerprintSHA256, Tone: termui.TokenZinc},
+			termui.KVRow{Key: "New SHA-256", Value: res.NewFingerprintSHA256},
+			termui.KVRow{Key: "Verify (OS)", Value: res.NewFingerprintShort, Bold: true},
+		)
+	} else {
+		rows = append(rows, termui.KVRow{Key: "Safety code", Value: res.NewFingerprintShort, Bold: true})
 	}
 	if res.HasTransitionCross {
+		transVal := "Existing phones stay connected automatically (90-day CrossCert)."
+		if f.verbose {
+			transVal = "90-day CrossCert(CA_next by old_CA) active — zero downtime for existing phones."
+		}
 		rows = append(rows, termui.KVRow{
 			Key:   "Transition",
-			Value: "90-day CrossCert(CA_next by old_CA) active — zero downtime for existing phones.",
+			Value: transVal,
 			Tone:  termui.TokenSignal,
 		})
 	} else if res.UpgradedFromV1 {
+		upVal := "Upgraded to the latest local security certificate format."
+		if f.verbose {
+			upVal = "Migrated legacy v1 Root CA to v2"
+		}
 		rows = append(rows, termui.KVRow{
 			Key:   "Upgrade",
-			Value: "Migrated legacy v1 Root CA to v2",
+			Value: upVal,
 			Tone:  termui.TokenAmber,
 		})
 	}
@@ -579,6 +636,9 @@ func runMeshRotateRoot(args []string, out, errOut io.Writer) error {
 	if !res.HasTransitionCross && res.UpgradedFromV1 {
 		fmt.Fprintln(out)
 		ui.Hint("run `go-share trust-ca` locally and trust /ca.crt once on phones.")
+	} else if !f.verbose {
+		fmt.Fprintln(out)
+		ui.Hint("run with --verbose to see full SHA-256 certificate fingerprints.")
 	}
 	return nil
 }

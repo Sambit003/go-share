@@ -76,7 +76,25 @@ func runLoginWithUI(args []string, in io.Reader, ui, errUI *termui.Renderer) err
 		return err
 	}
 
-	client, err := newCLIHTTPClient(20*time.Second, caPath, insecure, configPath)
+	effectiveCAPath := strings.TrimSpace(caPath)
+	if effectiveCAPath == "" && !insecure {
+		if existingStore, lErr := cli.LoadStore(); lErr == nil {
+			if prev, ok := existingStore.Get(normURL); ok && prev.CAPath != "" {
+				effectiveCAPath = prev.CAPath
+			}
+		}
+	}
+	var persistedCAPath string
+	if effectiveCAPath != "" && !insecure {
+		absCA, caErr := cli.ValidateCAPath(effectiveCAPath)
+		if caErr != nil {
+			return fmt.Errorf("read CA certificate %s: %w", effectiveCAPath, caErr)
+		}
+		effectiveCAPath = absCA
+		persistedCAPath = absCA
+	}
+
+	client, err := newCLIHTTPClient(20*time.Second, effectiveCAPath, insecure, configPath)
 	if err != nil {
 		return err
 	}
@@ -132,6 +150,7 @@ func runLoginWithUI(args []string, in io.Reader, ui, errUI *termui.Renderer) err
 	if err != nil {
 		return err
 	}
+	entry.CAPath = persistedCAPath
 
 	store, err := cli.LoadStore()
 	if err != nil {
@@ -222,7 +241,13 @@ func runLogoutWithUI(args []string, ui, errUI *termui.Renderer) error {
 	if logoutAll {
 		entries := store.List()
 		for _, entry := range entries {
-			bestEffortRemoteLogout(ctx, client, entry)
+			entryClient := client
+			if strings.TrimSpace(caPath) == "" && !insecure && entry.CAPath != "" {
+				if c, cErr := newCLIHTTPClient(10*time.Second, entry.CAPath, false, configPath); cErr == nil {
+					entryClient = c
+				}
+			}
+			bestEffortRemoteLogout(ctx, entryClient, entry)
 		}
 		removed := store.DeleteAll()
 		if removed == 0 {
@@ -259,7 +284,13 @@ func runLogoutWithUI(args []string, ui, errUI *termui.Renderer) error {
 		}
 		return nil
 	}
-	bestEffortRemoteLogout(ctx, client, entry)
+	entryClient := client
+	if strings.TrimSpace(caPath) == "" && !insecure && entry.CAPath != "" {
+		if c, cErr := newCLIHTTPClient(10*time.Second, entry.CAPath, false, configPath); cErr == nil {
+			entryClient = c
+		}
+	}
+	bestEffortRemoteLogout(ctx, entryClient, entry)
 	store.Delete(normURL)
 	if err := store.Save(); err != nil {
 		return fmt.Errorf("save credentials: %w", err)
@@ -291,7 +322,7 @@ func resolveCLITokenPair(ctx context.Context, client *http.Client, serverURL, fl
 	}
 
 	if client == nil {
-		client = newLANHTTPClient(20 * time.Second)
+		client = newLANHTTPClientForServer(20*time.Second, serverURL)
 	}
 
 	if strings.TrimSpace(flagEmail) != "" && flagPassword != "" {
