@@ -74,6 +74,36 @@ export interface NearbyResponse {
   devices: NearbyDevice[];
 }
 
+export interface LocalSendStatus {
+  enabled: boolean;
+  running: boolean;
+  alias: string;
+  port: number;
+  fingerprint: string;
+  pin_enabled: boolean;
+  auto_accept: boolean;
+  target_folder: string;
+  discovered_count: number;
+  last_error?: string;
+}
+
+export interface LocalSendConfigUpdate {
+  enabled?: boolean;
+  alias?: string;
+  pin?: string;
+  clear_pin?: boolean;
+  auto_accept?: boolean;
+  target_folder?: string;
+}
+
+export interface LocalSendDecisionResult {
+  status: "accepted" | "declined";
+}
+
+export interface LocalSendSendResult {
+  status: "sent";
+}
+
 export interface MobileQRHandoff {
   handoff_id: string;
   claim_url: string;
@@ -812,6 +842,68 @@ export const api = {
   // Unified Nearby Devices & Discovery
   getNearby: (signal?: AbortSignal) => apiJSON<NearbyResponse>("/api/v1/nearby", { signal }),
   scanNearby: () => apiJSON<NearbyResponse>("/api/v1/nearby/scan", { method: "POST" }),
+
+  // LocalSend v2 Interop Bridge
+  getLocalSendStatus: (signal?: AbortSignal) =>
+    apiJSON<LocalSendStatus>("/api/v1/system/compat/localsend", { signal }),
+  updateLocalSendConfig: (payload: LocalSendConfigUpdate) =>
+    apiJSON<LocalSendStatus>("/api/v1/system/compat/localsend", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  decideLocalSendSession: (sessionId: string, accept: boolean) =>
+    apiJSON<LocalSendDecisionResult>(
+      `/api/v1/compat/localsend/sessions/${encodeURIComponent(sessionId)}/decision`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ accept }),
+      }
+    ),
+  sendToLocalSendPeer: async (
+    peerId: string,
+    fileId: string,
+    pin?: string
+  ): Promise<LocalSendSendResult> => {
+    if (isAccessTokenExpiringSoon(getAccessToken(), 15)) {
+      await tryRefreshTokens();
+    }
+    const doSend = () =>
+      apiFetch(
+        "/api/v1/compat/localsend/send",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            peer_id: peerId,
+            file_id: fileId,
+            pin: pin || undefined,
+          }),
+        },
+        false
+      );
+    let resp = await doSend();
+    let data = await resp.json().catch(() => ({}));
+    // Only refresh-and-retry on Go-Share JWT auth failure, never on remote LocalSend 401 PIN required.
+    const errText = `${String(data.code || "")} ${String(data.error || "")}`.toLowerCase();
+    if (resp.status === 401 && !errText.includes("pin")) {
+      const ok = await tryRefreshTokens();
+      if (ok) {
+        resp = await doSend();
+        data = await resp.json().catch(() => ({}));
+      }
+    }
+    if (!resp.ok) {
+      throw new APIError(
+        resp.status,
+        data.code || "localsend_send_error",
+        data.error || `HTTP ${resp.status}`,
+        data.field
+      );
+    }
+    return data as LocalSendSendResult;
+  },
 
   // Zero-CA Quick Drop (--quick)
   getQuickInfo: async (nonce: string, signal?: AbortSignal): Promise<QuickSessionInfo> => {

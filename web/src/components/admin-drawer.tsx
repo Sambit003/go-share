@@ -10,13 +10,16 @@ import {
   ExternalLink,
   EyeOff,
   HardDrive,
+  KeyRound,
   Lock,
   Network,
+  Radio,
   RefreshCw,
   RotateCw,
   ShieldCheck,
   UserPlus,
   Users,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { DiscoveryStatusPill } from "@/components/nearby-devices-strip";
@@ -29,7 +32,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api, AuditEntry, DiscoveryTelemetry, MeshPKIStatus, StorageSummary, User } from "@/lib/api";
+import { api, AuditEntry, DiscoveryTelemetry, LocalSendStatus, MeshPKIStatus, StorageSummary, User } from "@/lib/api";
 import { safeCopyText } from "@/lib/preview";
 import { cn, formatBytes, formatDateTime, truncateHash } from "@/lib/utils";
 
@@ -47,6 +50,7 @@ export function AdminDrawer({
 
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState("");
+  const [activeTab, setActiveTab] = React.useState<"trust" | "users" | "mesh" | "audit">("trust");
   const [cryptoInfo, setCryptoInfo] = React.useState<Record<string, unknown> | null>(null);
   const [netInfo, setNetInfo] = React.useState<Record<string, unknown> | null>(null);
   const [pkiStatus, setPkiStatus] = React.useState<MeshPKIStatus | null>(null);
@@ -56,12 +60,47 @@ export function AdminDrawer({
   const [rotatingRoot, setRotatingRoot] = React.useState(false);
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
 
+  // LocalSend v2 bridge state (admin only)
+  const [lsStatus, setLsStatus] = React.useState<LocalSendStatus | null>(null);
+  const [lsAlias, setLsAlias] = React.useState("");
+  const [lsFolder, setLsFolder] = React.useState("LocalSend Inbox");
+  const [lsPinInput, setLsPinInput] = React.useState("");
+  const [lsSaving, setLsSaving] = React.useState(false);
+
   // Add-user form state (admin only)
   const [newEmail, setNewEmail] = React.useState("");
   const [newName, setNewName] = React.useState("");
   const [newPassword, setNewPassword] = React.useState("");
   const [newRole, setNewRole] = React.useState<"member" | "admin">("member");
   const [creatingUser, setCreatingUser] = React.useState(false);
+
+  const syncLocalSendForm = React.useCallback((status: LocalSendStatus) => {
+    setLsStatus(status);
+    setLsAlias(status.alias || "");
+    setLsFolder(status.target_folder || "LocalSend Inbox");
+  }, []);
+
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onOpenAdmin = (e: Event) => {
+      const tab = (e as CustomEvent<{ tab?: string }>)?.detail?.tab;
+      if (tab === "trust" || tab === "users" || tab === "mesh" || tab === "audit") {
+        setActiveTab(tab);
+      }
+    };
+    const onLsUpdated = (e: Event) => {
+      const updated = (e as CustomEvent<LocalSendStatus>)?.detail;
+      if (updated && typeof updated.enabled === "boolean") {
+        syncLocalSendForm(updated);
+      }
+    };
+    window.addEventListener("goshare:open-admin-drawer", onOpenAdmin);
+    window.addEventListener("goshare:localsend-updated", onLsUpdated);
+    return () => {
+      window.removeEventListener("goshare:open-admin-drawer", onOpenAdmin);
+      window.removeEventListener("goshare:localsend-updated", onLsUpdated);
+    };
+  }, [syncLocalSendForm]);
 
   const loadDrawerData = React.useCallback(async () => {
     if (!user) return;
@@ -75,15 +114,17 @@ export function AdminDrawer({
         isAdmin ? api.getPKIStatus() : Promise.resolve(null),
         isAdmin ? api.getAuditLog(25, 0) : Promise.resolve(null),
         isAdmin ? api.listAdminUsers() : Promise.resolve(null),
+        isAdmin ? api.getLocalSendStatus() : Promise.resolve(null),
       ]);
 
-      const [cRes, sRes, nRes, pRes, aRes, uRes] = results;
+      const [cRes, sRes, nRes, pRes, aRes, uRes, lsRes] = results;
       if (cRes.status === "fulfilled") setCryptoInfo(cRes.value);
       if (sRes.status === "fulfilled") setStorage(sRes.value);
       if (nRes.status === "fulfilled" && nRes.value) setNetInfo(nRes.value);
       if (pRes.status === "fulfilled" && pRes.value) setPkiStatus(pRes.value);
       if (aRes.status === "fulfilled" && aRes.value) setAuditEntries(aRes.value.items || []);
       if (uRes.status === "fulfilled" && uRes.value) setAdminUsers(uRes.value.items || []);
+      if (lsRes.status === "fulfilled" && lsRes.value) syncLocalSendForm(lsRes.value);
 
       if (cRes.status === "rejected" && sRes.status === "rejected") {
         setError("Could not load system telemetry from this node.");
@@ -91,7 +132,7 @@ export function AdminDrawer({
     } finally {
       setLoading(false);
     }
-  }, [user, isAdmin]);
+  }, [user, isAdmin, syncLocalSendForm]);
 
   React.useEffect(() => {
     if (open) {
@@ -165,6 +206,80 @@ export function AdminDrawer({
       toast.success(`Updated ${target.email} to ${nextRole}`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to change role");
+    }
+  };
+
+  const broadcastLocalSendStatus = (updated: LocalSendStatus) => {
+    syncLocalSendForm(updated);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("goshare:localsend-updated", { detail: updated }));
+    }
+  };
+
+  const handleToggleLocalSend = async (enabled: boolean) => {
+    setLsSaving(true);
+    try {
+      const updated = await api.updateLocalSendConfig({ enabled });
+      broadcastLocalSendStatus(updated);
+      toast.success(
+        updated.enabled
+          ? `LocalSend Bridge started on port ${updated.port || 53317}`
+          : "LocalSend Bridge stopped"
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to toggle LocalSend Bridge");
+    } finally {
+      setLsSaving(false);
+    }
+  };
+
+  const handleToggleLocalSendPolicy = async (autoAccept: boolean) => {
+    setLsSaving(true);
+    try {
+      const updated = await api.updateLocalSendConfig({ auto_accept: autoAccept });
+      broadcastLocalSendStatus(updated);
+      toast.success(
+        updated.auto_accept
+          ? "LocalSend policy set to Auto-accept to inbox"
+          : "LocalSend policy set to Ask before accepting"
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to update receive policy");
+    } finally {
+      setLsSaving(false);
+    }
+  };
+
+  const handleSaveLocalSendConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLsSaving(true);
+    try {
+      const updated = await api.updateLocalSendConfig({
+        alias: lsAlias.trim() || undefined,
+        target_folder: lsFolder.trim() || "LocalSend Inbox",
+        pin: lsPinInput.trim() || undefined,
+      });
+      broadcastLocalSendStatus(updated);
+      setLsPinInput("");
+      toast.success("Saved LocalSend Bridge settings");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to save LocalSend settings");
+    } finally {
+      setLsSaving(false);
+    }
+  };
+
+  const handleClearLocalSendPin = async () => {
+    setLsSaving(true);
+    try {
+      const updated = await api.updateLocalSendConfig({ clear_pin: true });
+      broadcastLocalSendStatus(updated);
+      setLsPinInput("");
+      toast.success("Cleared LocalSend PIN");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to clear LocalSend PIN");
+    } finally {
+      setLsSaving(false);
     }
   };
 
@@ -308,7 +423,11 @@ export function AdminDrawer({
             </div>
           ) : (
             /* Admin Full Tabbed Console */
-            <Tabs defaultValue="trust" className="space-y-4">
+            <Tabs
+              value={activeTab}
+              onValueChange={(v) => setActiveTab(v as "trust" | "users" | "mesh" | "audit")}
+              className="space-y-4"
+            >
               <TabsList className="grid w-full grid-cols-4">
                 <TabsTrigger value="trust" className="text-xs">Trust &amp; PKI</TabsTrigger>
                 <TabsTrigger value="users" className="text-xs">Users</TabsTrigger>
@@ -554,6 +673,205 @@ export function AdminDrawer({
                       Manage LAN Mesh Pairing &amp; Transfers <ExternalLink className="h-3 w-3" />
                     </Link>
                   </Button>
+                </div>
+
+                {/* LocalSend v2 Interop Bridge (Admin Only) */}
+                <div className="space-y-3.5 rounded-xl border border-border/80 bg-card p-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                          <Radio className="h-3.5 w-3.5 text-emerald-500" /> LocalSend Bridge
+                        </span>
+                        {lsStatus?.running ? (
+                          <Badge variant="success">Running · :{lsStatus.port || 53317}</Badge>
+                        ) : lsStatus?.enabled ? (
+                          <Badge variant="warning">Starting · :{lsStatus.port || 53317}</Badge>
+                        ) : (
+                          <Badge variant="secondary">Disabled</Badge>
+                        )}
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        Receive &amp; send via LocalSend v2 on Wi-Fi (UDP/HTTPS :53317) straight into your encrypted vault.
+                      </p>
+                    </div>
+                    <Switch
+                      checked={Boolean(lsStatus?.enabled)}
+                      disabled={lsSaving || !lsStatus}
+                      onCheckedChange={(checked) => void handleToggleLocalSend(checked)}
+                      aria-label="Enable LocalSend Bridge"
+                    />
+                  </div>
+
+                  {lsStatus?.last_error && (
+                    <div
+                      role="alert"
+                      className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300"
+                    >
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <span className="min-w-0 break-words">{lsStatus.last_error}</span>
+                    </div>
+                  )}
+
+                  {lsStatus && (
+                    <>
+                      <dl className="grid grid-cols-2 gap-3 rounded-lg border border-border/60 bg-background/50 p-2.5 text-xs">
+                        <div className="min-w-0">
+                          <dt className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                            Active Alias &amp; Port
+                          </dt>
+                          <dd className="mt-0.5 truncate font-mono text-[11px] text-foreground">
+                            {lsStatus.alias || "Go-Share"}:{lsStatus.port || 53317}
+                          </dd>
+                        </div>
+                        <div className="min-w-0">
+                          <dt className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                            SHA-256 Fingerprint
+                          </dt>
+                          <dd className="mt-0.5 flex items-center gap-1">
+                            <span className="truncate font-mono text-[11px] text-foreground">
+                              {lsStatus.fingerprint ? truncateHash(lsStatus.fingerprint, 8, 6) : "—"}
+                            </span>
+                            {lsStatus.fingerprint && (
+                              <Button
+                                type="button"
+                                size="icon"
+                                variant="ghost"
+                                className="h-5 w-5 shrink-0"
+                                aria-label="Copy LocalSend fingerprint"
+                                onClick={() =>
+                                  copyItem("ls-fp", lsStatus.fingerprint, "Copied LocalSend SHA-256 fingerprint")
+                                }
+                              >
+                                {copiedKey === "ls-fp" ? (
+                                  <Check className="h-3 w-3 text-emerald-500" />
+                                ) : (
+                                  <Copy className="h-3 w-3" />
+                                )}
+                              </Button>
+                            )}
+                          </dd>
+                        </div>
+                      </dl>
+
+                      {/* Receive Policy Segmented Toggle */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-medium text-foreground">Receive Policy</span>
+                          <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                            {lsStatus.discovered_count} peer{lsStatus.discovered_count === 1 ? "" : "s"} nearby
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1 rounded-lg border border-border/80 bg-secondary/40 p-1">
+                          <button
+                            type="button"
+                            disabled={lsSaving}
+                            onClick={() => {
+                              if (lsStatus.auto_accept) void handleToggleLocalSendPolicy(false);
+                            }}
+                            className={cn(
+                              "rounded-md px-2 py-1.5 text-[11px] font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
+                              !lsStatus.auto_accept
+                                ? "bg-background text-foreground shadow-sm"
+                                : "text-muted-foreground hover:text-foreground"
+                            )}
+                          >
+                            Ask before accepting
+                          </button>
+                          <button
+                            type="button"
+                            disabled={lsSaving}
+                            onClick={() => {
+                              if (!lsStatus.auto_accept) void handleToggleLocalSendPolicy(true);
+                            }}
+                            className={cn(
+                              "rounded-md px-2 py-1.5 text-[11px] font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
+                              lsStatus.auto_accept
+                                ? "bg-background text-foreground shadow-sm"
+                                : "text-muted-foreground hover:text-foreground"
+                            )}
+                          >
+                            Auto-accept to inbox
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Alias, Target Folder & Optional PIN Form */}
+                      <form onSubmit={(e) => void handleSaveLocalSendConfig(e)} className="space-y-2.5 border-t border-border/60 pt-3">
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                              Broadcast Alias
+                            </label>
+                            <Input
+                              placeholder="Go-Share"
+                              className="h-8 text-xs"
+                              value={lsAlias}
+                              onChange={(e) => setLsAlias(e.target.value)}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                              Target Vault Folder
+                            </label>
+                            <Input
+                              placeholder="LocalSend Inbox"
+                              className="h-8 text-xs"
+                              value={lsFolder}
+                              onChange={(e) => setLsFolder(e.target.value)}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="flex items-center gap-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                              <KeyRound className="h-3 w-3" /> Optional Sender PIN
+                            </label>
+                            {lsStatus.pin_enabled ? (
+                              <Badge variant="success" className="px-1.5 py-0 text-[10px]">
+                                PIN Active
+                              </Badge>
+                            ) : (
+                              <span className="text-[10px] text-muted-foreground">None set</span>
+                            )}
+                          </div>
+                          <div className="flex gap-2">
+                            <Input
+                              type="password"
+                              autoComplete="new-password"
+                              placeholder={
+                                lsStatus.pin_enabled
+                                  ? "Enter new PIN to replace…"
+                                  : "Optional PIN required from senders"
+                              }
+                              className="h-8 flex-1 font-mono text-xs"
+                              value={lsPinInput}
+                              onChange={(e) => setLsPinInput(e.target.value)}
+                            />
+                            {lsStatus.pin_enabled && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                className="h-8 shrink-0 gap-1 px-2 text-xs text-destructive hover:text-destructive"
+                                disabled={lsSaving}
+                                onClick={() => void handleClearLocalSendPin()}
+                              >
+                                <X className="h-3 w-3" /> Clear PIN
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex justify-end pt-0.5">
+                          <Button type="submit" size="sm" className="h-8 text-xs" disabled={lsSaving}>
+                            {lsSaving ? "Saving…" : "Save Bridge Settings"}
+                          </Button>
+                        </div>
+                      </form>
+                    </>
+                  )}
                 </div>
 
                 {netInfo && (

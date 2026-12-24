@@ -25,6 +25,7 @@ import {
 import { downloadBlobSafely, isSafeHTTPURL, isSafeRelativePath, safeCopyText } from "@/lib/preview";
 import { SSEMessage, SSEStatus, useEventStream } from "@/lib/sse";
 import { QueuedUploadItem, runResumableUpload } from "@/lib/uploader";
+import { formatBytes } from "@/lib/utils";
 
 const MAX_FINISHED_UPLOADS = 20;
 const PRIVACY_MODE_KEY = "goshare_privacy_mode";
@@ -207,6 +208,102 @@ function capFinishedUploads(list: QueuedUploadItem[]): QueuedUploadItem[] {
   });
 }
 
+function LocalSendIncomingToast({
+  sessionId,
+  senderAlias,
+  senderModel,
+  senderIp,
+  fileCount,
+  totalBytes,
+  firstFileName,
+  privacyMode,
+  onDismiss,
+}: {
+  sessionId: string;
+  senderAlias: string;
+  senderModel?: string;
+  senderIp?: string;
+  fileCount: number;
+  totalBytes: number;
+  firstFileName?: string;
+  privacyMode: boolean;
+  onDismiss: () => void;
+}) {
+  const [submitting, setSubmitting] = React.useState<"accept" | "decline" | null>(null);
+
+  const handleDecision = async (accept: boolean) => {
+    setSubmitting(accept ? "accept" : "decline");
+    try {
+      await api.decideLocalSendSession(sessionId, accept);
+      onDismiss();
+      if (accept) {
+        toast.success(`Accepted LocalSend transfer from ${senderAlias}`);
+      } else {
+        toast.info(`Declined LocalSend transfer from ${senderAlias}`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not send decision");
+      setSubmitting(null);
+    }
+  };
+
+  const metaParts = [senderModel, senderIp].filter(Boolean);
+
+  return (
+    <div className="w-[340px] max-w-[calc(100vw-2rem)] rounded-xl border border-emerald-500/35 bg-card p-3.5 text-card-foreground shadow-lg">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5">
+            <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
+            <p className="truncate text-xs font-semibold text-foreground">
+              LocalSend from {senderAlias}
+            </p>
+          </div>
+          {metaParts.length > 0 && (
+            <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
+              {metaParts.join(" · ")}
+            </p>
+          )}
+        </div>
+        <span className="shrink-0 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+          LocalSend
+        </span>
+      </div>
+
+      <p className="mt-2 text-xs text-muted-foreground tabular-nums">
+        {fileCount} file{fileCount === 1 ? "" : "s"}
+        {totalBytes > 0 ? ` · ${formatBytes(totalBytes)}` : ""}
+        {!privacyMode && firstFileName ? (
+          <span className="text-foreground">
+            {" "}
+            — {firstFileName}
+            {fileCount > 1 ? ` +${fileCount - 1} more` : ""}
+          </span>
+        ) : null}
+      </p>
+
+      <div className="mt-3 flex items-center justify-end gap-2">
+        <button
+          type="button"
+          disabled={submitting !== null}
+          onClick={() => void handleDecision(false)}
+          className="inline-flex h-7 items-center justify-center rounded-md border border-border bg-background px-2.5 text-xs font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary hover:text-foreground active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50"
+        >
+          {submitting === "decline" ? "Declining…" : "Decline"}
+        </button>
+        <button
+          type="button"
+          disabled={submitting !== null}
+          onClick={() => void handleDecision(true)}
+          className="inline-flex h-7 items-center justify-center rounded-md bg-emerald-600 px-3 text-xs font-medium text-white transition-[background-color,transform] duration-150 ease-out-quint hover:bg-emerald-500 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50"
+        >
+          {submitting === "accept" ? "Accepting…" : "Accept"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function AppStateProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const isQuickRoute = isQuickPathname(pathname);
@@ -248,6 +345,8 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   privacyModeRef.current = privacyMode;
   const vaultLockedRef = React.useRef(false);
   vaultLockedRef.current = vaultLocked;
+  const isAdminRef = React.useRef(false);
+  isAdminRef.current = Boolean(user && (!user.role || user.role === "admin"));
   const sudoTokenRef = React.useRef<{ token: string; expiresAt: number } | null>(null);
   const sudoResolverRef = React.useRef<((token: string | null) => void) | null>(null);
   const lastActivityRef = React.useRef<number>(Date.now());
@@ -633,6 +732,38 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
+      if (msg.type === "localsend.peers_updated") {
+        return;
+      }
+
+      if (msg.type === "localsend.completed") {
+        bumpEvent("file.created");
+        const sessionId = typeof msg.data?.session_id === "string" ? msg.data.session_id : "";
+        if (sessionId) {
+          toast.dismiss(`localsend-incoming-${sessionId}`);
+        }
+        if (!vaultLockedRef.current) {
+          const count =
+            typeof msg.data?.file_count === "number" && msg.data.file_count > 0
+              ? msg.data.file_count
+              : 1;
+          const sender =
+            typeof msg.data?.sender_alias === "string" && msg.data.sender_alias
+              ? msg.data.sender_alias
+              : "LocalSend device";
+          const folder =
+            typeof msg.data?.folder_path === "string" && msg.data.folder_path
+              ? msg.data.folder_path
+              : "LocalSend Inbox";
+          toast.success(
+            privacyModeRef.current
+              ? `Received ${count} LocalSend file${count === 1 ? "" : "s"} (hidden)`
+              : `Received ${count} file${count === 1 ? "" : "s"} from ${sender} → ${folder}`
+          );
+        }
+        return;
+      }
+
       // Never leak filenames, URLs, or notes in toast popups while the vault is locked.
       if (vaultLockedRef.current) {
         if (msg.type === "mesh.peer_online") {
@@ -641,7 +772,59 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       const isPrivate = privacyModeRef.current;
-      if (msg.type === "drop.received") {
+      if (msg.type === "localsend.incoming") {
+        const requiresApproval = msg.data?.requires_approval === true;
+        const sessionId = typeof msg.data?.session_id === "string" ? msg.data.session_id : "";
+        if (!requiresApproval || !sessionId || !isAdminRef.current) {
+          return;
+        }
+        const senderAlias =
+          typeof msg.data?.sender_alias === "string" && msg.data.sender_alias
+            ? msg.data.sender_alias
+            : "LocalSend device";
+        const senderModel =
+          typeof msg.data?.sender_model === "string" ? msg.data.sender_model : undefined;
+        const senderIp =
+          typeof msg.data?.sender_ip === "string" ? msg.data.sender_ip : undefined;
+        const fileCount =
+          typeof msg.data?.file_count === "number" && msg.data.file_count > 0
+            ? msg.data.file_count
+            : 1;
+        const totalBytes =
+          typeof msg.data?.total_bytes === "number" && msg.data.total_bytes >= 0
+            ? msg.data.total_bytes
+            : 0;
+        const rawFiles = Array.isArray(msg.data?.files)
+          ? (msg.data.files as Array<{ name?: unknown }>)
+          : [];
+        const firstFileName =
+          rawFiles.length > 0 && typeof rawFiles[0]?.name === "string"
+            ? rawFiles[0].name
+            : undefined;
+        const expiresAtMs =
+          typeof msg.data?.expires_at === "string" ? Date.parse(msg.data.expires_at) : NaN;
+        const duration = Number.isFinite(expiresAtMs)
+          ? Math.min(120_000, Math.max(10_000, expiresAtMs - Date.now()))
+          : 60_000;
+        const toastId = `localsend-incoming-${sessionId}`;
+
+        toast.custom(
+          (t) => (
+            <LocalSendIncomingToast
+              sessionId={sessionId}
+              senderAlias={senderAlias}
+              senderModel={senderModel}
+              senderIp={senderIp}
+              fileCount={fileCount}
+              totalBytes={totalBytes}
+              firstFileName={firstFileName}
+              privacyMode={isPrivate}
+              onDismiss={() => toast.dismiss(t)}
+            />
+          ),
+          { id: toastId, duration }
+        );
+      } else if (msg.type === "drop.received") {
         const name =
           typeof msg.data?.file_name === "string"
             ? msg.data.file_name

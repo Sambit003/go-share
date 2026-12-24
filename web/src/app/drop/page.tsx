@@ -22,6 +22,7 @@ import {
   MessageSquareText,
   Radio,
   Send,
+  Settings2,
   Trash2,
   UploadCloud,
   Wifi,
@@ -38,7 +39,7 @@ import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
-import { api, apiFetch, DropPinInfo, DropReceivedFile, DropSession } from "@/lib/api";
+import { api, apiFetch, DropPinInfo, DropReceivedFile, DropSession, LocalSendStatus } from "@/lib/api";
 import { downloadBlobSafely, safeCopyText } from "@/lib/preview";
 import { extractDroppedFiles } from "@/lib/uploader";
 import { cn, formatBytes, formatDateTime } from "@/lib/utils";
@@ -86,7 +87,7 @@ function resolveDropScope(
 }
 
 function QuickDropWorkspace() {
-  const { user, setupStatus } = useAuth();
+  const { user, isAdmin, setupStatus } = useAuth();
   const { eventTick, lastEvent } = useSSE();
   const { privacyMode } = useSecurityUX();
   const router = useRouter();
@@ -122,6 +123,8 @@ function QuickDropWorkspace() {
   const [uploadingHint, setUploadingHint] = React.useState<string>("");
   const [hostBusy, setHostBusy] = React.useState(false);
   const [downloadingId, setDownloadingId] = React.useState<string | null>(null);
+  const [localSendStatus, setLocalSendStatus] = React.useState<LocalSendStatus | null>(null);
+  const [enablingLocalSend, setEnablingLocalSend] = React.useState(false);
 
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const folderInputRef = React.useRef<HTMLInputElement | null>(null);
@@ -266,11 +269,62 @@ function QuickDropWorkspace() {
   );
 
   const dropTick = eventTick["drop.received"] || 0;
+  const localSendPeersTick = eventTick["localsend.peers_updated"] || 0;
   React.useEffect(() => {
     const controller = new AbortController();
     void loadSessions(controller.signal);
     return () => controller.abort();
   }, [loadSessions, dropTick]);
+
+  // Query LocalSend bridge status for admins & keep synced with Admin Drawer toggles
+  React.useEffect(() => {
+    if (!user || !isAdmin || singleFocusGuest) {
+      setLocalSendStatus(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    api
+      .getLocalSendStatus(ctrl.signal)
+      .then((status) => {
+        if (!ctrl.signal.aborted) setLocalSendStatus(status);
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [user, isAdmin, singleFocusGuest, localSendPeersTick]);
+
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onLsUpdated = (e: Event) => {
+      const updated = (e as CustomEvent<LocalSendStatus>)?.detail;
+      if (updated && typeof updated.enabled === "boolean") {
+        setLocalSendStatus(updated);
+      }
+    };
+    window.addEventListener("goshare:localsend-updated", onLsUpdated);
+    return () => window.removeEventListener("goshare:localsend-updated", onLsUpdated);
+  }, []);
+
+  const handleOpenLocalSendConfig = () => {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("goshare:open-admin-drawer", { detail: { tab: "mesh" } }));
+    }
+  };
+
+  const handleEnableLocalSendQuick = async () => {
+    setEnablingLocalSend(true);
+    try {
+      const updated = await api.updateLocalSendConfig({ enabled: true });
+      setLocalSendStatus(updated);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("goshare:localsend-updated", { detail: updated }));
+      }
+      toast.success(`LocalSend Bridge enabled as "${updated.alias}" (port ${updated.port || 53317})`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not enable LocalSend Bridge");
+    } finally {
+      setEnablingLocalSend(false);
+    }
+  };
 
   // Listen to live drop.received & drop.uploading SSE payloads
   React.useEffect(() => {
@@ -1123,6 +1177,74 @@ function QuickDropWorkspace() {
 
       {/* AirDrop / Quick Share-Style Nearby Devices Strip pinned at top for logged-in users */}
       {user && !singleFocusGuest && <NearbyDevicesStrip />}
+
+      {/* Admin LocalSend v2 Interop Status Pill / Quick Enable Card */}
+      {user && isAdmin && !singleFocusGuest && localSendStatus && (
+        localSendStatus.enabled ? (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-3.5 py-2.5 text-xs">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <span
+                className={cn(
+                  "h-2 w-2 shrink-0 rounded-full",
+                  localSendStatus.running ? "bg-emerald-500" : "bg-amber-500"
+                )}
+              />
+              <span className="text-foreground">
+                Visible to LocalSend apps on Wi-Fi as{" "}
+                <strong className="font-mono font-semibold">{localSendStatus.alias || "Go-Share"}</strong>{" "}
+                <span className="text-muted-foreground">(port {localSendStatus.port || 53317})</span>
+              </span>
+              {localSendStatus.pin_enabled && (
+                <Badge variant="outline" className="font-mono text-[10px]">
+                  PIN
+                </Badge>
+              )}
+              <Badge variant="secondary" className="text-[10px]">
+                {localSendStatus.auto_accept ? "Auto-accept" : "Ask first"}
+              </Badge>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 shrink-0 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+              onClick={handleOpenLocalSendConfig}
+            >
+              <Settings2 className="h-3.5 w-3.5" /> Configure
+            </Button>
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border/70 bg-card/50 px-3.5 py-2 text-xs text-muted-foreground">
+            <div className="flex min-w-0 items-center gap-2">
+              <Radio className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <span className="truncate">
+                Receive from LocalSend app? Enable the LAN bridge on port 53317 without installing a CA.
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 px-2.5 text-xs"
+                disabled={enablingLocalSend}
+                onClick={() => void handleEnableLocalSendQuick()}
+              >
+                {enablingLocalSend ? "Enabling…" : "Enable Bridge"}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                onClick={handleOpenLocalSendConfig}
+              >
+                Configure
+              </Button>
+            </div>
+          </div>
+        )
+      )}
 
       {singleFocusGuest ? (
         renderGuestSenderPanel()

@@ -9,8 +9,11 @@ import {
   Clipboard,
   Copy,
   ExternalLink,
+  File as FileIcon,
+  FolderOpen,
   KeyRound,
   Laptop,
+  Loader2,
   LogOut,
   Plus,
   Radio,
@@ -23,12 +26,20 @@ import { toast } from "sonner";
 import { useDevices, useMesh, useSSE } from "@/components/providers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { api, DiscoveryTelemetry, NearbyDevice } from "@/lib/api";
+import { api, APIError, DiscoveryTelemetry, FileRecord, NearbyDevice } from "@/lib/api";
 import { isSafeHTTPURL, safeCopyText } from "@/lib/preview";
 import { extractDroppedFiles, runResumableUpload } from "@/lib/uploader";
-import { cn } from "@/lib/utils";
+import { cn, formatBytes } from "@/lib/utils";
 
 function formatBackendLabel(backend?: string): string {
   const b = (backend || "").toLowerCase();
@@ -120,6 +131,7 @@ function DeviceTile({
   onDragLeaveTile,
   onDropFiles,
   onSendPickedFiles,
+  onSendVaultFileToLocalSend,
   onPairNode,
   onDisconnectDevice,
   onOpenClipboard,
@@ -132,6 +144,7 @@ function DeviceTile({
   onDragLeaveTile: () => void;
   onDropFiles: (e: React.DragEvent, dev: NearbyDevice) => void;
   onSendPickedFiles: (dev: NearbyDevice, files: File[]) => void;
+  onSendVaultFileToLocalSend: (dev: NearbyDevice, fileId: string, fileName: string) => Promise<void>;
   onPairNode: (dev: NearbyDevice, code: string) => Promise<void>;
   onDisconnectDevice: (dev: NearbyDevice) => Promise<void>;
   onOpenClipboard: () => void;
@@ -142,16 +155,24 @@ function DeviceTile({
   const [pairing, setPairing] = React.useState(false);
   const [beamInput, setBeamInput] = React.useState("");
   const [beaming, setBeaming] = React.useState(false);
+  const [vaultPickerOpen, setVaultPickerOpen] = React.useState(false);
+  const [vaultFiles, setVaultFiles] = React.useState<FileRecord[]>([]);
+  const [loadingVaultFiles, setLoadingVaultFiles] = React.useState(false);
   const inputRef = React.useRef<HTMLInputElement | null>(null);
 
+  const plat = (device.platform || device.os || "").toLowerCase();
   const isPhone =
-    device.kind === "client_device" ||
-    device.kind === "localsend_device" ||
-    ["ios", "android"].includes((device.platform || device.os || "").toLowerCase());
+    device.kind === "client_device"
+      ? !["macos", "windows", "linux", "desktop"].includes(plat)
+      : device.kind === "localsend_device"
+      ? !["macos", "windows", "linux", "desktop", "server", "headless"].includes(plat)
+      : ["ios", "android", "mobile"].includes(plat);
 
   const canDrop =
     device.online &&
-    (device.kind === "client_device" || (device.kind === "mesh_node" && Boolean(device.paired)));
+    (device.kind === "client_device" ||
+      device.kind === "localsend_device" ||
+      (device.kind === "mesh_node" && Boolean(device.paired)));
 
   const statusText =
     device.kind === "client_device"
@@ -166,6 +187,29 @@ function DeviceTile({
 
   const transportLabel =
     device.transport === "overlay" || device.transport === "wan_overlay" ? "Overlay" : null;
+
+  React.useEffect(() => {
+    if (!open) {
+      setVaultPickerOpen(false);
+    }
+  }, [open]);
+
+  const handleOpenVaultPicker = async () => {
+    if (vaultPickerOpen) {
+      setVaultPickerOpen(false);
+      return;
+    }
+    setVaultPickerOpen(true);
+    setLoadingVaultFiles(true);
+    try {
+      const page = await api.listFiles({ limit: 8 });
+      setVaultFiles(page.items || []);
+    } catch {
+      toast.error("Could not load Vault files");
+    } finally {
+      setLoadingVaultFiles(false);
+    }
+  };
 
   const handlePair = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -240,13 +284,19 @@ function DeviceTile({
 
             <div className="w-full min-w-0 space-y-0.5">
               <p className="truncate text-xs font-medium text-foreground">{device.name}</p>
-              <p className="truncate text-[10px] text-muted-foreground">
-                {dragTarget
-                  ? "Drop to send"
-                  : progressPct !== null
-                  ? `Sending ${Math.round(progressPct)}%`
-                  : statusText}
-              </p>
+              {dragTarget || progressPct !== null || device.kind !== "localsend_device" ? (
+                <p className="truncate text-[10px] text-muted-foreground">
+                  {dragTarget
+                    ? "Drop to send"
+                    : progressPct !== null
+                    ? `Sending ${Math.round(progressPct)}%`
+                    : statusText}
+                </p>
+              ) : (
+                <span className="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0 font-mono text-[9px] font-medium text-emerald-700 dark:text-emerald-400">
+                  LocalSend
+                </span>
+              )}
               {transportLabel && (
                 <span className="inline-block rounded border border-border/70 bg-secondary/60 px-1 py-0 font-mono text-[9px] text-muted-foreground">
                   {transportLabel}
@@ -348,9 +398,62 @@ function DeviceTile({
           )}
 
           {device.kind === "localsend_device" && (
-            <p className="text-[11px] text-muted-foreground">
-              Discovered via LocalSend v2 on this Wi-Fi. Send files from the LocalSend app directly into your vault.
-            </p>
+            <div className="space-y-2">
+              <Button
+                size="sm"
+                className="w-full justify-start gap-2 text-xs"
+                onClick={() => inputRef.current?.click()}
+              >
+                <Send className="h-3.5 w-3.5" /> Send File(s) via LocalSend
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                className="w-full justify-start gap-2 text-xs"
+                onClick={() => void handleOpenVaultPicker()}
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                {vaultPickerOpen ? "Hide Vault Files" : "Send Existing Vault File"}
+              </Button>
+
+              {vaultPickerOpen && (
+                <div className="max-h-44 divide-y divide-border/60 overflow-y-auto rounded-lg border border-border/80 bg-background/60">
+                  {loadingVaultFiles ? (
+                    <div className="flex items-center justify-center gap-1.5 py-4 text-[11px] text-muted-foreground">
+                      <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none" /> Loading Vault…
+                    </div>
+                  ) : vaultFiles.length === 0 ? (
+                    <p className="px-3 py-4 text-center text-[11px] text-muted-foreground">
+                      No Vault files found yet.
+                    </p>
+                  ) : (
+                    vaultFiles.map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => {
+                          setOpen(false);
+                          void onSendVaultFileToLocalSend(device, f.id, f.name);
+                        }}
+                        className="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-[11px] transition-colors hover:bg-secondary/60"
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <FileIcon className="h-3 w-3 shrink-0 text-muted-foreground" />
+                          <span className="truncate font-medium text-foreground">{f.name}</span>
+                        </span>
+                        <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+                          {formatBytes(f.size)}
+                        </span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                Drag OS files or Vault rows directly onto this tile to beam over LocalSend v2.
+              </p>
+            </div>
           )}
         </PopoverContent>
       </Popover>
@@ -380,6 +483,89 @@ export function NearbyDevicesStrip({
   const [progressById, setProgressById] = React.useState<Record<string, number>>({});
   const [copiedLAN, setCopiedLAN] = React.useState(false);
 
+  // PIN prompt state for remote LocalSend peers returning 401 PIN required
+  const [pinPrompt, setPinPrompt] = React.useState<{
+    open: boolean;
+    peerName: string;
+    message: string;
+  }>({ open: false, peerName: "", message: "" });
+  const [pinValue, setPinValue] = React.useState("");
+  const pinResolverRef = React.useRef<((pin: string | null) => void) | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (pinResolverRef.current) {
+        pinResolverRef.current(null);
+        pinResolverRef.current = null;
+      }
+    };
+  }, []);
+
+  const requestLocalSendPin = React.useCallback(
+    (peerName: string, message: string): Promise<string | null> => {
+      if (pinResolverRef.current) {
+        pinResolverRef.current(null);
+        pinResolverRef.current = null;
+      }
+      setPinValue("");
+      return new Promise<string | null>((resolve) => {
+        pinResolverRef.current = resolve;
+        setPinPrompt({ open: true, peerName, message });
+      });
+    },
+    []
+  );
+
+  const handlePinSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = pinValue.trim();
+    if (!cleaned) return;
+    setPinPrompt({ open: false, peerName: "", message: "" });
+    const resolve = pinResolverRef.current;
+    pinResolverRef.current = null;
+    setPinValue("");
+    resolve?.(cleaned);
+  };
+
+  const handlePinCancel = () => {
+    setPinPrompt({ open: false, peerName: "", message: "" });
+    const resolve = pinResolverRef.current;
+    pinResolverRef.current = null;
+    setPinValue("");
+    resolve?.(null);
+  };
+
+  const sendToLocalSendWithPinRetry = React.useCallback(
+    async (
+      dev: NearbyDevice,
+      fileId: string,
+      initialPin?: string
+    ): Promise<{ sent: boolean; pinUsed?: string }> => {
+      let currentPin = initialPin;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await api.sendToLocalSendPeer(dev.id, fileId, currentPin);
+          return { sent: true, pinUsed: currentPin };
+        } catch (err) {
+          const isPinRequired = err instanceof APIError && err.status === 401;
+          if (!isPinRequired) throw err;
+          const entered = await requestLocalSendPin(
+            dev.name,
+            currentPin
+              ? "Incorrect PIN — please enter the PIN shown in the LocalSend app."
+              : `${dev.name} requires a PIN to receive files over LocalSend.`
+          );
+          if (entered === null) {
+            return { sent: false };
+          }
+          currentPin = entered;
+        }
+      }
+      throw new Error(`PIN rejected by ${dev.name}`);
+    },
+    [requestLocalSendPin]
+  );
+
   const loadNearby = React.useCallback(async (signal?: AbortSignal) => {
     try {
       const res = await api.getNearby(signal);
@@ -397,7 +583,8 @@ export function NearbyDevicesStrip({
     (eventTick["device.updated"] || 0) +
     (eventTick["mesh.peer_online"] || 0) +
     (eventTick["mesh.peer_offline"] || 0) +
-    (eventTick["mesh.peer_updated"] || 0);
+    (eventTick["mesh.peer_updated"] || 0) +
+    (eventTick["localsend.peers_updated"] || 0);
 
   React.useEffect(() => {
     const ctrl = new AbortController();
@@ -440,6 +627,8 @@ export function NearbyDevicesStrip({
       setProgressById((p) => ({ ...p, [dev.id]: 5 }));
       const toastId = toast.loading(`Sending ${files.length} file${files.length > 1 ? "s" : ""} to ${dev.name}…`);
       let sent = 0;
+      let batchPin: string | undefined;
+      let cancelledByUser = false;
 
       try {
         for (const file of files) {
@@ -448,7 +637,12 @@ export function NearbyDevicesStrip({
               clientId: `nearby-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
               file,
               fileName: file.name,
-              folderPath: dev.kind === "client_device" ? "Beamed" : "",
+              folderPath:
+                dev.kind === "client_device"
+                  ? "Beamed"
+                  : dev.kind === "localsend_device"
+                  ? "LocalSend Outbox"
+                  : "",
               description: `Sent to ${dev.name}`,
               encryptionMode: "managed",
               passphrase: "",
@@ -473,16 +667,34 @@ export function NearbyDevicesStrip({
             await api.beamFileToDevice(dev.id, uploaded.id);
           } else if (dev.kind === "mesh_node") {
             await api.pushFile(uploaded.id, dev.id);
+          } else if (dev.kind === "localsend_device") {
+            const res = await sendToLocalSendWithPinRetry(dev, uploaded.id, batchPin);
+            if (!res.sent) {
+              cancelledByUser = true;
+              break;
+            }
+            batchPin = res.pinUsed;
           }
           sent++;
         }
-        setProgressById((p) => ({ ...p, [dev.id]: 100 }));
-        toast.success(
-          dev.kind === "client_device"
-            ? `Offered ${sent} file${sent === 1 ? "" : "s"} to ${dev.name}`
-            : `Sent ${sent} file${sent === 1 ? "" : "s"} to ${dev.name}`,
-          { id: toastId }
-        );
+        if (cancelledByUser) {
+          toast.info(
+            sent > 0
+              ? `Sent ${sent} file${sent === 1 ? "" : "s"} to ${dev.name}; remaining cancelled`
+              : `Cancelled sending to ${dev.name}`,
+            { id: toastId }
+          );
+        } else {
+          setProgressById((p) => ({ ...p, [dev.id]: 100 }));
+          toast.success(
+            dev.kind === "client_device"
+              ? `Offered ${sent} file${sent === 1 ? "" : "s"} to ${dev.name}`
+              : dev.kind === "localsend_device"
+              ? `Sent ${sent} file${sent === 1 ? "" : "s"} to ${dev.name} via LocalSend`
+              : `Sent ${sent} file${sent === 1 ? "" : "s"} to ${dev.name}`,
+            { id: toastId }
+          );
+        }
       } catch (err) {
         toast.error(err instanceof Error ? err.message : `Failed to send to ${dev.name}`, { id: toastId });
       } finally {
@@ -495,7 +707,34 @@ export function NearbyDevicesStrip({
         }, 800);
       }
     },
-    []
+    [sendToLocalSendWithPinRetry]
+  );
+
+  const handleSendVaultFileToLocalSend = React.useCallback(
+    async (dev: NearbyDevice, fileId: string, fileName: string) => {
+      setProgressById((p) => ({ ...p, [dev.id]: 40 }));
+      const toastId = toast.loading(`Sending "${fileName}" to ${dev.name} via LocalSend…`);
+      try {
+        const res = await sendToLocalSendWithPinRetry(dev, fileId);
+        if (!res.sent) {
+          toast.info(`Cancelled sending "${fileName}" to ${dev.name}`, { id: toastId });
+          return;
+        }
+        setProgressById((p) => ({ ...p, [dev.id]: 100 }));
+        toast.success(`Sent "${fileName}" to ${dev.name} via LocalSend`, { id: toastId });
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : `Send to ${dev.name} failed`, { id: toastId });
+      } finally {
+        window.setTimeout(() => {
+          setProgressById((p) => {
+            const next = { ...p };
+            delete next[dev.id];
+            return next;
+          });
+        }, 700);
+      }
+    },
+    [sendToLocalSendWithPinRetry]
   );
 
   const handleDropOnTile = React.useCallback(
@@ -508,6 +747,10 @@ export function NearbyDevicesStrip({
       const vaultFileId = e.dataTransfer.getData("application/x-goshare-file-id");
       const vaultFileName = e.dataTransfer.getData("application/x-goshare-file-name") || "file";
       if (vaultFileId) {
+        if (dev.kind === "localsend_device") {
+          await handleSendVaultFileToLocalSend(dev, vaultFileId, vaultFileName);
+          return;
+        }
         setProgressById((p) => ({ ...p, [dev.id]: 40 }));
         const toastId = toast.loading(`Sending "${vaultFileName}" to ${dev.name}…`);
         try {
@@ -547,7 +790,7 @@ export function NearbyDevicesStrip({
         }
       }
     },
-    [sendFilesToDevice]
+    [sendFilesToDevice, handleSendVaultFileToLocalSend]
   );
 
   const handlePairNode = React.useCallback(
@@ -693,6 +936,7 @@ export function NearbyDevicesStrip({
                 }}
                 onDropFiles={(e, d) => void handleDropOnTile(e, d)}
                 onSendPickedFiles={(d, picked) => void sendFilesToDevice(d, picked)}
+                onSendVaultFileToLocalSend={handleSendVaultFileToLocalSend}
                 onPairNode={handlePairNode}
                 onDisconnectDevice={handleDisconnectDevice}
                 onOpenClipboard={() => router.push("/clipboard")}
@@ -725,7 +969,7 @@ export function NearbyDevicesStrip({
                 <p className="min-w-0 leading-relaxed">
                   {discovery && !discovery.mdns_active
                     ? "On macOS, check System Settings → Privacy & Security → Local Network and Network → Firewall → Options (allow go-share)."
-                    : "Drag files onto any connected phone or paired node above to beam directly. Not seeing a Mac? Check Local Network privacy & Firewall."}
+                    : "Drag files onto any connected phone, paired node, or LocalSend device above to beam directly. Not seeing a Mac? Check Local Network privacy & Firewall."}
                 </p>
               </div>
               <Button
@@ -742,6 +986,39 @@ export function NearbyDevicesStrip({
           )}
         </div>
       )}
+
+      {/* LocalSend Remote PIN Dialog (triggered cleanly when peer responds 401 PIN required) */}
+      <Dialog open={pinPrompt.open} onOpenChange={(o) => !o && handlePinCancel()}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base">
+              <KeyRound className="h-4 w-4 text-emerald-500" /> LocalSend PIN Required
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              {pinPrompt.message}
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handlePinSubmit} className="space-y-4">
+            <Input
+              autoFocus
+              type="password"
+              autoComplete="one-time-code"
+              placeholder={`Enter PIN for ${pinPrompt.peerName}`}
+              className="font-mono text-sm tracking-widest"
+              value={pinValue}
+              onChange={(e) => setPinValue(e.target.value)}
+            />
+            <DialogFooter>
+              <Button type="button" variant="outline" size="sm" onClick={handlePinCancel}>
+                Cancel
+              </Button>
+              <Button type="submit" size="sm" disabled={!pinValue.trim()}>
+                Send with PIN
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </section>
   );
 }

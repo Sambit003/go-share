@@ -33,6 +33,9 @@ const KNOWN_EVENTS = [
   "device.disconnected",
   "device.updated",
   "device.file_offer",
+  "localsend.incoming",
+  "localsend.completed",
+  "localsend.peers_updated",
 ] as const;
 
 export function useEventStream(
