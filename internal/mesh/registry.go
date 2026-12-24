@@ -53,6 +53,8 @@ type PeerRegistry struct {
 	probeTimeout        time.Duration
 	logger              *slog.Logger
 	onPeerOnlineHooks   []func(NodeInfo)
+	onPeerOfflineHooks  []func(NodeInfo)
+	onPeerUpdatedHooks  []func(NodeInfo)
 	onCloneDetectedFns  []func(NodeInfo)
 }
 
@@ -137,6 +139,28 @@ func (r *PeerRegistry) SetOnPeerOnline(fn func(NodeInfo)) {
 	r.mu.Unlock()
 }
 
+// SetOnPeerOffline registers an optional callback fired whenever an online peer transitions
+// to offline (via passive mDNS TTL=0 goodbye or TTL expiration).
+func (r *PeerRegistry) SetOnPeerOffline(fn func(NodeInfo)) {
+	if fn == nil {
+		return
+	}
+	r.mu.Lock()
+	r.onPeerOfflineHooks = append(r.onPeerOfflineHooks, fn)
+	r.mu.Unlock()
+}
+
+// SetOnPeerUpdated registers an optional callback fired whenever an already-online peer's
+// metadata, addresses, TLS flag, or paired state changes.
+func (r *PeerRegistry) SetOnPeerUpdated(fn func(NodeInfo)) {
+	if fn == nil {
+		return
+	}
+	r.mu.Lock()
+	r.onPeerUpdatedHooks = append(r.onPeerUpdatedHooks, fn)
+	r.mu.Unlock()
+}
+
 // SetOnCloneDetected registers a security callback fired if another host on the LAN announces
 // this node's exact NodeID with a different ephemeral BootNonce (cloned VM / copied ML-DSA key).
 func (r *PeerRegistry) SetOnCloneDetected(fn func(NodeInfo)) {
@@ -172,9 +196,13 @@ func (r *PeerRegistry) UpsertDiscovered(info NodeInfo) {
 		return
 	}
 
-	var notifyFns []func(NodeInfo)
-	var snapshot NodeInfo
-	becameOnline := false
+	var (
+		onlineFns    []func(NodeInfo)
+		updatedFns   []func(NodeInfo)
+		snapshot     NodeInfo
+		becameOnline bool
+		updated      bool
+	)
 
 	r.mu.Lock()
 	if r.isSelfLocked(info) {
@@ -218,55 +246,137 @@ func (r *PeerRegistry) UpsertDiscovered(info NodeInfo) {
 		snapshot = cloneNodeInfo(cp)
 	} else {
 		wasOnline := existing.Online
-		if info.Name != "" {
+		if info.Name != "" && info.Name != existing.Name {
 			existing.Name = info.Name
+			updated = true
 		}
-		if info.Hostname != "" {
+		if info.Hostname != "" && info.Hostname != existing.Hostname {
 			existing.Hostname = info.Hostname
+			updated = true
 		}
-		if info.OS != "" {
+		if info.OS != "" && info.OS != existing.OS {
 			existing.OS = info.OS
+			updated = true
 		}
-		if info.Arch != "" {
+		if info.Arch != "" && info.Arch != existing.Arch {
 			existing.Arch = info.Arch
+			updated = true
 		}
-		if info.Version != "" {
+		if info.Version != "" && info.Version != existing.Version {
 			existing.Version = info.Version
+			updated = true
 		}
-		if len(sanitizedURLs) > 0 {
+		if len(sanitizedURLs) > 0 && !equalStringSlices(existing.URLs, sanitizedURLs) {
 			existing.URLs = sanitizedURLs
+			updated = true
 		}
-		existing.TLS = info.TLS
-		if info.SigningKeyFP != "" {
+		if info.TLS != existing.TLS {
+			existing.TLS = info.TLS
+			updated = true
+		}
+		if info.SigningKeyFP != "" && info.SigningKeyFP != existing.SigningKeyFP {
 			existing.SigningKeyFP = info.SigningKeyFP
+			updated = true
 		}
 		existing.Online = true
 		existing.LastSeenAt = now
 		if !wasOnline {
 			becameOnline = true
+			updated = false
+			snapshot = cloneNodeInfo(*existing)
+		} else if updated {
 			snapshot = cloneNodeInfo(*existing)
 		}
 	}
 	if becameOnline && len(r.onPeerOnlineHooks) > 0 {
-		notifyFns = make([]func(NodeInfo), len(r.onPeerOnlineHooks))
-		copy(notifyFns, r.onPeerOnlineHooks)
+		onlineFns = make([]func(NodeInfo), len(r.onPeerOnlineHooks))
+		copy(onlineFns, r.onPeerOnlineHooks)
+	}
+	if updated && len(r.onPeerUpdatedHooks) > 0 {
+		updatedFns = make([]func(NodeInfo), len(r.onPeerUpdatedHooks))
+		copy(updatedFns, r.onPeerUpdatedHooks)
 	}
 	r.mu.Unlock()
 
-	for _, fn := range notifyFns {
+	for _, fn := range onlineFns {
+		fn(cloneNodeInfo(snapshot))
+	}
+	for _, fn := range updatedFns {
 		fn(cloneNodeInfo(snapshot))
 	}
 }
 
-// MarkStaleOffline transitions peers not seen within ttl to Online=false and evicts
-// unpaired peers that have been offline longer than 3*ttl.
+// IngestPassiveEvent processes an unsolicited mDNS announcement (Online=true) or RFC 6762
+// TTL=0 goodbye packet (Online=false) for sub-second LAN peer presence transitions.
+func (r *PeerRegistry) IngestPassiveEvent(ev mdns.PeerEvent) {
+	if ev.Online {
+		r.UpsertDiscovered(nodeInfoFromMDNSPeer(ev.Peer))
+		return
+	}
+
+	info := nodeInfoFromMDNSPeer(ev.Peer)
+	var (
+		offlineFns []func(NodeInfo)
+		wentOff    []NodeInfo
+	)
+
+	r.mu.Lock()
+	if r.isSelfLocked(info) {
+		r.mu.Unlock()
+		return
+	}
+
+	// Match goodbye by NodeID first, falling back to hostname or instance name when
+	// Apple mDNSResponder/Avahi sends PTR-only or SRV-only TTL=0 goodbyes without TXT.
+	if info.NodeID != "" {
+		key := "id:" + strings.ToLower(info.NodeID)
+		if p, ok := r.peers[key]; ok && p.Online {
+			p.Online = false
+			wentOff = append(wentOff, cloneNodeInfo(*p))
+		}
+	} else {
+		hostNorm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(info.Hostname), "."))
+		instNorm := strings.ToLower(strings.TrimSpace(ev.Peer.InstanceName))
+		for _, p := range r.peers {
+			if !p.Online {
+				continue
+			}
+			pHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(p.Hostname), "."))
+			pName := strings.ToLower(strings.TrimSpace(p.Name))
+			matched := (hostNorm != "" && pHost == hostNorm) ||
+				(instNorm != "" && (pName == instNorm || instNorm == "go-share ("+pName+")"))
+			if matched {
+				p.Online = false
+				wentOff = append(wentOff, cloneNodeInfo(*p))
+			}
+		}
+	}
+	if len(wentOff) > 0 && len(r.onPeerOfflineHooks) > 0 {
+		offlineFns = make([]func(NodeInfo), len(r.onPeerOfflineHooks))
+		copy(offlineFns, r.onPeerOfflineHooks)
+	}
+	r.mu.Unlock()
+
+	for _, snap := range wentOff {
+		for _, fn := range offlineFns {
+			fn(cloneNodeInfo(snap))
+		}
+	}
+}
+
+// MarkStaleOffline transitions peers not seen within ttl to Online=false, fires onPeerOffline
+// hooks for peers that transitioned offline, and evicts unpaired peers offline longer than 3*ttl.
 func (r *PeerRegistry) MarkStaleOffline(ttl time.Duration) int {
 	if ttl <= 0 {
 		ttl = DefaultPeerTTL
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 
+	var (
+		wentOff    []NodeInfo
+		offlineFns []func(NodeInfo)
+	)
+
+	r.mu.Lock()
 	now := r.now().UTC()
 	changed := 0
 	for k, p := range r.peers {
@@ -274,9 +384,21 @@ func (r *PeerRegistry) MarkStaleOffline(ttl time.Duration) int {
 		if age >= ttl && p.Online {
 			p.Online = false
 			changed++
+			wentOff = append(wentOff, cloneNodeInfo(*p))
 		}
 		if !p.Paired && age >= 3*ttl {
 			delete(r.peers, k)
+		}
+	}
+	if len(wentOff) > 0 && len(r.onPeerOfflineHooks) > 0 {
+		offlineFns = make([]func(NodeInfo), len(r.onPeerOfflineHooks))
+		copy(offlineFns, r.onPeerOfflineHooks)
+	}
+	r.mu.Unlock()
+
+	for _, snap := range wentOff {
+		for _, fn := range offlineFns {
+			fn(cloneNodeInfo(snap))
 		}
 	}
 	return changed
@@ -284,44 +406,101 @@ func (r *PeerRegistry) MarkStaleOffline(ttl time.Duration) int {
 
 // SetPaired updates the paired status of a peer in the registry.
 func (r *PeerRegistry) SetPaired(nodeID string, paired bool) {
+	var (
+		updatedFns []func(NodeInfo)
+		snapshot   NodeInfo
+		changed    bool
+	)
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	key := "id:" + strings.ToLower(nodeID)
-	if p, ok := r.peers[key]; ok {
+	if p, ok := r.peers[key]; ok && p.Paired != paired {
 		p.Paired = paired
+		changed = true
+		snapshot = cloneNodeInfo(*p)
+		if len(r.onPeerUpdatedHooks) > 0 {
+			updatedFns = make([]func(NodeInfo), len(r.onPeerUpdatedHooks))
+			copy(updatedFns, r.onPeerUpdatedHooks)
+		}
+	}
+	r.mu.Unlock()
+
+	if changed {
+		for _, fn := range updatedFns {
+			fn(cloneNodeInfo(snapshot))
+		}
 	}
 }
 
 // MarkTrustedPeer inserts or updates a cryptographically paired peer in the registry.
 func (r *PeerRegistry) MarkTrustedPeer(tp domain.TrustedPeer) {
+	var (
+		onlineFns    []func(NodeInfo)
+		updatedFns   []func(NodeInfo)
+		snapshot     NodeInfo
+		becameOnline bool
+		updated      bool
+	)
+
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	key := "id:" + strings.ToLower(tp.NodeID)
 	sanitizedURLs := filterRemotePeerURLs(tp.BaseURLs)
 	if existing, ok := r.peers[key]; ok {
-		existing.Paired = true
-		if tp.Name != "" {
+		wasOnline := existing.Online
+		if !existing.Paired {
+			existing.Paired = true
+			updated = true
+		}
+		if tp.Name != "" && tp.Name != existing.Name {
 			existing.Name = tp.Name
+			updated = true
 		}
-		if len(sanitizedURLs) > 0 {
+		if len(sanitizedURLs) > 0 && !equalStringSlices(existing.URLs, sanitizedURLs) {
 			existing.URLs = sanitizedURLs
+			updated = true
 		}
-		existing.SigningKeyFP = tp.FingerprintSHA384
+		if tp.FingerprintSHA384 != existing.SigningKeyFP {
+			existing.SigningKeyFP = tp.FingerprintSHA384
+			updated = true
+		}
 		existing.Online = true
 		existing.LastSeenAt = r.now().UTC()
-		return
+		snapshot = cloneNodeInfo(*existing)
+		if !wasOnline {
+			becameOnline = true
+			updated = false
+		}
+	} else {
+		np := &NodeInfo{
+			NodeID:       tp.NodeID,
+			Name:         tp.Name,
+			Hostname:     tp.Hostname,
+			OS:           tp.OS,
+			Arch:         tp.Arch,
+			URLs:         sanitizedURLs,
+			SigningKeyFP: tp.FingerprintSHA384,
+			Paired:       true,
+			Online:       true,
+			LastSeenAt:   r.now().UTC(),
+		}
+		r.peers[key] = np
+		snapshot = cloneNodeInfo(*np)
+		becameOnline = true
 	}
-	r.peers[key] = &NodeInfo{
-		NodeID:       tp.NodeID,
-		Name:         tp.Name,
-		Hostname:     tp.Hostname,
-		OS:           tp.OS,
-		Arch:         tp.Arch,
-		URLs:         sanitizedURLs,
-		SigningKeyFP: tp.FingerprintSHA384,
-		Paired:       true,
-		Online:       true,
-		LastSeenAt:   r.now().UTC(),
+	if becameOnline && len(r.onPeerOnlineHooks) > 0 {
+		onlineFns = make([]func(NodeInfo), len(r.onPeerOnlineHooks))
+		copy(onlineFns, r.onPeerOnlineHooks)
+	}
+	if updated && len(r.onPeerUpdatedHooks) > 0 {
+		updatedFns = make([]func(NodeInfo), len(r.onPeerUpdatedHooks))
+		copy(updatedFns, r.onPeerUpdatedHooks)
+	}
+	r.mu.Unlock()
+
+	for _, fn := range onlineFns {
+		fn(cloneNodeInfo(snapshot))
+	}
+	for _, fn := range updatedFns {
+		fn(cloneNodeInfo(snapshot))
 	}
 }
 
@@ -376,6 +555,12 @@ func (r *PeerRegistry) ListPeers() []NodeInfo {
 		return out[i].NodeID < out[j].NodeID
 	})
 	return out
+}
+
+// ScanNow triggers an immediate on-demand discovery pass using default browse timeout
+// and peer TTL (suitable for POST /api/v1/nearby/scan).
+func (r *PeerRegistry) ScanNow(ctx context.Context) error {
+	return r.ScanOnce(ctx, DefaultBrowseTimeout, DefaultPeerTTL)
 }
 
 // ScanOnce runs a single mDNS discovery pass plus direct HTTP/HTTPS liveness probes for
@@ -763,6 +948,18 @@ func cloneNodeInfo(n NodeInfo) NodeInfo {
 		cp.URLs = []string{}
 	}
 	return cp
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // IsSafePeerBaseURL validates that raw is an http:// or https:// base URL without userinfo, query,

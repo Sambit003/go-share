@@ -44,6 +44,14 @@ type ServiceConfig struct {
 	TXT          map[string]string // e.g. version=0.1.0, tls=false, api=/api/v1
 	TTL          uint32            // default 120 seconds
 	Logger       *slog.Logger
+	OnPeerEvent  func(PeerEvent) // optional passive callback for unsolicited peer announcements/goodbyes
+}
+
+// PeerEvent reports a passively observed unsolicited mDNS announcement (Online=true)
+// or RFC 6762 TTL=0 goodbye packet (Online=false) for a peer on the local network.
+type PeerEvent struct {
+	Online bool           `json:"online"`
+	Peer   DiscoveredPeer `json:"peer"`
 }
 
 // DiscoveryStatus reports the live state of mDNS/Bonjour service advertisement.
@@ -85,6 +93,7 @@ func (p DiscoveredPeer) URL() string {
 type Advertiser interface {
 	Start(ctx context.Context) error
 	UpdateIPs(ips []netip.Addr)
+	SetOnPeerEvent(fn func(PeerEvent))
 	Status() DiscoveryStatus
 	Close() error
 }
@@ -124,6 +133,7 @@ type responder struct {
 	socketOpener           func(preferredIPs []netip.Addr) []boundSocket
 	fallbackMulticastDial  func() (*net.UDPConn, error)
 	allowUnicastSource     func(src net.Addr) bool
+	onPeerEvent            func(PeerEvent)
 	multicastReplyInterval time.Duration
 	now                    func() time.Time
 	startupAnnounceDelays  []time.Duration
@@ -195,6 +205,7 @@ func newResponder(cfg ServiceConfig, conn net.PacketConn, target net.Addr) (*res
 		socketOpener:           openMulticastSockets,
 		fallbackMulticastDial:  defaultListenMulticastUDP,
 		allowUnicastSource:     isAllowedMDNSUnicastSource,
+		onPeerEvent:            cfg.OnPeerEvent,
 		multicastReplyInterval: defaultMulticastReplyRate,
 		now:                    time.Now,
 		startupAnnounceDelays:  []time.Duration{1 * time.Second, 2 * time.Second},
@@ -374,6 +385,14 @@ func lookupInterfaceForIP(target netip.Addr) string {
 		}
 	}
 	return ""
+}
+
+// SetOnPeerEvent registers or replaces the passive callback invoked whenever an unsolicited
+// mDNS announcement (TTL > 0) or goodbye (TTL == 0) for this service type arrives.
+func (r *responder) SetOnPeerEvent(fn func(PeerEvent)) {
+	r.mu.Lock()
+	r.onPeerEvent = fn
+	r.mu.Unlock()
 }
 
 // Status returns the live status of this mDNS/Bonjour advertiser.
@@ -886,7 +905,14 @@ func (r *responder) serveLoop(ctx context.Context, conn net.PacketConn) {
 		}
 
 		msg, err := decodeDNSMessage(buf[:n])
-		if err != nil || msg.IsResponse() || len(msg.Questions) == 0 {
+		if err != nil {
+			continue
+		}
+		if msg.IsResponse() {
+			r.handlePassiveResponse(msg)
+			continue
+		}
+		if len(msg.Questions) == 0 {
 			continue
 		}
 
@@ -941,6 +967,130 @@ func (r *responder) serveLoop(ctx context.Context, conn net.PacketConn) {
 		}
 		if firstErr != nil || sentOK > 0 {
 			r.recordSendResult(sentOK, firstErr, "query_response")
+		}
+	}
+}
+
+func (r *responder) handlePassiveResponse(msg dnsMessage) {
+	r.mu.RLock()
+	cb := r.onPeerEvent
+	svc := r.serviceFQDN
+	selfInst := normalizeDNSName(r.instanceFQDN)
+	r.mu.RUnlock()
+
+	if cb == nil || svc == "" {
+		return
+	}
+
+	svcNorm := normalizeDNSName(svc)
+	allRecs := append(append([]dnsRecord(nil), msg.Answers...), msg.Additional...)
+	if len(allRecs) == 0 {
+		return
+	}
+
+	onlinePeers := make(map[string]*DiscoveredPeer)
+	onlineHostAddrs := make(map[string][]netip.Addr)
+	goodbyePeers := make(map[string]*DiscoveredPeer)
+	goodbyeHostAddrs := make(map[string][]netip.Addr)
+
+	ensurePeer := func(m map[string]*DiscoveredPeer, key, rawName string) *DiscoveredPeer {
+		if p, ok := m[key]; ok {
+			return p
+		}
+		p := &DiscoveredPeer{
+			InstanceName: trimServiceSuffix(rawName, svc),
+			TXT:          make(map[string]string),
+		}
+		m[key] = p
+		return p
+	}
+
+	for _, rec := range allRecs {
+		recName := normalizeDNSName(rec.Name)
+		targetPeers := onlinePeers
+		targetAddrs := onlineHostAddrs
+		if rec.TTL == 0 {
+			targetPeers = goodbyePeers
+			targetAddrs = goodbyeHostAddrs
+		}
+
+		switch rec.Type {
+		case typePTR:
+			if recName == svcNorm {
+				inst, _, err := decodeDNSName(rec.RData, 0)
+				if err == nil && inst != "" {
+					key := normalizeDNSName(inst)
+					if key != selfInst {
+						ensurePeer(targetPeers, key, inst)
+					}
+				}
+			}
+		case typeSRV:
+			if strings.HasSuffix(recName, "."+svcNorm) && recName != selfInst {
+				port, host, err := decodeSRVRData(rec.RData)
+				if err == nil {
+					p := ensurePeer(targetPeers, recName, rec.Name)
+					p.Port = port
+					p.Hostname = strings.TrimSuffix(host, ".")
+				}
+			}
+		case typeTXT:
+			if strings.HasSuffix(recName, "."+svcNorm) && recName != selfInst {
+				p := ensurePeer(targetPeers, recName, rec.Name)
+				for k, v := range decodeTXTRData(rec.RData) {
+					p.TXT[k] = v
+				}
+			}
+		case typeA:
+			if len(rec.RData) == 4 {
+				var a4 [4]byte
+				copy(a4[:], rec.RData)
+				targetAddrs[recName] = appendUniqueAddr(targetAddrs[recName], netip.AddrFrom4(a4))
+			}
+		case typeAAAA:
+			if len(rec.RData) == 16 {
+				var a16 [16]byte
+				copy(a16[:], rec.RData)
+				targetAddrs[recName] = appendUniqueAddr(targetAddrs[recName], netip.AddrFrom16(a16))
+			}
+		}
+	}
+
+	emittedOnline := make(map[string]bool)
+	if len(onlinePeers) > 0 {
+		keys := make([]string, 0, len(onlinePeers))
+		for k := range onlinePeers {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			p := onlinePeers[k]
+			if p.Port == 0 {
+				continue
+			}
+			if addrs, ok := onlineHostAddrs[normalizeDNSName(p.Hostname)]; ok {
+				p.Addrs = append([]netip.Addr(nil), addrs...)
+			}
+			emittedOnline[k] = true
+			cb(PeerEvent{Online: true, Peer: *p})
+		}
+	}
+
+	if len(goodbyePeers) > 0 {
+		keys := make([]string, 0, len(goodbyePeers))
+		for k := range goodbyePeers {
+			if emittedOnline[k] {
+				continue
+			}
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			p := goodbyePeers[k]
+			if addrs, ok := goodbyeHostAddrs[normalizeDNSName(p.Hostname)]; ok {
+				p.Addrs = append([]netip.Addr(nil), addrs...)
+			}
+			cb(PeerEvent{Online: false, Peer: *p})
 		}
 	}
 }

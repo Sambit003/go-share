@@ -80,3 +80,46 @@ func TestBrokerCloseDrainsSubscribersSafely(t *testing.T) {
 	}
 	cancel3()
 }
+
+func TestBrokerPresenceAndMeshEventTypes(t *testing.T) {
+	wantTypes := map[string]string{
+		"TypeDeviceConnected":    TypeDeviceConnected,
+		"TypeDeviceDisconnected": TypeDeviceDisconnected,
+		"TypeDeviceUpdated":      TypeDeviceUpdated,
+		"TypeDeviceFileOffer":    TypeDeviceFileOffer,
+		"TypeMeshPeerOffline":    TypeMeshPeerOffline,
+		"TypeMeshPeerUpdated":    TypeMeshPeerUpdated,
+		"TypeDropUploading":      TypeDropUploading,
+	}
+	expected := map[string]string{
+		"TypeDeviceConnected":    "device.connected",
+		"TypeDeviceDisconnected": "device.disconnected",
+		"TypeDeviceUpdated":      "device.updated",
+		"TypeDeviceFileOffer":    "device.file_offer",
+		"TypeMeshPeerOffline":    "mesh.peer_offline",
+		"TypeMeshPeerUpdated":    "mesh.peer_updated",
+		"TypeDropUploading":      "drop.uploading",
+	}
+	for k, want := range expected {
+		if got := wantTypes[k]; got != want {
+			t.Fatalf("%s = %q, want %q", k, got, want)
+		}
+	}
+
+	b := NewBroker()
+	defer b.Close()
+	ch, cancel := b.Subscribe("u1")
+	defer cancel()
+
+	for _, evType := range []string{TypeDeviceConnected, TypeDeviceFileOffer, TypeMeshPeerOffline, TypeMeshPeerUpdated, TypeDropUploading} {
+		b.Publish(Event{Type: evType, UserID: "u1"})
+		select {
+		case got := <-ch:
+			if got.Type != evType {
+				t.Fatalf("got event %q, want %q", got.Type, evType)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for event %q", evType)
+		}
+	}
+}

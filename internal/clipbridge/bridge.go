@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"io"
 	"sync"
 	"time"
 )
@@ -193,6 +194,9 @@ func (b *Bridge) Run(ctx context.Context) error {
 	}
 	b.mu.Unlock()
 	defer func() {
+		if closer, ok := b.adapter.(io.Closer); ok {
+			_ = closer.Close()
+		}
 		b.mu.Lock()
 		b.running = false
 		b.mu.Unlock()

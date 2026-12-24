@@ -992,3 +992,111 @@ func TestMDNSQUUnicastSourceValidationAndMulticastRateLimit(t *testing.T) {
 		t.Fatalf("expected 2nd multicast reply after 1s throttle window elapsed, got %d (all=%v)", mcastCount, mockConn.sentAddrs())
 	}
 }
+
+func TestResponderPassivePeerEventsOnlineGoodbyeAndSelfFilter(t *testing.T) {
+	mockConn := newMockMDNSPacketConn()
+	target := &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}
+
+	eventsCh := make(chan PeerEvent, 16)
+	resp, err := newResponder(ServiceConfig{
+		InstanceName: "Local-Node",
+		ServiceType:  DefaultServiceType,
+		Hostname:     "goshare-local",
+		Port:         8443,
+		IPs:          []netip.Addr{netip.MustParseAddr("192.168.1.10")},
+		TXT:          map[string]string{"node_id": "self-node-1", "tls": "true"},
+		TTL:          120,
+		OnPeerEvent: func(ev PeerEvent) {
+			eventsCh <- ev
+		},
+	}, mockConn, target)
+	if err != nil {
+		t.Fatalf("newResponder: %v", err)
+	}
+	resp.startupAnnounceDelays = nil
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := resp.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer resp.Close()
+
+	// Helper to build a raw unsolicited mDNS announcement/goodbye for a peer.
+	buildPeerPacket := func(inst, host string, port uint16, ip netip.Addr, txt map[string]string, ttl uint32) []byte {
+		ptrData, _ := encodeDNSName(inst + "._goshare._tcp.local")
+		srvData, _ := encodeSRVRData(0, 0, port, host)
+		txtData := encodeTXTRData(txt)
+		rt, addrData := encodeAddrRData(ip)
+		wire, err := encodeDNSMessage(dnsMessage{
+			Flags: flagResponseAA,
+			Answers: []dnsRecord{
+				{Name: "_goshare._tcp.local", Type: typePTR, Class: classIN, TTL: ttl, RData: ptrData},
+				{Name: inst + "._goshare._tcp.local", Type: typeSRV, Class: classIN, TTL: ttl, RData: srvData},
+				{Name: inst + "._goshare._tcp.local", Type: typeTXT, Class: classIN, TTL: ttl, RData: txtData},
+				{Name: host, Type: rt, Class: classIN, TTL: ttl, RData: addrData},
+			},
+		})
+		if err != nil {
+			t.Fatalf("encodeDNSMessage: %v", err)
+		}
+		return wire
+	}
+
+	src := &net.UDPAddr{IP: net.IPv4(192, 168, 1, 22), Port: 5353}
+
+	// 1. Self announcement must be filtered out.
+	mockConn.in <- mockInboundPkt{
+		data: buildPeerPacket("Local-Node", "goshare-local.local", 8443, netip.MustParseAddr("192.168.1.10"), map[string]string{"node_id": "self-node-1"}, 120),
+		src:  src,
+	}
+
+	// 2. Remote peer unsolicited startup announcement (TTL=120) -> Online=true.
+	mockConn.in <- mockInboundPkt{
+		data: buildPeerPacket("Studio-Mac", "goshare-studio.local", 8443, netip.MustParseAddr("192.168.1.22"), map[string]string{"node_id": "remote-mac-1", "node_name": "Studio Mac", "tls": "true"}, 120),
+		src:  src,
+	}
+
+	select {
+	case ev := <-eventsCh:
+		if !ev.Online || ev.Peer.TXT["node_id"] != "remote-mac-1" || ev.Peer.Port != 8443 || len(ev.Peer.Addrs) != 1 || ev.Peer.Addrs[0].String() != "192.168.1.22" {
+			t.Fatalf("unexpected passive online event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for passive online PeerEvent")
+	}
+
+	// 3. Remote peer RFC 6762 goodbye (TTL=0) -> Online=false.
+	mockConn.in <- mockInboundPkt{
+		data: buildPeerPacket("Studio-Mac", "goshare-studio.local", 8443, netip.MustParseAddr("192.168.1.22"), map[string]string{"node_id": "remote-mac-1"}, 0),
+		src:  src,
+	}
+
+	select {
+	case ev := <-eventsCh:
+		if ev.Online || ev.Peer.TXT["node_id"] != "remote-mac-1" {
+			t.Fatalf("unexpected passive goodbye event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for passive goodbye PeerEvent")
+	}
+
+	// 4. SetOnPeerEvent replaces callback dynamically.
+	var replaced atomic.Bool
+	resp.SetOnPeerEvent(func(ev PeerEvent) {
+		if ev.Online && ev.Peer.TXT["node_id"] == "remote-mac-2" {
+			replaced.Store(true)
+		}
+	})
+	mockConn.in <- mockInboundPkt{
+		data: buildPeerPacket("Mini-Mac", "goshare-mini.local", 8443, netip.MustParseAddr("192.168.1.23"), map[string]string{"node_id": "remote-mac-2"}, 120),
+		src:  src,
+	}
+	deadline := time.Now().Add(time.Second)
+	for !replaced.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !replaced.Load() {
+		t.Fatal("expected dynamically registered SetOnPeerEvent callback to fire")
+	}
+}

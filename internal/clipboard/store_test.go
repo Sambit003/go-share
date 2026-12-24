@@ -136,3 +136,44 @@ func TestClipboardHistoryImagesPinClassifyAndWipeTombstone(t *testing.T) {
 		t.Fatalf("expected stale gossip dropped after wipe tombstone, got snip=%+v ignored=%v err=%v", staleSnip, ignored, err)
 	}
 }
+
+func TestClipboardOriginDeviceNamePreservedAcrossOperations(t *testing.T) {
+	st, err := NewStore()
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	st.SetClock(func() time.Time { return now })
+
+	snip, err := st.SetWithOrigin("u1", "copied from mac", 5*time.Minute, "node-mac", "MacBook Pro")
+	if err != nil {
+		t.Fatalf("SetWithOrigin: %v", err)
+	}
+	if snip.OriginNodeID != "node-mac" || snip.OriginDeviceName != "MacBook Pro" {
+		t.Fatalf("unexpected origin metadata on SetWithOrigin: %+v", snip)
+	}
+
+	got, err := st.Get("u1")
+	if err != nil || got.OriginDeviceName != "MacBook Pro" {
+		t.Fatalf("Get lost OriginDeviceName: got=%+v err=%v", got, err)
+	}
+
+	items, err := st.List("u1")
+	if err != nil || len(items) != 1 || items[0].OriginDeviceName != "MacBook Pro" {
+		t.Fatalf("List lost OriginDeviceName: items=%+v err=%v", items, err)
+	}
+
+	// Dedup promotion with newer timestamp updates OriginDeviceName
+	now = now.Add(10 * time.Second)
+	promoted, deduped, err := st.SetItem("u1", SetInput{
+		Kind:             KindText,
+		Text:             "copied from mac",
+		TTL:              5 * time.Minute,
+		OriginNodeID:     "node-mac",
+		OriginDeviceName: "iPhone · Safari",
+		UpdatedAtMs:      now.UnixMilli(),
+	})
+	if err != nil || !deduped || promoted.OriginDeviceName != "iPhone · Safari" {
+		t.Fatalf("dedup promotion did not update OriginDeviceName: promoted=%+v deduped=%v err=%v", promoted, deduped, err)
+	}
+}

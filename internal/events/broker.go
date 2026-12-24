@@ -12,10 +12,17 @@ const (
 	TypeFileUpdated          = "file.updated"
 	TypeFileDeleted          = "file.deleted"
 	TypeDropReceived         = "drop.received"
+	TypeDropUploading        = "drop.uploading"
 	TypeMeshPeerOnline       = "mesh.peer_online"
+	TypeMeshPeerOffline      = "mesh.peer_offline"
+	TypeMeshPeerUpdated      = "mesh.peer_updated"
 	TypeMeshTransferProgress = "mesh.transfer_progress"
 	TypeMeshBeam             = "mesh.beam"
 	TypeClipboardUpdated     = "clipboard.updated"
+	TypeDeviceConnected      = "device.connected"
+	TypeDeviceDisconnected   = "device.disconnected"
+	TypeDeviceUpdated        = "device.updated"
+	TypeDeviceFileOffer      = "device.file_offer"
 )
 
 // Event represents a real-time notification pushed to connected SSE clients.

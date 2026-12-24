@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -301,4 +302,165 @@ func TestPeerRegistryHTTPProbeMarksPairedPeerOnlineWhenMDNSBlocked(t *testing.T)
 	if len(peers) != 1 || peers[0].Online || !peers[0].Paired {
 		t.Fatalf("expected paired peer to transition to offline (retained), got %+v", peers)
 	}
+}
+
+func TestPeerRegistryPassiveEventsOfflineAndUpdatedHooks(t *testing.T) {
+	signer, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner: %v", err)
+	}
+	self := BuildLocalNodeInfo(signer, "Laptop", "goshare-laptop", []string{"https://192.168.1.10:8443"}, true)
+	reg := NewPeerRegistry(self, nil)
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	reg.SetClock(func() time.Time { return now })
+
+	var (
+		mu      sync.Mutex
+		online  []NodeInfo
+		updated []NodeInfo
+		offline []NodeInfo
+	)
+	reg.SetOnPeerOnline(func(n NodeInfo) {
+		mu.Lock()
+		online = append(online, n)
+		mu.Unlock()
+	})
+	reg.SetOnPeerUpdated(func(n NodeInfo) {
+		mu.Lock()
+		updated = append(updated, n)
+		mu.Unlock()
+	})
+	reg.SetOnPeerOffline(func(n NodeInfo) {
+		mu.Lock()
+		offline = append(offline, n)
+		mu.Unlock()
+	})
+
+	// 1. Passive online announcement triggers onPeerOnline immediately.
+	peerA := mdns.DiscoveredPeer{
+		InstanceName: "Go-Share (MacMini)",
+		Hostname:     "goshare-macmini.local",
+		Port:         8443,
+		Addrs:        []netip.Addr{netip.MustParseAddr("192.168.1.30")},
+		TXT: map[string]string{
+			"node_id":   "macmini-id-1",
+			"node_name": "MacMini",
+			"os":        "darwin",
+			"arch":      "arm64",
+			"version":   "0.4.0",
+			"tls":       "true",
+		},
+	}
+	reg.IngestPassiveEvent(mdns.PeerEvent{Online: true, Peer: peerA})
+
+	// Plain heartbeat with identical fields must NOT trigger onPeerUpdated.
+	now = now.Add(5 * time.Second)
+	reg.IngestPassiveEvent(mdns.PeerEvent{Online: true, Peer: peerA})
+
+	// 2. IP change while already online triggers onPeerUpdated (not duplicate onPeerOnline).
+	peerAUpdated := peerA
+	peerAUpdated.Addrs = []netip.Addr{netip.MustParseAddr("192.168.1.31")}
+	reg.IngestPassiveEvent(mdns.PeerEvent{Online: true, Peer: peerAUpdated})
+
+	// 3. Pairing change triggers onPeerUpdated.
+	reg.SetPaired("macmini-id-1", true)
+
+	// 4. Passive TTL=0 goodbye (with node_id) triggers onPeerOffline immediately.
+	reg.IngestPassiveEvent(mdns.PeerEvent{
+		Online: false,
+		Peer: mdns.DiscoveredPeer{
+			InstanceName: "Go-Share (MacMini)",
+			Hostname:     "goshare-macmini.local",
+			TXT:          map[string]string{"node_id": "macmini-id-1"},
+		},
+	})
+
+	// Duplicate goodbye while already offline must not double-fire onPeerOffline.
+	reg.IngestPassiveEvent(mdns.PeerEvent{
+		Online: false,
+		Peer: mdns.DiscoveredPeer{
+			Hostname: "goshare-macmini.local",
+		},
+	})
+
+	// 5. Re-announce brings it back online; PTR/SRV-only goodbye (no TXT node_id) also marks offline.
+	reg.IngestPassiveEvent(mdns.PeerEvent{Online: true, Peer: peerAUpdated})
+	reg.IngestPassiveEvent(mdns.PeerEvent{
+		Online: false,
+		Peer: mdns.DiscoveredPeer{
+			InstanceName: "Go-Share (MacMini)",
+			Hostname:     "goshare-macmini.local",
+		},
+	})
+
+	// 6. Re-announce and expire via MarkStaleOffline -> also fires onPeerOffline.
+	reg.IngestPassiveEvent(mdns.PeerEvent{Online: true, Peer: peerAUpdated})
+	now = now.Add(DefaultPeerTTL + time.Second)
+	if changed := reg.MarkStaleOffline(DefaultPeerTTL); changed != 1 {
+		t.Fatalf("expected MarkStaleOffline to transition 1 peer, got %d", changed)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(online) != 3 {
+		t.Fatalf("expected 3 online transitions, got %d", len(online))
+	}
+	if len(updated) != 2 {
+		t.Fatalf("expected 2 updated transitions (IP change + SetPaired), got %d: %+v", len(updated), updated)
+	}
+	if len(offline) != 3 {
+		t.Fatalf("expected 3 offline transitions (TXT goodbye + hostname goodbye + TTL expiry), got %d", len(offline))
+	}
+}
+
+func TestPeerRegistryScanNowAndConcurrentHooksRace(t *testing.T) {
+	signer, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner: %v", err)
+	}
+	self := BuildLocalNodeInfo(signer, "Host", "goshare-host", []string{"https://192.168.1.5:8443"}, true)
+	reg := NewPeerRegistry(self, nil)
+	reg.SetBrowseFunc(func(ctx context.Context, serviceType string, timeout time.Duration) ([]mdns.DiscoveredPeer, error) {
+		return []mdns.DiscoveredPeer{{
+			InstanceName: "Peer-1",
+			Hostname:     "goshare-p1.local",
+			Port:         8443,
+			Addrs:        []netip.Addr{netip.MustParseAddr("192.168.1.88")},
+			TXT:          map[string]string{"node_id": "p1", "node_name": "Peer-1", "tls": "true"},
+		}}, nil
+	})
+
+	// Verify hooks can safely call reg.ListPeers() without deadlock.
+	reg.SetOnPeerOnline(func(_ NodeInfo) { _ = reg.ListPeers() })
+	reg.SetOnPeerUpdated(func(_ NodeInfo) { _ = reg.ListPeers() })
+	reg.SetOnPeerOffline(func(_ NodeInfo) { _ = reg.ListPeers() })
+
+	if err := reg.ScanNow(context.Background()); err != nil {
+		t.Fatalf("ScanNow: %v", err)
+	}
+	if peers := reg.ListPeers(); len(peers) != 1 || !peers[0].Online {
+		t.Fatalf("expected 1 online peer after ScanNow, got %+v", peers)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				reg.IngestPassiveEvent(mdns.PeerEvent{
+					Online: j%2 == 0,
+					Peer: mdns.DiscoveredPeer{
+						InstanceName: "Peer-1",
+						Hostname:     "goshare-p1.local",
+						Port:         8443,
+						Addrs:        []netip.Addr{netip.MustParseAddr("192.168.1.88")},
+						TXT:          map[string]string{"node_id": "p1", "version": "0.4." + string(rune('0'+(j%5)))},
+					},
+				})
+				_ = reg.ListPeers()
+			}
+		}(i)
+	}
+	wg.Wait()
 }

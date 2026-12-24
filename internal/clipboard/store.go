@@ -49,9 +49,10 @@ type Snippet struct {
 	Text         string    `json:"text,omitempty"`
 	Data         []byte    `json:"-"`
 	Size         int       `json:"size"`
-	SHA256       string    `json:"sha256"`
-	OriginNodeID string    `json:"origin_node_id,omitempty"`
-	Seq          uint64    `json:"seq"`
+	SHA256           string    `json:"sha256"`
+	OriginNodeID     string    `json:"origin_node_id,omitempty"`
+	OriginDeviceName string    `json:"origin_device_name,omitempty"`
+	Seq              uint64    `json:"seq"`
 	UpdatedAtMs  int64     `json:"updated_at_ms"`
 	CreatedAt    time.Time `json:"created_at"`
 	ExpiresAt    time.Time `json:"expires_at"`
@@ -64,9 +65,10 @@ type SetInput struct {
 	MimeType       string
 	Text           string
 	Data           []byte
-	TTL            time.Duration
-	OriginNodeID   string
-	UpdatedAtMs    int64
+	TTL              time.Duration
+	OriginNodeID     string
+	OriginDeviceName string
+	UpdatedAtMs      int64
 	Seq            uint64
 	ForceSensitive bool
 }
@@ -77,9 +79,10 @@ type encryptedEntry struct {
 	mimeType     string
 	category     string
 	sensitive    bool
-	pinned       bool
-	originNodeID string
-	sha256       string
+	pinned           bool
+	originNodeID     string
+	originDeviceName string
+	sha256           string
 	size         int
 	seq          uint64
 	updatedAtMs  int64
@@ -219,6 +222,18 @@ func (s *Store) Set(ownerID, text string, ttl time.Duration, originNodeID string
 	return snip, err
 }
 
+// SetWithOrigin encrypts and stores a text snippet in RAM tagged with both origin node ID and device name.
+func (s *Store) SetWithOrigin(ownerID, text string, ttl time.Duration, originNodeID, originDeviceName string) (*Snippet, error) {
+	snip, _, err := s.SetItem(ownerID, SetInput{
+		Kind:             KindText,
+		Text:             text,
+		TTL:              ttl,
+		OriginNodeID:     originNodeID,
+		OriginDeviceName: originDeviceName,
+	})
+	return snip, err
+}
+
 // SetItem encrypts and inserts a text or image item into the user's RAM history ring.
 // Returns (snippet, ignoredOrDeduped, err).
 func (s *Store) SetItem(ownerID string, in SetInput) (*Snippet, bool, error) {
@@ -343,6 +358,13 @@ func (s *Store) SetItem(ownerID string, in SetInput) (*Snippet, bool, error) {
 			}
 			if updatedMs > existing.updatedAtMs {
 				existing.updatedAtMs = updatedMs
+				if dn := strings.TrimSpace(in.OriginDeviceName); dn != "" {
+					existing.originDeviceName = dn
+				}
+			} else if existing.originDeviceName == "" {
+				if dn := strings.TrimSpace(in.OriginDeviceName); dn != "" {
+					existing.originDeviceName = dn
+				}
 			}
 			newExp := now.Add(ttl)
 			if newExp.After(existing.expiresAt) {
@@ -373,9 +395,10 @@ func (s *Store) SetItem(ownerID string, in SetInput) (*Snippet, bool, error) {
 		mimeType:     mimeType,
 		category:     category,
 		sensitive:    sensitive,
-		pinned:       false,
-		originNodeID: in.OriginNodeID,
-		sha256:       hashHex,
+		pinned:           false,
+		originNodeID:     in.OriginNodeID,
+		originDeviceName: strings.TrimSpace(in.OriginDeviceName),
+		sha256:           hashHex,
 		size:         len(plain),
 		seq:          seq,
 		updatedAtMs:  updatedMs,
@@ -405,9 +428,10 @@ func (s *Store) entryToSnippet(e *encryptedEntry, text string, data []byte) *Sni
 		Text:         text,
 		Data:         data,
 		Size:         e.size,
-		SHA256:       e.sha256,
-		OriginNodeID: e.originNodeID,
-		Seq:          e.seq,
+		SHA256:           e.sha256,
+		OriginNodeID:     e.originNodeID,
+		OriginDeviceName: e.originDeviceName,
+		Seq:              e.seq,
 		UpdatedAtMs:  e.updatedAtMs,
 		CreatedAt:    e.createdAt,
 		ExpiresAt:    e.expiresAt,
