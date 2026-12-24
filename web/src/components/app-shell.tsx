@@ -12,11 +12,13 @@ import {
   FileText,
   FolderOpen,
   HardDrive,
+  HelpCircle,
   Inbox,
   Lock,
   LogOut,
   Moon,
   Network,
+  Play,
   Radio,
   RefreshCw,
   Search,
@@ -31,7 +33,9 @@ import { AdminDrawer } from "@/components/admin-drawer";
 import { BrandLogo, BrandWordmark } from "@/components/brand-logo";
 import { ConnectPhoneDialog } from "@/components/connect-phone-dialog";
 import { ConnectedDevicesPopover } from "@/components/connected-devices-popover";
+import { ProductTour } from "@/components/product-tour";
 import { useAuth, useMesh, useSecurityUX, useSSE, useUploads } from "@/components/providers";
+import { QuickGuideDialog } from "@/components/quick-guide-dialog";
 import { PasswordInput, VaultLockScreen } from "@/components/security-dialogs";
 import { SetupWizard } from "@/components/setup-wizard";
 import { SidebarPhoneSection } from "@/components/sidebar-phone-card";
@@ -50,6 +54,7 @@ import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, FileRecord, StorageSummary } from "@/lib/api";
 import { formatFolderDisplay } from "@/lib/folder-labels";
+import { friendlyErrorMessage } from "@/lib/friendly-error";
 import { isSafeHTTPURL } from "@/lib/preview";
 import { cn, formatBytes } from "@/lib/utils";
 
@@ -65,11 +70,11 @@ const NAV_ITEMS = [
 
 const PALETTE_NAV_ITEMS = [
   { href: "/drop", label: "Drop & Nearby Devices", icon: Inbox },
-  { href: "/", label: "Vault (Encrypted Files)", icon: FolderOpen },
-  { href: "/clipboard", label: "Universal Clipboard", icon: Clipboard },
-  { href: "/room", label: "Broadcast Room", icon: Radio },
-  { href: "/nodes", label: "LAN Mesh Nodes", icon: Network },
-  { href: "/security", label: "Admin / Security & Audit", icon: ShieldCheck },
+  { href: "/", label: "My Files (Vault)", icon: FolderOpen },
+  { href: "/clipboard", label: "Shared Clipboard", icon: Clipboard },
+  { href: "/room", label: "Live Room", icon: Radio },
+  { href: "/nodes", label: "My Devices", icon: Network },
+  { href: "/security", label: "Settings & Security", icon: ShieldCheck },
 ] as const;
 
 function preferredNodeURL(urls?: string[]): string {
@@ -159,7 +164,7 @@ function AuthGate() {
       loginWithTokens(res.user, res.tokens, res.sudo_token);
       toast.success(`Signed in as ${res.user.email}`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Authentication failed";
+      const msg = friendlyErrorMessage(err, "Couldn't sign you in. Please check your email and password.", "auth");
       setFormError(msg);
       toast.error(msg);
     } finally {
@@ -213,9 +218,17 @@ function AuthGate() {
             </p>
             <p className="text-muted-foreground">
               {localhostURL
-                ? "This cached page loaded offline, and the .local mDNS hostname is not resolving right now. Open Go-Share via localhost or your LAN IP, or restart 'go-share serve'."
-                : "This cached page loaded offline. Verify 'go-share serve' is running and reachable."}
+                ? "Can't reach this device over its Wi-Fi name right now. Try opening localhost on this computer, use its network address, or make sure Go-Share is still running."
+                : "Can't reach Go-Share right now. Make sure it's still running and you're on the same Wi-Fi."}
             </p>
+            {localhostURL && (
+              <details className="text-[11px] text-muted-foreground">
+                <summary className="cursor-pointer hover:text-foreground">Technical details</summary>
+                <p className="mt-1 font-mono">
+                  mDNS .local name failed to resolve; restart &apos;go-share serve&apos;.
+                </p>
+              </details>
+            )}
             <div className="flex flex-wrap items-center gap-2 pt-0.5">
               {localhostURL && (
                 <a
@@ -421,14 +434,14 @@ function AuthGate() {
               href="/drop"
               className="inline-flex min-h-[40px] items-center px-1.5 font-medium text-foreground underline underline-offset-4"
             >
-              Quick-Drop PIN
+              Drop with PIN
             </Link>
             <span aria-hidden="true">·</span>
             <Link
               href="/room"
               className="inline-flex min-h-[40px] items-center px-1.5 font-medium text-foreground underline underline-offset-4"
             >
-              Broadcast Room
+              Live Room
             </Link>
           </div>
           {showTrustLink && (
@@ -438,7 +451,7 @@ function AuthGate() {
                 href={trustHref}
                 className="inline-flex min-h-[40px] items-center px-1.5 font-medium text-foreground underline underline-offset-4"
               >
-                Trust this server (Install CA)
+                Turn on private HTTPS (1-time setup)
               </a>
             </div>
           )}
@@ -450,7 +463,7 @@ function AuthGate() {
 
 interface PaletteEntry {
   id: string;
-  group: "Navigate" | "Files" | "LAN Nodes" | "Actions";
+  group: "Navigate" | "Files" | "Nearby Devices" | "Actions";
   label: string;
   meta?: string;
   online?: boolean;
@@ -464,12 +477,14 @@ const CommandPalette = React.memo(function CommandPalette({
   onToggleTheme,
   onOpenAdmin,
   onOpenConnectPhone,
+  onOpenHelp,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onToggleTheme: () => void;
   onOpenAdmin: () => void;
   onOpenConnectPhone: () => void;
+  onOpenHelp: () => void;
 }) {
   const { user, logout } = useAuth();
   const { peers, refreshPeers } = useMesh();
@@ -544,7 +559,7 @@ const CommandPalette = React.memo(function CommandPalette({
         const target = preferredNodeURL(p.urls);
         items.push({
           id: `peer:${p.node_id}`,
-          group: "LAN Nodes",
+          group: "Nearby Devices",
           label: display,
           meta: target || p.hostname,
           online: p.online,
@@ -561,14 +576,28 @@ const CommandPalette = React.memo(function CommandPalette({
       actions.push({
         id: "act:connect-phone",
         group: "Actions",
-        label: "Connect Phone (1-Scan QR)",
+        label: "Connect Phone (QR Scan)",
         icon: <Smartphone className="h-4 w-4 text-muted-foreground" />,
         run: onOpenConnectPhone,
       });
       actions.push({
+        id: "act:start-tour",
+        group: "Actions",
+        label: "Start 45-Second Product Tour",
+        icon: <Play className="h-4 w-4 text-muted-foreground" />,
+        run: () => window.dispatchEvent(new Event("goshare:start-tour")),
+      });
+      actions.push({
+        id: "act:quick-guide",
+        group: "Actions",
+        label: "Quick Tour & Help",
+        icon: <HelpCircle className="h-4 w-4 text-muted-foreground" />,
+        run: onOpenHelp,
+      });
+      actions.push({
         id: "act:admin-drawer",
         group: "Actions",
-        label: "Open Admin & Security Drawer",
+        label: "Open Settings & Security",
         icon: <ShieldCheck className="h-4 w-4 text-muted-foreground" />,
         run: onOpenAdmin,
       });
@@ -577,7 +606,7 @@ const CommandPalette = React.memo(function CommandPalette({
       {
         id: "act:privacy",
         group: "Actions",
-        label: privacyMode ? "Disable Privacy / Screen-Share Mode" : "Enable Privacy / Screen-Share Mode",
+        label: privacyMode ? "Show Private Details" : "Hide Private Details",
         meta: "⇧⌘P",
         icon: privacyMode ? (
           <Eye className="h-4 w-4 text-amber-500" />
@@ -592,7 +621,7 @@ const CommandPalette = React.memo(function CommandPalette({
       {
         id: "act:theme",
         group: "Actions",
-        label: resolvedTheme === "dark" ? "Switch to Light Mode (Bone)" : "Switch to Dark Mode (Obsidian)",
+        label: resolvedTheme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode",
         icon:
           resolvedTheme === "dark" ? (
             <Sun className="h-4 w-4 text-muted-foreground" />
@@ -604,11 +633,11 @@ const CommandPalette = React.memo(function CommandPalette({
       {
         id: "act:refresh-mesh",
         group: "Actions",
-        label: "Refresh LAN Mesh Peers",
+        label: "Refresh Nearby Devices",
         icon: <RefreshCw className="h-4 w-4 text-muted-foreground" />,
         run: () => {
           void refreshPeers();
-          toast.success("Refreshed LAN mesh peers");
+          toast.success("Refreshed nearby devices");
         },
       }
     );
@@ -617,7 +646,7 @@ const CommandPalette = React.memo(function CommandPalette({
         {
           id: "act:lock",
           group: "Actions",
-          label: "Lock Vault",
+          label: "Lock App",
           meta: "⇧⌘L",
           icon: <Lock className="h-4 w-4 text-foreground" />,
           run: lockVault,
@@ -647,6 +676,7 @@ const CommandPalette = React.memo(function CommandPalette({
     onToggleTheme,
     onOpenAdmin,
     onOpenConnectPhone,
+    onOpenHelp,
     refreshPeers,
     user,
     logout,
@@ -685,7 +715,7 @@ const CommandPalette = React.memo(function CommandPalette({
             autoFocus
             type="text"
             enterKeyHint="go"
-            placeholder="Jump to Drop, Vault, Clipboard, Room, Mesh, or action..."
+            placeholder="Jump to Drop, Files, Clipboard, Room, Devices..."
             value={cmdQuery}
             onChange={(e) => setCmdQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -786,6 +816,7 @@ export function AppShell({
   const [cmdOpen, setCmdOpen] = React.useState(false);
   const [adminOpen, setAdminOpen] = React.useState(false);
   const [connectPhoneOpen, setConnectPhoneOpen] = React.useState(false);
+  const [helpOpen, setHelpOpen] = React.useState(false);
   const [wizardActive, setWizardActive] = React.useState(false);
   const [storage, setStorage] = React.useState<StorageSummary | null>(null);
   const [isOnline, setIsOnline] = React.useState(true);
@@ -826,16 +857,19 @@ export function AppShell({
     }
   }, [user, setupStatus?.needs_setup]);
 
-  // Allow any child page/component (e.g. Empty Vault or NearbyDevicesStrip) to open Connect Phone or Admin Drawer
+  // Allow any child page/component (e.g. Empty Vault or NearbyDevicesStrip) to open Connect Phone, Admin Drawer, or Quick Help
   React.useEffect(() => {
     if (typeof window === "undefined") return;
     const onOpenPhone = () => setConnectPhoneOpen(true);
     const onOpenAdmin = () => setAdminOpen(true);
+    const onOpenHelp = () => setHelpOpen(true);
     window.addEventListener("goshare:open-connect-phone", onOpenPhone);
     window.addEventListener("goshare:open-admin-drawer", onOpenAdmin);
+    window.addEventListener("goshare:open-help", onOpenHelp);
     return () => {
       window.removeEventListener("goshare:open-connect-phone", onOpenPhone);
       window.removeEventListener("goshare:open-admin-drawer", onOpenAdmin);
+      window.removeEventListener("goshare:open-help", onOpenHelp);
     };
   }, []);
 
@@ -955,6 +989,13 @@ export function AppShell({
               <Link
                 key={item.href}
                 href={item.href}
+                data-tour={
+                  item.href === "/drop"
+                    ? "nav-drop"
+                    : item.href === "/clipboard"
+                    ? "nav-clipboard"
+                    : undefined
+                }
                 className={cn(
                   "flex select-none items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98] [-webkit-touch-callout:none]",
                   active
@@ -988,7 +1029,7 @@ export function AppShell({
                     "shrink-0 font-mono text-[10px] font-medium",
                     sseStatus === "connected" ? "text-signal-ink" : "text-amber-600 dark:text-amber-400"
                   )}
-                  title={sseStatus === "connected" ? "Live mesh connected" : "Reconnecting..."}
+                  title={sseStatus === "connected" ? "Connected live" : "Reconnecting..."}
                 >
                   {sseStatus === "connected" ? "Live" : "Offline"}
                 </span>
@@ -1022,16 +1063,28 @@ export function AppShell({
           )}
 
           {user && (
-            <button
-              type="button"
-              onClick={() => setAdminOpen(true)}
-              className="flex w-full items-center justify-between rounded-md px-1.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary/60 hover:text-foreground active:scale-[0.98]"
-            >
-              <span className="flex items-center gap-1.5">
-                <ShieldCheck className="h-3.5 w-3.5 text-muted-foreground" />
-                {isAdmin ? "Admin & Security" : "Settings & Trust"}
-              </span>
-            </button>
+            <div className="space-y-0.5">
+              <button
+                type="button"
+                onClick={() => setHelpOpen(true)}
+                className="flex w-full items-center justify-between rounded-md px-1.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary/60 hover:text-foreground active:scale-[0.98]"
+              >
+                <span className="flex items-center gap-1.5">
+                  <HelpCircle className="h-3.5 w-3.5 text-muted-foreground" />
+                  Quick Tour &amp; Help
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setAdminOpen(true)}
+                className="flex w-full items-center justify-between rounded-md px-1.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary/60 hover:text-foreground active:scale-[0.98]"
+              >
+                <span className="flex items-center gap-1.5">
+                  <ShieldCheck className="h-3.5 w-3.5 text-muted-foreground" />
+                  {isAdmin ? "Settings & Security" : "Settings & Device Setup"}
+                </span>
+              </button>
+            </div>
           )}
         </div>
       </aside>
@@ -1050,7 +1103,7 @@ export function AppShell({
               className="hidden h-8 w-52 items-center justify-between rounded-md border border-border/80 bg-secondary/40 px-2.5 text-xs text-muted-foreground transition-[background-color,border-color,transform] duration-150 ease-out-quint hover:bg-secondary/80 active:scale-[0.98] sm:flex md:w-64"
             >
               <span className="flex min-w-0 items-center gap-2 truncate">
-                <Search className="h-3.5 w-3.5 shrink-0" /> <span className="truncate">Search vault, rooms, mesh...</span>
+                <Search className="h-3.5 w-3.5 shrink-0" /> <span className="truncate">Search files, rooms, devices...</span>
               </span>
               <kbd className="shrink-0 rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
                 ⌘K
@@ -1088,11 +1141,14 @@ export function AppShell({
 
             {user ? (
               <>
-                <ConnectedDevicesPopover className="lg:hidden" onConnectPhone={() => setConnectPhoneOpen(true)} />
+                <div data-tour="connect-phone-mobile" className="lg:hidden">
+                  <ConnectedDevicesPopover onConnectPhone={() => setConnectPhoneOpen(true)} />
+                </div>
 
                 <Button
                   variant="outline"
                   size="sm"
+                  data-tour="connect-phone-mobile"
                   className="hidden h-8 shrink-0 gap-1.5 text-xs sm:inline-flex lg:hidden"
                   onClick={() => setConnectPhoneOpen(true)}
                 >
@@ -1105,8 +1161,8 @@ export function AppShell({
                   size="icon"
                   className="hidden h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground lg:inline-flex"
                   onClick={() => setAdminOpen(true)}
-                  title={isAdmin ? "Admin & Security Drawer" : "Settings & Device Trust"}
-                  aria-label={isAdmin ? "Open Admin & Security" : "Open Settings & Device Trust"}
+                  title={isAdmin ? "Settings & Security" : "Settings & Device Setup"}
+                  aria-label={isAdmin ? "Open Settings & Security" : "Open Settings & Device Setup"}
                 >
                   <ShieldCheck className="h-4 w-4" />
                 </Button>
@@ -1117,6 +1173,7 @@ export function AppShell({
                     <Button
                       variant="ghost"
                       size="icon"
+                      data-tour="account-menu"
                       className="h-10 w-10 shrink-0 rounded-full border border-border/70 bg-secondary/50 text-foreground sm:h-8 sm:w-8"
                       title="Account & Security"
                       aria-label="Account & Security menu"
@@ -1140,6 +1197,9 @@ export function AppShell({
                     <DropdownMenuItem onClick={() => setConnectPhoneOpen(true)}>
                       <Smartphone className="h-3.5 w-3.5 text-muted-foreground" /> Connect Phone
                     </DropdownMenuItem>
+                    <DropdownMenuItem onClick={() => setHelpOpen(true)}>
+                      <HelpCircle className="h-3.5 w-3.5 text-muted-foreground" /> Quick Tour &amp; Help
+                    </DropdownMenuItem>
                     <DropdownMenuItem
                       onClick={() => {
                         togglePrivacyMode();
@@ -1147,17 +1207,17 @@ export function AppShell({
                       }}
                     >
                       {privacyMode ? <Eye className="h-3.5 w-3.5 text-amber-500" /> : <EyeOff className="h-3.5 w-3.5 text-muted-foreground" />}
-                      <span>{privacyMode ? "Disable Privacy Mask" : "Privacy Mask"}</span>
+                      <span>{privacyMode ? "Show Private Details" : "Hide Private Details"}</span>
                       <span className="ml-auto font-mono text-[10px] text-muted-foreground">⇧⌘P</span>
                     </DropdownMenuItem>
                     <DropdownMenuItem onClick={lockVault}>
                       <Lock className="h-3.5 w-3.5 text-muted-foreground" />
-                      <span>Lock Vault</span>
+                      <span>Lock App</span>
                       <span className="ml-auto font-mono text-[10px] text-muted-foreground">⇧⌘L</span>
                     </DropdownMenuItem>
                     <DropdownMenuItem onClick={toggleTheme}>
                       {isDark ? <Sun className="h-3.5 w-3.5 text-muted-foreground" /> : <Moon className="h-3.5 w-3.5 text-muted-foreground" />}
-                      <span>{isDark ? "Light Theme (Bone)" : "Dark Theme (Obsidian)"}</span>
+                      <span>{isDark ? "Light Mode" : "Dark Mode"}</span>
                     </DropdownMenuItem>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem className="text-destructive focus:text-destructive" onClick={logout}>
@@ -1234,6 +1294,13 @@ export function AppShell({
               <Link
                 key={item.href}
                 href={item.href}
+                data-tour={
+                  item.href === "/drop"
+                    ? "nav-drop"
+                    : item.href === "/clipboard"
+                    ? "nav-clipboard"
+                    : undefined
+                }
                 className={cn(
                   "relative flex min-h-[48px] select-none flex-col items-center justify-center gap-0.5 rounded-lg px-1 py-1.5 text-[11px] font-medium transition-[transform,color] duration-150 ease-out-quint active:scale-[0.94] [-webkit-touch-callout:none]",
                   active ? "text-foreground" : "text-muted-foreground"
@@ -1254,7 +1321,7 @@ export function AppShell({
               )}
             >
               <ShieldCheck className={cn("h-5 w-5", adminOpen && "stroke-[2.25]")} />
-              <span className="truncate">{isAdmin ? "Admin" : "Trust"}</span>
+              <span className="truncate">{isAdmin ? "Settings" : "Setup"}</span>
             </button>
           )}
         </div>
@@ -1266,6 +1333,12 @@ export function AppShell({
         <>
           <AdminDrawer open={adminOpen} onOpenChange={setAdminOpen} />
           <ConnectPhoneDialog open={connectPhoneOpen} onOpenChange={setConnectPhoneOpen} />
+          <QuickGuideDialog
+            open={helpOpen}
+            onOpenChange={setHelpOpen}
+            onConnectPhone={() => setConnectPhoneOpen(true)}
+          />
+          <ProductTour enabled={!vaultLocked} />
         </>
       )}
 
@@ -1275,6 +1348,7 @@ export function AppShell({
         onToggleTheme={toggleTheme}
         onOpenAdmin={() => setAdminOpen(true)}
         onOpenConnectPhone={() => setConnectPhoneOpen(true)}
+        onOpenHelp={() => setHelpOpen(true)}
       />
     </div>
   );

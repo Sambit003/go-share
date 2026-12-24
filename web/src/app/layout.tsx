@@ -5,7 +5,7 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "Go-Share — Private File Sharing for Your Own Network",
   description:
-    "Share gigabytes across the room without touching the cloud. Post-quantum encrypted LAN vault, Quick Drop, WebDAV drive, and volatile RAM clipboard.",
+    "Share large files privately over your own Wi-Fi — no cloud, no account needed for guests. Encrypted storage, instant drops, and a shared clipboard.",
   manifest: "/manifest.webmanifest",
   icons: {
     icon: "/icon.svg",

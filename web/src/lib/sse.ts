@@ -110,12 +110,14 @@ export function useEventStream(
 
         const dev = getOrCreateClientDeviceInfo();
         const qs = new URLSearchParams({
-          access_token: activeToken,
           device_id: dev.deviceId,
           device_name: dev.deviceName,
           platform: dev.platform,
         });
-        const source = new EventSource(`/api/v1/events?${qs.toString()}`);
+        // Authenticate cleanly via the HttpOnly goshare_access cookie (never place JWTs in query strings).
+        const source = new EventSource(`/api/v1/events?${qs.toString()}`, {
+          withCredentials: true,
+        });
         es = source;
 
         source.addEventListener("connected", () => {

@@ -111,22 +111,22 @@ export function TlsUpgradeBanner({
         </div>
         <div className="min-w-0 flex-1 space-y-2">
           <div>
-            <p className="text-xs font-semibold text-foreground">Upgrade to Green-Padlock HTTPS</p>
+            <p className="text-xs font-semibold text-foreground">Turn on Private HTTPS</p>
             <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-              Install your local Root CA once for Hybrid Post-Quantum TLS 1.3, live Camera QR scanning, SHA-384 Photo
-              Backup dedup, and 1-tap image clipboard sync.
+              A quick one-time setup unlocks camera QR scanning, skip-duplicate photo backup, and 1-tap clipboard
+              paste.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 pt-0.5">
-            <Button size="sm" className="h-9 gap-1.5 text-xs sm:h-7" asChild>
+            <Button size="sm" className="min-h-[44px] gap-1.5 text-xs sm:min-h-0 sm:h-7" asChild>
               <a href={href}>
                 <Lock className="h-3 w-3" />
                 {isCoarsePointer ? (
-                  <span>Install Phone Profile (/trust)</span>
+                  <span>Set Up on Phone</span>
                 ) : (
                   <>
-                    <span className="sm:hidden">Install Phone Profile (/trust)</span>
-                    <span className="hidden sm:inline">Enable HTTPS Trust</span>
+                    <span className="sm:hidden">Set Up on Phone</span>
+                    <span className="hidden sm:inline">Turn On Private HTTPS</span>
                   </>
                 )}
               </a>
@@ -179,15 +179,15 @@ export function SecureContextPrompt({
         </div>
         <div className="min-w-0 flex-1 space-y-2.5">
           <div>
-            <p className="text-xs font-semibold text-foreground">{feature} requires HTTPS</p>
+            <p className="text-xs font-semibold text-foreground">Private HTTPS needed for {feature}</p>
             <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
               {description ||
-                "Browsers only unlock camera, Web Crypto, and clipboard access on a trusted HTTPS origin. Trust this server's local Root CA once to enable it."}
+                "Your browser only allows camera, photo duplicate-checking, and 1-tap clipboard on a private HTTPS connection. Complete the quick one-time setup to turn it on."}
             </p>
           </div>
-          <Button size="sm" className="h-9 gap-1.5 text-xs sm:h-8" asChild>
+          <Button size="sm" className="min-h-[44px] gap-1.5 text-xs sm:min-h-0 sm:h-8" asChild>
             <a href={href}>
-              <ShieldCheck className="h-3.5 w-3.5" /> Enable HTTPS Trust
+              <ShieldCheck className="h-3.5 w-3.5" /> Set Up Private HTTPS
             </a>
           </Button>
         </div>
