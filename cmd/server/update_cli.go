@@ -257,7 +257,7 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 	cleanupStaged = false
 	installSp.Stop()
 
-	fmt.Fprintf(out, "  %s Updated %s to %s\n", ui.SignalBold("✓"), ui.Bold(termui.Sanitize(opts.exePath)), ui.SignalBold(rel.TagName))
+	fmt.Fprintf(out, "  %s Updated %s to %s\n", ui.SignalBold("✓"), ui.Bold(termui.Sanitize(opts.exePath)), ui.SignalBold(termui.Sanitize(rel.TagName)))
 	return nil
 }
 

@@ -363,7 +363,7 @@ func runClipboardBridgeWithUI(
 		if errUI.Caps.IsTTY {
 			errUI.WarningBox(label, err.Error())
 		} else {
-			fmt.Fprintf(errUI.Out, "%s warning: %v\n", label, err)
+			fmt.Fprintf(errUI.Out, "%s warning: %s\n", termui.Sanitize(label), termui.Sanitize(err.Error()))
 		}
 		outMu.Unlock()
 	}

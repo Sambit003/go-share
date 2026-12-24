@@ -448,3 +448,67 @@ func TestSelectTLSAndMDNSIPsExcludesBridgeAndTailnetByDefault(t *testing.T) {
 		t.Fatalf("expected PUBLIC_BASE_URL IP in TLS IPs, got %v", pubTLS)
 	}
 }
+
+func TestRenderConnectionCardSanitizesRemoteMetadataPreservingBrandSGR(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("TERM_PROGRAM", "")
+	t.Setenv("COLUMNS", "140")
+
+	details := nodeRuntimeDetails{
+		Info: &mesh.NodeInfo{
+			NodeID: "node\x1b]0;pwn\x07\x1b[2J\rid",
+			Name:   "evil\x1b]0;pwn\x07\x1b[31mSPOOF\x1b[0m\x1b[2J\rnode",
+			OS:     "linux\x1b[2J",
+			Arch:   "amd64\r",
+		},
+		PortalURL:       "https://192.168.0.129:8443/\x1b]0;pwn\x07\x1b[2J\rportal",
+		MDNSURL:         "https://evil.local:8443/\x1b]0;pwn\x07",
+		LocalURL:        "https://127.0.0.1:8443/\x1b[2J",
+		TrustURL:        "http://192.168.0.129:8080/trust\rspoof",
+		TLSMode:         "auto",
+		PQCProfile:      "hybrid\x1b[2J",
+		CASHA256:        "abcdef0123456789\x1b]0;pwn\x07",
+		WANMode:         "overlay\x1b[31m\r",
+		QuickPIN:        "482910",
+		QuickVerifyCode: "A1B2\x1b]0;pwn\x07\x1b[2J\r-C3D4",
+	}
+	maliciousQRURL := "https://192.168.0.129:8443/\x1b]0;pwn\x07\x1b[2J\rqr"
+
+	var buf bytes.Buffer
+	if err := renderConnectionCard(&buf, "Go-Share\x1b]0;pwn\x07\r Card", maliciousQRURL, details, qr.TerminalCompact, true); err != nil {
+		t.Fatalf("renderConnectionCard: %v", err)
+	}
+	out := buf.String()
+
+	// All injected OSC, non-SGR CSI, remote SGR spoof (\x1b[31m), BEL, and CR must be stripped.
+	for _, forbidden := range []string{"\x1b]0;", "pwn", "\x07", "\x1b[2J", "\x1b[31m", "\r"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("renderConnectionCard leaked forbidden sequence %q:\n%q", forbidden, out)
+		}
+	}
+	// Legitimate Brand Book v0.3.3 SGR styling must still be present (Bold, Zinc 245, Signal 36).
+	for _, wantSGR := range []string{"\x1b[1m", "\x1b[38;5;245m", "\x1b[38;5;36m"} {
+		if !strings.Contains(out, wantSGR) {
+			t.Fatalf("renderConnectionCard lost legitimate Brand SGR %q:\n%q", wantSGR, out)
+		}
+	}
+	// Sanitized visible payload text should remain readable.
+	if !strings.Contains(out, "evilSPOOF node") {
+		t.Fatalf("expected sanitized node name in card output:\n%q", out)
+	}
+
+	// Also verify renderTSNetAuthQR strips OSC/CSI/CR from remote authURL while preserving SGR.
+	var tsBuf bytes.Buffer
+	t.Setenv("FORCE_COLOR", "1")
+	renderTSNetAuthQR(&tsBuf, "https://login.tailscale.com/a/\x1b]0;pwn\x07\x1b[2J\rabc", false, false, false)
+	tsOut := tsBuf.String()
+	for _, forbidden := range []string{"\x1b]0;", "pwn", "\x07", "\x1b[2J", "\r"} {
+		if strings.Contains(tsOut, forbidden) {
+			t.Fatalf("renderTSNetAuthQR leaked forbidden sequence %q:\n%q", forbidden, tsOut)
+		}
+	}
+	if !strings.Contains(tsOut, "\x1b[1m") || !strings.Contains(tsOut, "https://login.tailscale.com/a/ abc") {
+		t.Fatalf("renderTSNetAuthQR missing sanitized URL or Brand Bold SGR:\n%q", tsOut)
+	}
+}

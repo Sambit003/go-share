@@ -237,7 +237,7 @@ func runWatch(args []string, out, errOut io.Writer) error {
 				if errUI.Caps.IsTTY {
 					errUI.WarningBox("watch sync", err.Error())
 				} else {
-					fmt.Fprintf(errOut, "watch sync warning: %v\n", err)
+					fmt.Fprintf(errOut, "watch sync warning: %s\n", termui.Sanitize(err.Error()))
 				}
 			}
 		}

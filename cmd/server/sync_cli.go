@@ -270,7 +270,7 @@ func runSync(args []string, out, errOut io.Writer) error {
 		if errUI.Caps.IsTTY {
 			errUI.WarningBox("sync pass", err.Error())
 		} else {
-			fmt.Fprintf(errOut, "sync pass warning: %v\n", err)
+			fmt.Fprintf(errOut, "sync pass warning: %s\n", termui.Sanitize(err.Error()))
 		}
 		outMu.Unlock()
 	}

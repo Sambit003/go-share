@@ -92,9 +92,9 @@ func runStatus(args []string, out, errOut io.Writer) error {
 			ui.KV(rows)
 			fmt.Fprintln(out)
 		} else {
-			fmt.Fprintf(out, "Go-Share Status: OFFLINE (%s)\n", details.TargetURL)
+			fmt.Fprintf(out, "Go-Share Status: OFFLINE (%s)\n", termui.Sanitize(details.TargetURL))
 			if details.ConfigPath != "" {
-				fmt.Fprintf(out, "Config:          %s\n", details.ConfigPath)
+				fmt.Fprintf(out, "Config:          %s\n", termui.Sanitize(details.ConfigPath))
 			}
 		}
 		ui.Hint("start the server with `go-share start` or `go-share serve`")
@@ -207,7 +207,7 @@ func runOpen(args []string, out, errOut io.Writer) error {
 		return errors.New("url must start with http:// or https://")
 	}
 	ui := termui.New(out)
-	fmt.Fprintf(out, "  %s Opening %s\n", ui.BrandMark(), ui.Bold(targetURL))
+	fmt.Fprintf(out, "  %s Opening %s\n", ui.BrandMark(), ui.Bold(termui.Sanitize(targetURL)))
 	return openBrowser(targetURL)
 }
 

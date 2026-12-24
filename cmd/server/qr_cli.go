@@ -383,8 +383,8 @@ func renderConnectionCard(out io.Writer, title, qrURL string, details nodeRuntim
 
 	infoLines := buildConnectionInfoLines(ui, title, qrURL, details)
 
-	// Side-by-side layout for compact/invert QR styles when viewport fits;
-	// auto-stacks on narrow terminals (< qrWidth + 40) or large/ascii styles.
+	// Side-by-side layout for compact/invert QR styles when the viewport fits both
+	// the QR matrix and the widest info line; auto-stacks otherwise or for large/ascii styles.
 	allowSideBySide := style == qr.TerminalCompact || style == qr.TerminalInvert
 	ui.SideBySideQR(qrLines, qrWidth, infoLines, allowSideBySide)
 	return nil
@@ -400,24 +400,27 @@ func buildConnectionInfoLines(ui *termui.Renderer, title, qrURL string, d nodeRu
 		subtitle = "Scan with any phone — no certificate install needed"
 	}
 
+	cleanTitle := termui.Sanitize(title)
+	cleanQRURL := termui.Sanitize(qrURL)
+
 	lines := []string{
-		ui.Bold(title),
+		ui.Bold(cleanTitle),
 		ui.Muted(subtitle),
 		ui.Rule(41),
 	}
 
 	if d.QuickPIN != "" {
-		pinDisplay := d.QuickPIN
+		pinDisplay := termui.Sanitize(d.QuickPIN)
 		if len(pinDisplay) == 6 {
 			pinDisplay = pinDisplay[:3] + " " + pinDisplay[3:]
 		}
 		var plate string
-		if d.QuickVerifyCode != "" {
+		if cleanVerify := termui.Sanitize(d.QuickVerifyCode); cleanVerify != "" {
 			plate = fmt.Sprintf(" %s  %s      %s  %s ",
 				ui.Muted("PIN"),
 				ui.SignalBold(pinDisplay),
 				ui.Muted("VERIFY"),
-				ui.Bold(d.QuickVerifyCode),
+				ui.Bold(cleanVerify),
 			)
 		} else {
 			plate = fmt.Sprintf(" %s  %s ", ui.Muted("PIN"), ui.SignalBold(pinDisplay))
@@ -425,7 +428,7 @@ func buildConnectionInfoLines(ui *termui.Renderer, title, qrURL string, d nodeRu
 		lines = append(lines, ui.Box([]string{plate})...)
 	}
 
-	lines = append(lines, label("QR URL", ui.Bold(qrURL)))
+	lines = append(lines, label("QR URL", ui.Bold(cleanQRURL)))
 
 	if d.QuickPIN != "" {
 		if !d.QuickExpiresAt.IsZero() {
@@ -440,26 +443,26 @@ func buildConnectionInfoLines(ui *termui.Renderer, title, qrURL string, d nodeRu
 		}
 		lines = append(lines, label("Scope", ui.Muted("Pure LAN only (--wan=off enforced)")))
 	}
-	if d.PortalURL != "" && d.PortalURL != qrURL {
-		lines = append(lines, label("Portal", d.PortalURL))
+	if cleanPortal := termui.Sanitize(d.PortalURL); cleanPortal != "" && cleanPortal != cleanQRURL {
+		lines = append(lines, label("Portal", cleanPortal))
 	}
-	if d.MDNSURL != "" && d.MDNSURL != qrURL {
-		lines = append(lines, label("mDNS", d.MDNSURL))
+	if cleanMDNS := termui.Sanitize(d.MDNSURL); cleanMDNS != "" && cleanMDNS != cleanQRURL {
+		lines = append(lines, label("mDNS", cleanMDNS))
 	}
-	if d.LocalURL != "" && d.LocalURL != qrURL {
-		lines = append(lines, label("Local", d.LocalURL))
+	if cleanLocal := termui.Sanitize(d.LocalURL); cleanLocal != "" && cleanLocal != cleanQRURL {
+		lines = append(lines, label("Local", cleanLocal))
 	}
-	if d.TrustURL != "" && d.TrustURL != qrURL {
-		lines = append(lines, label("Trust CA", d.TrustURL))
+	if cleanTrust := termui.Sanitize(d.TrustURL); cleanTrust != "" && cleanTrust != cleanQRURL {
+		lines = append(lines, label("Trust CA", cleanTrust))
 	}
 	if d.TLSMode != "" || d.PQCProfile != "" {
-		tlsMode := d.TLSMode
+		tlsMode := termui.Sanitize(d.TLSMode)
 		if tlsMode == "" {
 			tlsMode = "auto"
 		}
 		tlsDesc := tlsMode
-		if d.PQCProfile != "" {
-			tlsDesc = fmt.Sprintf("TLS 1.3 · %s · %s", tlsMode, d.PQCProfile)
+		if cleanPQC := termui.Sanitize(d.PQCProfile); cleanPQC != "" {
+			tlsDesc = fmt.Sprintf("TLS 1.3 · %s · %s", tlsMode, cleanPQC)
 		}
 		if strings.EqualFold(tlsMode, "auto") || strings.EqualFold(tlsMode, "custom") {
 			tlsDesc += "  " + ui.BadgeSignal("[VERIFIED]")
@@ -467,14 +470,18 @@ func buildConnectionInfoLines(ui *termui.Renderer, title, qrURL string, d nodeRu
 		lines = append(lines, label("Security", tlsDesc))
 	}
 	if d.CASHA256 != "" {
-		lines = append(lines, label("CA SHA256", tlsutil.FormatShortFingerprint(d.CASHA256)))
+		lines = append(lines, label("CA SHA256", termui.Sanitize(tlsutil.FormatShortFingerprint(d.CASHA256))))
 	}
-	if d.Info != nil && d.Info.Name != "" {
-		nodeVal := d.Info.Name
-		if d.Info.NodeID != "" {
-			nodeVal = fmt.Sprintf("%s (%s)", d.Info.Name, d.Info.NodeID)
+	if d.Info != nil {
+		cleanName := termui.Sanitize(d.Info.Name)
+		cleanNodeID := termui.Sanitize(d.Info.NodeID)
+		if cleanName != "" {
+			nodeVal := cleanName
+			if cleanNodeID != "" {
+				nodeVal = fmt.Sprintf("%s (%s)", cleanName, cleanNodeID)
+			}
+			lines = append(lines, label("Node", nodeVal))
 		}
-		lines = append(lines, label("Node", nodeVal))
 	}
 	if d.WANMode != "" || d.CompatLocalSend {
 		var modeParts []string
@@ -482,7 +489,7 @@ func buildConnectionInfoLines(ui *termui.Renderer, title, qrURL string, d nodeRu
 		case "", "off":
 			modeParts = append(modeParts, "Pure LAN (--wan=off)")
 		default:
-			modeParts = append(modeParts, fmt.Sprintf("WAN (%s)", d.WANMode))
+			modeParts = append(modeParts, fmt.Sprintf("WAN (%s)", termui.Sanitize(d.WANMode)))
 		}
 		if d.CompatLocalSend {
 			modeParts = append(modeParts, "LocalSend bridge")

@@ -261,6 +261,7 @@ func TestComponentsInjectionSafetyAndLayout(t *testing.T) {
 	r.Hint("Try " + payload)
 	r.WarningBox("SECURITY", payload)
 	r.ErrorBox(errors.New("boom "+payload), "fix "+payload)
+	r.ErrorWithHint(errors.New("boom2 " + payload + "\nhint: try " + payload))
 
 	out := buf.String()
 	if strings.Contains(out, "\x1b") {
@@ -323,6 +324,102 @@ func TestSideBySideQRAutoStackAndLeftPad(t *testing.T) {
 			}
 			if line != "" && !strings.HasPrefix(line, "  ") {
 				t.Fatalf("expected 2-space left pad, got: %q", line)
+			}
+		}
+	})
+
+	t.Run("wide terminal (120 cols) renders normal info lines side by side", func(t *testing.T) {
+		qr33 := []string{
+			"\x1b[38;5;16;48;5;231m" + strings.Repeat("█", 33) + "\x1b[0m",
+			"\x1b[38;5;16;48;5;231m" + strings.Repeat("▀", 33) + "\x1b[0m",
+		}
+		normalInfo := []string{
+			"Go-Share LAN Portal",
+			"QR URL      https://192.168.0.129:8443",
+		}
+		var buf bytes.Buffer
+		r := NewWithCaps(&buf, Caps{Profile: Profile256, Unicode: true, Width: 120})
+		r.SideBySideQR(qr33, 33, normalInfo, true)
+		out := buf.String()
+		if !strings.Contains(out, "\x1b[0m   Go-Share LAN Portal") {
+			t.Fatalf("expected side-by-side QR + info on 120-col terminal, got:\n%s", out)
+		}
+		if !strings.Contains(out, "\x1b[0m   QR URL      https://192.168.0.129:8443") {
+			t.Fatalf("expected second info line alongside QR on 120-col terminal, got:\n%s", out)
+		}
+	})
+
+	t.Run("long Quick Drop URL auto-stacks on 80-col and 100-col terminals without soft-wrapping QR", func(t *testing.T) {
+		const qrW = 37
+		qrRow := "\x1b[38;5;16;48;5;231m" + strings.Repeat("█", qrW) + "\x1b[0m"
+		longQR := []string{qrRow, qrRow, qrRow}
+		quickURL := "http://192.168.0.129:8080/quick?s=0123456789abcdef0123456789abcdef"
+		// 2 (leftPad) + 37 (qrW) + 3 (gutter) + 78 (VisibleWidth(infoLine)) = 120 > 80 and > 100
+		longInfo := []string{
+			"Go-Share Quick Drop (Zero-CA)",
+			"QR URL      " + quickURL,
+		}
+
+		for _, width := range []int{80, 100} {
+			var buf bytes.Buffer
+			r := NewWithCaps(&buf, Caps{Profile: Profile256, Unicode: true, Width: width})
+			r.SideBySideQR(longQR, qrW, longInfo, true)
+			out := buf.String()
+
+			// Full untruncated URL must be preserved.
+			if !strings.Contains(out, quickURL) {
+				t.Fatalf("width=%d: full URL must be preserved without truncation, got:\n%s", width, out)
+			}
+			// Info must be stacked above the QR matrix.
+			infoPos := strings.Index(out, "Go-Share Quick Drop (Zero-CA)")
+			qrPos := strings.Index(out, qrRow)
+			if infoPos < 0 || qrPos < 0 || infoPos > qrPos {
+				t.Fatalf("width=%d: expected stacked layout above QR (infoPos=%d, qrPos=%d):\n%s", width, infoPos, qrPos, out)
+			}
+			// Zero QR rows may carry trailing info text or exceed terminal width.
+			for _, line := range strings.Split(out, "\n") {
+				if strings.Contains(line, strings.Repeat("█", qrW)) {
+					if strings.Contains(line, "Go-Share") || strings.Contains(line, "QR URL") || strings.Contains(line, "   ") {
+						t.Fatalf("width=%d: QR line must not carry trailing info text: %q", width, line)
+					}
+					if vis := VisibleWidth(line); vis > width {
+						t.Fatalf("width=%d: QR row visible width %d exceeds terminal width: %q", width, vis, line)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("sanitizes OSC, CSI, and CR payloads in infoLines while preserving Brand SGR", func(t *testing.T) {
+		for _, width := range []int{120, 60} {
+			var buf bytes.Buffer
+			r := NewWithCaps(&buf, Caps{Profile: Profile256, Unicode: true, Width: width})
+			styledInfo := []string{
+				r.Bold("Go-Share") + " " + r.SignalBold("[VERIFIED]") + "\x1b]0;pwn\x07",
+				r.Muted("Node      ") + "peer\x1b[2J\rFAKE_OVERRIDE",
+			}
+			r.SideBySideQR(qrLines, 10, styledInfo, true)
+			out := buf.String()
+
+			// Dangerous OSC, CSI clear-screen, BEL, and CR must be completely stripped.
+			if strings.Contains(out, "\x1b]0;") || strings.Contains(out, "pwn") || strings.Contains(out, "\x07") {
+				t.Fatalf("width=%d: SideBySideQR leaked OSC payload: %q", width, out)
+			}
+			if strings.Contains(out, "\x1b[2J") {
+				t.Fatalf("width=%d: SideBySideQR leaked CSI payload: %q", width, out)
+			}
+			if strings.Contains(out, "\r") {
+				t.Fatalf("width=%d: SideBySideQR leaked CR byte: %q", width, out)
+			}
+			// Legitimate Brand Book SGR styles must remain intact.
+			if !strings.Contains(out, "\x1b[1mGo-Share\x1b[0m") {
+				t.Fatalf("width=%d: SideBySideQR stripped legitimate Bold SGR: %q", width, out)
+			}
+			if !strings.Contains(out, "\x1b[1m\x1b[38;5;36m[VERIFIED]\x1b[0m") {
+				t.Fatalf("width=%d: SideBySideQR stripped legitimate SignalBold SGR: %q", width, out)
+			}
+			if !strings.Contains(out, "\x1b[38;5;245mNode      \x1b[0m") {
+				t.Fatalf("width=%d: SideBySideQR stripped legitimate Muted SGR: %q", width, out)
 			}
 		}
 	})

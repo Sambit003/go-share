@@ -644,7 +644,7 @@ func renderTSNetAuthQR(w io.Writer, authURL string, noQR, detached, quiet bool) 
 		ui.Bold("Overlay Authentication Required"),
 		ui.Muted("Scan QR or open the URL below in your browser"),
 		ui.Rule(41),
-		fmt.Sprintf("%s  %s", ui.Muted("Auth URL"), ui.Bold(authURL)),
+		fmt.Sprintf("%s  %s", ui.Muted("Auth URL"), ui.Bold(termui.Sanitize(authURL))),
 	}
 	allowSideBySide := style == qr.TerminalCompact || style == qr.TerminalInvert
 	ui.SideBySideQR(lines, qrWidth, infoLines, allowSideBySide)

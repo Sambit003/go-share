@@ -504,9 +504,9 @@ func (r *Renderer) ErrorWithHint(err error) {
 	}
 	msg := err.Error()
 	if idx := strings.Index(strings.ToLower(msg), "\nhint:"); idx >= 0 {
-		mainMsg := strings.TrimSpace(msg[:idx])
+		mainMsg := strings.TrimSpace(Sanitize(msg[:idx]))
 		hintMsg := strings.TrimSpace(msg[idx+len("\nhint:"):])
-		fmt.Fprintf(r.Out, "  %s %s\n", r.DangerBold("error:"), Sanitize(mainMsg))
+		fmt.Fprintf(r.Out, "  %s %s\n", r.DangerBold("error:"), mainMsg)
 		r.Hint(hintMsg)
 		return
 	}
@@ -514,18 +514,39 @@ func (r *Renderer) ErrorWithHint(err error) {
 }
 
 // SideBySideQR renders a terminal QR matrix alongside infoLines when
-// allowSideBySide is true and the terminal is wide enough (Width >= qrWidth+40),
+// allowSideBySide is true and the terminal is wide enough for both the QR and
+// the widest sanitized info line (Width >= max(qrWidth+40, 2+qrWidth+3+maxInfoW)),
 // automatically stacking infoLines above qrLines on narrower viewports so the
-// QR never wraps or corrupts.
+// QR never soft-wraps or corrupts while keeping full URLs copyable.
+// Every info line is sanitized via sanitizePreservingSGR (preserving safe SGR
+// brand styling while stripping OSC, non-SGR CSI, and control characters).
 // Every non-empty line starts with two unstyled spaces ("  ") to prevent
 // column-0 background bleed in terminals such as Windows Terminal.
 func (r *Renderer) SideBySideQR(qrLines []string, qrWidth int, infoLines []string, allowSideBySide bool) {
-	const leftPad = "  "
-	sideBySide := allowSideBySide && qrWidth > 0 && r.Caps.Width >= qrWidth+40
+	const (
+		leftPad = "  "
+		gutter  = "   "
+	)
+
+	cleanInfo := make([]string, len(infoLines))
+	maxInfoW := 0
+	for i, line := range infoLines {
+		cl := sanitizePreservingSGR(line)
+		cleanInfo[i] = cl
+		if w := VisibleWidth(cl); w > maxInfoW {
+			maxInfoW = w
+		}
+	}
+
+	minSideBySide := qrWidth + 40
+	if need := len(leftPad) + qrWidth + len(gutter) + maxInfoW; need > minSideBySide {
+		minSideBySide = need
+	}
+	sideBySide := allowSideBySide && qrWidth > 0 && r.Caps.Width >= minSideBySide
 
 	if !sideBySide {
 		fmt.Fprintln(r.Out)
-		for _, line := range infoLines {
+		for _, line := range cleanInfo {
 			if line == "" {
 				fmt.Fprintln(r.Out)
 			} else {
@@ -541,14 +562,13 @@ func (r *Renderer) SideBySideQR(qrLines []string, qrWidth int, infoLines []strin
 	}
 
 	fmt.Fprintln(r.Out)
-	const gutter = "   "
 	totalRows := len(qrLines)
-	if len(infoLines) > totalRows {
-		totalRows = len(infoLines)
+	if len(cleanInfo) > totalRows {
+		totalRows = len(cleanInfo)
 	}
 	infoOffset := 0
-	if len(qrLines) > len(infoLines) {
-		infoOffset = (len(qrLines) - len(infoLines)) / 2
+	if len(qrLines) > len(cleanInfo) {
+		infoOffset = (len(qrLines) - len(cleanInfo)) / 2
 	}
 	blankLeft := strings.Repeat(" ", qrWidth)
 
@@ -558,8 +578,8 @@ func (r *Renderer) SideBySideQR(qrLines []string, qrWidth int, infoLines []strin
 			left = qrLines[row]
 		}
 		infoIdx := row - infoOffset
-		if infoIdx >= 0 && infoIdx < len(infoLines) && infoLines[infoIdx] != "" {
-			fmt.Fprintf(r.Out, "%s%s%s%s\n", leftPad, left, gutter, infoLines[infoIdx])
+		if infoIdx >= 0 && infoIdx < len(cleanInfo) && cleanInfo[infoIdx] != "" {
+			fmt.Fprintf(r.Out, "%s%s%s%s\n", leftPad, left, gutter, cleanInfo[infoIdx])
 		} else if row < len(qrLines) {
 			fmt.Fprintf(r.Out, "%s%s\n", leftPad, left)
 		} else {
