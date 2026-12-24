@@ -70,4 +70,99 @@ func TestConfigValidation(t *testing.T) {
 	if err := badS3.Validate(); err == nil {
 		t.Fatal("expected error for incomplete S3 config")
 	}
+
+	// MAX_UPLOAD_BYTES=0 (unlimited) must be accepted; negative must be rejected.
+	unlimited := base
+	unlimited.MaxUploadBytes = 0
+	if err := unlimited.Validate(); err != nil {
+		t.Fatalf("expected MAX_UPLOAD_BYTES=0 (unlimited) to be valid, got %v", err)
+	}
+	negUpload := base
+	negUpload.MaxUploadBytes = -1
+	if err := negUpload.Validate(); err == nil {
+		t.Fatal("expected negative MAX_UPLOAD_BYTES to fail validation")
+	}
+}
+
+func TestDefaultsMLDSA87LargeUploadAndDerivedAuditPath(t *testing.T) {
+	for _, k := range []string{
+		"APP_ENV", "JWT_ALG", "JWT_SECRET", "SIGNING_KEY_PATH",
+		"STORAGE_MASTER_KEY", "MAX_UPLOAD_BYTES", "AUDIT_LOG_PATH",
+		"DB_DRIVER", "DB_LOCAL_DIR", "TLS_CERTS_DIR", "STORAGE_DRIVER",
+	} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+
+	absStateDir := filepath.Join(t.TempDir(), "state")
+	t.Setenv("DB_LOCAL_DIR", absStateDir)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load with default MLDSA87 and no JWT_SECRET failed: %v", err)
+	}
+	if cfg.JWTAlg != "MLDSA87" {
+		t.Fatalf("expected default JWT_ALG=MLDSA87, got %q", cfg.JWTAlg)
+	}
+	if cfg.MaxUploadBytes != 10<<30 {
+		t.Fatalf("expected default MAX_UPLOAD_BYTES=10GiB (%d), got %d", int64(10<<30), cfg.MaxUploadBytes)
+	}
+	wantAudit := filepath.Join(filepath.Dir(absStateDir), "audit", "audit.jsonl")
+	if cfg.AuditLogPath != wantAudit {
+		t.Fatalf("expected derived AUDIT_LOG_PATH=%q, got %q", wantAudit, cfg.AuditLogPath)
+	}
+
+	// Explicit JWT_ALG=HS384 remains backward compatible and requires >=32-byte JWT_SECRET.
+	t.Setenv("JWT_ALG", "HS384")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected JWT_ALG=HS384 without JWT_SECRET to fail validation")
+	}
+	t.Setenv("JWT_SECRET", "custom-legacy-hs384-secret-at-least-32-bytes")
+	hsCfg, err := Load()
+	if err != nil || hsCfg.JWTAlg != "HS384" {
+		t.Fatalf("expected explicit JWT_ALG=HS384 to remain compatible, got cfg.JWTAlg=%q err=%v", hsCfg.JWTAlg, err)
+	}
+}
+
+func TestPlaceholderSecretsRejectedInProductionAndWarnedInDev(t *testing.T) {
+	placeholders := []struct {
+		name      string
+		jwtSecret string
+		masterKey string
+	}{
+		{"env.example JWT_SECRET", "change-me-to-a-strong-random-secret-at-least-32-chars", ""},
+		{"docker-compose JWT_SECRET", "replace-me-with-a-strong-random-32-char-secret-key", ""},
+		{"env.example STORAGE_MASTER_KEY", "", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+	}
+
+	for _, tc := range placeholders {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, k := range []string{"APP_ENV", "JWT_ALG", "JWT_SECRET", "STORAGE_MASTER_KEY"} {
+				t.Setenv(k, "")
+				_ = os.Unsetenv(k)
+			}
+			if tc.jwtSecret != "" {
+				t.Setenv("JWT_SECRET", tc.jwtSecret)
+			}
+			if tc.masterKey != "" {
+				t.Setenv("STORAGE_MASTER_KEY", tc.masterKey)
+			}
+
+			// Development mode: loads with warning.
+			t.Setenv("APP_ENV", "development")
+			devCfg, err := Load()
+			if err != nil {
+				t.Fatalf("expected development mode to warn (not fail), got %v", err)
+			}
+			if len(devCfg.PlaceholderSecretWarnings()) == 0 {
+				t.Fatal("expected PlaceholderSecretWarnings to report placeholder secret in development")
+			}
+
+			// Production mode: rejected.
+			t.Setenv("APP_ENV", "production")
+			if _, err := Load(); err == nil {
+				t.Fatal("expected APP_ENV=production to reject placeholder secret")
+			}
+		})
+	}
 }

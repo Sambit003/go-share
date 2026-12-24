@@ -2,6 +2,7 @@ package config
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -17,6 +18,23 @@ import (
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/tlsutil"
+)
+
+// DefaultMaxUploadBytes is the default per-upload size ceiling (10 GiB) for LAN appliance workloads.
+// Setting MAX_UPLOAD_BYTES=0 disables the upload size cap.
+const DefaultMaxUploadBytes int64 = 10 << 30
+
+var (
+	placeholderJWTSecrets = []string{
+		"change-me-to-a-strong-random-secret-at-least-32-chars",
+		"replace-me-with-a-strong-random-32-char-secret-key",
+	}
+	placeholderMasterKeyBytes = []byte{
+		0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+		0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+		0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+		0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+	}
 )
 
 // Config holds all validated runtime configuration for go-share.
@@ -138,6 +156,17 @@ func Load(envFiles ...string) (Config, error) {
 	if nodeName != "" && nodeName != "Go-Share" {
 		defaultInstance = "Go-Share (" + nodeName + ")"
 	}
+	tlsCertsDir := getEnv("TLS_CERTS_DIR", "./data/certs")
+	dbLocalDir := getEnv("DB_LOCAL_DIR", "./data/state")
+	defaultSigningKeyPath := "./data/certs/signing-mldsa87.key"
+	if filepath.IsAbs(tlsCertsDir) {
+		defaultSigningKeyPath = filepath.Join(filepath.Clean(tlsCertsDir), "signing-mldsa87.key")
+	}
+	defaultAuditLogPath := "./data/audit/audit.jsonl"
+	if filepath.IsAbs(dbLocalDir) {
+		defaultAuditLogPath = filepath.Join(filepath.Dir(filepath.Clean(dbLocalDir)), "audit", "audit.jsonl")
+	}
+
 	var err error
 	cfg := Config{
 		AppEnv:           getEnv("APP_ENV", "development"),
@@ -151,16 +180,16 @@ func Load(envFiles ...string) (Config, error) {
 		NodeName:         nodeName,
 		MDNSHostname:     getEnv("MDNS_HOSTNAME", mesh.DefaultMDNSHostname()),
 		MDNSInstanceName: getEnv("MDNS_INSTANCE_NAME", defaultInstance),
-		TLSCertsDir:      getEnv("TLS_CERTS_DIR", "./data/certs"),
+		TLSCertsDir:      tlsCertsDir,
 		TLSCertFile:      getEnv("TLS_CERT_FILE", ""),
 		TLSKeyFile:       getEnv("TLS_KEY_FILE", ""),
 		HTTPRedirectAddr: getEnv("HTTP_REDIRECT_ADDR", ""),
-		JWTAlg:           strings.ToUpper(getEnv("JWT_ALG", "HS384")),
+		JWTAlg:           strings.ToUpper(getEnv("JWT_ALG", "MLDSA87")),
 		JWTIssuer:        getEnv("JWT_ISSUER", "go-share"),
-		SigningKeyPath:   getEnv("SIGNING_KEY_PATH", "./data/certs/signing-mldsa87.key"),
-		AuditLogPath:     getEnv("AUDIT_LOG_PATH", "./data/audit/audit.jsonl"),
+		SigningKeyPath:   getEnv("SIGNING_KEY_PATH", defaultSigningKeyPath),
+		AuditLogPath:     getEnv("AUDIT_LOG_PATH", defaultAuditLogPath),
 		DBDriver:        strings.ToLower(getEnv("DB_DRIVER", "local")),
-		DBLocalDir:      getEnv("DB_LOCAL_DIR", "./data/state"),
+		DBLocalDir:      dbLocalDir,
 		DBLocalSync:     strings.ToLower(getEnv("DB_LOCAL_SYNC", "full")),
 		DBHost:          getEnv("DB_HOST", "localhost"),
 		DBPort:          getEnv("DB_PORT", "5432"),
@@ -185,7 +214,7 @@ func Load(envFiles ...string) (Config, error) {
 		}
 	}
 
-	if cfg.MaxUploadBytes, err = getEnvInt64("MAX_UPLOAD_BYTES", 100<<20); err != nil {
+	if cfg.MaxUploadBytes, err = getEnvInt64("MAX_UPLOAD_BYTES", DefaultMaxUploadBytes); err != nil {
 		return Config{}, err
 	}
 	if cfg.DefaultUserQuotaBytes, err = getEnvInt64("DEFAULT_USER_QUOTA_BYTES", 0); err != nil {
@@ -274,6 +303,25 @@ func Load(envFiles ...string) (Config, error) {
 	return cfg, nil
 }
 
+// PlaceholderSecretWarnings returns human-readable warnings if known example/template
+// secrets from .env.example or docker-compose.yml are configured.
+func (c Config) PlaceholderSecretWarnings() []string {
+	var warns []string
+	if len(c.JWTSecret) > 0 {
+		trimmed := strings.TrimSpace(string(c.JWTSecret))
+		for _, bad := range placeholderJWTSecrets {
+			if trimmed == bad {
+				warns = append(warns, "JWT_SECRET uses an example placeholder value")
+				break
+			}
+		}
+	}
+	if len(c.StorageMasterKey) == 32 && bytes.Equal(c.StorageMasterKey, placeholderMasterKeyBytes) {
+		warns = append(warns, "STORAGE_MASTER_KEY uses the example placeholder value (0123456789abcdef...)")
+	}
+	return warns
+}
+
 // Validate enforces invariants on the loaded configuration.
 func (c Config) Validate() error {
 	jwtAlg := strings.ToUpper(strings.TrimSpace(c.JWTAlg))
@@ -286,8 +334,13 @@ func (c Config) Validate() error {
 	if jwtAlg == "MLDSA87" && strings.TrimSpace(c.SigningKeyPath) == "" {
 		return errors.New("SIGNING_KEY_PATH is required when JWT_ALG=MLDSA87")
 	}
-	if c.MaxUploadBytes <= 0 {
-		return errors.New("MAX_UPLOAD_BYTES must be positive")
+	if strings.EqualFold(strings.TrimSpace(c.AppEnv), "production") {
+		if warns := c.PlaceholderSecretWarnings(); len(warns) > 0 {
+			return fmt.Errorf("refusing placeholder secret in production: %s (run `go-share init` to generate secure random secrets)", strings.Join(warns, "; "))
+		}
+	}
+	if c.MaxUploadBytes < 0 {
+		return errors.New("MAX_UPLOAD_BYTES must be non-negative (0 = unlimited)")
 	}
 	if c.JWTAccessTTL <= 0 || c.JWTRefreshTTL <= 0 {
 		return errors.New("JWT TTL durations must be positive")

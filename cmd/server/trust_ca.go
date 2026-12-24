@@ -245,14 +245,16 @@ func runTrustCA(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("trust-ca", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	var (
-		configPath string
-		caPath     string
-		remoteURL  string
-		printOnly  bool
+		configPath  string
+		caPath      string
+		remoteURL   string
+		systemStore bool
+		printOnly   bool
 	)
 	fs.StringVar(&configPath, "config", "", "Path to go-share.env configuration file")
 	fs.StringVar(&caPath, "ca", "", "Explicit path to a ca.crt PEM file")
 	fs.StringVar(&remoteURL, "url", "", "Download Root CA from a remote node's /ca.crt URL (e.g. http://192.168.0.105:8080/ca.crt)")
+	fs.BoolVar(&systemStore, "system", false, "On macOS, install machine-wide into /Library/Keychains/System.keychain (requires sudo) instead of user login.keychain-db")
 	fs.BoolVar(&printOnly, "print-only", false, "Only print CA fingerprint and OS install command without modifying trust store")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -345,13 +347,24 @@ func runTrustCA(args []string, out, errOut io.Writer) error {
 		fmt.Fprintln(out, "\nInstalled Go-Share Root CA into Windows Current User Trusted Root store (restart browser to apply).")
 		return nil
 	case "darwin":
-		cmd := exec.Command("sudo", "security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", "/Library/Keychains/System.keychain", caPath)
+		if macOSCertAlreadyTrusted(fp256, systemStore, runMacOSSecurityCmd) {
+			fmt.Fprintln(out, "\n✓ Root CA already trusted")
+			printFirefoxEnterpriseRootsNote(out)
+			return nil
+		}
+		homeDir, hErr := os.UserHomeDir()
+		if hErr != nil && !systemStore {
+			return fmt.Errorf("resolve user home directory for macOS login keychain: %w", hErr)
+		}
+		cmdName, cmdArgs, targetDesc := macOSTrustCommand(caPath, homeDir, systemStore)
+		cmd := exec.Command(cmdName, cmdArgs...)
 		cmd.Stdout = out
 		cmd.Stderr = errOut
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("macOS keychain install failed: %w", err)
 		}
-		fmt.Fprintln(out, "\nInstalled Go-Share Root CA into macOS System Keychain.")
+		fmt.Fprintf(out, "\nInstalled Go-Share Root CA into %s.\n", targetDesc)
+		printFirefoxEnterpriseRootsNote(out)
 		return nil
 	default:
 		dst := fmt.Sprintf("/usr/local/share/ca-certificates/go-share-%s.crt", fp256[:12])
@@ -367,9 +380,56 @@ func runTrustCA(args []string, out, errOut io.Writer) error {
 		if err := updCmd.Run(); err != nil {
 			return fmt.Errorf("linux update-ca-certificates failed: %w", err)
 		}
-		fmt.Fprintf(out, "\nInstalled Go-Share Root CA into %s and updated system certificates.\n", dst)
-		return nil
+	fmt.Fprintf(out, "\nInstalled Go-Share Root CA into %s and updated system certificates.\n", dst)
+	printFirefoxEnterpriseRootsNote(out)
+	return nil
 	}
+}
+
+func runMacOSSecurityCmd(args ...string) ([]byte, error) {
+	return exec.Command("security", args...).CombinedOutput()
+}
+
+func macOSCertAlreadyTrusted(fp256 string, systemStore bool, runSecurity func(args ...string) ([]byte, error)) bool {
+	want := strings.ToUpper(strings.TrimSpace(fp256))
+	if want == "" || runSecurity == nil {
+		return false
+	}
+	args := []string{"find-certificate", "-a", "-Z"}
+	if systemStore {
+		args = append(args, "/Library/Keychains/System.keychain")
+	}
+	out, err := runSecurity(args...)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		trimmed := strings.TrimSpace(line)
+		const prefix = "SHA-256 hash:"
+		if strings.HasPrefix(trimmed, prefix) {
+			got := strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(trimmed, prefix)))
+			if got == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func macOSTrustCommand(caPath, homeDir string, systemStore bool) (cmdName string, cmdArgs []string, targetDesc string) {
+	if systemStore {
+		return "sudo",
+			[]string{"security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", "/Library/Keychains/System.keychain", caPath},
+			"macOS System Keychain (/Library/Keychains/System.keychain)"
+	}
+	loginKeychain := filepath.Join(homeDir, "Library", "Keychains", "login.keychain-db")
+	return "security",
+		[]string{"add-trusted-cert", "-r", "trustRoot", "-k", loginKeychain, caPath},
+		fmt.Sprintf("macOS login keychain (%s; no sudo required)", loginKeychain)
+}
+
+func printFirefoxEnterpriseRootsNote(w io.Writer) {
+	fmt.Fprintln(w, "Note for Firefox users: open about:config and set security.enterprise_roots.enabled = true so Firefox trusts your OS Root CA store.")
 }
 
 func fetchRemoteCA(targetURL string) ([]byte, error) {

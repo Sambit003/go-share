@@ -232,6 +232,7 @@ func CORSMiddleware(allowedOrigins []string) Middleware {
 					w.Header().Set("Access-Control-Allow-Origin", "*")
 				} else if _, ok := originSet[origin]; ok {
 					w.Header().Set("Access-Control-Allow-Origin", origin)
+					w.Header().Set("Access-Control-Allow-Credentials", "true")
 					w.Header().Add("Vary", "Origin")
 				}
 				w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS")

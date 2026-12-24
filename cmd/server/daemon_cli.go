@@ -240,8 +240,30 @@ func resolveDaemonPaths(configPath string) (cfgFile string, cfg config.Config, h
 	return cfgFile, config.Config{}, false, filepath.Join(".", "data", "state", "go-share.pid"), filepath.Join(".", "data", "logs", "server.log")
 }
 
-func spawnDetachedServe(configPath, dataDir string, autoInit bool, logFileOverride string, noQR, noBanner, quiet bool, out, errOut io.Writer) error {
-	cfgFile, _, err := prepareServeConfig(configPath, dataDir, autoInit)
+func buildDetachedServeArgs(cfgFile, dataDir string, autoInit, autoInitExplicit, insecureHTTP bool, logFile string) []string {
+	childArgs := []string{"serve"}
+	if cfgFile != "" {
+		childArgs = append(childArgs, "--config", cfgFile)
+	}
+	if strings.TrimSpace(dataDir) != "" {
+		childArgs = append(childArgs, "--data-dir", dataDir)
+	}
+	if !autoInit {
+		childArgs = append(childArgs, "--auto-init=false")
+	} else if autoInitExplicit {
+		childArgs = append(childArgs, "--auto-init=true")
+	}
+	if insecureHTTP {
+		childArgs = append(childArgs, "--insecure-http")
+	}
+	if strings.TrimSpace(logFile) != "" {
+		childArgs = append(childArgs, "--log-file", logFile)
+	}
+	return childArgs
+}
+
+func spawnDetachedServe(configPath, dataDir string, autoInit, autoInitExplicit, insecureHTTP bool, logFileOverride string, noQR, noBanner, quiet bool, out, errOut io.Writer) error {
+	cfgFile, _, err := prepareServeConfigWithOptions(configPath, dataDir, autoInit, autoInitExplicit, insecureHTTP)
 	if err != nil {
 		return err
 	}
@@ -274,19 +296,7 @@ func spawnDetachedServe(configPath, dataDir string, autoInit bool, logFileOverri
 	if err != nil {
 		return fmt.Errorf("resolve executable path: %w", err)
 	}
-	childArgs := []string{"serve"}
-	if cfgFile != "" {
-		childArgs = append(childArgs, "--config", cfgFile)
-	}
-	if strings.TrimSpace(dataDir) != "" {
-		childArgs = append(childArgs, "--data-dir", dataDir)
-	}
-	if autoInit {
-		childArgs = append(childArgs, "--auto-init")
-	}
-	if strings.TrimSpace(logFile) != "" {
-		childArgs = append(childArgs, "--log-file", logFile)
-	}
+	childArgs := buildDetachedServeArgs(cfgFile, dataDir, autoInit, autoInitExplicit, insecureHTTP, logFile)
 
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {

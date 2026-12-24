@@ -4,6 +4,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"strconv"
 
 	"go-share/internal/domain"
@@ -11,9 +12,11 @@ import (
 )
 
 type shareHandler struct {
-	svc           *service.ShareService
-	logger        *slog.Logger
-	reachableURLs []string
+	svc            *service.ShareService
+	logger         *slog.Logger
+	publicBaseURL  string
+	trustedProxies []netip.Prefix
+	reachableURLs  func() []string
 }
 
 func (h *shareHandler) createLink(w http.ResponseWriter, r *http.Request) {
@@ -40,7 +43,7 @@ func (h *shareHandler) createLink(w http.ResponseWriter, r *http.Request) {
 		"link":      created.Link,
 		"token":     created.Token,
 		"url":       "/api/v1/s/" + created.Token,
-		"share_url": preferredShareBaseURL(r, h.reachableURLs) + "/s/" + created.Token,
+		"share_url": preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies) + "/s/" + created.Token,
 	})
 }
 

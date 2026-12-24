@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"strconv"
+	"time"
 
 	"go-share/internal/domain"
 	"go-share/internal/service"
@@ -75,7 +76,7 @@ func writeDomainError(w http.ResponseWriter, r *http.Request, logger *slog.Logge
 	case errors.Is(err, domain.ErrInvalidPassphrase):
 		writeError(w, r, http.StatusUnauthorized, "invalid_passphrase", "incorrect password or decryption passphrase", "")
 	case errors.Is(err, domain.ErrEncryptionDisabled):
-		writeError(w, r, http.StatusBadRequest, "encryption_disabled", "server-managed encryption is not enabled", "")
+		writeError(w, r, http.StatusBadRequest, "encryption_disabled", "server-managed encryption is not enabled; run `go-share init` or set STORAGE_MASTER_KEY to enable it", "")
 	case errors.Is(err, domain.ErrTooLarge):
 		writeError(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "file exceeds maximum allowed size", "")
 	case errors.Is(err, domain.ErrQuotaExceeded):
@@ -123,6 +124,10 @@ func streamMediaInline(w http.ResponseWriter, r *http.Request, logger *slog.Logg
 
 func streamWithDisposition(w http.ResponseWriter, r *http.Request, logger *slog.Logger, res *service.DownloadResult, dispType string) {
 	defer res.Reader.Close()
+
+	// Clear server WriteTimeout so multi-GB downloads over slower LAN/Wi-Fi links
+	// are not terminated mid-stream (client disconnects still cancel r.Context()).
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 
 	disposition := mime.FormatMediaType(dispType, map[string]string{"filename": res.File.Name})
 	if disposition == "" {

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,8 +17,10 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -139,18 +142,18 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, `go-share — Encrypted local-network-first file-sharing server
 
 Usage:
-  go-share [serve] [--config PATH] [--auto-init] [-d|--detach] [--quiet] [--no-qr] [--no-banner] [--log-file PATH]
-  go-share start    [--config PATH] [--auto-init] [--no-qr] [--no-banner] [--log-file PATH]
+  go-share [serve] [--config PATH] [--auto-init=true|false] [--insecure-http] [-d|--detach] [--quiet] [--no-qr] [--no-banner] [--log-file PATH]
+  go-share start    [--config PATH] [--auto-init=true|false] [--insecure-http] [--no-qr] [--no-banner] [--log-file PATH]
   go-share stop     [--config PATH] [--timeout 10s] [--force]
   go-share restart  [--config PATH] [--foreground] [--no-qr] [--no-banner] [--force]
   go-share logs     [-f|--follow] [-n 100] [--level info] [--grep TEXT] [--since 15m] [--json] [--url URL]
   go-share qr       [--trust] [--mdns] [--interface NAME] [--style compact|large|invert|ascii] [--no-banner] [--url URL] [--config PATH]
   go-share init     [--config PATH] [--data-dir PATH] [--http-addr ADDR] [--insecure-http] [--non-interactive] [--force]
-  go-share doctor   [--config PATH]
+  go-share doctor   [--config PATH] [--healthcheck] [--timeout 3s]
   go-share status   [--qr] [--trust] [--mdns] [--interface NAME] [--style compact|large|invert|ascii] [--url URL] [--config PATH]
   go-share open     [--url URL] [--config PATH]
   go-share tls      <enable|rotate-root> [--config PATH] [--https-addr :8443] [--redirect-addr :8080]
-  go-share trust-ca [--config PATH] [--ca PATH] [--url URL] [--print-only]
+  go-share trust-ca [--config PATH] [--ca PATH] [--url URL] [--system] [--print-only]
   go-share discover  [--timeout 2s] [--service _goshare._tcp]
   go-share mesh      <status|peers|pair|unpair|rotate-root> [--url URL] [--token JWT | --email E --password P]
   go-share send      <file-or-dir> (--to <node-name-or-url> | --all) [--token JWT | --email E --password P]
@@ -226,10 +229,20 @@ func runDoctor(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 
-	var configPath string
+	var (
+		configPath  string
+		healthcheck bool
+		timeout     time.Duration
+	)
 	fs.StringVar(&configPath, "config", "", "Path to configuration file")
+	fs.BoolVar(&healthcheck, "healthcheck", false, "Probe local /healthz over HTTP or HTTPS (trusting local CA) and exit 0 on 200 or 1 otherwise")
+	fs.DurationVar(&timeout, "timeout", 3*time.Second, "Timeout for --healthcheck HTTP probe")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	if healthcheck {
+		return runDoctorHealthcheck(configPath, timeout)
 	}
 
 	resolved := resolveExistingConfigPath(configPath)
@@ -245,6 +258,121 @@ func runDoctor(args []string, out, errOut io.Writer) error {
 	}
 	if !report.Healthy {
 		return errors.New("one or more health checks failed")
+	}
+	return nil
+}
+
+func runDoctorHealthcheck(configPath string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	resolved := resolveExistingConfigPath(configPath)
+	var (
+		cfg config.Config
+		err error
+	)
+	if resolved != "" {
+		cfg, err = config.Load(resolved)
+	} else {
+		cfg, err = config.Load()
+	}
+	if err != nil {
+		// Fall back to direct env/defaults so container healthchecks still probe the active listener
+		// even if an unrelated validation field is absent.
+		tlsMode, _ := tlsutil.ParseMode(os.Getenv("TLS_MODE"))
+		addr := strings.TrimSpace(os.Getenv("HTTP_ADDR"))
+		if addr == "" {
+			if tlsMode == tlsutil.ModeAuto || tlsMode == tlsutil.ModeCustom {
+				addr = ":8443"
+			} else {
+				addr = ":8080"
+			}
+		}
+		certsDir := strings.TrimSpace(os.Getenv("TLS_CERTS_DIR"))
+		if certsDir == "" {
+			certsDir = "./data/certs"
+		}
+		cfg = config.Config{
+			HTTPAddr:    addr,
+			BindMode:    strings.TrimSpace(os.Getenv("BIND_MODE")),
+			TLSMode:     tlsMode,
+			TLSCertsDir: certsDir,
+			TLSCertFile: strings.TrimSpace(os.Getenv("TLS_CERT_FILE")),
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return probeLocalHealthz(ctx, cfg, timeout)
+}
+
+func probeLocalHealthz(ctx context.Context, cfg config.Config, timeout time.Duration) error {
+	scheme := "http"
+	if cfg.TLSMode == tlsutil.ModeAuto || cfg.TLSMode == tlsutil.ModeCustom {
+		scheme = "https"
+	}
+	host := "127.0.0.1"
+	port := "8080"
+	if scheme == "https" {
+		port = "8443"
+	}
+	if h, p, err := net.SplitHostPort(strings.TrimSpace(cfg.HTTPAddr)); err == nil {
+		if h != "" && h != "0.0.0.0" && h != "::" {
+			host = strings.Trim(h, "[]")
+		}
+		if p != "" {
+			port = p
+		}
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.BindMode)), "interface:") {
+		if eps, err := lan.DiscoverEndpoints(); err == nil {
+			if bound, err := lan.ResolveBindAddr(cfg.HTTPAddr, cfg.BindMode, eps); err == nil {
+				if h, p, err := net.SplitHostPort(bound); err == nil && h != "" {
+					host = strings.Trim(h, "[]")
+					if p != "" {
+						port = p
+					}
+				}
+			}
+		}
+	}
+
+	targetURL := fmt.Sprintf("%s://%s/healthz", scheme, net.JoinHostPort(host, port))
+	tr := &http.Transport{Proxy: nil}
+	if scheme == "https" {
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if cfg.TLSMode == tlsutil.ModeAuto && strings.TrimSpace(cfg.TLSCertsDir) != "" {
+			if caPEM, rErr := os.ReadFile(filepath.Join(cfg.TLSCertsDir, "ca.crt")); rErr == nil {
+				pool.AppendCertsFromPEM(caPEM)
+			}
+		} else if cfg.TLSMode == tlsutil.ModeCustom && strings.TrimSpace(cfg.TLSCertFile) != "" {
+			if certPEM, rErr := os.ReadFile(cfg.TLSCertFile); rErr == nil {
+				pool.AppendCertsFromPEM(certPEM)
+			}
+		}
+		tr.TLSClientConfig = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    pool,
+		}
+	}
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("healthcheck %s failed: %w", targetURL, err)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthcheck %s returned HTTP %d", targetURL, resp.StatusCode)
 	}
 	return nil
 }
@@ -290,6 +418,8 @@ func runServe(args []string, out, errOut io.Writer) error {
 		configPath      string
 		dataDir         string
 		autoInit        bool
+		noAutoInit      bool
+		insecureHTTP    bool
 		detach          bool
 		quiet           bool
 		noQR            bool
@@ -299,7 +429,9 @@ func runServe(args []string, out, errOut io.Writer) error {
 	)
 	fs.StringVar(&configPath, "config", "", "Path to configuration file")
 	fs.StringVar(&dataDir, "data-dir", "", "Data directory used if --auto-init generates a config")
-	fs.BoolVar(&autoInit, "auto-init", false, "Automatically generate a secure default config if none exists")
+	fs.BoolVar(&autoInit, "auto-init", true, "Automatically generate a secure default config on first run if none exists")
+	fs.BoolVar(&noAutoInit, "no-auto-init", false, "Disable automatic first-run config generation (alias for --auto-init=false)")
+	fs.BoolVar(&insecureHTTP, "insecure-http", false, "Run over plain HTTP (TLS_MODE=off on :8080) instead of enforced HTTPS")
 	fs.BoolVar(&detach, "d", false, "Run server detached in the background (alias for --detach)")
 	fs.BoolVar(&detach, "detach", false, "Run server detached in the background")
 	fs.BoolVar(&quiet, "q", false, "Suppress terminal log output while still writing to the rotating log file")
@@ -312,11 +444,22 @@ func runServe(args []string, out, errOut io.Writer) error {
 		return err
 	}
 
-	if detach && !isDetachedChild() {
-		return spawnDetachedServe(configPath, dataDir, autoInit, logFileOverride, noQR, noBanner, quiet, out, errOut)
+	autoInitExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "auto-init" {
+			autoInitExplicit = true
+		}
+	})
+	if noAutoInit {
+		autoInit = false
+		autoInitExplicit = true
 	}
 
-	cfgFile, bootstrapCreated, err := prepareServeConfig(configPath, dataDir, autoInit)
+	if detach && !isDetachedChild() {
+		return spawnDetachedServe(configPath, dataDir, autoInit, autoInitExplicit, insecureHTTP, logFileOverride, noQR, noBanner, quiet, out, errOut)
+	}
+
+	cfgFile, bootstrapCreated, err := prepareServeConfigWithOptions(configPath, dataDir, autoInit, autoInitExplicit, insecureHTTP)
 	if err != nil {
 		return err
 	}
@@ -329,6 +472,13 @@ func runServe(args []string, out, errOut io.Writer) error {
 	cfg, err := config.Load(envFiles...)
 	if err != nil {
 		return formatConfigLoadError(cfgFile, err)
+	}
+	if insecureHTTP {
+		cfg.TLSMode = tlsutil.ModeOff
+		cfg.HTTPRedirectAddr = ""
+		if cfg.HTTPAddr == ":8443" && strings.TrimSpace(os.Getenv("HTTP_ADDR")) == "" {
+			cfg.HTTPAddr = ":8080"
+		}
 	}
 
 	detached := isDetachedChild()
@@ -387,6 +537,12 @@ func runServe(args []string, out, errOut io.Writer) error {
 		if permErr := bootstrap.CheckPermissions(cfgFile); errors.Is(permErr, bootstrap.ErrInsecurePermissions) {
 			logger.Warn("insecure configuration file permissions", "config_path", cfgFile, "warning", permErr.Error())
 		}
+	}
+	if warns := cfg.PlaceholderSecretWarnings(); len(warns) > 0 {
+		logger.Warn("WARNING: example placeholder secret detected (replace before production; run `go-share init`)",
+			"env", cfg.AppEnv,
+			"warnings", warns,
+		)
 	}
 
 	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -494,7 +650,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		return fmt.Errorf("initialize envelope cipher: %w", err)
 	}
 	if !envelope.HasMasterKey() {
-		logger.Warn("STORAGE_MASTER_KEY not configured; server-managed encryption is disabled")
+		logger.Warn("WARNING: STORAGE_MASTER_KEY is not configured; server-managed encryption is DISABLED (`go-share send` / managed uploads will fail with encryption_disabled). Run `go-share init` or set a 64-char hex STORAGE_MASTER_KEY.")
 	}
 
 	pqcSigner, err := crypto.LoadOrCreateMLDSASigner(cfg.SigningKeyPath, crypto.SignMLDSA87)
@@ -647,12 +803,32 @@ func runServe(args []string, out, errOut io.Writer) error {
 	reachableURLs := lan.ReachableURLsWithOptions(scheme, listenAddr, endpoints, cfg.PublicBaseURL, advOpts)
 	localNode := mesh.BuildLocalNodeInfo(pqcSigner, cfg.NodeName, cfg.MDNSHostname, reachableURLs, tlsConfig != nil)
 
-	// Start mDNS / DNS-SD LAN advertisement (degrades gracefully if UDP 5353 is blocked)
+	var (
+		liveReachableURLs atomic.Pointer[[]string]
+		liveLANEndpoints  atomic.Pointer[[]lan.Endpoint]
+	)
+	storeLiveURLs := func(urls []string) {
+		cp := append([]string(nil), urls...)
+		liveReachableURLs.Store(&cp)
+	}
+	storeLiveEndpoints := func(eps []lan.Endpoint) {
+		cp := append([]lan.Endpoint(nil), eps...)
+		liveLANEndpoints.Store(&cp)
+	}
+	storeLiveURLs(reachableURLs)
+	storeLiveEndpoints(endpoints)
+
+	// Start mDNS / DNS-SD LAN advertisement (degrades gracefully if UDP 5353 is blocked).
+	// Skip mDNS entirely when BIND_MODE=loopback so loopback-only nodes never advertise LAN IPs.
 	var (
 		mdnsAdv mdns.Advertiser
 		mdnsURL string
 	)
-	if cfg.MDNSEnabled {
+	bindLoopback := strings.EqualFold(strings.TrimSpace(cfg.BindMode), "loopback")
+	if cfg.MDNSEnabled && bindLoopback {
+		logger.Info("skipping mDNS advertisement in loopback bind mode", "bind_mode", cfg.BindMode)
+	}
+	if cfg.MDNSEnabled && !bindLoopback {
 		if port, ok := parsePortUint16(listenAddr); ok {
 			lanIPs := selectMDNSIPs(endpoints, listenAddr, advOpts)
 			pqcFPShort := localNode.SigningKeyFP
@@ -682,6 +858,9 @@ func runServe(args []string, out, errOut io.Writer) error {
 				logger.Warn("mDNS advertiser configuration skipped", "error", err)
 			} else if err := adv.Start(ctx); err != nil {
 				logger.Warn("mDNS multicast unavailable; continuing without .local advertisement", "error", err)
+				if runtime.GOOS == "darwin" && isLocalNetworkPermissionError(err) {
+					logger.Warn("macOS Local Network permission may be denied. Enable Go-Share / your terminal under System Settings -> Privacy & Security -> Local Network.")
+				}
 			} else {
 				mdnsAdv = adv
 				defer func() {
@@ -692,6 +871,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 				mdnsURL = fmt.Sprintf("%s://%s.local:%d", scheme, strings.TrimSuffix(cfg.MDNSHostname, ".local"), port)
 				reachableURLs = insertMDNSReachableURL(reachableURLs, mdnsURL)
 				localNode.URLs = append([]string(nil), reachableURLs...)
+				storeLiveURLs(reachableURLs)
 				logger.Info("advertising go-share via mDNS/DNS-SD", "url", mdnsURL, "node_id", localNode.NodeID, "service", mdns.DefaultServiceType)
 			}
 		}
@@ -812,7 +992,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 			go meshCatalog.BroadcastDelete(context.Background(), fileID)
 		},
 	)
-	meshRegistry.SetMDNSEnabled(cfg.MDNSEnabled)
+	meshRegistry.SetMDNSEnabled(cfg.MDNSEnabled && !bindLoopback)
 	meshRegistry.StartWatcher(ctx, mesh.DefaultBrowseInterval, mesh.DefaultBrowseTimeout, mesh.DefaultPeerTTL)
 
 	// Periodically refresh LAN endpoints after OS sleep/wake, Wi-Fi reconnects, or DHCP changes:
@@ -843,6 +1023,8 @@ func runServe(args []string, out, errOut io.Writer) error {
 				if mdnsURL != "" {
 					updatedURLs = insertMDNSReachableURL(updatedURLs, mdnsURL)
 				}
+				storeLiveEndpoints(eps)
+				storeLiveURLs(updatedURLs)
 				meshRegistry.SetSelfURLs(updatedURLs)
 			}
 		}
@@ -908,10 +1090,23 @@ func runServe(args []string, out, errOut io.Writer) error {
 		DropRateLimitBurst: 5,
 		AllowedCIDRs:       allowedCIDRs,
 		TrustedProxies:     cfg.TrustedProxies,
+		PublicBaseURL:      cfg.PublicBaseURL,
 		LANOnly:            len(allowedCIDRs) > 0,
 		BindMode:           cfg.BindMode,
 		LANEndpoints:       endpoints,
-		ReachableURLs:      reachableURLs,
+		LANEndpointsProvider: func() []lan.Endpoint {
+			if p := liveLANEndpoints.Load(); p != nil {
+				return *p
+			}
+			return nil
+		},
+		ReachableURLs: reachableURLs,
+		ReachableURLsProvider: func() []string {
+			if p := liveReachableURLs.Load(); p != nil {
+				return *p
+			}
+			return nil
+		},
 		CryptoPosture:      posture,
 		TLSMode:            cfg.TLSMode,
 		TLSManager:         tlsMgr,
@@ -939,7 +1134,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		Addr:              listenAddr,
 		Handler:           handler,
 		TLSConfig:         tlsConfig,
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: 15 * time.Second,
 		ReadTimeout:       5 * time.Minute,
 		WriteTimeout:      5 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
@@ -1184,16 +1379,71 @@ func resolveExistingConfigPath(explicit string) string {
 	if looksLikeGoShareEnvFile(".env") {
 		return ".env"
 	}
+	// 5. OS service system-wide config fallback so CLI subcommands (status/qr/trust-ca/doctor)
+	// find systemd/Windows service installations without requiring --config.
+	for _, sysPath := range systemServiceConfigCandidates(runtime.GOOS) {
+		if fileExistsNonDir(sysPath) {
+			return sysPath
+		}
+	}
 	return ""
 }
 
+func systemServiceConfigCandidates(goos string) []string {
+	switch goos {
+	case "windows":
+		progData := strings.TrimSpace(os.Getenv("ProgramData"))
+		if progData == "" {
+			progData = `C:\ProgramData`
+		}
+		return []string{filepath.Join(progData, "go-share", "go-share.env")}
+	case "linux":
+		return []string{"/var/lib/go-share/go-share.env"}
+	default:
+		return nil
+	}
+}
+
+var explicitServerEnvKeys = []string{
+	"JWT_SECRET",
+	"DB_DRIVER",
+	"TLS_MODE",
+	"STORAGE_MASTER_KEY",
+	"HTTP_ADDR",
+}
+
+func hasExplicitServerEnv() bool {
+	for _, k := range explicitServerEnvKeys {
+		if strings.TrimSpace(os.Getenv(k)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func isLocalNetworkPermissionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EHOSTUNREACH) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "operation not permitted") || strings.Contains(lower, "no route to host")
+}
+
 func prepareServeConfig(explicit, dataDir string, autoInit bool) (cfgFile string, created bool, err error) {
+	return prepareServeConfigWithOptions(explicit, dataDir, autoInit, autoInit, false)
+}
+
+func prepareServeConfigWithOptions(explicit, dataDir string, autoInit, autoInitExplicit, insecureHTTP bool) (cfgFile string, created bool, err error) {
 	if strings.TrimSpace(explicit) != "" {
 		cfgFile = strings.TrimSpace(explicit)
 		if autoInit {
 			res, err := bootstrap.EnsureConfig(bootstrap.InitOptions{
 				ConfigPath:     cfgFile,
 				DataDir:        dataDir,
+				InsecureHTTP:   insecureHTTP,
 				NonInteractive: true,
 			})
 			if err != nil {
@@ -1208,9 +1458,16 @@ func prepareServeConfig(explicit, dataDir string, autoInit bool) (cfgFile string
 		return existing, false, nil
 	}
 
-	if autoInit && strings.TrimSpace(os.Getenv("JWT_SECRET")) == "" {
+	if autoInit {
+		// Container/env-var guard: when auto-init is only active by default (not explicitly
+		// requested via --auto-init=true) and the operator already configured server env vars
+		// (e.g. Docker/K8s), do not clobber them by creating ~/.config/go-share/go-share.env.
+		if !autoInitExplicit && hasExplicitServerEnv() {
+			return "", false, nil
+		}
 		res, err := bootstrap.EnsureConfig(bootstrap.InitOptions{
 			DataDir:        dataDir,
+			InsecureHTTP:   insecureHTTP,
 			NonInteractive: true,
 		})
 		if err != nil {
@@ -1308,7 +1565,10 @@ func selectMDNSIPs(endpoints []lan.Endpoint, listenAddr string, opts lan.Adverti
 	if host, _, err := net.SplitHostPort(strings.TrimSpace(listenAddr)); err == nil && host != "" && host != "0.0.0.0" && host != "::" {
 		if addr, err := netip.ParseAddr(host); err == nil {
 			addr = addr.Unmap()
-			if addr.IsValid() && !addr.IsLoopback() && !addr.IsUnspecified() {
+			if addr.IsLoopback() {
+				return nil
+			}
+			if addr.IsValid() && !addr.IsUnspecified() {
 				return []netip.Addr{addr}
 			}
 		}

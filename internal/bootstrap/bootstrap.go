@@ -33,6 +33,7 @@ type Paths struct {
 	UploadsDir string
 	CertsDir   string
 	LogsDir    string
+	AuditDir   string
 }
 
 // InitOptions controls first-run configuration creation.
@@ -126,6 +127,7 @@ func ResolvePaths(configOverride, dataDirOverride string) (Paths, error) {
 		UploadsDir: filepath.Join(dataDir, "uploads"),
 		CertsDir:   filepath.Join(dataDir, "certs"),
 		LogsDir:    filepath.Join(dataDir, "logs"),
+		AuditDir:   filepath.Join(dataDir, "audit"),
 	}, nil
 }
 
@@ -185,6 +187,9 @@ func InitConfig(opts InitOptions) (Result, error) {
 	}
 	if err := os.MkdirAll(paths.CertsDir, 0o700); err != nil {
 		return Result{}, fmt.Errorf("create certs directory: %w", err)
+	}
+	if err := os.MkdirAll(paths.AuditDir, 0o700); err != nil {
+		return Result{}, fmt.Errorf("create audit directory: %w", err)
 	}
 
 	jwtSecret, err := randomHex32()
@@ -333,11 +338,18 @@ func Doctor(configPath string) (*DoctorReport, error) {
 	add("config_validation", StatusOK, fmt.Sprintf("valid (db=%s, storage=%s, addr=%s)", cfg.DBDriver, cfg.StorageDriver, cfg.HTTPAddr))
 
 	// 3. Key fingerprints (never print raw secrets)
-	add("jwt_secret", StatusOK, fmt.Sprintf("configured (%d bytes, fingerprint sha256:%s)", len(cfg.JWTSecret), KeyFingerprint(cfg.JWTSecret)))
+	if strings.EqualFold(cfg.JWTAlg, "MLDSA87") {
+		add("jwt_secret", StatusOK, fmt.Sprintf("configured (alg=MLDSA87, signing_key=%s)", cfg.SigningKeyPath))
+	} else {
+		add("jwt_secret", StatusOK, fmt.Sprintf("configured (alg=%s, %d bytes, fingerprint sha256:%s)", cfg.JWTAlg, len(cfg.JWTSecret), KeyFingerprint(cfg.JWTSecret)))
+	}
 	if len(cfg.StorageMasterKey) == 32 {
 		add("storage_master_key", StatusOK, fmt.Sprintf("configured (32 bytes, fingerprint sha256:%s)", KeyFingerprint(cfg.StorageMasterKey)))
 	} else {
-		add("storage_master_key", StatusWarn, "not configured (server-managed envelope encryption disabled)")
+		add("storage_master_key", StatusWarn, "not configured (server-managed envelope encryption disabled; run `go-share init` or set STORAGE_MASTER_KEY)")
+	}
+	if warns := cfg.PlaceholderSecretWarnings(); len(warns) > 0 {
+		add("placeholder_secrets", StatusWarn, strings.Join(warns, "; ")+" (replace before production use)")
 	}
 
 	// 4. Local database state directory check
@@ -357,6 +369,9 @@ func Doctor(configPath string) (*DoctorReport, error) {
 			add("storage_writability", StatusOK, fmt.Sprintf("%s is readable and writable", cfg.StorageBasePath))
 		}
 	}
+
+	// 6. TLS CA trust, macOS Application Firewall, and mDNS discovery checks
+	addDoctorPlatformChecks(cfg, add)
 
 	return report, nil
 }
@@ -540,8 +555,9 @@ func renderEnvFile(opts InitOptions, paths Paths, jwtSecret, masterKeyHex string
 	fmt.Fprintf(&b, "LOG_FILE=%s\n", filepath.ToSlash(filepath.Join(paths.LogsDir, "server.log")))
 	fmt.Fprintf(&b, "LOG_MAX_SIZE_MB=20\n")
 	fmt.Fprintf(&b, "LOG_MAX_BACKUPS=5\n")
+	fmt.Fprintf(&b, "AUDIT_LOG_PATH=%s\n", filepath.ToSlash(filepath.Join(paths.AuditDir, "audit.jsonl")))
 	fmt.Fprintf(&b, "CORS_ALLOWED_ORIGINS=*\n")
-	fmt.Fprintf(&b, "MAX_UPLOAD_BYTES=104857600\n")
+	fmt.Fprintf(&b, "MAX_UPLOAD_BYTES=%d\n", config.DefaultMaxUploadBytes)
 	fmt.Fprintf(&b, "RATE_LIMIT_RPS=20\n")
 	fmt.Fprintf(&b, "RATE_LIMIT_BURST=40\n\n")
 

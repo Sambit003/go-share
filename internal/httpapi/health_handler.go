@@ -21,8 +21,8 @@ type healthHandler struct {
 	logger        *slog.Logger
 	lanOnly       bool
 	bindMode      string
-	lanEndpoints  []lan.Endpoint
-	reachableURLs []string
+	lanEndpoints  func() []lan.Endpoint
+	reachableURLs func() []string
 	cryptoPosture crypto.CryptoPosture
 	tlsMode       tlsutil.Mode
 	tlsManager    *tlsutil.Manager
@@ -77,11 +77,14 @@ func (h *healthHandler) openAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *healthHandler) networkInfo(w http.ResponseWriter, r *http.Request) {
-	endpoints := h.lanEndpoints
+	var endpoints []lan.Endpoint
+	if h.lanEndpoints != nil {
+		endpoints = h.lanEndpoints()
+	}
 	if endpoints == nil {
 		endpoints = []lan.Endpoint{}
 	}
-	urls := h.reachableURLs
+	urls := currentURLs(h.reachableURLs)
 	if urls == nil {
 		urls = []string{}
 	}

@@ -33,8 +33,9 @@ type trayDeps struct {
 	pollInterval  time.Duration
 	httpClient    *http.Client
 	clipboard     osClipboardAdapter
-	openURL       func(string) error
-	startServerFn func(ctx context.Context) (*exec.Cmd, error)
+	openURL            func(string) error
+	startServerFn      func(ctx context.Context) (*exec.Cmd, error)
+	lastServerStderrFn func() string
 }
 
 func runTray(args []string, out, errOut io.Writer) error {
@@ -88,6 +89,16 @@ func runTray(args []string, out, errOut io.Writer) error {
 		return nil
 	}
 
+	// Ensure fresh machines auto-initialize config before resolving server URL & CA path
+	// so `go-share tray` boots cleanly instead of silently failing on missing config.
+	if autoStart && resolvedCfg == "" && strings.TrimSpace(serverURL) == "" {
+		if cfgPath, _, pErr := prepareServeConfigWithOptions(configPath, "", true, false, false); pErr == nil && cfgPath != "" {
+			resolvedCfg = cfgPath
+		} else if pErr != nil {
+			fmt.Fprintf(errOut, "go-share tray: auto-init warning: %v\n", pErr)
+		}
+	}
+
 	targetURL, _ := resolveLocalServerURL(serverURL, resolvedCfg)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -98,6 +109,7 @@ func runTray(args []string, out, errOut io.Writer) error {
 	}
 	defer host.cleanup()
 
+	var serverStderr *cappedBuffer
 	deps := trayDeps{
 		exePath:      exePath,
 		configPath:   resolvedCfg,
@@ -109,17 +121,25 @@ func runTray(args []string, out, errOut io.Writer) error {
 		clipboard:    defaultOSClipboard(),
 		openURL:      openBrowser,
 		startServerFn: func(sctx context.Context) (*exec.Cmd, error) {
-			sArgs := []string{"serve", "--quiet"}
+			sArgs := []string{"serve", "--quiet", "--auto-init"}
 			if resolvedCfg != "" {
 				sArgs = append(sArgs, "--config", resolvedCfg)
 			}
+			stderrBuf := &cappedBuffer{max: 8192}
+			serverStderr = stderrBuf
 			cmd := exec.CommandContext(sctx, exePath, sArgs...)
 			cmd.Stdout = io.Discard
-			cmd.Stderr = io.Discard
+			cmd.Stderr = stderrBuf
 			if err := cmd.Start(); err != nil {
 				return nil, err
 			}
 			return cmd, nil
+		},
+		lastServerStderrFn: func() string {
+			if serverStderr == nil {
+				return ""
+			}
+			return serverStderr.String()
 		},
 	}
 
@@ -185,7 +205,20 @@ func (c *trayController) notify(title, msg string) {
 }
 
 func (c *trayController) probeStatus(ctx context.Context) bool {
-	info, err := fetchNodeSelf(ctx, c.deps.serverURL, c.caPEM, 2*time.Second)
+	c.mu.Lock()
+	caPEM := c.caPEM
+	c.mu.Unlock()
+	if len(caPEM) == 0 && c.deps.configPath != "" {
+		if cfg, err := config.Load(c.deps.configPath); err == nil && cfg.TLSCertsDir != "" {
+			if loaded, rErr := os.ReadFile(filepath.Join(cfg.TLSCertsDir, "ca.crt")); rErr == nil && len(loaded) > 0 {
+				c.mu.Lock()
+				c.caPEM = loaded
+				c.mu.Unlock()
+				caPEM = loaded
+			}
+		}
+	}
+	info, err := fetchNodeSelf(ctx, c.deps.serverURL, caPEM, 2*time.Second)
 	running := err == nil && info != nil
 	lanURL := c.deps.serverURL
 	if running && len(info.URLs) > 0 {
@@ -240,24 +273,79 @@ func (c *trayController) startManagedServer(ctx context.Context) {
 	c.managedCancel = cancel
 	c.mu.Unlock()
 
+	doneCh := make(chan error, 1)
 	go func() {
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
 		c.mu.Lock()
 		if c.managedCmd == cmd {
 			c.managedCmd = nil
 			c.managedCancel = nil
 		}
 		c.mu.Unlock()
+		doneCh <- waitErr
 	}()
 
-	// Wait briefly for server to listen
+	// Wait briefly for server to listen, surfacing any early child exit (<3s) to stderr and tray notification.
 	for range 15 {
+		select {
+		case exitErr := <-doneCh:
+			detail := ""
+			if c.deps.lastServerStderrFn != nil {
+				detail = strings.TrimSpace(c.deps.lastServerStderrFn())
+			}
+			msg := "Server exited early"
+			if exitErr != nil {
+				msg = fmt.Sprintf("Server exited early: %v", exitErr)
+			}
+			if detail != "" {
+				if c.errOut != nil {
+					fmt.Fprintf(c.errOut, "go-share tray: %s\n%s\n", msg, detail)
+				}
+				firstLine := detail
+				if idx := strings.IndexByte(firstLine, '\n'); idx >= 0 {
+					firstLine = firstLine[:idx]
+				}
+				c.notify("Go-Share", msg+" ("+firstLine+")")
+			} else {
+				if c.errOut != nil {
+					fmt.Fprintf(c.errOut, "go-share tray: %s\n", msg)
+				}
+				c.notify("Go-Share", msg)
+			}
+			return
+		default:
+		}
 		if c.probeStatus(ctx) {
 			c.notify("Go-Share", "Server started on "+c.deps.serverURL)
 			return
 		}
 		select {
 		case <-ctx.Done():
+			return
+		case exitErr := <-doneCh:
+			detail := ""
+			if c.deps.lastServerStderrFn != nil {
+				detail = strings.TrimSpace(c.deps.lastServerStderrFn())
+			}
+			msg := "Server exited early"
+			if exitErr != nil {
+				msg = fmt.Sprintf("Server exited early: %v", exitErr)
+			}
+			if detail != "" {
+				if c.errOut != nil {
+					fmt.Fprintf(c.errOut, "go-share tray: %s\n%s\n", msg, detail)
+				}
+				firstLine := detail
+				if idx := strings.IndexByte(firstLine, '\n'); idx >= 0 {
+					firstLine = firstLine[:idx]
+				}
+				c.notify("Go-Share", msg+" ("+firstLine+")")
+			} else {
+				if c.errOut != nil {
+					fmt.Fprintf(c.errOut, "go-share tray: %s\n", msg)
+				}
+				c.notify("Go-Share", msg)
+			}
 			return
 		case <-time.After(250 * time.Millisecond):
 		}

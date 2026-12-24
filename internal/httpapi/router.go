@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+	"time"
 
 	"go-share/internal/audit"
 	"go-share/internal/auth"
@@ -44,13 +45,16 @@ type Dependencies struct {
 	RateLimitBurst     int
 	DropRateLimitRPS   float64
 	DropRateLimitBurst int
-	AllowedCIDRs       []netip.Prefix
-	TrustedProxies     []netip.Prefix
-	LANOnly            bool
-	BindMode           string
-	LANEndpoints       []lan.Endpoint
-	ReachableURLs      []string
-	CryptoPosture      crypto.CryptoPosture
+	AllowedCIDRs          []netip.Prefix
+	TrustedProxies        []netip.Prefix
+	PublicBaseURL         string
+	LANOnly               bool
+	BindMode              string
+	LANEndpoints          []lan.Endpoint
+	LANEndpointsProvider  func() []lan.Endpoint
+	ReachableURLs         []string
+	ReachableURLsProvider func() []string
+	CryptoPosture         crypto.CryptoPosture
 	TLSMode            tlsutil.Mode
 	TLSManager         *tlsutil.Manager
 	OnCAExported       func()
@@ -98,6 +102,14 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rt.davHandler != nil && (r.URL.Path == webdav.Prefix || strings.HasPrefix(r.URL.Path, webdav.Prefix+"/")) {
+		rc := http.NewResponseController(w)
+		switch r.Method {
+		case http.MethodGet:
+			_ = rc.SetWriteDeadline(time.Time{})
+		case http.MethodPut:
+			_ = rc.SetReadDeadline(time.Time{})
+			_ = rc.SetWriteDeadline(time.Time{})
+		}
 		rt.davHandler.ServeHTTP(w, r)
 		return
 	}
@@ -174,6 +186,17 @@ func NewHandler(deps Dependencies) http.Handler {
 	if nodeName == "" && deps.MeshRegistry != nil {
 		nodeName = deps.MeshRegistry.Self().Name
 	}
+	urlProvider := deps.ReachableURLsProvider
+	if urlProvider == nil {
+		staticURLs := append([]string(nil), deps.ReachableURLs...)
+		urlProvider = func() []string { return staticURLs }
+	}
+	endpointsProvider := deps.LANEndpointsProvider
+	if endpointsProvider == nil {
+		staticEps := append([]lan.Endpoint(nil), deps.LANEndpoints...)
+		endpointsProvider = func() []lan.Endpoint { return staticEps }
+	}
+
 	healthH := &healthHandler{
 		db:            deps.DBHealth,
 		storage:       deps.Storage,
@@ -181,8 +204,8 @@ func NewHandler(deps Dependencies) http.Handler {
 		logger:        deps.Logger,
 		lanOnly:       deps.LANOnly,
 		bindMode:      deps.BindMode,
-		lanEndpoints:  deps.LANEndpoints,
-		reachableURLs: deps.ReachableURLs,
+		lanEndpoints:  endpointsProvider,
+		reachableURLs: urlProvider,
 		cryptoPosture: deps.CryptoPosture,
 		tlsMode:       deps.TLSMode,
 		tlsManager:    deps.TLSManager,
@@ -209,9 +232,11 @@ func NewHandler(deps Dependencies) http.Handler {
 		tokens:         deps.Tokens,
 	}
 	shareH := &shareHandler{
-		svc:           deps.ShareService,
-		logger:        deps.Logger,
-		reachableURLs: deps.ReachableURLs,
+		svc:            deps.ShareService,
+		logger:         deps.Logger,
+		publicBaseURL:  deps.PublicBaseURL,
+		trustedProxies: deps.TrustedProxies,
+		reachableURLs:  urlProvider,
 	}
 	pqcH := &pqcHandler{
 		svc:    deps.PQCService,
@@ -235,7 +260,8 @@ func NewHandler(deps Dependencies) http.Handler {
 		logger:         deps.Logger,
 		maxUploadBytes: deps.MaxUploadBytes,
 		trustedProxies: deps.TrustedProxies,
-		reachableURLs:  deps.ReachableURLs,
+		publicBaseURL:  deps.PublicBaseURL,
+		reachableURLs:  urlProvider,
 	}
 	eventsH := &eventsHandler{
 		broker: deps.EventBroker,
@@ -275,12 +301,13 @@ func NewHandler(deps Dependencies) http.Handler {
 	roomH := &roomHandler{
 		manager:        deps.Rooms,
 		tokens:         deps.Tokens,
-		reachableURLs:  deps.ReachableURLs,
+		publicBaseURL:  deps.PublicBaseURL,
+		reachableURLs:  urlProvider,
 		auditLog:       deps.AuditLog,
 		trustedProxies: deps.TrustedProxies,
 		logger:         deps.Logger,
 	}
-	mediaH := newMediaHandler(deps.FileService, deps.MeshCatalog, deps.ReachableURLs, deps.Logger)
+	mediaH := newMediaHandler(deps.FileService, deps.MeshCatalog, urlProvider, deps.PublicBaseURL, deps.TrustedProxies, deps.Logger)
 	logsH := &logsHandler{
 		hub:    deps.LogHub,
 		logger: deps.Logger,
@@ -318,7 +345,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/logo.svg", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServeAsset(w, r, "logo.svg") }))
 	rt.handle(http.MethodGet, "/icon.svg", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServeAsset(w, r, "icon.svg") }))
 	// Next.js App Router static RSC prefetch payloads for zero-reload client navigation
-	for _, rscFile := range []string{"index.txt", "nodes.txt", "clipboard.txt", "drop.txt", "security.txt", "share-target.txt", "s.txt"} {
+	for _, rscFile := range []string{"index.txt", "nodes.txt", "clipboard.txt", "drop.txt", "security.txt", "share-target.txt", "s.txt", "room.txt"} {
 		name := rscFile
 		rt.handle(http.MethodGet, "/"+name, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			webui.ServeAsset(w, r, name)

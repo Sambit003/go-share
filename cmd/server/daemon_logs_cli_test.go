@@ -224,3 +224,17 @@ func TestStreamRemoteLogsOverAuthenticatedSSE(t *testing.T) {
 		t.Fatalf("expected buffered WARN and live ERROR logs in remote SSE output:\n%s", got)
 	}
 }
+
+func TestBuildDetachedServeArgsForwardsAutoInitFalseAndInsecureHTTP(t *testing.T) {
+	argsDisabled := buildDetachedServeArgs("/etc/go-share.env", "", false, true, false, "/var/log/goshare.log")
+	joined := strings.Join(argsDisabled, " ")
+	if !strings.Contains(joined, "--auto-init=false") {
+		t.Fatalf("expected --auto-init=false forwarded to detached child, got %v", argsDisabled)
+	}
+
+	argsExplicit := buildDetachedServeArgs("", "/data", true, true, true, "")
+	joined2 := strings.Join(argsExplicit, " ")
+	if !strings.Contains(joined2, "--auto-init=true") || !strings.Contains(joined2, "--insecure-http") {
+		t.Fatalf("expected --auto-init=true and --insecure-http forwarded, got %v", argsExplicit)
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"go-share/internal/audit"
 	"go-share/internal/auth"
@@ -32,6 +33,9 @@ type fileHandler struct {
 }
 
 func (h *fileHandler) upload(w http.ResponseWriter, r *http.Request) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
 	if h.maxUploadBytes > 0 {
 		r.Body = http.MaxBytesReader(w, r.Body, h.maxUploadBytes)
 	}
@@ -171,6 +175,7 @@ func (h *fileHandler) download(w http.ResponseWriter, r *http.Request) {
 			writeDomainError(w, r, h.logger, domain.ErrNotFound)
 			return
 		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 		if err := h.meshCatalog.ProxyDownload(r.Context(), w, r, userID, file); err != nil {
 			writeDomainError(w, r, h.logger, err)
 		}
@@ -431,6 +436,7 @@ func (h *fileHandler) downloadFolderArchive(w http.ResponseWriter, r *http.Reque
 	if disposition == "" {
 		disposition = "attachment"
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", disposition)
 	w.Header().Set("Cache-Control", "no-store")
@@ -559,6 +565,7 @@ func (h *fileHandler) downloadSelectedArchive(w http.ResponseWriter, r *http.Req
 	if disposition == "" {
 		disposition = "attachment"
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", disposition)
 	w.Header().Set("Cache-Control", "no-store")

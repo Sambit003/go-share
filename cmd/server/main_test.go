@@ -2,20 +2,26 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"go-share/internal/audit"
 	"go-share/internal/auth"
+	"go-share/internal/config"
 	"go-share/internal/crypto"
 	"go-share/internal/domain"
 	"go-share/internal/httpapi"
@@ -23,6 +29,7 @@ import (
 	"go-share/internal/repository/memory"
 	"go-share/internal/service"
 	"go-share/internal/storage"
+	"go-share/internal/tlsutil"
 )
 
 func TestCLIInitDoctorAndHelp(t *testing.T) {
@@ -477,6 +484,170 @@ func TestFormatConfigLoadErrorIncludesFilePath(t *testing.T) {
 	withoutFile := formatConfigLoadError("", baseErr).Error()
 	if !strings.Contains(withoutFile, "--auto-init") {
 		t.Fatalf("expected --auto-init tip when no config file was loaded, got: %q", withoutFile)
+	}
+}
+
+func TestAutoInitContainerEnvGuardAndInsecureHTTP(t *testing.T) {
+	clearKeys := []string{"JWT_SECRET", "DB_DRIVER", "TLS_MODE", "STORAGE_MASTER_KEY", "HTTP_ADDR", "JWT_ALG"}
+	resetEnv := func() {
+		for _, k := range clearKeys {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+	resetEnv()
+
+	tmp := t.TempDir()
+	xdgCfg := filepath.Join(tmp, "xdg-cfg")
+	xdgData := filepath.Join(tmp, "xdg-data")
+	t.Setenv("XDG_CONFIG_HOME", xdgCfg)
+	t.Setenv("XDG_DATA_HOME", xdgData)
+	t.Setenv("HOME", filepath.Join(tmp, "home"))
+
+	origWD, _ := os.Getwd()
+	workDir := filepath.Join(tmp, "empty-wd")
+	_ = os.MkdirAll(workDir, 0o755)
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	_ = os.Chdir(workDir)
+
+	// 1. Default auto-init=true with explicit server env var (Docker/K8s) MUST NOT create config file.
+	t.Setenv("TLS_MODE", "off")
+	t.Setenv("HTTP_ADDR", ":8080")
+	gotPath, created, err := prepareServeConfigWithOptions("", "", true, false, false)
+	if err != nil || created || gotPath != "" {
+		t.Fatalf("expected env-var guard to skip default auto-init, got path=%q created=%v err=%v", gotPath, created, err)
+	}
+
+	// 2. Explicit --auto-init=true (autoInitExplicit=true) forces creation even when env vars are set.
+	gotPath, created, err = prepareServeConfigWithOptions("", "", true, true, true)
+	if err != nil || !created || gotPath == "" {
+		t.Fatalf("expected explicit --auto-init=true to create config, got path=%q created=%v err=%v", gotPath, created, err)
+	}
+	raw, err := os.ReadFile(gotPath)
+	if err != nil {
+		t.Fatalf("read generated config: %v", err)
+	}
+	if !strings.Contains(string(raw), "TLS_MODE=off") || !strings.Contains(string(raw), "HTTP_ADDR=:8080") {
+		t.Fatalf("expected --insecure-http auto-init config to have TLS_MODE=off and HTTP_ADDR=:8080:\n%s", string(raw))
+	}
+	if !strings.Contains(string(raw), "AUDIT_LOG_PATH=") || !strings.Contains(string(raw), "STORAGE_MASTER_KEY=") {
+		t.Fatalf("expected AUDIT_LOG_PATH and STORAGE_MASTER_KEY in auto-init config:\n%s", string(raw))
+	}
+
+	// 3. Default auto-init=true on a clean machine with NO env vars generates config automatically.
+	resetEnv()
+	_ = os.Remove(gotPath)
+	gotPath2, created2, err := prepareServeConfigWithOptions("", "", true, false, false)
+	if err != nil || !created2 || gotPath2 == "" {
+		t.Fatalf("expected clean-machine default auto-init to create config, got path=%q created=%v err=%v", gotPath2, created2, err)
+	}
+}
+
+func TestSystemServiceConfigCandidatesAndLoopbackMDNSGuard(t *testing.T) {
+	t.Setenv("ProgramData", `C:\ProgramData`)
+	winCands := systemServiceConfigCandidates("windows")
+	if len(winCands) != 1 || !strings.HasSuffix(filepath.ToSlash(winCands[0]), "ProgramData/go-share/go-share.env") {
+		t.Fatalf("unexpected windows service config candidates: %v", winCands)
+	}
+	linCands := systemServiceConfigCandidates("linux")
+	if len(linCands) != 1 || linCands[0] != "/var/lib/go-share/go-share.env" {
+		t.Fatalf("unexpected linux service config candidates: %v", linCands)
+	}
+
+	// Loopback listenAddr must return nil from selectMDNSIPs (never fall through to LAN interfaces).
+	eps := []lan.Endpoint{
+		{InterfaceName: "eth0", Addr: netip.MustParseAddr("192.168.1.50"), Class: lan.ClassLAN},
+	}
+	if ips := selectMDNSIPs(eps, "127.0.0.1:8443", lan.AdvertiseOptions{}); len(ips) != 0 {
+		t.Fatalf("expected nil mDNS IPs for 127.0.0.1 bind, got %v", ips)
+	}
+	if ips := selectMDNSIPs(eps, "[::1]:8443", lan.AdvertiseOptions{}); len(ips) != 0 {
+		t.Fatalf("expected nil mDNS IPs for ::1 bind, got %v", ips)
+	}
+
+	// Local Network permission error matcher
+	if !isLocalNetworkPermissionError(fmt.Errorf("udp send: %w", syscall.EPERM)) {
+		t.Fatal("expected EPERM to be recognized as local network permission error")
+	}
+	if !isLocalNetworkPermissionError(fmt.Errorf("udp send: %w", syscall.EHOSTUNREACH)) {
+		t.Fatal("expected EHOSTUNREACH to be recognized as local network permission error")
+	}
+	if isLocalNetworkPermissionError(os.ErrNotExist) {
+		t.Fatal("expected unrelated error not to match local network permission error")
+	}
+}
+
+func TestDoctorHealthcheckHTTPAndHTTPSWithLocalCA(t *testing.T) {
+	// 1. Plain HTTP 200 succeeds; 503 fails.
+	status := http.StatusOK
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(status)
+	}))
+	defer httpSrv.Close()
+
+	httpAddr := strings.TrimPrefix(httpSrv.URL, "http://")
+	if err := probeLocalHealthz(context.Background(), config.Config{
+		HTTPAddr: httpAddr,
+		TLSMode:  tlsutil.ModeOff,
+	}, 2*time.Second); err != nil {
+		t.Fatalf("expected HTTP 200 healthcheck to succeed, got %v", err)
+	}
+
+	status = http.StatusServiceUnavailable
+	if err := probeLocalHealthz(context.Background(), config.Config{
+		HTTPAddr: httpAddr,
+		TLSMode:  tlsutil.ModeOff,
+	}, 2*time.Second); err == nil {
+		t.Fatal("expected HTTP 503 healthcheck to fail")
+	}
+
+	// 2. HTTPS with TLS_MODE=auto trusts the node's own local CA cert.
+	certsDir := t.TempDir()
+	mgr, err := tlsutil.NewManager(tlsutil.ManagerOptions{
+		CertsDir:  certsDir,
+		Hostnames: []string{"localhost"},
+		IPs:       []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+	})
+	if err != nil {
+		t.Fatalf("tlsutil.NewManager: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	tlsSrv := &http.Server{
+		TLSConfig: mgr.TLSConfig(),
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/healthz" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			http.NotFound(w, r)
+		}),
+	}
+	go func() { _ = tlsSrv.ServeTLS(ln, "", "") }()
+	defer tlsSrv.Close()
+
+	if err := probeLocalHealthz(context.Background(), config.Config{
+		HTTPAddr:    ln.Addr().String(),
+		TLSMode:     tlsutil.ModeAuto,
+		TLSCertsDir: certsDir,
+	}, 2*time.Second); err != nil {
+		t.Fatalf("expected HTTPS TLS_MODE=auto healthcheck trusting local CA to succeed, got %v", err)
+	}
+
+	// Without the local CA directory, TLS verification must fail.
+	if err := probeLocalHealthz(context.Background(), config.Config{
+		HTTPAddr:    ln.Addr().String(),
+		TLSMode:     tlsutil.ModeAuto,
+		TLSCertsDir: t.TempDir(),
+	}, 2*time.Second); err == nil {
+		t.Fatal("expected HTTPS healthcheck without matching local CA to fail")
 	}
 }
 

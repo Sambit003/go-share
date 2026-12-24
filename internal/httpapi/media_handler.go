@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"path"
 	"strconv"
 	"strings"
@@ -49,10 +50,12 @@ type thumbCacheEntry struct {
 }
 
 type mediaHandler struct {
-	svc           *service.FileService
-	meshCatalog   *mesh.CatalogService
-	reachableURLs []string
-	logger        *slog.Logger
+	svc            *service.FileService
+	meshCatalog    *mesh.CatalogService
+	publicBaseURL  string
+	trustedProxies []netip.Prefix
+	reachableURLs  func() []string
+	logger         *slog.Logger
 
 	grantMu sync.Mutex
 	grants  map[string]streamGrant
@@ -62,15 +65,17 @@ type mediaHandler struct {
 	thumbIndex map[string]*list.Element
 }
 
-func newMediaHandler(svc *service.FileService, meshCatalog *mesh.CatalogService, reachableURLs []string, logger *slog.Logger) *mediaHandler {
+func newMediaHandler(svc *service.FileService, meshCatalog *mesh.CatalogService, reachableURLs func() []string, publicBaseURL string, trustedProxies []netip.Prefix, logger *slog.Logger) *mediaHandler {
 	return &mediaHandler{
-		svc:           svc,
-		meshCatalog:   meshCatalog,
-		reachableURLs: reachableURLs,
-		logger:        logger,
-		grants:        make(map[string]streamGrant),
-		thumbLRU:      list.New(),
-		thumbIndex:    make(map[string]*list.Element),
+		svc:            svc,
+		meshCatalog:    meshCatalog,
+		publicBaseURL:  publicBaseURL,
+		trustedProxies: trustedProxies,
+		reachableURLs:  reachableURLs,
+		logger:         logger,
+		grants:         make(map[string]streamGrant),
+		thumbLRU:       list.New(),
+		thumbIndex:     make(map[string]*list.Element),
 	}
 }
 
@@ -129,7 +134,7 @@ func (h *mediaHandler) issueStreamToken(w http.ResponseWriter, r *http.Request) 
 	h.grantMu.Unlock()
 
 	streamPath := "/api/v1/stream/" + tok
-	streamURL := preferredShareBaseURL(r, h.reachableURLs) + streamPath
+	streamURL := preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies) + streamPath
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token":       tok,
 		"stream_path": streamPath,
@@ -224,6 +229,7 @@ func (h *mediaHandler) streamByToken(w http.ResponseWriter, r *http.Request) {
 			writeDomainError(w, r, h.logger, domain.ErrNotFound)
 			return
 		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 		if err := h.meshCatalog.ProxyDownload(r.Context(), w, r, grant.userID, file); err != nil {
 			writeDomainError(w, r, h.logger, err)
 		}

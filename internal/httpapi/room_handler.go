@@ -25,7 +25,8 @@ import (
 type roomHandler struct {
 	manager        *rooms.Manager
 	tokens         *auth.TokenManager
-	reachableURLs  []string
+	publicBaseURL  string
+	reachableURLs  func() []string
 	auditLog       *audit.Logger
 	trustedProxies []netip.Prefix
 	logger         *slog.Logger
@@ -51,7 +52,7 @@ func (h *roomHandler) optionalUserID(r *http.Request) string {
 }
 
 func (h *roomHandler) roomResponse(r *http.Request, snap rooms.RoomSnapshot) map[string]any {
-	shareURL := preferredShareBaseURL(r, h.reachableURLs) + "/room/" + snap.Code
+	shareURL := preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies) + "/room/" + snap.Code
 	return map[string]any{
 		"code":             snap.Code,
 		"name":             snap.Name,
@@ -249,7 +250,7 @@ func (h *roomHandler) roomQR(w http.ResponseWriter, r *http.Request) {
 		h.writeRoomError(w, r, err)
 		return
 	}
-	roomURL := preferredShareBaseURL(r, h.reachableURLs) + "/room/" + snap.Code
+	roomURL := preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies) + "/room/" + snap.Code
 	sym, err := qr.Encode(roomURL, qr.Medium)
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "qr_error", "failed to generate room QR code", "")
@@ -371,6 +372,9 @@ func (h *roomHandler) postFile(w http.ResponseWriter, r *http.Request) {
 	if !h.requireRoomAccess(w, r, code) {
 		return
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
 	r.Body = http.MaxBytesReader(w, r.Body, rooms.MaxRoomFileBytes+(2<<20))
 	mr, err := r.MultipartReader()
 	if err != nil {
@@ -450,6 +454,8 @@ func (h *roomHandler) downloadItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 
 	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": item.FileName})
 	if disposition == "" {

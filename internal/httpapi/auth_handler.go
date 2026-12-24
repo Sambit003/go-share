@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -44,18 +45,49 @@ type authHandler struct {
 	stepUpFails map[string]stepUpAttempt
 }
 
-func isRequestHTTPS(r *http.Request) bool {
+func isTrustedProxyPeer(r *http.Request, trustedProxies []netip.Prefix) bool {
+	if len(trustedProxies) == 0 || r == nil {
+		return false
+	}
+	raw := strings.TrimSpace(r.RemoteAddr)
+	if raw == "" {
+		return false
+	}
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		raw = host
+	}
+	if idx := strings.IndexByte(raw, '%'); idx >= 0 {
+		raw = raw[:idx]
+	}
+	peer, err := netip.ParseAddr(strings.Trim(raw, "[]"))
+	if err != nil {
+		return false
+	}
+	return lan.ContainsAddr(trustedProxies, peer.Unmap())
+}
+
+func isRequestHTTPS(r *http.Request, trustedProxies []netip.Prefix) bool {
+	if r == nil {
+		return false
+	}
 	if r.TLS != nil {
 		return true
 	}
-	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	if !isTrustedProxyPeer(r, trustedProxies) {
+		return false
+	}
+	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if idx := strings.IndexByte(proto, ','); idx >= 0 {
+		proto = strings.TrimSpace(proto[:idx])
+	}
+	return strings.EqualFold(proto, "https")
 }
 
 func isWebClient(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get(headerWebClient)), "web")
 }
 
-func writeClearedCookie(w http.ResponseWriter, r *http.Request, name string) {
+func writeClearedCookie(w http.ResponseWriter, r *http.Request, name string, trustedProxies []netip.Prefix) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     name,
 		Value:    "",
@@ -63,12 +95,12 @@ func writeClearedCookie(w http.ResponseWriter, r *http.Request, name string) {
 		MaxAge:   -1,
 		Expires:  time.Unix(0, 0).UTC(),
 		HttpOnly: true,
-		Secure:   isRequestHTTPS(r),
+		Secure:   isRequestHTTPS(r, trustedProxies),
 		SameSite: http.SameSiteStrictMode,
 	})
 }
 
-func setRefreshCookie(w http.ResponseWriter, r *http.Request, refreshToken string, ttl time.Duration) {
+func setRefreshCookie(w http.ResponseWriter, r *http.Request, refreshToken string, ttl time.Duration, trustedProxies []netip.Prefix) {
 	if refreshToken == "" {
 		return
 	}
@@ -76,7 +108,7 @@ func setRefreshCookie(w http.ResponseWriter, r *http.Request, refreshToken strin
 	if maxAge <= 0 {
 		maxAge = int((7 * 24 * time.Hour).Seconds())
 	}
-	secure := isRequestHTTPS(r)
+	secure := isRequestHTTPS(r, trustedProxies)
 
 	if len(refreshToken) <= refreshCookieChunkSize {
 		http.SetCookie(w, &http.Cookie{
@@ -90,7 +122,7 @@ func setRefreshCookie(w http.ResponseWriter, r *http.Request, refreshToken strin
 		})
 		for _, c := range r.Cookies() {
 			if strings.HasPrefix(c.Name, refreshCookieChunkPref) {
-				writeClearedCookie(w, r, c.Name)
+				writeClearedCookie(w, r, c.Name, trustedProxies)
 			}
 		}
 		return
@@ -99,7 +131,7 @@ func setRefreshCookie(w http.ResponseWriter, r *http.Request, refreshToken strin
 	// Split oversized PQC (e.g. ML-DSA-87) refresh JWTs across multiple HttpOnly cookies so every
 	// Set-Cookie header stays safely below the 4096-byte browser limit enforced by Chrome/Firefox/Safari.
 	if _, err := r.Cookie(refreshCookieName); err == nil {
-		writeClearedCookie(w, r, refreshCookieName)
+		writeClearedCookie(w, r, refreshCookieName, trustedProxies)
 	}
 	numChunks := 0
 	for offset := 0; offset < len(refreshToken) && numChunks < refreshCookieMaxChunks; offset += refreshCookieChunkSize {
@@ -122,7 +154,7 @@ func setRefreshCookie(w http.ResponseWriter, r *http.Request, refreshToken strin
 		if strings.HasPrefix(c.Name, refreshCookieChunkPref) {
 			idxStr := strings.TrimPrefix(c.Name, refreshCookieChunkPref)
 			if idx, err := strconv.Atoi(idxStr); err != nil || idx >= numChunks {
-				writeClearedCookie(w, r, c.Name)
+				writeClearedCookie(w, r, c.Name, trustedProxies)
 			}
 		}
 	}
@@ -151,14 +183,14 @@ func readRefreshCookie(r *http.Request) (string, bool) {
 	return "", false
 }
 
-func clearRefreshCookie(w http.ResponseWriter, r *http.Request) {
-	writeClearedCookie(w, r, refreshCookieName)
+func clearRefreshCookie(w http.ResponseWriter, r *http.Request, trustedProxies []netip.Prefix) {
+	writeClearedCookie(w, r, refreshCookieName, trustedProxies)
 	seen := make(map[string]struct{})
 	for _, c := range r.Cookies() {
 		if strings.HasPrefix(c.Name, refreshCookieChunkPref) {
 			if _, ok := seen[c.Name]; !ok {
 				seen[c.Name] = struct{}{}
-				writeClearedCookie(w, r, c.Name)
+				writeClearedCookie(w, r, c.Name, trustedProxies)
 			}
 		}
 	}
@@ -204,7 +236,7 @@ func (h *authHandler) register(w http.ResponseWriter, r *http.Request) {
 			Detail:   res.User.Email,
 		})
 	}
-	setRefreshCookie(w, r, res.Tokens.RefreshToken, h.svc.RefreshTTL())
+	setRefreshCookie(w, r, res.Tokens.RefreshToken, h.svc.RefreshTTL(), h.trustedProxies)
 	out := *res
 	if isWebClient(r) {
 		out.Tokens.RefreshToken = ""
@@ -232,7 +264,7 @@ func (h *authHandler) login(w http.ResponseWriter, r *http.Request) {
 			Detail:   res.User.Email,
 		})
 	}
-	setRefreshCookie(w, r, res.Tokens.RefreshToken, h.svc.RefreshTTL())
+	setRefreshCookie(w, r, res.Tokens.RefreshToken, h.svc.RefreshTTL(), h.trustedProxies)
 	out := *res
 	if isWebClient(r) {
 		out.Tokens.RefreshToken = ""
@@ -262,12 +294,12 @@ func (h *authHandler) refresh(w http.ResponseWriter, r *http.Request) {
 	pair, err := h.svc.Refresh(r.Context(), refreshTok)
 	if err != nil {
 		if fromCookie {
-			clearRefreshCookie(w, r)
+			clearRefreshCookie(w, r, h.trustedProxies)
 		}
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
-	setRefreshCookie(w, r, pair.RefreshToken, h.svc.RefreshTTL())
+	setRefreshCookie(w, r, pair.RefreshToken, h.svc.RefreshTTL(), h.trustedProxies)
 	outPair := *pair
 	if isWebClient(r) {
 		outPair.RefreshToken = ""
@@ -276,7 +308,7 @@ func (h *authHandler) refresh(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *authHandler) logout(w http.ResponseWriter, r *http.Request) {
-	clearRefreshCookie(w, r)
+	clearRefreshCookie(w, r, h.trustedProxies)
 	w.WriteHeader(http.StatusNoContent)
 }
 

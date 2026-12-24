@@ -2,14 +2,18 @@ package bootstrap
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"go-share/internal/config"
+	"go-share/internal/discovery/mdns"
 )
 
 func clearAppEnv(t *testing.T) {
@@ -20,7 +24,7 @@ func clearAppEnv(t *testing.T) {
 		"MAX_UPLOAD_BYTES", "RATE_LIMIT_RPS", "RATE_LIMIT_BURST",
 		"JWT_ALG", "JWT_SECRET", "JWT_ISSUER", "JWT_ACCESS_TTL", "JWT_REFRESH_TTL",
 		"SIGNING_KEY_PATH", "STORAGE_MASTER_KEY", "DB_DRIVER", "DB_LOCAL_DIR",
-		"STORAGE_DRIVER", "STORAGE_BASE_PATH",
+		"STORAGE_DRIVER", "STORAGE_BASE_PATH", "AUDIT_LOG_PATH", "BIND_MODE", "MDNS_ENABLED",
 	}
 	for _, k := range keys {
 		t.Setenv(k, "")
@@ -99,6 +103,13 @@ func TestInitConfigAtomicNoOverwriteAndValidLoad(t *testing.T) {
 	}
 	if loaded.HTTPAddr != ":8443" {
 		t.Fatalf("expected :8443, got %s", loaded.HTTPAddr)
+	}
+	if loaded.MaxUploadBytes != config.DefaultMaxUploadBytes {
+		t.Fatalf("expected generated MAX_UPLOAD_BYTES=%d, got %d", config.DefaultMaxUploadBytes, loaded.MaxUploadBytes)
+	}
+	wantAudit := filepath.ToSlash(filepath.Join(dataDir, "audit", "audit.jsonl"))
+	if filepath.ToSlash(loaded.AuditLogPath) != wantAudit {
+		t.Fatalf("expected generated AUDIT_LOG_PATH=%q, got %q", wantAudit, loaded.AuditLogPath)
 	}
 	if len(loaded.JWTSecret) < 32 || len(loaded.StorageMasterKey) != 32 {
 		t.Fatalf("unexpected key lengths: jwt=%d master=%d", len(loaded.JWTSecret), len(loaded.StorageMasterKey))
@@ -185,12 +196,33 @@ func TestCheckPermissionsAndDoctor(t *testing.T) {
 		t.Fatalf("InitConfig: %v", err)
 	}
 
+	// Stub mDNS browse so unit tests remain fast and deterministic.
+	origBrowse := mdnsBrowseFn
+	t.Cleanup(func() { mdnsBrowseFn = origBrowse })
+	mdnsBrowseFn = func(context.Context, string, time.Duration) ([]mdns.DiscoveredPeer, error) {
+		return nil, nil
+	}
+
 	report, err := Doctor(cfgPath)
 	if err != nil {
 		t.Fatalf("Doctor: %v", err)
 	}
 	if !report.Healthy {
 		t.Fatalf("expected healthy doctor report, got checks=%+v", report.Checks)
+	}
+	hasCheck := func(r *DoctorReport, name string) bool {
+		for _, c := range r.Checks {
+			if c.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasCheck(report, "ca_trust") {
+		t.Fatalf("expected ca_trust check in TLS_MODE=auto doctor report: %+v", report.Checks)
+	}
+	if !hasCheck(report, "mdns_advertise") {
+		t.Fatalf("expected mdns_advertise check in doctor report: %+v", report.Checks)
 	}
 
 	if runtime.GOOS != "windows" {
@@ -202,12 +234,67 @@ func TestCheckPermissionsAndDoctor(t *testing.T) {
 		}
 	}
 
-	// Missing config + missing JWT_SECRET fails validation check
+	// Missing config under default MLDSA87 still validates cleanly (with WARN on missing config/master key).
+	defaultReport, err := Doctor(filepath.Join(tmp, "nonexistent.env"))
+	if err != nil {
+		t.Fatalf("Doctor missing default MLDSA87: %v", err)
+	}
+	if !defaultReport.Healthy {
+		t.Fatalf("expected default MLDSA87 doctor report without config file to remain healthy, got %+v", defaultReport.Checks)
+	}
+
+	// Missing config + explicit JWT_ALG=HS384 + missing JWT_SECRET fails validation check.
+	t.Setenv("JWT_ALG", "HS384")
 	badReport, err := Doctor(filepath.Join(tmp, "nonexistent.env"))
 	if err != nil {
-		t.Fatalf("Doctor missing: %v", err)
+		t.Fatalf("Doctor missing HS384: %v", err)
 	}
 	if badReport.Healthy {
-		t.Fatal("expected unhealthy doctor report when no config and no JWT_SECRET env exist")
+		t.Fatal("expected unhealthy doctor report when JWT_ALG=HS384 and no JWT_SECRET env exist")
+	}
+}
+
+func TestDoctorMacOSHelperParsersAndMDNSSelfMatch(t *testing.T) {
+	// 1. macOS security find-certificate -a -Z SHA-256 matching
+	secOut := `
+SHA-256 hash: AABBCCDD11223344556677889900AABBCCDD11223344556677889900AABBCCDD
+SHA-1 hash: 0123456789ABCDEF0123456789ABCDEF01234567
+keychain: "/Users/alice/Library/Keychains/login.keychain-db"
+`
+	if !parseMacOSSecurityHashes(secOut, "aabbccdd11223344556677889900aabbccdd11223344556677889900aabbccdd") {
+		t.Fatal("expected parseMacOSSecurityHashes to match case-insensitively")
+	}
+	if parseMacOSSecurityHashes(secOut, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff") {
+		t.Fatal("expected parseMacOSSecurityHashes to reject non-matching hash")
+	}
+
+	// 2. macOS socketfilterfw state parser
+	st, _ := evaluateSocketFilterFW("/usr/local/bin/go-share", "Firewall is disabled. (State = 0)", "", nil, nil)
+	if st != StatusOK {
+		t.Fatalf("expected OK when firewall disabled, got %s", st)
+	}
+	st, _ = evaluateSocketFilterFW("/usr/local/bin/go-share", "Firewall is enabled. (State = 1)", "Incoming connection to the application is permitted", nil, nil)
+	if st != StatusOK {
+		t.Fatalf("expected OK when app permitted, got %s", st)
+	}
+	st, msg := evaluateSocketFilterFW("/usr/local/bin/go-share", "Firewall is enabled. (State = 1)", "Incoming connection to the application is blocked", nil, nil)
+	if st != StatusWarn || !strings.Contains(msg, "--unblockapp") {
+		t.Fatalf("expected WARN with --unblockapp hint when blocked, got status=%s msg=%q", st, msg)
+	}
+
+	// 3. mDNS self-discovery matcher ignores loopback-only peers and matches LAN peers
+	loopPeer := mdns.DiscoveredPeer{
+		InstanceName: "Go-Share (Mac)",
+		Hostname:     "goshare-mac.local",
+		Addrs:        []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		TXT:          map[string]string{"node_name": "Mac"},
+	}
+	if _, ok := findSelfMDNSPeer([]mdns.DiscoveredPeer{loopPeer}, "goshare-mac", "Mac"); ok {
+		t.Fatal("expected loopback-only mDNS peer to be ignored")
+	}
+	lanPeer := loopPeer
+	lanPeer.Addrs = []netip.Addr{netip.MustParseAddr("192.168.1.42")}
+	if matched, ok := findSelfMDNSPeer([]mdns.DiscoveredPeer{lanPeer}, "goshare-mac", "Mac"); !ok || matched.InstanceName != "Go-Share (Mac)" {
+		t.Fatalf("expected LAN mDNS peer match, got ok=%v matched=%+v", ok, matched)
 	}
 }

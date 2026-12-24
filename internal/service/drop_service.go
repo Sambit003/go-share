@@ -76,9 +76,10 @@ type ipFailState struct {
 }
 
 // NewDropService constructs a DropService wired to FileService.
+// maxUploadBytes == 0 allows unlimited drop size; negative values fall back to 10 GiB.
 func NewDropService(fileSvc *FileService, maxUploadBytes int64) *DropService {
-	if maxUploadBytes <= 0 {
-		maxUploadBytes = 100 << 20
+	if maxUploadBytes < 0 {
+		maxUploadBytes = 10 << 30
 	}
 	return &DropService{
 		fileSvc:        fileSvc,
@@ -126,7 +127,7 @@ func (s *DropService) Create(ctx context.Context, ownerID string, in CreateDropS
 
 	maxBytes := s.defaultMaxByte
 	if in.MaxBytes > 0 {
-		if in.MaxBytes > s.defaultMaxByte {
+		if s.defaultMaxByte > 0 && in.MaxBytes > s.defaultMaxByte {
 			maxBytes = s.defaultMaxByte
 		} else {
 			maxBytes = in.MaxBytes
@@ -304,10 +305,14 @@ func (s *DropService) UploadByPIN(
 		s.mu.Unlock()
 		return nil, domain.ErrDownloadLimitReached
 	}
-	remainingBytes := matched.meta.MaxBytes - matched.meta.UsedBytes
-	if remainingBytes <= 0 {
-		s.mu.Unlock()
-		return nil, domain.ErrTooLarge
+	var remainingBytes int64
+	enforceLimit := matched.meta.MaxBytes > 0
+	if enforceLimit {
+		remainingBytes = matched.meta.MaxBytes - matched.meta.UsedBytes
+		if remainingBytes <= 0 {
+			s.mu.Unlock()
+			return nil, domain.ErrTooLarge
+		}
 	}
 
 	ownerID := matched.meta.OwnerID
@@ -323,18 +328,23 @@ func (s *DropService) UploadByPIN(
 		mode = domain.EncryptionManaged
 	}
 
-	// Enforce remaining byte budget on the incoming stream.
-	capReader := &limitCheckingReader{r: content, limit: remainingBytes}
+	// Enforce remaining byte budget on the incoming stream when capped (MaxBytes == 0 is unlimited).
+	uploadReader := content
+	var capReader *limitCheckingReader
+	if enforceLimit {
+		capReader = &limitCheckingReader{r: content, limit: remainingBytes}
+		uploadReader = capReader
+	}
 	file, err := s.fileSvc.Upload(ctx, UploadInput{
 		OwnerID:        ownerID,
 		FileName:       fileName,
 		ContentType:    contentType,
 		Description:    desc,
 		EncryptionMode: mode,
-		Content:        capReader,
+		Content:        uploadReader,
 	})
 	if err != nil {
-		if capReader.exceeded {
+		if capReader != nil && capReader.exceeded {
 			return nil, domain.ErrTooLarge
 		}
 		return nil, err

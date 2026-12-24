@@ -130,3 +130,47 @@ func TestUpgradeConfigToHTTPSPreservesSecrets(t *testing.T) {
 		t.Fatal("UpgradeConfigToHTTPS must preserve existing secrets")
 	}
 }
+
+func TestMacOSTrustCAIdempotencyAndLoginKeychainDefault(t *testing.T) {
+	fp := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	// 1. Default login keychain command uses zero sudo and ~/Library/Keychains/login.keychain-db.
+	name, args, desc := macOSTrustCommand("/tmp/ca.crt", "/Users/alice", false)
+	if name != "security" {
+		t.Fatalf("expected default macOS trust command without sudo, got %q %v", name, args)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "login.keychain-db") || strings.Contains(joined, "System.keychain") {
+		t.Fatalf("expected login.keychain-db target, got args=%v desc=%q", args, desc)
+	}
+
+	// 2. --system opt-in uses sudo + System.keychain.
+	sysName, sysArgs, _ := macOSTrustCommand("/tmp/ca.crt", "/Users/alice", true)
+	if sysName != "sudo" || !strings.Contains(strings.Join(sysArgs, " "), "/Library/Keychains/System.keychain") {
+		t.Fatalf("expected sudo + System.keychain with --system, got %q %v", sysName, sysArgs)
+	}
+
+	// 3. SHA-256 idempotency check parses `security find-certificate -a -Z` output.
+	var gotArgs []string
+	trusted := macOSCertAlreadyTrusted(fp, false, func(a ...string) ([]byte, error) {
+		gotArgs = append([]string(nil), a...)
+		return []byte("SHA-256 hash: " + strings.ToUpper(fp) + "\n"), nil
+	})
+	if !trusted {
+		t.Fatal("expected macOSCertAlreadyTrusted=true for matching SHA-256")
+	}
+	if strings.Join(gotArgs, " ") != "find-certificate -a -Z" {
+		t.Fatalf("unexpected find-certificate args: %v", gotArgs)
+	}
+
+	notTrusted := macOSCertAlreadyTrusted(fp, true, func(a ...string) ([]byte, error) {
+		gotArgs = append([]string(nil), a...)
+		return []byte("SHA-256 hash: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"), nil
+	})
+	if notTrusted {
+		t.Fatal("expected macOSCertAlreadyTrusted=false when hash not found")
+	}
+	if !strings.Contains(strings.Join(gotArgs, " "), "/Library/Keychains/System.keychain") {
+		t.Fatalf("expected --system idempotency check to inspect System.keychain, got %v", gotArgs)
+	}
+}

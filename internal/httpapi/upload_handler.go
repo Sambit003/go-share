@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"go-share/internal/domain"
 	"go-share/internal/service"
@@ -83,6 +84,9 @@ func (h *uploadHandler) appendChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
 	sess, err := h.svc.AppendChunk(r.Context(), UserIDFromContext(r.Context()), id, offset, r.Body)
 	if err != nil {
 		var mismatch *service.OffsetMismatchError
@@ -110,6 +114,7 @@ func (h *uploadHandler) complete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid upload session id", "id")
 		return
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	passphrase := r.Header.Get("X-File-Passphrase")
 	file, err := h.svc.Complete(r.Context(), UserIDFromContext(r.Context()), id, passphrase)
 	if err != nil {

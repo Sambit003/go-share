@@ -262,3 +262,33 @@ func TestTrayControllerDeduplicatesUnchangedStatus(t *testing.T) {
 		t.Fatalf("expected unchanged STATUS emitted once, got %d:\n%s", count, hostIn.String())
 	}
 }
+
+func TestTrayControllerSurfacesEarlyChildExitError(t *testing.T) {
+	var hostIn, out, errOut bytes.Buffer
+	stderrBuf := &cappedBuffer{max: 4096}
+
+	ctrl := newTrayController(trayDeps{
+		serverURL:    "http://127.0.0.1:1",
+		autoStart:    true,
+		pollInterval: 10 * time.Second,
+		startServerFn: func(sctx context.Context) (*exec.Cmd, error) {
+			// Run a quick command that writes to stderr and exits non-zero.
+			cmd := exec.CommandContext(sctx, "sh", "-c", "echo 'bind: address already in use' >&2; exit 2")
+			cmd.Stderr = stderrBuf
+			if err := cmd.Start(); err != nil {
+				return nil, err
+			}
+			return cmd, nil
+		},
+		lastServerStderrFn: func() string { return stderrBuf.String() },
+	}, &hostIn, &out, &errOut)
+
+	ctrl.startManagedServer(t.Context())
+
+	if !strings.Contains(errOut.String(), "address already in use") {
+		t.Fatalf("expected early child stderr surfaced to errOut, got: %q", errOut.String())
+	}
+	if !strings.Contains(hostIn.String(), "NOTIFY|Go-Share|Server exited early") {
+		t.Fatalf("expected desktop notification on early child exit, got:\n%s", hostIn.String())
+	}
+}

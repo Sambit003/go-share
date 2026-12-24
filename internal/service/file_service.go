@@ -210,7 +210,7 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 		return nil, domain.NewValidationError("encryption_mode", "must be none, managed, passphrase, or pqc")
 	}
 	if mode == domain.EncryptionManaged && (s.envelope == nil || !s.envelope.HasMasterKey()) {
-		return nil, domain.ErrEncryptionDisabled
+		return nil, fmt.Errorf("%w: run `go-share init` or set STORAGE_MASTER_KEY (64-char hex) to enable server-managed encryption", domain.ErrEncryptionDisabled)
 	}
 	if mode == domain.EncryptionPassphrase && len(in.Passphrase) < 8 {
 		return nil, domain.NewValidationError("passphrase", "must be at least 8 characters when encryption_mode is passphrase")
