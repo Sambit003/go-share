@@ -3,7 +3,9 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha512"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +21,7 @@ import (
 
 	"go-share/internal/audit"
 	"go-share/internal/auth"
+	"go-share/internal/crypto"
 	"go-share/internal/discovery/mdns"
 	"go-share/internal/domain"
 	"go-share/internal/events"
@@ -47,8 +50,147 @@ type meshHandler struct {
 	broker          *events.Broker
 	auditLog        *audit.Logger
 	discoveryStatus func() mdns.DiscoveryStatus
+	directoryStore  *mesh.PeerDirectoryStore
 	trustedProxies  []netip.Prefix
 	logger          *slog.Logger
+}
+
+// MeshDirectoryOptions configures NewMeshDirectoryHandler for GET /api/v1/mesh/directory.
+type MeshDirectoryOptions struct {
+	Registry       *mesh.PeerRegistry
+	Pairing        *mesh.PairingService
+	DirectoryStore *mesh.PeerDirectoryStore
+	Logger         *slog.Logger
+}
+
+// NewMeshDirectoryHandler returns an http.Handler serving GET /api/v1/mesh/directory with this node's
+// freshly ML-DSA-87 signed PeerDirectoryRecord plus any verified paired peers' signed records.
+func NewMeshDirectoryHandler(opts MeshDirectoryOptions) http.Handler {
+	h := &meshHandler{
+		registry:       opts.Registry,
+		pairing:        opts.Pairing,
+		directoryStore: opts.DirectoryStore,
+		logger:         opts.Logger,
+	}
+	return http.HandlerFunc(h.Directory)
+}
+
+// Directory serves GET /api/v1/mesh/directory returning 200 {"records": [...], "public_keys": {...}}
+// containing self's freshly ML-DSA-87 signed PeerDirectoryRecord (splitting lan_addrs vs
+// overlay_addrs/overlay_fqdn via lan.OverlayCIDRs()) plus verified paired peers' signed records.
+func (h *meshHandler) Directory(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed", "")
+		return
+	}
+	if h.registry == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh peer registry is not configured", "")
+		return
+	}
+
+	now := time.Now().UTC()
+	if h.pairing != nil {
+		now = h.pairing.Now().UTC()
+	}
+
+	records := make([]mesh.PeerDirectoryRecord, 0, 4)
+	pubKeys := make(map[string]crypto.PublicKeyRecord)
+
+	self := h.registry.Self()
+	selfNodeIDLower := strings.ToLower(strings.TrimSpace(self.NodeID))
+
+	if h.pairing != nil && h.pairing.Signer() != nil {
+		signer := h.pairing.Signer()
+		defaultPort := "8080"
+		if self.TLS {
+			defaultPort = "8443"
+		}
+		lanAddrs, overlayAddrs, overlayFQDN := mesh.SplitPeerEndpoints(self.URLs, defaultPort)
+		localAlias := mesh.NormalizeLocalAlias(self.Hostname)
+		if localAlias == "" {
+			localAlias = mesh.DefaultMDNSHostname() + ".local"
+		}
+		certSHA256 := mesh.CertSHA256FromPEM(h.pairing.CACertPEM())
+
+		selfRec := mesh.PeerDirectoryRecord{
+			NodeID:       self.NodeID,
+			LocalAlias:   localAlias,
+			LANAddrs:     lanAddrs,
+			OverlayAddrs: overlayAddrs,
+			OverlayFQDN:  overlayFQDN,
+			CertSHA256:   certSHA256,
+			IssuedAt:     now,
+			ExpiresAt:    now.Add(mesh.DefaultPeerDirectoryTTL),
+		}
+		if err := mesh.SignPeerDirectoryRecord(signer, &selfRec); err != nil {
+			if h.logger != nil {
+				h.logger.Warn("failed to sign self peer directory record", "error", err)
+			}
+		} else {
+			records = append(records, selfRec)
+			pubKeys[strings.ToLower(selfRec.NodeID)] = crypto.PublicKeyRecordFromSigner(signer)
+		}
+	}
+
+	var trustedByID map[string]domain.TrustedPeer
+	if h.pairing != nil && h.pairing.Peers() != nil {
+		if peers, err := h.pairing.Peers().List(r.Context()); err == nil {
+			trustedByID = make(map[string]domain.TrustedPeer, len(peers))
+			for _, p := range peers {
+				id := strings.ToLower(strings.TrimSpace(p.NodeID))
+				if id == "" {
+					continue
+				}
+				trustedByID[id] = p
+				if len(p.SigningPublicKey) > 0 {
+					alg := p.SigningAlgorithm
+					if strings.TrimSpace(alg) == "" {
+						alg = string(crypto.SignMLDSA87)
+					}
+					fp := p.FingerprintSHA384
+					if fp == "" {
+						sum := sha512.Sum384(p.SigningPublicKey)
+						fp = hex.EncodeToString(sum[:])
+					}
+					pubKeys[id] = crypto.PublicKeyRecord{
+						KeyID:             p.NodeID,
+						Algorithm:         alg,
+						Use:               "sig",
+						PublicKeyB64:      base64.StdEncoding.EncodeToString(p.SigningPublicKey),
+						FingerprintSHA384: fp,
+					}
+				}
+			}
+		}
+	}
+
+	if h.directoryStore != nil {
+		for _, rec := range h.directoryStore.List() {
+			id := strings.ToLower(strings.TrimSpace(rec.NodeID))
+			if id == "" || (selfNodeIDLower != "" && id == selfNodeIDLower) {
+				continue
+			}
+			if trustedByID != nil {
+				peer, ok := trustedByID[id]
+				if !ok {
+					continue
+				}
+				if err := mesh.VerifyPeerDirectoryRecordForPeer(&peer, rec, now); err != nil {
+					continue
+				}
+			}
+			records = append(records, rec)
+		}
+	}
+
+	resp := map[string]any{
+		"records": records,
+	}
+	if len(pubKeys) > 0 {
+		resp["public_keys"] = pubKeys
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // selfWithAttestation returns the local node snapshot plus an ML-DSA-87 signed Root CA attestation when TLS CA is active.

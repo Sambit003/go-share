@@ -17,21 +17,23 @@ import (
 )
 
 type nearbyDevice struct {
-	ID        string    `json:"id"`
-	Kind      string    `json:"kind"` // "mesh_node" | "client_device" | "localsend_device"
-	Name      string    `json:"name"`
-	Platform  string    `json:"platform,omitempty"`
-	OS        string    `json:"os,omitempty"`
-	Paired    bool      `json:"paired"`
-	Online    bool      `json:"online"`
-	URL       string    `json:"url,omitempty"`
-	IP        string    `json:"ip,omitempty"`
-	Transport string    `json:"transport"` // "lan" | "overlay"
-	LastSeen  time.Time `json:"last_seen"`
+	ID          string    `json:"id"`
+	Kind        string    `json:"kind"` // "mesh_node" | "client_device" | "localsend_device"
+	Name        string    `json:"name"`
+	Platform    string    `json:"platform,omitempty"`
+	OS          string    `json:"os,omitempty"`
+	Paired      bool      `json:"paired"`
+	Online      bool      `json:"online"`
+	URL         string    `json:"url,omitempty"`
+	IP          string    `json:"ip,omitempty"`
+	Transport   string    `json:"transport"` // "lan" | "overlay"
+	OverlayFQDN string    `json:"overlay_fqdn,omitempty"`
+	LastSeen    time.Time `json:"last_seen"`
 }
 
 type nearbyHandler struct {
 	meshRegistry    *mesh.PeerRegistry
+	peerDirectory   *mesh.PeerDirectoryStore
 	presence        *presence.Registry
 	localSend       *localsend.Bridge
 	discoveryStatus func() mdns.DiscoveryStatus
@@ -62,18 +64,33 @@ func (h *nearbyHandler) buildPayload(userID string) map[string]any {
 				primaryURL = peer.URLs[0]
 			}
 			ip := extractIPFromPeerURLs(peer.URLs)
+			transport, overlayFQDN := classifyPeerTransportAndOverlay(peer.URLs, ip)
+
+			if h.peerDirectory != nil {
+				if rec, ok := h.peerDirectory.LookupByNodeID(peer.NodeID); ok {
+					if overlayFQDN == "" && rec.OverlayFQDN != "" {
+						overlayFQDN = rec.OverlayFQDN
+					}
+					// If peer has no direct LAN URL advertised and is reachable via verified overlay, mark overlay.
+					if transport == "lan" && !hasDirectLANEndpoint(peer.URLs) && (len(rec.OverlayAddrs) > 0 || rec.OverlayFQDN != "") {
+						transport = "overlay"
+					}
+				}
+			}
+
 			devices = append(devices, nearbyDevice{
-				ID:        peer.NodeID,
-				Kind:      "mesh_node",
-				Name:      peer.Name,
-				Platform:  peer.OS,
-				OS:        peer.OS,
-				Paired:    peer.Paired,
-				Online:    peer.Online,
-				URL:       primaryURL,
-				IP:        ip,
-				Transport: classifyTransportByIP(ip),
-				LastSeen:  peer.LastSeenAt,
+				ID:          peer.NodeID,
+				Kind:        "mesh_node",
+				Name:        peer.Name,
+				Platform:    peer.OS,
+				OS:          peer.OS,
+				Paired:      peer.Paired,
+				Online:      peer.Online,
+				URL:         primaryURL,
+				IP:          ip,
+				Transport:   transport,
+				OverlayFQDN: overlayFQDN,
+				LastSeen:    peer.LastSeenAt,
 			})
 		}
 	}
@@ -163,4 +180,66 @@ func classifyTransportByIP(ip string) string {
 		return "overlay"
 	}
 	return "lan"
+}
+
+func extractHostFromURL(raw string) string {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	return strings.Trim(strings.TrimSpace(parsed.Hostname()), "[]")
+}
+
+func classifyURLTransport(rawURL string) (transport string, overlayFQDN string, known bool) {
+	host := extractHostFromURL(rawURL)
+	if host == "" {
+		return "", "", false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if lan.ContainsAddr(lan.OverlayCIDRs(), addr.Unmap()) {
+			return "overlay", "", true
+		}
+		return "lan", "", true
+	}
+	norm := mesh.NormalizeLocalAlias(host)
+	if mesh.IsOverlayHostname(norm) {
+		return "overlay", norm, true
+	}
+	return "", "", false
+}
+
+func hasDirectLANEndpoint(urls []string) bool {
+	for _, raw := range urls {
+		host := extractHostFromURL(raw)
+		if host == "" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(host); err == nil {
+			unmapped := addr.Unmap()
+			if !unmapped.IsLoopback() && !lan.ContainsAddr(lan.OverlayCIDRs(), unmapped) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// classifyPeerTransportAndOverlay inspects a mesh_node's active URLs and IP to determine whether
+// the peer is currently reached over "lan" or "overlay" (lan.OverlayCIDRs() or .ts.net/.internal)
+// and extracts any advertised overlay FQDN for Stage C NearbyDevicesStrip rendering.
+func classifyPeerTransportAndOverlay(urls []string, fallbackIP string) (transport string, overlayFQDN string) {
+	transport = ""
+	for _, raw := range urls {
+		t, fqdn, known := classifyURLTransport(raw)
+		if fqdn != "" && overlayFQDN == "" {
+			overlayFQDN = fqdn
+		}
+		if transport == "" && known {
+			transport = t
+		}
+	}
+	if transport == "" {
+		transport = classifyTransportByIP(fallbackIP)
+	}
+	return transport, overlayFQDN
 }

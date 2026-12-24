@@ -6,6 +6,7 @@ import (
 	"crypto/sha512"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,19 +14,23 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"go-share/internal/config"
+	"go-share/internal/crypto"
 	"go-share/internal/discovery/mdns"
 	"go-share/internal/domain"
+	"go-share/internal/mesh"
 	"go-share/internal/service"
 )
 
@@ -450,6 +455,17 @@ func resolveSendTarget(ctx context.Context, target string, timeout time.Duration
 	if strings.HasPrefix(t, "http://") || strings.HasPrefix(t, "https://") {
 		return strings.TrimRight(t, "/"), nil
 	}
+
+	// Consult the local ML-DSA-87 verified peer directory first so `<node>.local` aliases
+	// work seamlessly off-LAN over WAN overlay (150ms LAN-first failover in httpClientForMesh).
+	if store := loadCLIPeerDirectoryStore(); store != nil {
+		if rec, ok := lookupDirectoryTarget(store, t); ok {
+			if u := directoryRecordDialURL(rec); u != "" {
+				return u, nil
+			}
+		}
+	}
+
 	peers, err := mdns.Browse(ctx, mdns.DefaultServiceType, timeout)
 	if err != nil {
 		return "", fmt.Errorf("mDNS discovery for %q failed: %w", t, err)
@@ -475,7 +491,15 @@ func resolveAuthToken(ctx context.Context, client *http.Client, baseURL string, 
 }
 
 func resolveAuthTokenPair(ctx context.Context, client *http.Client, baseURL string, opts meshCLIOptions) (string, string, error) {
-	return resolveCLITokenPair(ctx, client, baseURL, opts.token, opts.email, opts.password)
+	access, refresh, err := resolveCLITokenPair(ctx, client, baseURL, opts.token, opts.email, opts.password)
+	if err != nil {
+		return "", "", err
+	}
+	// Best-effort refresh of the ML-DSA-87 signed peer directory over the authenticated session.
+	if client != nil && strings.TrimSpace(baseURL) != "" && strings.TrimSpace(access) != "" {
+		_ = refreshCLIPeerDirectory(ctx, client, baseURL, access)
+	}
+	return access, refresh, nil
 }
 
 func joinRemoteFolder(parts ...string) string {
@@ -497,9 +521,27 @@ func joinRemoteFolder(parts ...string) string {
 }
 
 func newLANHTTPClient(timeout time.Duration) *http.Client {
+	return httpClientForMesh(timeout)
+}
+
+// httpClientForMesh builds the shared CLI HTTP client wired with mesh.LocalFirstResolver
+// (150ms LAN-first <node>.local resolution with verified WAN overlay failover and TLS cert pinning)
+// used by send, watch, sync, clip, and beam.
+func httpClientForMesh(timeout time.Duration) *http.Client {
+	return httpClientForMeshWithStore(timeout, loadCLIPeerDirectoryStore())
+}
+
+func httpClientForMeshWithStore(timeout time.Duration, store *mesh.PeerDirectoryStore) *http.Client {
+	resolver := mesh.NewLocalFirstResolver(
+		store,
+		mesh.WithMDNSFallback(true),
+		mesh.WithUnknownOSFallback(true),
+	)
 	tr := &http.Transport{
-		Proxy: nil, // Direct LAN/loopback transport
+		Proxy:       nil, // Direct LAN/overlay transport bypasses corporate HTTP proxies.
+		DialContext: resolver.DialContext,
 	}
+	var baseTLS *tls.Config
 	if resolvedCfg := resolveExistingConfigPath(""); resolvedCfg != "" {
 		if cfg, err := config.Load(resolvedCfg); err == nil && cfg.TLSCertsDir != "" {
 			if caPEM, rErr := os.ReadFile(filepath.Join(cfg.TLSCertsDir, "ca.crt")); rErr == nil && len(caPEM) > 0 {
@@ -508,7 +550,7 @@ func newLANHTTPClient(timeout time.Duration) *http.Client {
 					pool = x509.NewCertPool()
 				}
 				if pool.AppendCertsFromPEM(caPEM) {
-					tr.TLSClientConfig = &tls.Config{
+					baseTLS = &tls.Config{
 						MinVersion: tls.VersionTLS13,
 						RootCAs:    pool,
 					}
@@ -516,10 +558,240 @@ func newLANHTTPClient(timeout time.Duration) *http.Client {
 			}
 		}
 	}
+	tr.TLSClientConfig = resolver.TLSConfig(baseTLS)
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: tr,
 	}
+}
+
+type cliPinnedKeysDisk struct {
+	Version int               `json:"version"`
+	Keys    map[string]string `json:"keys"` // lower(node_id) -> standard base64 ML-DSA-87 public key
+}
+
+func cliPinnedKeysPath(directoryPath string) string {
+	if strings.TrimSpace(directoryPath) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(directoryPath), "peer-directory-keys.json")
+}
+
+func loadCLIPinnedKeys(keysPath string) map[string][]byte {
+	out := make(map[string][]byte)
+	if keysPath != "" {
+		if raw, err := os.ReadFile(keysPath); err == nil && len(bytes.TrimSpace(raw)) > 0 {
+			var disk cliPinnedKeysDisk
+			if err := json.Unmarshal(raw, &disk); err == nil {
+				for id, b64 := range disk.Keys {
+					if pub, dErr := base64.StdEncoding.DecodeString(strings.TrimSpace(b64)); dErr == nil && len(pub) > 0 {
+						out[strings.ToLower(strings.TrimSpace(id))] = pub
+					}
+				}
+			}
+		}
+	}
+	// Also pin local server's own ML-DSA-87 identity key if a local config exists.
+	if resolvedCfg := resolveExistingConfigPath(""); resolvedCfg != "" {
+		if cfg, err := config.Load(resolvedCfg); err == nil && strings.TrimSpace(cfg.SigningKeyPath) != "" {
+			if signer, sErr := crypto.LoadMLDSASigner(cfg.SigningKeyPath); sErr == nil && signer.Algorithm() == crypto.SignMLDSA87 {
+				out[strings.ToLower(signer.KeyID())] = signer.PublicKeyBytes()
+			}
+		}
+	}
+	return out
+}
+
+func saveCLIPinnedKeys(keysPath string, keys map[string][]byte) error {
+	if keysPath == "" || len(keys) == 0 {
+		return nil
+	}
+	dir := filepath.Dir(keysPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	disk := cliPinnedKeysDisk{
+		Version: 1,
+		Keys:    make(map[string]string, len(keys)),
+	}
+	for id, pub := range keys {
+		if len(pub) == 0 {
+			continue
+		}
+		disk.Keys[strings.ToLower(strings.TrimSpace(id))] = base64.StdEncoding.EncodeToString(pub)
+	}
+	raw, err := json.MarshalIndent(disk, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	tmp, err := os.CreateTemp(dir, ".peer-directory-keys-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	keepTmp := false
+	defer func() {
+		if !keepTmp {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if runtime.GOOS != "windows" {
+		if err := tmp.Chmod(0o600); err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, keysPath); err != nil {
+		return err
+	}
+	keepTmp = true
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(keysPath, 0o600)
+	}
+	return nil
+}
+
+func loadCLIPeerDirectoryStore() *mesh.PeerDirectoryStore {
+	store, err := mesh.DefaultPeerDirectoryStore()
+	if err != nil {
+		return nil
+	}
+	for id, pub := range loadCLIPinnedKeys(cliPinnedKeysPath(store.Path())) {
+		_ = store.PinPeerKey(id, pub)
+	}
+	_ = store.Load()
+	return store
+}
+
+// refreshCLIPeerDirectory opportunistically fetches GET /api/v1/mesh/directory over an authenticated
+// CLI session, verifies every ML-DSA-87 signed PeerDirectoryRecord against pinned peer keys, and
+// atomically persists verified records to the 0600 local PeerDirectoryStore cache.
+func refreshCLIPeerDirectory(ctx context.Context, client *http.Client, baseURL, token string) error {
+	if client == nil || strings.TrimSpace(baseURL) == "" || strings.TrimSpace(token) == "" {
+		return nil
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	endpoint := strings.TrimRight(strings.TrimSpace(baseURL), "/") + "/api/v1/mesh/directory"
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil
+	}
+
+	var payload struct {
+		Records    []mesh.PeerDirectoryRecord        `json:"records"`
+		PublicKeys map[string]crypto.PublicKeyRecord `json:"public_keys"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&payload); err != nil {
+		return err
+	}
+	if len(payload.Records) == 0 {
+		return nil
+	}
+
+	store := loadCLIPeerDirectoryStore()
+	if store == nil {
+		return nil
+	}
+	keysPath := cliPinnedKeysPath(store.Path())
+	pinnedKeys := loadCLIPinnedKeys(keysPath)
+	candidateKeys := make(map[string][]byte)
+
+	for id, rec := range payload.PublicKeys {
+		normID := strings.ToLower(strings.TrimSpace(id))
+		if normID == "" {
+			normID = strings.ToLower(strings.TrimSpace(rec.KeyID))
+		}
+		if normID == "" || strings.TrimSpace(rec.PublicKeyB64) == "" {
+			continue
+		}
+		pubBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rec.PublicKeyB64))
+		if err != nil || len(pubBytes) == 0 {
+			continue
+		}
+		if err := store.PinPeerKeyIfAbsent(normID, pubBytes); err == nil {
+			if _, existed := pinnedKeys[normID]; !existed {
+				candidateKeys[normID] = pubBytes
+			}
+		}
+	}
+
+	inserted := 0
+	keysChanged := false
+	for _, rec := range payload.Records {
+		if err := store.Upsert(rec); err == nil {
+			inserted++
+			normID := strings.ToLower(strings.TrimSpace(rec.NodeID))
+			if pub, isNew := candidateKeys[normID]; isNew {
+				pinnedKeys[normID] = pub
+				keysChanged = true
+			}
+		}
+	}
+	if inserted == 0 {
+		return nil
+	}
+	if keysChanged {
+		_ = saveCLIPinnedKeys(keysPath, pinnedKeys)
+	}
+	return store.Save()
+}
+
+func lookupDirectoryTarget(store *mesh.PeerDirectoryStore, target string) (mesh.PeerDirectoryRecord, bool) {
+	if store == nil {
+		return mesh.PeerDirectoryRecord{}, false
+	}
+	if rec, ok := store.LookupByAlias(target); ok {
+		return rec, true
+	}
+	if rec, ok := store.LookupByNodeID(target); ok {
+		return rec, true
+	}
+	return mesh.PeerDirectoryRecord{}, false
+}
+
+func directoryRecordDialURL(rec mesh.PeerDirectoryRecord) string {
+	alias := mesh.NormalizeLocalAlias(rec.LocalAlias)
+	if alias == "" {
+		return ""
+	}
+	port := "8443"
+	for _, addrs := range [][]string{rec.LANAddrs, rec.OverlayAddrs} {
+		for _, hp := range addrs {
+			if _, p, err := net.SplitHostPort(hp); err == nil && p != "" {
+				port = p
+				break
+			}
+		}
+		if port != "8443" {
+			break
+		}
+	}
+	return "https://" + net.JoinHostPort(alias, port)
 }
 
 // reorderPositionalAfterFlags moves positional args after known flags so users can run

@@ -1,0 +1,366 @@
+package mesh
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"go-share/internal/crypto"
+)
+
+func makeSignedTestRecord(t *testing.T, signer crypto.Signer, now time.Time) PeerDirectoryRecord {
+	t.Helper()
+	rec := PeerDirectoryRecord{
+		NodeID:       signer.KeyID(),
+		LocalAlias:   "GoShare-Studio.LOCAL.",
+		LANAddrs:     []string{"192.168.1.99:8443", "192.168.1.42:8443"},
+		OverlayAddrs: []string{"100.80.12.9:8443", "100.80.12.5:8443"},
+		OverlayFQDN:  "GoShare-Studio.Tailnet.TS.NET.",
+		CertSHA256:   strings.Repeat("a1", 32),
+		IssuedAt:     now,
+		ExpiresAt:    now.Add(24 * time.Hour),
+	}
+	if err := SignPeerDirectoryRecord(signer, &rec); err != nil {
+		t.Fatalf("SignPeerDirectoryRecord: %v", err)
+	}
+	return rec
+}
+
+func TestPeerDirectoryCanonicalSignAndVerify(t *testing.T) {
+	signer, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner: %v", err)
+	}
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	rec := makeSignedTestRecord(t, signer, now)
+
+	payload := CanonicalPeerDirectoryPayload(rec)
+	if !bytes.HasPrefix(payload, []byte("goshare-peer-dir-v1\n")) {
+		t.Fatalf("canonical payload missing domain prefix: %q", string(payload))
+	}
+	// Verify slices were deterministically sorted and normalized.
+	if rec.LocalAlias != "goshare-studio.local" {
+		t.Fatalf("expected normalized local_alias, got %q", rec.LocalAlias)
+	}
+	if rec.OverlayFQDN != "goshare-studio.tailnet.ts.net" {
+		t.Fatalf("expected normalized overlay_fqdn, got %q", rec.OverlayFQDN)
+	}
+	if rec.LANAddrs[0] != "192.168.1.42:8443" || rec.LANAddrs[1] != "192.168.1.99:8443" {
+		t.Fatalf("expected sorted lan_addrs, got %v", rec.LANAddrs)
+	}
+	if rec.OverlayAddrs[0] != "100.80.12.5:8443" || rec.OverlayAddrs[1] != "100.80.12.9:8443" {
+		t.Fatalf("expected sorted overlay_addrs, got %v", rec.OverlayAddrs)
+	}
+
+	// JSON round-trip with reordered slices still verifies because canonical payload sorts slices.
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var decoded PeerDirectoryRecord
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	decoded.LANAddrs = []string{"192.168.1.99:8443", "192.168.1.42:8443"}
+	decoded.OverlayAddrs = []string{"100.80.12.9:8443", "100.80.12.5:8443"}
+	if err := VerifyPeerDirectoryRecord(decoded, signer.PublicKeyBytes(), now.Add(time.Hour)); err != nil {
+		t.Fatalf("VerifyPeerDirectoryRecord after JSON round-trip failed: %v", err)
+	}
+}
+
+func TestPeerDirectoryRejectsTamperedFields(t *testing.T) {
+	signer, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner: %v", err)
+	}
+	otherSigner, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner other: %v", err)
+	}
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	base := makeSignedTestRecord(t, signer, now)
+
+	cases := []struct {
+		name   string
+		mutate func(r *PeerDirectoryRecord)
+		pubKey []byte
+	}{
+		{
+			name:   "tampered overlay_addrs",
+			mutate: func(r *PeerDirectoryRecord) { r.OverlayAddrs = []string{"100.64.66.6:8443"} },
+			pubKey: signer.PublicKeyBytes(),
+		},
+		{
+			name:   "tampered lan_addrs",
+			mutate: func(r *PeerDirectoryRecord) { r.LANAddrs = []string{"192.168.1.250:8443"} },
+			pubKey: signer.PublicKeyBytes(),
+		},
+		{
+			name:   "tampered cert_sha256",
+			mutate: func(r *PeerDirectoryRecord) { r.CertSHA256 = strings.Repeat("b2", 32) },
+			pubKey: signer.PublicKeyBytes(),
+		},
+		{
+			name:   "tampered overlay_fqdn",
+			mutate: func(r *PeerDirectoryRecord) { r.OverlayFQDN = "evil.tailnet.ts.net" },
+			pubKey: signer.PublicKeyBytes(),
+		},
+		{
+			name:   "tampered local_alias",
+			mutate: func(r *PeerDirectoryRecord) { r.LocalAlias = "goshare-other.local" },
+			pubKey: signer.PublicKeyBytes(),
+		},
+		{
+			name:   "tampered expires_at",
+			mutate: func(r *PeerDirectoryRecord) { r.ExpiresAt = r.ExpiresAt.Add(365 * 24 * time.Hour) },
+			pubKey: signer.PublicKeyBytes(),
+		},
+		{
+			name:   "corrupted signature",
+			mutate: func(r *PeerDirectoryRecord) { r.SignatureMLDSA87 = "AAAA" + r.SignatureMLDSA87[4:] },
+			pubKey: signer.PublicKeyBytes(),
+		},
+		{
+			name:   "wrong peer public key",
+			mutate: func(r *PeerDirectoryRecord) {},
+			pubKey: otherSigner.PublicKeyBytes(),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := base.Clone()
+			tc.mutate(&rec)
+			err := VerifyPeerDirectoryRecord(rec, tc.pubKey, now.Add(time.Minute))
+			if !errors.Is(err, ErrInvalidPeerSignature) {
+				t.Fatalf("expected ErrInvalidPeerSignature for %s, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestPeerDirectoryRejectsExpiredRecord(t *testing.T) {
+	signer, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner: %v", err)
+	}
+	issued := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	rec := makeSignedTestRecord(t, signer, issued)
+
+	// At exact ExpiresAt -> expired.
+	if err := VerifyPeerDirectoryRecord(rec, signer.PublicKeyBytes(), rec.ExpiresAt); !errors.Is(err, ErrPeerRecordExpired) {
+		t.Fatalf("expected ErrPeerRecordExpired at ExpiresAt, got %v", err)
+	}
+	// After ExpiresAt -> expired.
+	if err := VerifyPeerDirectoryRecord(rec, signer.PublicKeyBytes(), rec.ExpiresAt.Add(time.Hour)); !errors.Is(err, ErrPeerRecordExpired) {
+		t.Fatalf("expected ErrPeerRecordExpired after ExpiresAt, got %v", err)
+	}
+	// Too far in future IssuedAt -> rejected.
+	if err := VerifyPeerDirectoryRecord(rec, signer.PublicKeyBytes(), issued.Add(-10*time.Minute)); !errors.Is(err, ErrPeerRecordExpired) {
+		t.Fatalf("expected ErrPeerRecordExpired for future issued_at, got %v", err)
+	}
+}
+
+func TestPeerDirectoryStorePersistenceAndLoadVerification(t *testing.T) {
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "peer-directory.json")
+	t.Setenv(EnvPeerDirectoryFile, cachePath)
+
+	resolved, err := PeerDirectoryPath()
+	if err != nil || resolved != cachePath {
+		t.Fatalf("PeerDirectoryPath() = %q, %v (want %q)", resolved, err, cachePath)
+	}
+
+	signerGood, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner good: %v", err)
+	}
+	signerUntrusted, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner untrusted: %v", err)
+	}
+	signerExpired, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner expired: %v", err)
+	}
+
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	store, err := DefaultPeerDirectoryStore()
+	if err != nil {
+		t.Fatalf("DefaultPeerDirectoryStore: %v", err)
+	}
+	store.SetClock(func() time.Time { return now })
+
+	goodRec := makeSignedTestRecord(t, signerGood, now)
+	// Untrusted peer must be rejected on Upsert before key is pinned.
+	if err := store.Upsert(goodRec); !errors.Is(err, ErrUntrustedPeer) {
+		t.Fatalf("expected ErrUntrustedPeer before pinning, got %v", err)
+	}
+
+	if err := store.PinPeerKey(signerGood.KeyID(), signerGood.PublicKeyBytes()); err != nil {
+		t.Fatalf("PinPeerKey: %v", err)
+	}
+	// Tampered record rejected on Upsert.
+	tampered := goodRec.Clone()
+	tampered.OverlayAddrs = []string{"100.64.99.99:8443"}
+	if err := store.Upsert(tampered); !errors.Is(err, ErrInvalidPeerSignature) {
+		t.Fatalf("expected ErrInvalidPeerSignature on tampered upsert, got %v", err)
+	}
+	// Key substitution rejected by PinPeerKeyIfAbsent.
+	if err := store.PinPeerKeyIfAbsent(signerGood.KeyID(), signerUntrusted.PublicKeyBytes()); !errors.Is(err, ErrPeerKeyMismatch) {
+		t.Fatalf("expected ErrPeerKeyMismatch on key substitution, got %v", err)
+	}
+
+	// Valid upsert succeeds and indexes by normalized local_alias & node_id.
+	if err := store.Upsert(goodRec); err != nil {
+		t.Fatalf("Upsert valid record: %v", err)
+	}
+	got, ok := store.LookupByAlias("GOSHARE-STUDIO.LOCAL.")
+	if !ok || got.NodeID != signerGood.KeyID() {
+		t.Fatalf("LookupByAlias failed: ok=%v got=%+v", ok, got)
+	}
+	if gotShort, ok := store.LookupByAlias("goshare-studio"); !ok || gotShort.NodeID != signerGood.KeyID() {
+		t.Fatalf("LookupByAlias short alias failed: ok=%v got=%+v", ok, gotShort)
+	}
+	if gotID, ok := store.LookupByNodeID(strings.ToUpper(signerGood.KeyID())); !ok || gotID.LocalAlias != "goshare-studio.local" {
+		t.Fatalf("LookupByNodeID failed: ok=%v got=%+v", ok, gotID)
+	}
+
+	if err := store.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(cachePath)
+		if err != nil {
+			t.Fatalf("stat cache file: %v", err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("peer-directory.json mode = %04o, want 0600", perm)
+		}
+	}
+
+	// Inject 3 bad records directly into the JSON on disk: tampered, untrusted, and expired.
+	untrustedRec := makeSignedTestRecord(t, signerUntrusted, now)
+	expiredRec := PeerDirectoryRecord{
+		NodeID:       signerExpired.KeyID(),
+		LocalAlias:   "goshare-expired.local",
+		LANAddrs:     []string{"192.168.1.50:8443"},
+		OverlayAddrs: []string{"100.80.12.50:8443"},
+		IssuedAt:     now.Add(-48 * time.Hour),
+		ExpiresAt:    now.Add(-1 * time.Hour),
+	}
+	if err := SignPeerDirectoryRecord(signerExpired, &expiredRec); err != nil {
+		t.Fatalf("SignPeerDirectoryRecord expired: %v", err)
+	}
+	tamperedDisk := goodRec.Clone()
+	tamperedDisk.NodeID = signerGood.KeyID()
+	tamperedDisk.CertSHA256 = strings.Repeat("ff", 32) // tampered!
+
+	poisoned, err := json.MarshalIndent(peerDirectoryDiskFile{
+		Version: 1,
+		Records: []PeerDirectoryRecord{tamperedDisk, untrustedRec, expiredRec, goodRec},
+	}, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal poisoned disk file: %v", err)
+	}
+	if err := os.WriteFile(cachePath, poisoned, 0o600); err != nil {
+		t.Fatalf("write poisoned disk file: %v", err)
+	}
+
+	reloaded := NewPeerDirectoryStore(cachePath)
+	reloaded.SetClock(func() time.Time { return now })
+	_ = reloaded.PinPeerKey(signerGood.KeyID(), signerGood.PublicKeyBytes())
+	_ = reloaded.PinPeerKey(signerExpired.KeyID(), signerExpired.PublicKeyBytes())
+
+	loaded, rejected, err := reloaded.LoadVerified()
+	if err != nil {
+		t.Fatalf("LoadVerified: %v", err)
+	}
+	if loaded != 1 || rejected != 3 {
+		t.Fatalf("LoadVerified = (loaded=%d, rejected=%d), want (1, 3)", loaded, rejected)
+	}
+	if rec, ok := reloaded.LookupByAlias("goshare-studio.local"); !ok || rec.CertSHA256 != goodRec.CertSHA256 {
+		t.Fatalf("expected only verified goodRec after LoadVerified, got ok=%v rec=%+v", ok, rec)
+	}
+	if _, ok := reloaded.LookupByNodeID(signerExpired.KeyID()); ok {
+		t.Fatal("expired record must not be present after load")
+	}
+	if _, ok := reloaded.LookupByNodeID(signerUntrusted.KeyID()); ok {
+		t.Fatal("untrusted record must not be present after load")
+	}
+
+	// Advancing clock past ExpiresAt hides record on lookup and prunes it cleanly.
+	reloaded.SetClock(func() time.Time { return now.Add(25 * time.Hour) })
+	if _, ok := reloaded.LookupByAlias("goshare-studio.local"); ok {
+		t.Fatal("expired record must not be returned by LookupByAlias")
+	}
+	if pruned := reloaded.PruneExpired(); pruned != 1 {
+		t.Fatalf("PruneExpired() = %d, want 1", pruned)
+	}
+}
+
+func TestPeerDirectoryStoreConcurrentRace(t *testing.T) {
+	signer, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner: %v", err)
+	}
+	store := NewPeerDirectoryStore(filepath.Join(t.TempDir(), "peer-directory.json"))
+	if err := store.PinPeerKey(signer.KeyID(), signer.PublicKeyBytes()); err != nil {
+		t.Fatalf("PinPeerKey: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	rec := makeSignedTestRecord(t, signer, now)
+	if err := store.Upsert(rec); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if idx%2 == 0 {
+					_, _ = store.LookupByAlias("goshare-studio.local")
+					_, _ = store.LookupByNodeID(signer.KeyID())
+					_ = store.List()
+				} else {
+					_ = store.Upsert(rec)
+					_ = store.Save()
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestSplitPeerEndpoints(t *testing.T) {
+	urls := []string{
+		"https://127.0.0.1:8443",
+		"https://goshare-studio.local:8443",
+		"https://192.168.1.42:8443",
+		"https://10.0.0.5:8443",
+		"https://100.80.12.5:8443",
+		"https://[fd7a:115c:a1e0::5]:8443",
+		"https://goshare-studio.tailnet.ts.net:8443",
+	}
+	lanAddrs, ovAddrs, ovFQDN := SplitPeerEndpoints(urls, "8443")
+	wantLAN := []string{"10.0.0.5:8443", "192.168.1.42:8443"}
+	wantOV := []string{"100.80.12.5:8443", "[fd7a:115c:a1e0::5]:8443"}
+	if strings.Join(lanAddrs, ",") != strings.Join(wantLAN, ",") {
+		t.Fatalf("lanAddrs = %v, want %v", lanAddrs, wantLAN)
+	}
+	if strings.Join(ovAddrs, ",") != strings.Join(wantOV, ",") {
+		t.Fatalf("overlayAddrs = %v, want %v", ovAddrs, wantOV)
+	}
+	if ovFQDN != "goshare-studio.tailnet.ts.net" {
+		t.Fatalf("overlayFQDN = %q, want goshare-studio.tailnet.ts.net", ovFQDN)
+	}
+}
