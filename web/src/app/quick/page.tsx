@@ -8,6 +8,7 @@ import {
   File as FileIcon,
   KeyRound,
   Loader2,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   UploadCloud,
@@ -30,8 +31,41 @@ interface QuickQueueItem {
   file: File;
   loaded: number;
   total: number;
+  speedBps: number;
+  etaSeconds: number | null;
   status: "queued" | "uploading" | "done" | "error" | "cancelled";
   error?: string;
+}
+
+function formatPinDisplay(digits: string): string {
+  const clean = digits.replace(/\D/g, "").slice(0, 6);
+  if (clean.length <= 3) return clean;
+  return `${clean.slice(0, 3)} · ${clean.slice(3)}`;
+}
+
+function truncateFilenameMiddle(name: string, maxChars = 34): string {
+  const chars = Array.from(name);
+  if (chars.length <= maxChars) return name;
+  const lastDot = name.lastIndexOf(".");
+  let ext = "";
+  if (lastDot > 0 && lastDot < name.length - 1) {
+    const candidateExt = name.slice(lastDot);
+    if (Array.from(candidateExt).length <= 10 && !candidateExt.includes("/")) {
+      ext = candidateExt;
+    }
+  }
+  const extChars = Array.from(ext);
+  const tailKeep = Math.min(extChars.length + 5, Math.floor(maxChars * 0.42));
+  const headKeep = Math.max(6, maxChars - tailKeep - 1);
+  return `${chars.slice(0, headKeep).join("")}…${chars.slice(-tailKeep).join("")}`;
+}
+
+function formatEta(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 1) return "";
+  if (seconds < 60) return `~${Math.ceil(seconds)}s left`;
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.ceil(seconds % 60);
+  return `~${mins}m ${secs}s left`;
 }
 
 export default function QuickDropStandalonePage() {
@@ -50,9 +84,11 @@ export default function QuickDropStandalonePage() {
   const [dropActive, setDropActive] = React.useState(false);
   const [hasTransferred, setHasTransferred] = React.useState(false);
   const [downloadingId, setDownloadingId] = React.useState<string | null>(null);
+  const [savingAll, setSavingAll] = React.useState(false);
 
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const abortMapRef = React.useRef<Map<string, AbortController>>(new Map());
+  const verifyingPinRef = React.useRef<string>("");
 
   React.useEffect(() => {
     if (typeof window === "undefined") return;
@@ -87,30 +123,132 @@ export default function QuickDropStandalonePage() {
     };
   }, []);
 
-  const handleVerify = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const digits = pin.replace(/\D/g, "");
-    if (digits.length !== 6) {
-      setPinError("Enter the 6-digit PIN shown on the host screen.");
-      return;
-    }
-    setVerifying(true);
-    setPinError("");
-    try {
-      const res = await api.verifyQuickPin(nonce, digits);
-      setQuickToken(res.token);
-      if (res.staged_files) setStagedFiles(res.staged_files);
-      toast.success(`Connected to ${info?.host_name || "Go-Share"}`);
-    } catch (err) {
-      if (err instanceof APIError && err.status === 429) {
-        setPinError("Too many PIN attempts. Wait a minute before trying again.");
-      } else {
-        setPinError(err instanceof Error ? err.message : "Invalid PIN — check the host screen and try again.");
+  const verifyPinDigits = React.useCallback(
+    async (rawDigits: string) => {
+      const digits = rawDigits.replace(/\D/g, "").slice(0, 6);
+      if (digits.length !== 6) {
+        setPinError("Enter the 6-digit PIN shown on the host screen.");
+        return;
       }
-    } finally {
-      setVerifying(false);
+      if (verifyingPinRef.current === digits) return;
+      verifyingPinRef.current = digits;
+      setVerifying(true);
+      setPinError("");
+      try {
+        const res = await api.verifyQuickPin(nonce, digits);
+        setQuickToken(res.token);
+        if (res.staged_files) setStagedFiles(res.staged_files);
+        toast.success(`Connected to ${info?.host_name || "Go-Share"}`);
+      } catch (err) {
+        if (err instanceof APIError && err.status === 429) {
+          setPinError("Too many PIN attempts. Wait a minute before trying again.");
+        } else if (err instanceof APIError && (err.status === 401 || err.status === 403 || err.status === 404)) {
+          setPinError("Invalid or expired PIN — check the 6 digits on the host");
+        } else {
+          setPinError(err instanceof Error ? err.message : "Invalid PIN — check the host screen and try again.");
+        }
+      } finally {
+        verifyingPinRef.current = "";
+        setVerifying(false);
+      }
+    },
+    [nonce, info?.host_name]
+  );
+
+  const handlePinRawInput = (raw: string) => {
+    const digits = raw.replace(/\D/g, "").slice(0, 6);
+    setPin(digits);
+    setPinError("");
+    if (digits.length === 6) {
+      void verifyPinDigits(digits);
     }
   };
+
+  const handleVerify = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await verifyPinDigits(pin);
+  };
+
+  const uploadSingleQuickItem = React.useCallback(
+    async (it: QuickQueueItem): Promise<boolean> => {
+      if (!quickToken) return false;
+      const ctrl = new AbortController();
+      abortMapRef.current.set(it.id, ctrl);
+      const startedAt = performance.now();
+      let lastLoaded = 0;
+      let lastTick = startedAt;
+      let smoothedBps = 0;
+
+      setQueue((prev) =>
+        prev.map((q) =>
+          q.id === it.id
+            ? { ...q, status: "uploading", loaded: 0, speedBps: 0, etaSeconds: null, error: undefined }
+            : q
+        )
+      );
+
+      try {
+        await api.uploadQuickFile(
+          quickToken,
+          it.file,
+          (loaded, total) => {
+            const now = performance.now();
+            const dtSec = Math.max(0.05, (now - lastTick) / 1000);
+            const deltaBytes = Math.max(0, loaded - lastLoaded);
+            if (deltaBytes > 0 && now - lastTick >= 80) {
+              const instBps = deltaBytes / dtSec;
+              smoothedBps = smoothedBps > 0 ? smoothedBps * 0.65 + instBps * 0.35 : instBps;
+              lastLoaded = loaded;
+              lastTick = now;
+            } else if (smoothedBps === 0 && loaded > 0) {
+              const elapsedSec = Math.max(0.05, (now - startedAt) / 1000);
+              smoothedBps = loaded / elapsedSec;
+            }
+            const effTotal = total || it.file.size || 1;
+            const remaining = Math.max(0, effTotal - loaded);
+            const etaSeconds = smoothedBps > 0 && remaining > 0 ? remaining / smoothedBps : null;
+
+            setQueue((prev) =>
+              prev.map((q) =>
+                q.id === it.id
+                  ? { ...q, loaded, total: effTotal, speedBps: smoothedBps, etaSeconds }
+                  : q
+              )
+            );
+          },
+          ctrl.signal
+        );
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.id === it.id
+              ? { ...q, status: "done", loaded: q.total, speedBps: 0, etaSeconds: null, error: undefined }
+              : q
+          )
+        );
+        setHasTransferred(true);
+        return true;
+      } catch (err) {
+        const isAbort = err instanceof DOMException && err.name === "AbortError";
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.id === it.id
+              ? {
+                  ...q,
+                  status: isAbort ? "cancelled" : "error",
+                  speedBps: 0,
+                  etaSeconds: null,
+                  error: isAbort ? undefined : err instanceof Error ? err.message : "Upload failed",
+                }
+              : q
+          )
+        );
+        return false;
+      } finally {
+        abortMapRef.current.delete(it.id);
+      }
+    },
+    [quickToken]
+  );
 
   const enqueueQuickFiles = React.useCallback(
     async (picked: File[]) => {
@@ -120,56 +258,37 @@ export default function QuickDropStandalonePage() {
         file,
         loaded: 0,
         total: file.size || 1,
+        speedBps: 0,
+        etaSeconds: null,
         status: "queued",
       }));
       setQueue((prev) => [...items, ...prev]);
 
       for (const it of items) {
-        const ctrl = new AbortController();
-        abortMapRef.current.set(it.id, ctrl);
-        setQueue((prev) => prev.map((q) => (q.id === it.id ? { ...q, status: "uploading" } : q)));
-        try {
-          await api.uploadQuickFile(
-            quickToken,
-            it.file,
-            (loaded, total) => {
-              setQueue((prev) =>
-                prev.map((q) => (q.id === it.id ? { ...q, loaded, total: total || q.total } : q))
-              );
-            },
-            ctrl.signal
-          );
-          setQueue((prev) =>
-            prev.map((q) => (q.id === it.id ? { ...q, status: "done", loaded: q.total } : q))
-          );
-          setHasTransferred(true);
-        } catch (err) {
-          const isAbort = err instanceof DOMException && err.name === "AbortError";
-          setQueue((prev) =>
-            prev.map((q) =>
-              q.id === it.id
-                ? {
-                    ...q,
-                    status: isAbort ? "cancelled" : "error",
-                    error: isAbort ? undefined : err instanceof Error ? err.message : "Upload failed",
-                  }
-                : q
-            )
-          );
-        } finally {
-          abortMapRef.current.delete(it.id);
-        }
+        await uploadSingleQuickItem(it);
       }
     },
-    [quickToken]
+    [quickToken, uploadSingleQuickItem]
   );
+
+  const handleRetryFailed = async () => {
+    const failed = queue.filter((q) => q.status === "error" || q.status === "cancelled");
+    if (failed.length === 0) return;
+    let okCount = 0;
+    for (const item of failed) {
+      if (await uploadSingleQuickItem(item)) okCount++;
+    }
+    if (okCount > 0) {
+      toast.success(`Delivered ${okCount} retried file${okCount === 1 ? "" : "s"}`);
+    }
+  };
 
   const handleCancelItem = (id: string) => {
     abortMapRef.current.get(id)?.abort();
     abortMapRef.current.delete(id);
   };
 
-  const handleDownloadStaged = async (f: QuickStagedFile) => {
+  const handleDownloadStaged = async (f: QuickStagedFile, silentToast = false) => {
     if (!quickToken) return;
     setDownloadingId(f.id);
     try {
@@ -183,7 +302,7 @@ export default function QuickDropStandalonePage() {
       const blob = await resp.blob();
       downloadBlobSafely(blob, f.name);
       setHasTransferred(true);
-      toast.success(`Downloaded ${f.name}`);
+      if (!silentToast) toast.success(`Downloaded ${f.name}`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Download failed");
     } finally {
@@ -191,7 +310,27 @@ export default function QuickDropStandalonePage() {
     }
   };
 
+  const handleSaveAllStaged = async () => {
+    if (!quickToken || stagedFiles.length === 0 || savingAll) return;
+    setSavingAll(true);
+    let saved = 0;
+    try {
+      for (const f of stagedFiles) {
+        await handleDownloadStaged(f, true);
+        saved++;
+        await new Promise((r) => window.setTimeout(r, 180));
+      }
+      if (saved > 0) {
+        toast.success(`Saved ${saved} file${saved === 1 ? "" : "s"}`);
+      }
+    } finally {
+      setSavingAll(false);
+    }
+  };
+
   const completedCount = queue.filter((q) => q.status === "done").length;
+  const failedCount = queue.filter((q) => q.status === "error" || q.status === "cancelled").length;
+  const finishedCount = queue.filter((q) => q.status === "done" || q.status === "error" || q.status === "cancelled").length;
 
   return (
     <div className="flex min-h-[100svh] flex-col items-center justify-center bg-background px-4 pb-[calc(2rem+env(safe-area-inset-bottom,0px))] pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[calc(1.5rem+env(safe-area-inset-top,0px))]">
@@ -222,8 +361,12 @@ export default function QuickDropStandalonePage() {
                 <div className="flex flex-wrap items-center justify-center gap-1.5">
                   <Badge variant="success">Same Wi-Fi</Badge>
                   {info.verification_code && (
-                    <Badge variant="outline" className="font-mono">
-                      Code {info.verification_code}
+                    <Badge
+                      variant="outline"
+                      className="font-mono tabular-nums"
+                      title="Match this code with the host terminal before entering the PIN"
+                    >
+                      Verify {info.verification_code}
                     </Badge>
                   )}
                 </div>
@@ -231,25 +374,46 @@ export default function QuickDropStandalonePage() {
                   Drop to {info.host_name || "Go-Share"}
                 </h1>
                 <p className="text-xs text-muted-foreground">
-                  Enter the 6-digit PIN shown in the host terminal to unlock this session.
+                  {info.verification_code
+                    ? "Match the verification code with the host terminal, then enter the 6-digit PIN."
+                    : "Enter the 6-digit PIN shown in the host terminal to unlock this session."}
                 </p>
               </div>
 
               <div className="space-y-2">
-                <Input
-                  maxLength={6}
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  enterKeyHint="go"
-                  autoFocus
-                  placeholder="000000"
-                  className="h-14 text-center font-mono text-2xl tracking-[0.4em] tabular-nums"
-                  value={pin}
-                  onChange={(e) => {
-                    setPin(e.target.value.replace(/\D/g, "").slice(0, 6));
-                    setPinError("");
-                  }}
-                />
+                <div className="relative">
+                  <Input
+                    inputMode="numeric"
+                    pattern="[0-9 ·]*"
+                    autoComplete="one-time-code"
+                    enterKeyHint="go"
+                    autoFocus
+                    placeholder="123 · 456"
+                    aria-label="6-digit Quick Drop PIN"
+                    className="h-14 pl-[0.18em] pr-11 text-center font-mono text-2xl tracking-[0.18em] tabular-nums"
+                    value={formatPinDisplay(pin)}
+                    onChange={(e) => handlePinRawInput(e.target.value)}
+                    onPaste={(e) => {
+                      e.preventDefault();
+                      handlePinRawInput(e.clipboardData.getData("text"));
+                    }}
+                  />
+                  {verifying ? (
+                    <Loader2 className="absolute right-3.5 top-4 h-5 w-5 animate-spin text-muted-foreground motion-reduce:animate-none" />
+                  ) : pin.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPin("");
+                        setPinError("");
+                      }}
+                      aria-label="Clear PIN"
+                      className="absolute right-2 top-2.5 inline-flex h-9 w-9 items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  ) : null}
+                </div>
                 {pinError && (
                   <p role="alert" className="text-center text-xs text-destructive">
                     {pinError}
@@ -257,7 +421,7 @@ export default function QuickDropStandalonePage() {
                 )}
               </div>
 
-              <Button type="submit" className="w-full" disabled={verifying || pin.length !== 6}>
+              <Button type="submit" className="h-10 w-full sm:h-9" disabled={verifying || pin.length !== 6}>
                 {verifying ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" /> Verifying PIN…
@@ -281,9 +445,9 @@ export default function QuickDropStandalonePage() {
             /* Step 2: Unlocked multi-file upload + staged file download */
             <div className="space-y-5 p-5 sm:p-6">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-3.5">
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
-                    <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                    <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
                     <h1 className="truncate font-display text-base font-semibold tracking-tight text-foreground">
                       Connected to {info.host_name}
                     </h1>
@@ -294,7 +458,9 @@ export default function QuickDropStandalonePage() {
                     </p>
                   )}
                 </div>
-                <Badge variant="success">Verified</Badge>
+                <Badge variant="success" className="shrink-0">
+                  Verified
+                </Badge>
               </div>
 
               <input
@@ -351,30 +517,78 @@ export default function QuickDropStandalonePage() {
               {/* Upload Progress Queue */}
               {queue.length > 0 && (
                 <div className="space-y-2">
-                  <div className="flex items-center justify-between text-xs text-muted-foreground tabular-nums">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground tabular-nums">
                     <span>
                       Uploads ({completedCount}/{queue.length} done)
                     </span>
+                    <div className="flex items-center gap-2">
+                      {failedCount > 0 && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-8 gap-1 px-2.5 text-[11px]"
+                          onClick={() => void handleRetryFailed()}
+                        >
+                          <RotateCcw className="h-3 w-3" /> Retry failed ({failedCount})
+                        </Button>
+                      )}
+                      {finishedCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setQueue((prev) =>
+                              prev.filter((q) => q.status === "uploading" || q.status === "queued")
+                            )
+                          }
+                          className="min-h-[32px] px-1 text-[11px] transition-colors hover:text-foreground"
+                        >
+                          Clear finished
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <div className="max-h-52 divide-y divide-border/60 overflow-y-auto rounded-xl border border-border/80 bg-background/40">
+                  <div className="max-h-56 divide-y divide-border/60 overflow-y-auto overscroll-contain rounded-xl border border-border/80 bg-background/40">
                     {queue.map((item) => {
-                      const pct = item.total > 0 ? Math.min(100, Math.round((item.loaded / item.total) * 100)) : 0;
+                      const pct = item.total > 0 ? Math.min(100, Math.round((item.loaded / item.total) * 100)) : 100;
+                      const speedText = item.speedBps > 0 ? ` · ${formatBytes(Math.round(item.speedBps))}/s` : "";
+                      const etaText = item.etaSeconds ? ` · ${formatEta(item.etaSeconds)}` : "";
                       return (
-                        <div key={item.id} className="space-y-1.5 px-3 py-2.5 text-xs">
+                        <div key={item.id} className="gs-bar-enter space-y-1.5 px-3 py-2.5 text-xs">
                           <div className="flex items-center justify-between gap-2">
-                            <span className="min-w-0 truncate font-medium text-foreground">{item.file.name}</span>
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              {item.status === "done" && <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />}
-                              {item.status === "error" && <AlertCircle className="h-3.5 w-3.5 text-destructive" />}
-                              {item.status === "uploading" && (
-                                <button
+                            <span
+                              className="min-w-0 truncate font-medium text-foreground"
+                              title={item.file.name}
+                            >
+                              {truncateFilenameMiddle(item.file.name, 34)}
+                            </span>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {item.status === "done" && <CheckCircle2 className="h-4 w-4 text-emerald-500" />}
+                              {(item.status === "error" || item.status === "cancelled") && (
+                                <Button
                                   type="button"
-                                  onClick={() => handleCancelItem(item.id)}
-                                  className="rounded p-0.5 text-muted-foreground hover:text-destructive"
-                                  aria-label={`Cancel ${item.file.name}`}
+                                  variant="ghost"
+                                  size="icon"
+                                  onClick={() => void uploadSingleQuickItem(item)}
+                                  className="-mr-1 h-9 w-9 text-muted-foreground hover:text-foreground sm:h-7 sm:w-7"
+                                  aria-label={`Retry ${item.file.name}`}
+                                  title="Retry upload"
                                 >
-                                  <X className="h-3.5 w-3.5" />
-                                </button>
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                </Button>
+                              )}
+                              {item.status === "uploading" && (
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon"
+                                  onClick={() => handleCancelItem(item.id)}
+                                  className="-mr-1 h-9 w-9 text-muted-foreground hover:text-destructive sm:h-7 sm:w-7"
+                                  aria-label={`Cancel ${item.file.name}`}
+                                  title="Cancel upload"
+                                >
+                                  <X className="h-4 w-4" />
+                                </Button>
                               )}
                             </div>
                           </div>
@@ -383,6 +597,8 @@ export default function QuickDropStandalonePage() {
                               <Progress value={pct} />
                               <p className="font-mono text-[10px] text-muted-foreground tabular-nums">
                                 {pct}% · {formatBytes(item.loaded)} / {formatBytes(item.file.size)}
+                                {speedText}
+                                {etaText}
                               </p>
                             </>
                           )}
@@ -395,7 +611,7 @@ export default function QuickDropStandalonePage() {
                             <p className="text-[11px] text-destructive">{item.error || "Upload failed"}</p>
                           )}
                           {item.status === "cancelled" && (
-                            <p className="text-[11px] text-muted-foreground">Cancelled</p>
+                            <p className="text-[11px] text-muted-foreground">Cancelled — tap retry to resend</p>
                           )}
                         </div>
                       );
@@ -407,16 +623,37 @@ export default function QuickDropStandalonePage() {
               {/* Host-staged files for instant fetch */}
               {stagedFiles.length > 0 && (
                 <div className="space-y-2 border-t border-border/60 pt-4">
-                  <p className="text-xs font-semibold text-foreground">
-                    Ready to Download ({stagedFiles.length})
-                  </p>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-foreground">
+                      Ready to Download ({stagedFiles.length})
+                    </p>
+                    {stagedFiles.length > 1 && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-9 gap-1.5 px-3 text-xs sm:h-8"
+                        disabled={savingAll || downloadingId !== null}
+                        onClick={() => void handleSaveAllStaged()}
+                      >
+                        {savingAll ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5" />
+                        )}
+                        {savingAll ? "Saving…" : "Save All"}
+                      </Button>
+                    )}
+                  </div>
                   <div className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border/80 bg-background/40">
                     {stagedFiles.map((f) => (
                       <div key={f.id} className="flex items-center justify-between gap-2 px-3 py-2.5 text-xs">
-                        <div className="flex min-w-0 items-center gap-2">
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
                           <FileIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
-                          <div className="min-w-0">
-                            <p className="truncate font-medium text-foreground">{f.name}</p>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate font-medium text-foreground" title={f.name}>
+                              {truncateFilenameMiddle(f.name, 30)}
+                            </p>
                             <p className="font-mono text-[10px] text-muted-foreground tabular-nums">
                               {formatBytes(f.size_bytes)}
                             </p>
@@ -425,14 +662,14 @@ export default function QuickDropStandalonePage() {
                         <Button
                           size="sm"
                           variant="secondary"
-                          className="h-7 shrink-0 gap-1 text-xs"
-                          disabled={downloadingId === f.id}
+                          className="h-9 min-w-[68px] shrink-0 gap-1 text-xs sm:h-8"
+                          disabled={downloadingId === f.id || savingAll}
                           onClick={() => void handleDownloadStaged(f)}
                         >
                           {downloadingId === f.id ? (
-                            <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none" />
+                            <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
                           ) : (
-                            <Download className="h-3 w-3" />
+                            <Download className="h-3.5 w-3.5" />
                           )}
                           Save
                         </Button>

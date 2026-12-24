@@ -157,6 +157,8 @@ export interface DropReceivedFile {
   filename: string;
   size_bytes: number;
   sender_name?: string;
+  note?: string;
+  folder_path?: string;
   created_at: string;
 }
 
@@ -1105,11 +1107,14 @@ export const api = {
     fileId: string,
     body: { expires_in_seconds?: number; max_downloads?: number; password?: string }
   ) =>
-    apiJSON<{ link: ShareLink; token: string; share_url?: string }>(`/api/v1/files/${encodeURIComponent(fileId)}/links`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
+    apiJSON<{ link: ShareLink; token: string; share_url?: string; url?: string; scope?: string }>(
+      `/api/v1/files/${encodeURIComponent(fileId)}/links`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    ),
   listShareLinks: (fileId: string) =>
     apiJSON<{ items: ShareLink[] }>(`/api/v1/files/${encodeURIComponent(fileId)}/links`),
   revokeShareLink: (linkId: string) =>
@@ -1367,14 +1372,95 @@ export const api = {
       signal?: AbortSignal;
     }
   ): Promise<FileRecord> => {
-    const CHUNK_THRESHOLD = 4 * 1024 * 1024;
-    if (file.size > CHUNK_THRESHOLD && opts?.dropToken) {
+    const CHUNK_SIZE = 4 * 1024 * 1024;
+    const sleepAbortable = (ms: number, signal?: AbortSignal) =>
+      new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new DOMException("Upload cancelled", "AbortError"));
+          return;
+        }
+        const timer = window.setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, ms);
+        const onAbort = () => {
+          window.clearTimeout(timer);
+          reject(new DOMException("Upload cancelled", "AbortError"));
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+
+    const fetchWith429Retry = async (url: string, init: RequestInit): Promise<Response> => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        opts?.signal?.throwIfAborted();
+        const resp = await fetch(url, init);
+        if (resp.status !== 429 || attempt === 2) return resp;
+        const retryAfterRaw = parseInt(resp.headers.get("Retry-After") || "", 10);
+        const waitMs = Number.isFinite(retryAfterRaw) && retryAfterRaw > 0
+          ? Math.min(retryAfterRaw * 1000, 3000)
+          : 800 * (attempt + 1);
+        await sleepAbortable(waitMs, opts?.signal);
+      }
+      throw new APIError(429, "rate_limited", "Too many requests — please retry in a moment");
+    };
+
+    const patchChunkXHR = (
+      url: string,
+      chunk: Blob,
+      offset: number,
+      dropToken: string
+    ): Promise<{ status: number; uploadOffsetHeader: string | null; retryAfterHeader: string | null; bodyText: string }> =>
+      new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("PATCH", url, true);
+        xhr.setRequestHeader("Content-Type", "application/offset+octet-stream");
+        xhr.setRequestHeader("Upload-Offset", String(offset));
+        xhr.setRequestHeader("X-GoShare-Drop-Token", dropToken);
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && opts?.onProgress) {
+            opts.onProgress(Math.min(file.size, offset + ev.loaded), file.size);
+          }
+        };
+        const onAbort = () => xhr.abort();
+        if (opts?.signal) {
+          if (opts.signal.aborted) {
+            xhr.abort();
+            reject(new DOMException("Upload cancelled", "AbortError"));
+            return;
+          }
+          opts.signal.addEventListener("abort", onAbort, { once: true });
+        }
+        xhr.onload = () => {
+          opts?.signal?.removeEventListener("abort", onAbort);
+          resolve({
+            status: xhr.status,
+            uploadOffsetHeader: xhr.getResponseHeader("Upload-Offset"),
+            retryAfterHeader: xhr.getResponseHeader("Retry-After"),
+            bodyText: xhr.responseText || "",
+          });
+        };
+        xhr.onerror = () => {
+          opts?.signal?.removeEventListener("abort", onAbort);
+          reject(new APIError(0, "network_error", "Network error during drop upload"));
+        };
+        xhr.onabort = () => {
+          opts?.signal?.removeEventListener("abort", onAbort);
+          reject(new DOMException("Upload cancelled", "AbortError"));
+        };
+        xhr.send(chunk);
+      });
+
+    // Whenever dropToken is present, route ALL files (including <= 4 MiB and 0-byte files)
+    // through /api/v1/drop/{pin}/uploads so batches bypass the 5/min PIN brute-force limiter
+    // and deliver sender_name / note / folder_path reliably in JSON metadata upfront.
+    if (opts?.dropToken) {
+      const dropToken = opts.dropToken;
       return (async () => {
         const dropHeaders: Record<string, string> = {
           "Content-Type": "application/json",
-          "X-GoShare-Drop-Token": opts.dropToken!,
+          "X-GoShare-Drop-Token": dropToken,
         };
-        const initResp = await fetch(`/api/v1/drop/${encodeURIComponent(pin)}/uploads`, {
+        const initResp = await fetchWith429Retry(`/api/v1/drop/${encodeURIComponent(pin)}/uploads`, {
           method: "POST",
           headers: dropHeaders,
           body: JSON.stringify({
@@ -1392,58 +1478,93 @@ export const api = {
           throw new APIError(initResp.status, initData.code || "drop_error", initData.error || `HTTP ${initResp.status}`);
         }
         const uploadId = String(initData.id || initData.upload_id || "");
-        let offset = 0;
-        while (offset < file.size) {
-          opts.signal?.throwIfAborted();
-          const end = Math.min(offset + CHUNK_THRESHOLD, file.size);
-          const chunk = file.slice(offset, end);
-          const patchResp = await fetch(
+        const abortStagedUpload = () => {
+          if (!uploadId) return;
+          void fetch(
             `/api/v1/drop/${encodeURIComponent(pin)}/uploads/${encodeURIComponent(uploadId)}`,
             {
-              method: "PATCH",
-              headers: {
-                "Content-Type": "application/offset+octet-stream",
-                "Upload-Offset": String(offset),
-                "X-GoShare-Drop-Token": opts.dropToken!,
-              },
-              body: chunk,
+              method: "DELETE",
+              headers: { "X-GoShare-Drop-Token": dropToken },
+            }
+          ).catch(() => {});
+        };
+
+        try {
+          if (file.size === 0) {
+            opts.onProgress?.(0, 0);
+          } else {
+            let offset = 0;
+            const patchURL = `/api/v1/drop/${encodeURIComponent(pin)}/uploads/${encodeURIComponent(uploadId)}`;
+            while (offset < file.size) {
+              opts.signal?.throwIfAborted();
+              const end = Math.min(offset + CHUNK_SIZE, file.size);
+              const chunk = file.slice(offset, end);
+              let patchResult: Awaited<ReturnType<typeof patchChunkXHR>> | null = null;
+              for (let attempt = 0; attempt < 3; attempt++) {
+                patchResult = await patchChunkXHR(patchURL, chunk, offset, dropToken);
+                if (patchResult.status !== 429 || attempt === 2) break;
+                const retryAfterRaw = parseInt(patchResult.retryAfterHeader || "", 10);
+                const waitMs = Number.isFinite(retryAfterRaw) && retryAfterRaw > 0
+                  ? Math.min(retryAfterRaw * 1000, 3000)
+                  : 800 * (attempt + 1);
+                await sleepAbortable(waitMs, opts.signal);
+              }
+              if (!patchResult) {
+                throw new APIError(0, "network_error", "Upload interrupted");
+              }
+              if (patchResult.status === 409) {
+                const serverOff = parseInt(patchResult.uploadOffsetHeader || "0", 10);
+                if (Number.isFinite(serverOff) && serverOff >= 0) {
+                  offset = serverOff;
+                  continue;
+                }
+              }
+              if (patchResult.status < 200 || patchResult.status >= 300) {
+                let errData: Record<string, unknown> = {};
+                try {
+                  errData = JSON.parse(patchResult.bodyText || "{}");
+                } catch {
+                  // ignore
+                }
+                throw new APIError(
+                  patchResult.status,
+                  String(errData.code || "drop_error"),
+                  String(errData.error || `HTTP ${patchResult.status}`)
+                );
+              }
+              offset = end;
+              opts.onProgress?.(offset, file.size);
+            }
+          }
+
+          const doneResp = await fetchWith429Retry(
+            `/api/v1/drop/${encodeURIComponent(pin)}/uploads/${encodeURIComponent(uploadId)}/complete`,
+            {
+              method: "POST",
+              headers: { "X-GoShare-Drop-Token": dropToken },
               signal: opts.signal,
             }
           );
-          if (patchResp.status === 409) {
-            const serverOff = parseInt(patchResp.headers.get("Upload-Offset") || "0", 10);
-            if (Number.isFinite(serverOff) && serverOff >= 0) {
-              offset = serverOff;
-              continue;
-            }
+          const doneData = await doneResp.json().catch(() => ({}));
+          if (!doneResp.ok) {
+            throw new APIError(doneResp.status, doneData.code || "drop_error", doneData.error || `HTTP ${doneResp.status}`);
           }
-          if (!patchResp.ok) {
-            const errData = await patchResp.json().catch(() => ({}));
-            throw new APIError(patchResp.status, errData.code || "drop_error", errData.error || `HTTP ${patchResp.status}`);
+          opts.onProgress?.(file.size, file.size);
+          return doneData as FileRecord;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === "AbortError") {
+            abortStagedUpload();
           }
-          offset = end;
-          opts.onProgress?.(offset, file.size);
+          throw err;
         }
-        const doneResp = await fetch(
-          `/api/v1/drop/${encodeURIComponent(pin)}/uploads/${encodeURIComponent(uploadId)}/complete`,
-          {
-            method: "POST",
-            headers: { "X-GoShare-Drop-Token": opts.dropToken! },
-            signal: opts.signal,
-          }
-        );
-        const doneData = await doneResp.json().catch(() => ({}));
-        if (!doneResp.ok) {
-          throw new APIError(doneResp.status, doneData.code || "drop_error", doneData.error || `HTTP ${doneResp.status}`);
-        }
-        return doneData as FileRecord;
       })();
     }
 
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open("POST", `/api/v1/drop/${encodeURIComponent(pin)}`, true);
-      if (opts?.dropToken) xhr.setRequestHeader("X-GoShare-Drop-Token", opts.dropToken);
+      if (opts?.senderName?.trim()) xhr.setRequestHeader("X-Drop-Sender-Name", opts.senderName.trim());
+      if (opts?.note?.trim()) xhr.setRequestHeader("X-Drop-Note", opts.note.trim());
       xhr.upload.onprogress = (ev) => {
         if (ev.lengthComputable && opts?.onProgress) opts.onProgress(ev.loaded, ev.total);
       };
@@ -1486,10 +1607,11 @@ export const api = {
         reject(new DOMException("Upload cancelled", "AbortError"));
       };
       const fd = new FormData();
-      fd.append("file", file, file.name);
+      // Append metadata BEFORE file so Go's streaming MultipartReader captures it before reading the file stream.
       if (opts?.senderName?.trim()) fd.append("sender_name", opts.senderName.trim());
       if (opts?.note?.trim()) fd.append("note", opts.note.trim());
       if (opts?.folderPath) fd.append("folder_path", opts.folderPath);
+      fd.append("file", file, file.name);
       xhr.send(fd);
     });
   },
