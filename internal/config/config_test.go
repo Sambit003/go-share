@@ -314,3 +314,89 @@ func TestLocalSendConfigDefaultsAndValidation(t *testing.T) {
 		t.Fatal("expected traversal LOCALSEND_TARGET_FOLDER to fail validation")
 	}
 }
+
+func TestWANTSNetAndGuestFunnelConfig(t *testing.T) {
+	for _, k := range []string{
+		"APP_ENV", "JWT_ALG", "JWT_SECRET", "WAN_MODE", "TLS_ALLOW_CGNAT",
+		"TS_CONTROL_URL", "TS_AUTHKEY", "TS_HOSTNAME", "TS_STATE_DIR",
+		"FUNNEL_MAX_UPLOAD_BYTES", "FUNNEL_RATE_LIMIT_RPS", "DB_LOCAL_DIR",
+	} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+
+	absStateDir := filepath.Join(t.TempDir(), "state")
+	t.Setenv("DB_LOCAL_DIR", absStateDir)
+
+	cfgDefault, err := Load()
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if cfgDefault.WANMode != WANModeOff || cfgDefault.EffectiveWANMode() != WANModeOff {
+		t.Fatalf("expected immutable default WAN_MODE=off, got %q / %q", cfgDefault.WANMode, cfgDefault.EffectiveWANMode())
+	}
+	if cfgDefault.FunnelMaxUploadBytes != DefaultFunnelMaxUploadBytes {
+		t.Fatalf("expected default FUNNEL_MAX_UPLOAD_BYTES=1GiB (%d), got %d", DefaultFunnelMaxUploadBytes, cfgDefault.FunnelMaxUploadBytes)
+	}
+	if cfgDefault.FunnelRateLimitRPS != DefaultFunnelRateLimitRPS {
+		t.Fatalf("expected default FUNNEL_RATE_LIMIT_RPS=%v, got %v", DefaultFunnelRateLimitRPS, cfgDefault.FunnelRateLimitRPS)
+	}
+	wantTSDir := filepath.Join(filepath.Dir(absStateDir), "tsnet")
+	if cfgDefault.TSStateDir != wantTSDir {
+		t.Fatalf("expected derived TS_STATE_DIR=%q, got %q", wantTSDir, cfgDefault.TSStateDir)
+	}
+
+	// WAN_MODE=tsnet with Headscale TS_CONTROL_URL enables overlay CIDRs
+	t.Setenv("WAN_MODE", "tsnet")
+	t.Setenv("TS_CONTROL_URL", "https://headscale.example.org")
+	t.Setenv("TS_AUTHKEY", "tskey-auth-secret")
+	t.Setenv("TS_HOSTNAME", "goshare-studio")
+	t.Setenv("TS_STATE_DIR", "/tmp/custom-tsnet")
+	cfgTS, err := Load()
+	if err != nil {
+		t.Fatalf("Load tsnet: %v", err)
+	}
+	if cfgTS.EffectiveWANMode() != WANModeTSNet || !cfgTS.EffectiveOverlayEnabled() {
+		t.Fatalf("expected tsnet mode with overlay CIDRs enabled, got %+v", cfgTS)
+	}
+	if cfgTS.TSControlURL != "https://headscale.example.org" || cfgTS.TSAuthKey != "tskey-auth-secret" ||
+		cfgTS.TSHostname != "goshare-studio" || cfgTS.TSStateDir != "/tmp/custom-tsnet" {
+		t.Fatalf("unexpected tsnet fields: %+v", cfgTS)
+	}
+
+	// WAN_MODE=guest-funnel keeps main LAN listener strictly pure-LAN (unless TLS_ALLOW_CGNAT=true)
+	t.Setenv("WAN_MODE", "guest-funnel")
+	t.Setenv("FUNNEL_MAX_UPLOAD_BYTES", "536870912")
+	t.Setenv("FUNNEL_RATE_LIMIT_RPS", "2.5")
+	cfgFunnel, err := Load()
+	if err != nil {
+		t.Fatalf("Load guest-funnel: %v", err)
+	}
+	if cfgFunnel.EffectiveWANMode() != WANModeGuestFunnel {
+		t.Fatalf("expected EffectiveWANMode=guest-funnel, got %q", cfgFunnel.EffectiveWANMode())
+	}
+	if cfgFunnel.EffectiveOverlayEnabled() {
+		t.Fatal("guest-funnel alone must not weaken main LAN allowlist to CGNAT")
+	}
+	if cfgFunnel.EffectiveFunnelMaxUploadBytes() != 536870912 || cfgFunnel.EffectiveFunnelRateLimitRPS() != 2.5 {
+		t.Fatalf("unexpected funnel limits: bytes=%d rps=%v", cfgFunnel.EffectiveFunnelMaxUploadBytes(), cfgFunnel.EffectiveFunnelRateLimitRPS())
+	}
+
+	// Invalid TS_CONTROL_URL rejected
+	t.Setenv("TS_CONTROL_URL", "ftp://bad-scheme")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected invalid TS_CONTROL_URL to fail validation")
+	}
+	t.Setenv("TS_CONTROL_URL", "")
+
+	// Zero/negative funnel limits rejected
+	t.Setenv("FUNNEL_MAX_UPLOAD_BYTES", "0")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected FUNNEL_MAX_UPLOAD_BYTES=0 to fail validation")
+	}
+	t.Setenv("FUNNEL_MAX_UPLOAD_BYTES", "1048576")
+	t.Setenv("FUNNEL_RATE_LIMIT_RPS", "-1")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected negative FUNNEL_RATE_LIMIT_RPS to fail validation")
+	}
+}

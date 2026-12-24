@@ -406,6 +406,171 @@ jobs:
             --title "Go-Share ${GITHUB_REF_NAME}" \
             --generate-notes
 
+  build-wan:
+    needs: [verify, package-and-release]
+    if: >-
+      always() &&
+      needs.verify.result == 'success' &&
+      (needs.package-and-release.result == 'success' || needs.package-and-release.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "web/package-lock.json"
+      - name: Build Next.js + shadcn/ui static portal
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build:embed
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+      - name: Cross-compile optional go-share-wan (-tags tsnet) targets with isolated -modfile
+        env:
+          VERSION: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+          TSNET_VERSION: v1.82.0
+        run: |
+          set -euo pipefail
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          SHORT_COMMIT="${COMMIT:0:7}"
+          LDFLAGS="-s -w -X go-share/internal/buildinfo.Version=${VERSION}-wan -X go-share/internal/buildinfo.Commit=${SHORT_COMMIT} -X go-share/internal/buildinfo.Date=${BUILD_DATE}"
+
+          TMP_MOD_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_MOD_DIR}"' EXIT
+          cp go.mod "${TMP_MOD_DIR}/wan.mod"
+          go get -modfile="${TMP_MOD_DIR}/wan.mod" "tailscale.com/tsnet@${TSNET_VERSION}"
+
+          mkdir -p staging-wan dist-wan
+
+          targets=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+            "windows arm64"
+          )
+
+          for target in "${targets[@]}"; do
+            read -r GOOS GOARCH <<< "${target}"
+            EXT=""
+            if [ "${GOOS}" = "windows" ]; then
+              EXT=".exe"
+            fi
+            OUT_DIR="staging-wan/${GOOS}_${GOARCH}"
+            mkdir -p "${OUT_DIR}"
+            echo "Building go-share-wan ${GOOS}/${GOARCH} (-tags tsnet)..."
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+              go build -modfile="${TMP_MOD_DIR}/wan.mod" -tags tsnet -trimpath -ldflags "${LDFLAGS}" \
+              -o "${OUT_DIR}/go-share-wan${EXT}" ./cmd/server
+
+            PKG_NAME="go-share-wan_${VERSION}_${GOOS}_${GOARCH}"
+            PKG_DIR="dist-wan/${PKG_NAME}"
+            mkdir -p "${PKG_DIR}/docs"
+            cp "${OUT_DIR}/go-share-wan${EXT}" "${PKG_DIR}/go-share-wan${EXT}"
+            if [ "${GOOS}" != "windows" ]; then
+              chmod 0755 "${PKG_DIR}/go-share-wan${EXT}"
+            fi
+            cp README.md LICENSE "${PKG_DIR}/"
+            cp docs/GUIDE.md docs/WAN_DEPLOYMENT.md "${PKG_DIR}/docs/"
+            cp -R deploy "${PKG_DIR}/deploy"
+
+            if [ "${GOOS}" = "windows" ]; then
+              (cd dist-wan && zip -qr "${PKG_NAME}.zip" "${PKG_NAME}")
+            else
+              tar -C dist-wan -czf "dist-wan/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+            fi
+            rm -rf "${PKG_DIR}"
+          done
+
+          (
+            cd dist-wan
+            sha256sum *.tar.gz *.zip > SHA256SUMS-wan.txt
+            sha384sum *.tar.gz *.zip > SHA384SUMS-wan.txt
+          )
+      - name: Generate SLSA Build Provenance Attestations for go-share-wan archives
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist-wan/*
+      - name: Upload go-share-wan archives to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') && needs.package-and-release.result == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" dist-wan/* --clobber
+      - name: Set lowercased GHCR metadata for WAN image
+        id: wan_meta
+        run: |
+          set -euo pipefail
+          REPO_LOWER="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/${REPO_LOWER}" >> "${GITHUB_OUTPUT}"
+          echo "version=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "push=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "push=false" >> "${GITHUB_OUTPUT}"
+          fi
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        if: steps.wan_meta.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push multi-arch WAN container image (:vX.Y.Z-wan)
+        id: build-wan-image
+        uses: docker/build-push-action@v6
+        with:
+          context: staging-wan
+          platforms: linux/amd64,linux/arm64
+          push: ${{ steps.wan_meta.outputs.push == 'true' }}
+          tags: |
+            ${{ steps.wan_meta.outputs.image }}:latest-wan
+            ${{ steps.wan_meta.outputs.image }}:${{ steps.wan_meta.outputs.version }}-wan
+          dockerfile-inline: |
+            FROM alpine:3.21
+            ARG TARGETOS=linux
+            ARG TARGETARCH
+            RUN apk add --no-cache ca-certificates tzdata && \
+                addgroup -S goshare && adduser -S goshare -G goshare && \
+                mkdir -p /var/lib/go-share/uploads /var/lib/go-share/certs /var/lib/go-share/audit /var/lib/go-share/state /var/lib/go-share/tsnet && \
+                chown -R goshare:goshare /var/lib/go-share
+            COPY ${TARGETOS}_${TARGETARCH}/go-share-wan /usr/local/bin/go-share
+            USER goshare
+            WORKDIR /var/lib/go-share
+            ENV STORAGE_BASE_PATH=/var/lib/go-share/uploads \
+                LOG_FORMAT=json
+            EXPOSE 8080 8443
+            HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+              CMD ["/usr/local/bin/go-share", "doctor", "--healthcheck"]
+            ENTRYPOINT ["/usr/local/bin/go-share"]
+            CMD ["serve", "--auto-init", "--config=/var/lib/go-share/go-share.env", "--data-dir=/var/lib/go-share"]
+          labels: |
+            org.opencontainers.image.title=Go-Share (Embedded WAN / tsnet)
+            org.opencontainers.image.description=Go-Share built with embedded Tailscale/Headscale tsnet and Guest Funnel (-tags tsnet)
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.wan_meta.outputs.version }}-wan
+            org.opencontainers.image.licenses=GPL-3.0-only
+      - name: Attest WAN container image provenance
+        if: steps.wan_meta.outputs.push == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ steps.wan_meta.outputs.image }}
+          subject-digest: ${{ steps.build-wan-image.outputs.digest }}
+          push-to-registry: true
+
   docker:
     needs: verify
     runs-on: ubuntu-latest

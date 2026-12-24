@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -28,11 +29,16 @@ const DefaultMaxUploadBytes int64 = 10 << 30
 const (
 	DefaultLocalSendPort         = 53317
 	DefaultLocalSendTargetFolder = "LocalSend Inbox"
+
+	DefaultFunnelMaxUploadBytes int64   = 1 << 30 // 1 GiB cap for public guest funnel uploads
+	DefaultFunnelRateLimitRPS   float64 = 5       // 5 req/sec default per-IP rate limit for guest funnel
 )
 
 const (
-	WANModeOff     = "off"
-	WANModeOverlay = "overlay"
+	WANModeOff         = "off"
+	WANModeOverlay     = "overlay"
+	WANModeTSNet       = "tsnet"
+	WANModeGuestFunnel = "guest-funnel"
 
 	RegistrationModeFirstUser = "first-user"
 	RegistrationModeOpen      = "open"
@@ -70,13 +76,19 @@ type Config struct {
 	RateLimitRPS       float64
 	RateLimitBurst     int
 
-	BindMode           string
-	PreferredInterface string
-	LANOnly            bool
-	WANMode            string
-	LANAllowedCIDRs    []netip.Prefix
-	TrustedProxies     []netip.Prefix
-	PublicBaseURL      string
+	BindMode             string
+	PreferredInterface   string
+	LANOnly              bool
+	WANMode              string
+	TSControlURL         string
+	TSAuthKey            string
+	TSHostname           string
+	TSStateDir           string
+	FunnelMaxUploadBytes int64
+	FunnelRateLimitRPS   float64
+	LANAllowedCIDRs      []netip.Prefix
+	TrustedProxies       []netip.Prefix
+	PublicBaseURL        string
 
 	RegistrationMode       string
 	BootstrapAdminEmail    string
@@ -195,8 +207,10 @@ func Load(envFiles ...string) (Config, error) {
 		defaultSigningKeyPath = filepath.Join(filepath.Clean(tlsCertsDir), "signing-mldsa87.key")
 	}
 	defaultAuditLogPath := "./data/audit/audit.jsonl"
+	defaultTSStateDir := "./data/tsnet"
 	if filepath.IsAbs(dbLocalDir) {
 		defaultAuditLogPath = filepath.Join(filepath.Dir(filepath.Clean(dbLocalDir)), "audit", "audit.jsonl")
+		defaultTSStateDir = filepath.Join(filepath.Dir(filepath.Clean(dbLocalDir)), "tsnet")
 	}
 
 	var err error
@@ -209,6 +223,10 @@ func Load(envFiles ...string) (Config, error) {
 		BindMode:               getEnv("BIND_MODE", "lan"),
 		PreferredInterface:     getEnv("PREFERRED_INTERFACE", ""),
 		WANMode:                strings.ToLower(getEnv("WAN_MODE", WANModeOff)),
+		TSControlURL:           getEnv("TS_CONTROL_URL", ""),
+		TSAuthKey:              strings.TrimSpace(os.Getenv("TS_AUTHKEY")),
+		TSHostname:             getEnv("TS_HOSTNAME", ""),
+		TSStateDir:             getEnv("TS_STATE_DIR", defaultTSStateDir),
 		PublicBaseURL:          getEnv("PUBLIC_BASE_URL", ""),
 		RegistrationMode:       strings.ToLower(getEnv("REGISTRATION_MODE", RegistrationModeFirstUser)),
 		BootstrapAdminEmail:    getEnv("BOOTSTRAP_ADMIN_EMAIL", ""),
@@ -255,6 +273,18 @@ func Load(envFiles ...string) (Config, error) {
 
 	if cfg.MaxUploadBytes, err = getEnvInt64("MAX_UPLOAD_BYTES", DefaultMaxUploadBytes); err != nil {
 		return Config{}, err
+	}
+	if cfg.FunnelMaxUploadBytes, err = getEnvInt64("FUNNEL_MAX_UPLOAD_BYTES", DefaultFunnelMaxUploadBytes); err != nil {
+		return Config{}, err
+	}
+	if strings.TrimSpace(os.Getenv("FUNNEL_MAX_UPLOAD_BYTES")) != "" && cfg.FunnelMaxUploadBytes <= 0 {
+		return Config{}, errors.New("FUNNEL_MAX_UPLOAD_BYTES must be positive")
+	}
+	if cfg.FunnelRateLimitRPS, err = getEnvFloat64("FUNNEL_RATE_LIMIT_RPS", DefaultFunnelRateLimitRPS); err != nil {
+		return Config{}, err
+	}
+	if strings.TrimSpace(os.Getenv("FUNNEL_RATE_LIMIT_RPS")) != "" && cfg.FunnelRateLimitRPS <= 0 {
+		return Config{}, errors.New("FUNNEL_RATE_LIMIT_RPS must be positive")
 	}
 	if cfg.DefaultUserQuotaBytes, err = getEnvInt64("DEFAULT_USER_QUOTA_BYTES", 0); err != nil {
 		return Config{}, err
@@ -445,8 +475,20 @@ func (c Config) Validate() error {
 		return fmt.Errorf("unsupported BIND_MODE %q (expected lan, loopback, all, or interface:<name>)", c.BindMode)
 	}
 	wm := strings.ToLower(strings.TrimSpace(c.WANMode))
-	if wm != "" && wm != WANModeOff && wm != WANModeOverlay {
-		return fmt.Errorf("unsupported WAN_MODE %q (expected off or overlay)", c.WANMode)
+	if wm != "" && wm != WANModeOff && wm != WANModeOverlay && wm != WANModeTSNet && wm != WANModeGuestFunnel {
+		return fmt.Errorf("unsupported WAN_MODE %q (expected off, overlay, tsnet, or guest-funnel)", c.WANMode)
+	}
+	if rawCtrl := strings.TrimSpace(c.TSControlURL); rawCtrl != "" {
+		u, err := url.Parse(rawCtrl)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+			return fmt.Errorf("TS_CONTROL_URL %q must be a valid http(s) URL (e.g. https://headscale.example.org)", c.TSControlURL)
+		}
+	}
+	if c.FunnelMaxUploadBytes < 0 {
+		return errors.New("FUNNEL_MAX_UPLOAD_BYTES must be positive")
+	}
+	if c.FunnelRateLimitRPS < 0 {
+		return errors.New("FUNNEL_RATE_LIMIT_RPS must be positive")
 	}
 	for _, dom := range c.TLSOverlayDomains {
 		clean := strings.Trim(strings.TrimSpace(dom), ".")
@@ -472,17 +514,42 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// EffectiveOverlayEnabled reports whether --wan=overlay (or deprecated TLS_ALLOW_CGNAT=true) is active.
+// EffectiveOverlayEnabled reports whether --wan=overlay, --wan=tsnet, or deprecated TLS_ALLOW_CGNAT=true is active.
 func (c Config) EffectiveOverlayEnabled() bool {
-	return strings.EqualFold(strings.TrimSpace(c.WANMode), WANModeOverlay) || c.TLSAllowCGNAT
+	wm := strings.ToLower(strings.TrimSpace(c.WANMode))
+	return wm == WANModeOverlay || wm == WANModeTSNet || c.TLSAllowCGNAT
 }
 
-// EffectiveWANMode returns the normalized active WAN mode ("off" or "overlay").
+// EffectiveWANMode returns the normalized active WAN mode ("off", "overlay", "tsnet", or "guest-funnel").
 func (c Config) EffectiveWANMode() string {
-	if c.EffectiveOverlayEnabled() {
+	switch strings.ToLower(strings.TrimSpace(c.WANMode)) {
+	case WANModeOverlay:
+		return WANModeOverlay
+	case WANModeTSNet:
+		return WANModeTSNet
+	case WANModeGuestFunnel:
+		return WANModeGuestFunnel
+	}
+	if c.TLSAllowCGNAT {
 		return WANModeOverlay
 	}
 	return WANModeOff
+}
+
+// EffectiveFunnelMaxUploadBytes returns the configured guest funnel upload ceiling (default 1 GiB).
+func (c Config) EffectiveFunnelMaxUploadBytes() int64 {
+	if c.FunnelMaxUploadBytes <= 0 {
+		return DefaultFunnelMaxUploadBytes
+	}
+	return c.FunnelMaxUploadBytes
+}
+
+// EffectiveFunnelRateLimitRPS returns the configured guest funnel per-IP RPS ceiling (default 5).
+func (c Config) EffectiveFunnelRateLimitRPS() float64 {
+	if c.FunnelRateLimitRPS <= 0 {
+		return DefaultFunnelRateLimitRPS
+	}
+	return c.FunnelRateLimitRPS
 }
 
 // EffectiveAllowedCIDRs returns the active CIDR allowlist (or nil when LAN_ONLY is disabled and no custom list is set).

@@ -26,6 +26,7 @@ import (
 	"go-share/internal/service"
 	"go-share/internal/storage"
 	"go-share/internal/tlsutil"
+	"go-share/internal/wan"
 	"go-share/internal/webdav"
 	"go-share/internal/webui"
 )
@@ -75,9 +76,13 @@ type Dependencies struct {
 	MeshPairing        *mesh.PairingService
 	MeshPKI            *mesh.PKIService
 	MeshIdentitySync   *mesh.IdentitySyncService
-	MeshCatalog        *mesh.CatalogService
-	MeshTransfers      *mesh.TransferQueue
-	EventBroker        *events.Broker
+	MeshCatalog          *mesh.CatalogService
+	MeshTransfers        *mesh.TransferQueue
+	MeshDirectoryHandler http.Handler
+	GuestFunnel          *wan.GuestFunnelController
+	GuestFunnelMaxBytes  int64
+	GuestFunnelRateRPS   float64
+	EventBroker          *events.Broker
 	Clipboard          *clipboard.Store
 	ClipboardBridge    *clipbridge.Bridge
 	ClipboardTokens    *clipboard.ShortcutTokenStore
@@ -407,6 +412,14 @@ func NewHandler(deps Dependencies) http.Handler {
 		hub:    deps.LogHub,
 		logger: deps.Logger,
 	}
+	wanH := &wanHandler{
+		funnel:         deps.GuestFunnel,
+		maxUploadBytes: deps.GuestFunnelMaxBytes,
+		rateLimitRPS:   deps.GuestFunnelRateRPS,
+		auditLog:       deps.AuditLog,
+		trustedProxies: deps.TrustedProxies,
+		logger:         deps.Logger,
+	}
 
 	requireAuth := AuthMiddleware(deps.Tokens)
 	requireAdmin := func(next http.Handler) http.Handler {
@@ -484,6 +497,8 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/system/logs/stream", limitMW(requireAdmin(http.HandlerFunc(logsH.streamLogs))))
 	rt.handle(http.MethodGet, "/api/v1/system/compat/localsend", limitMW(requireAdmin(http.HandlerFunc(compatH.getLocalSendStatus))))
 	rt.handle(http.MethodPatch, "/api/v1/system/compat/localsend", limitMW(requireAdmin(http.HandlerFunc(compatH.updateLocalSendConfig))))
+	rt.handle(http.MethodGet, "/api/v1/system/wan/guest-funnel", limitMW(requireAdmin(http.HandlerFunc(wanH.getGuestFunnelStatus))))
+	rt.handle(http.MethodPost, "/api/v1/system/wan/guest-funnel", limitMW(requireAdmin(http.HandlerFunc(wanH.setGuestFunnelEnabled))))
 	rt.handle(http.MethodPost, "/api/v1/compat/localsend/sessions/{id}/decision", limitMW(requireAdmin(http.HandlerFunc(compatH.decideLocalSendSession))))
 	rt.handle(http.MethodPost, "/api/v1/compat/localsend/send", compatSendLimitMW(requireAuth(http.HandlerFunc(compatH.sendToLocalSendPeer))))
 
@@ -495,6 +510,9 @@ func NewHandler(deps Dependencies) http.Handler {
 	// Multi-node LAN mesh discovery, pairing & ML-DSA-87 signed peer RPC
 	rt.handle(http.MethodGet, "/api/v1/mesh/self", limitMW(http.HandlerFunc(meshH.self)))
 	rt.handle(http.MethodGet, "/api/v1/mesh/peers", limitMW(requireAuth(http.HandlerFunc(meshH.peers))))
+	if deps.MeshDirectoryHandler != nil {
+		rt.handle(http.MethodGet, "/api/v1/mesh/directory", limitMW(requireAuth(deps.MeshDirectoryHandler)))
+	}
 	rt.handle(http.MethodPost, "/api/v1/mesh/pair/start", limitMW(requireAdmin(http.HandlerFunc(meshH.startPairing))))
 	rt.handle(http.MethodDelete, "/api/v1/mesh/pair/start", limitMW(requireAdmin(http.HandlerFunc(meshH.cancelPairing))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/pair/accept", limitMW(requireAdmin(http.HandlerFunc(meshH.acceptPairing))))

@@ -50,6 +50,7 @@ import (
 	"go-share/internal/service"
 	"go-share/internal/storage"
 	"go-share/internal/tlsutil"
+	"go-share/internal/wan"
 	"go-share/migrations"
 )
 
@@ -148,8 +149,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, `go-share — Encrypted local-network-first file-sharing server
 
 Usage:
-  go-share [serve] [--config PATH] [--wan off|overlay] [--compat localsend] [--quick] [--quick-ttl 30m] [--quick-file PATH] [--auto-init=true|false] [--insecure-http] [-d|--detach] [--quiet] [--no-qr] [--no-banner] [--log-file PATH]
-  go-share start    [--config PATH] [--wan off|overlay] [--auto-init=true|false] [--insecure-http] [--no-qr] [--no-banner] [--log-file PATH]
+  go-share [serve] [--config PATH] [--wan off|overlay|tsnet|guest-funnel] [--compat localsend] [--quick] [--quick-ttl 30m] [--quick-file PATH] [--auto-init=true|false] [--insecure-http] [-d|--detach] [--quiet] [--no-qr] [--no-banner] [--log-file PATH]
+  go-share start    [--config PATH] [--wan off|overlay|tsnet|guest-funnel] [--auto-init=true|false] [--insecure-http] [--no-qr] [--no-banner] [--log-file PATH]
   go-share stop     [--config PATH] [--timeout 10s] [--force]
   go-share restart  [--config PATH] [--foreground] [--no-qr] [--no-banner] [--force]
   go-share logs     [-f|--follow] [-n 100] [--level info] [--grep TEXT] [--since 15m] [--json] [--url URL]
@@ -459,20 +460,48 @@ func validateQuickAndWANFlags(quickMode bool, wanFlag string, cfg config.Config)
 		if quickMode && wf != config.WANModeOff {
 			return fmt.Errorf("--quick cannot be combined with --wan=%s (Invariant #1: Zero-CA Quick Drop requires --wan=off pure-LAN mode)", wf)
 		}
-		if wf != config.WANModeOff && wf != config.WANModeOverlay {
-			return fmt.Errorf("unsupported --wan %q (expected off or overlay)", wanFlag)
+		if wf != config.WANModeOff && wf != config.WANModeOverlay && wf != config.WANModeTSNet && wf != config.WANModeGuestFunnel {
+			return fmt.Errorf("unsupported --wan %q (expected off, overlay, tsnet, or guest-funnel)", wanFlag)
 		}
 	}
 	if quickMode {
 		if !cfg.LANOnly {
 			return errors.New("--quick cannot be combined with LAN_ONLY=false (Invariant #1: Zero-CA Quick Drop is strictly LAN-only)")
 		}
-		effWAN := strings.ToLower(strings.TrimSpace(cfg.WANMode))
+		effWAN := strings.ToLower(strings.TrimSpace(cfg.EffectiveWANMode()))
 		if effWAN != "" && effWAN != config.WANModeOff {
 			return fmt.Errorf("--quick cannot be combined with WAN_MODE=%s (Invariant #1: Zero-CA Quick Drop requires --wan=off pure-LAN mode)", effWAN)
 		}
 	}
 	return nil
+}
+
+func renderTSNetAuthQR(w io.Writer, authURL string, noQR, detached, quiet bool) {
+	authURL = strings.TrimSpace(authURL)
+	if authURL == "" || w == nil || detached || quiet {
+		return
+	}
+	fmt.Fprintf(w, "\n  Tailscale/Headscale authentication required:\n  %s\n", authURL)
+	if noQR {
+		return
+	}
+	sym, err := qr.Encode(authURL, qr.Low)
+	if err != nil {
+		return
+	}
+	style, err := resolveQRStyle("", false, w)
+	if err != nil {
+		style = qr.TerminalCompact
+	}
+	lines, _ := sym.RenderTerminalLines(qr.TerminalOptions{
+		Style:     style,
+		QuietZone: 2,
+	})
+	fmt.Fprintln(w)
+	for _, line := range lines {
+		fmt.Fprintf(w, "  %s\n", line)
+	}
+	fmt.Fprintln(w)
 }
 
 func runServe(args []string, out, errOut io.Writer) error {
@@ -510,7 +539,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 	fs.BoolVar(&noBanner, "no-banner", false, "Suppress startup ASCII brand banner")
 	fs.BoolVar(&clipSync, "clip-sync", strings.EqualFold(strings.TrimSpace(os.Getenv("CLIPBOARD_SYNC")), "true"), "Enable live native OS clipboard sync in-process (can also be toggled in Web UI)")
 	fs.StringVar(&logFileOverride, "log-file", "", "Override rotating JSONL log file path (use 'off' to disable)")
-	fs.StringVar(&wanFlag, "wan", "", "WAN exposure mode: off (pure-LAN default) or overlay (Tailscale/Headscale/NetBird 100.64.0.0/10 + .internal/.ts.net)")
+	fs.StringVar(&wanFlag, "wan", "", "WAN exposure mode: off (pure-LAN default), overlay (Tailscale/Headscale/NetBird), tsnet (embedded -tags tsnet), or guest-funnel (public /s & /drop only)")
 	fs.StringVar(&compatFlag, "compat", "", "Opt-in LAN compatibility bridges (comma-separated, e.g. localsend)")
 	fs.BoolVar(&quickMode, "quick", false, "Enable Zero-CA Quick Drop TOFU PIN mode on the local LAN (strictly LAN-only)")
 	fs.DurationVar(&quickTTL, "quick-ttl", service.DefaultQuickTTL, "Lifetime of the ephemeral --quick TOFU PIN session (default 30m)")
@@ -565,6 +594,10 @@ func runServe(args []string, out, errOut io.Writer) error {
 	}
 	if err := validateQuickAndWANFlags(quickMode, wanFlag, cfg); err != nil {
 		return err
+	}
+	effWANMode := cfg.EffectiveWANMode()
+	if (effWANMode == config.WANModeTSNet || effWANMode == config.WANModeGuestFunnel) && !wan.TSNetBuildEnabled() {
+		return fmt.Errorf("--wan=%s requires embedded tsnet support: %w", effWANMode, wan.ErrTSNetNotBuilt)
 	}
 	if compatLocalSendFlag {
 		cfg.CompatLocalSend = true
@@ -1272,35 +1305,141 @@ func runServe(args []string, out, errOut io.Writer) error {
 		}
 	}
 
+	// Construct physically separate Guest Funnel router & pluggable GuestListener controller (Invariant #4).
+	tsHostname := strings.TrimSpace(cfg.TSHostname)
+	if tsHostname == "" {
+		tsHostname = cfg.MDNSHostname
+	}
+	if tsHostname == "" {
+		tsHostname = cfg.NodeName
+	}
+	onTSAuthURL := func(authURL string) {
+		logger.Info("Tailscale/Headscale interactive authentication required", "auth_url", authURL)
+		renderTSNetAuthQR(errOut, authURL, noQR, detached, quiet)
+	}
+	tsOverlayCfg := wan.OverlayConfig{
+		ControlURL: cfg.TSControlURL,
+		AuthKey:    cfg.TSAuthKey,
+		Hostname:   tsHostname,
+		StateDir:   cfg.TSStateDir,
+		Logger:     logger,
+		OnAuthURL:  onTSAuthURL,
+	}
+
+	var (
+		tsProvider wan.OverlayProvider
+		tsSrv      *http.Server
+	)
+	if effWANMode == config.WANModeTSNet {
+		tsProvider = wan.NewTSNetProvider(tsOverlayCfg)
+		tsInfo, tsErr := tsProvider.Start(ctx)
+		if tsErr != nil {
+			return fmt.Errorf("start embedded tsnet WAN provider: %w", tsErr)
+		}
+		defer func() {
+			if closeErr := tsProvider.Close(); closeErr != nil {
+				logger.Warn("error closing embedded tsnet provider", "error", closeErr)
+			}
+		}()
+		if tsInfo.PublicURL != "" {
+			reachableURLs = append([]string{tsInfo.PublicURL}, reachableURLs...)
+			localNode.URLs = append([]string(nil), reachableURLs...)
+			storeLiveURLs(reachableURLs)
+			meshRegistry.SetSelfURLs(reachableURLs)
+		}
+		logger.Info("embedded tsnet overlay connected",
+			"hostname", tsInfo.Hostname,
+			"fqdn", tsInfo.FQDN,
+			"public_url", tsInfo.PublicURL,
+			"control_url", tsInfo.ControlURL,
+		)
+	}
+
+	var guestFunnelCtrl *wan.GuestFunnelController
+	guestFunnelHandler := httpapi.NewGuestFunnelRouter(httpapi.GuestRouterDeps{
+		Logger:         logger,
+		ShareService:   shareSvc,
+		FileService:    fileSvc,
+		DropService:    dropSvc,
+		UploadService:  uploadMgr,
+		PQCSigner:      pqcSigner,
+		EventBroker:    eventBroker,
+		AuditLog:       auditLog,
+		TrustedProxies: cfg.TrustedProxies,
+		PublicBaseURL:  cfg.PublicBaseURL,
+		PublicURLFunc: func() string {
+			if guestFunnelCtrl != nil {
+				return guestFunnelCtrl.PublicURL()
+			}
+			return ""
+		},
+		MaxUploadBytes:    cfg.EffectiveFunnelMaxUploadBytes(),
+		RateLimitRPS:      cfg.EffectiveFunnelRateLimitRPS(),
+		PINRateLimitRPS:   5.0 / 60.0,
+		PINRateLimitBurst: 5,
+	})
+	guestFunnelListener := wan.NewTSNetFunnelListener(wan.GuestFunnelConfig{
+		Overlay:        tsOverlayCfg,
+		MaxUploadBytes: cfg.EffectiveFunnelMaxUploadBytes(),
+		RateLimitRPS:   cfg.EffectiveFunnelRateLimitRPS(),
+		SharedProvider: tsProvider,
+	})
+	guestFunnelCtrl = wan.NewGuestFunnelController(
+		ctx,
+		guestFunnelListener,
+		guestFunnelHandler,
+		cfg.EffectiveFunnelMaxUploadBytes(),
+		cfg.EffectiveFunnelRateLimitRPS(),
+	)
+	defer func() {
+		if closeErr := guestFunnelCtrl.Close(); closeErr != nil {
+			logger.Warn("error closing guest funnel listener", "error", closeErr)
+		}
+	}()
+	if effWANMode == config.WANModeGuestFunnel {
+		st, fErr := guestFunnelCtrl.SetEnabled(true)
+		if fErr != nil {
+			return fmt.Errorf("start public guest funnel listener: %w", fErr)
+		}
+		logger.Info("started public guest funnel listener (strictly /s/<token> & /drop only)",
+			"public_url", st.PublicURL,
+			"max_upload_bytes", st.MaxUploadBytes,
+			"rate_limit_rps", st.RateLimitRPS,
+		)
+	}
+
 	// Wire HTTP API
 	handler := httpapi.NewHandler(httpapi.Dependencies{
-		Logger:             logger,
-		Tokens:             tokens,
-		AuthService:        authSvc,
-		FileService:        fileSvc,
-		ShareService:       shareSvc,
-		PQCService:         pqcSvc,
-		UploadService:      uploadMgr,
-		DropService:        dropSvc,
-		MobileQR:           mobileQRSvc,
-		QuickService:       quickSvc,
-		Presence:           presenceReg,
-		DBHealth:           dbHealth,
-		Storage:            store,
-		MaxUploadBytes:     cfg.MaxUploadBytes,
-		CORSAllowedOrigins: cfg.CORSAllowedOrigins,
-		RateLimitRPS:       cfg.RateLimitRPS,
-		RateLimitBurst:     cfg.RateLimitBurst,
-		DropRateLimitRPS:   5.0 / 60.0,
-		DropRateLimitBurst: 5,
-		AllowedCIDRs:       allowedCIDRs,
-		TrustedProxies:     cfg.TrustedProxies,
-		PublicBaseURL:      cfg.PublicBaseURL,
-		LANOnly:            len(allowedCIDRs) > 0,
-		WANMode:            cfg.EffectiveWANMode(),
-		HTTPRedirectAddr:   cfg.HTTPRedirectAddr,
-		BindMode:           cfg.BindMode,
-		LANEndpoints:       endpoints,
+		Logger:               logger,
+		Tokens:               tokens,
+		AuthService:          authSvc,
+		FileService:          fileSvc,
+		ShareService:         shareSvc,
+		PQCService:           pqcSvc,
+		UploadService:        uploadMgr,
+		DropService:          dropSvc,
+		MobileQR:             mobileQRSvc,
+		QuickService:         quickSvc,
+		Presence:             presenceReg,
+		DBHealth:             dbHealth,
+		Storage:              store,
+		MaxUploadBytes:       cfg.MaxUploadBytes,
+		CORSAllowedOrigins:   cfg.CORSAllowedOrigins,
+		RateLimitRPS:         cfg.RateLimitRPS,
+		RateLimitBurst:       cfg.RateLimitBurst,
+		DropRateLimitRPS:     5.0 / 60.0,
+		DropRateLimitBurst:   5,
+		AllowedCIDRs:         allowedCIDRs,
+		TrustedProxies:       cfg.TrustedProxies,
+		PublicBaseURL:        cfg.PublicBaseURL,
+		LANOnly:              len(allowedCIDRs) > 0,
+		WANMode:              effWANMode,
+		GuestFunnel:          guestFunnelCtrl,
+		GuestFunnelMaxBytes:  cfg.EffectiveFunnelMaxUploadBytes(),
+		GuestFunnelRateRPS:   cfg.EffectiveFunnelRateLimitRPS(),
+		HTTPRedirectAddr:     cfg.HTTPRedirectAddr,
+		BindMode:             cfg.BindMode,
+		LANEndpoints:         endpoints,
 		LANEndpointsProvider: func() []lan.Endpoint {
 			if p := liveLANEndpoints.Load(); p != nil {
 				return *p
@@ -1357,6 +1496,26 @@ func runServe(args []string, out, errOut io.Writer) error {
 		ReadTimeout:       5 * time.Minute,
 		WriteTimeout:      5 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
+	}
+
+	if tsProvider != nil {
+		tsLn, lnErr := tsProvider.ListenTLS("tcp", ":443")
+		if lnErr != nil {
+			return fmt.Errorf("listen on embedded tsnet HTTPS :443: %w", lnErr)
+		}
+		tsSrv = &http.Server{
+			Handler:           handler,
+			ReadHeaderTimeout: 15 * time.Second,
+			ReadTimeout:       5 * time.Minute,
+			WriteTimeout:      5 * time.Minute,
+			IdleTimeout:       2 * time.Minute,
+		}
+		go func() {
+			logger.Info("serving go-share over embedded tsnet MagicDNS HTTPS (:443)", "public_url", tsProvider.Status().PublicURL)
+			if sErr := tsSrv.Serve(tsLn); sErr != nil && !errors.Is(sErr, http.ErrServerClosed) && !errors.Is(sErr, net.ErrClosed) {
+				logger.Warn("embedded tsnet HTTPS listener stopped", "error", sErr)
+			}
+		}()
 	}
 
 	var redirectSrv *http.Server
@@ -1512,9 +1671,13 @@ func runServe(args []string, out, errOut io.Writer) error {
 		eventBroker.Close()
 		roomManager.Close()
 		_ = localSendBridge.Close()
+		_ = guestFunnelCtrl.Close()
 		logHub.Close()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
+		if tsSrv != nil {
+			_ = tsSrv.Shutdown(shutdownCtx)
+		}
 		if redirectSrv != nil {
 			_ = redirectSrv.Shutdown(shutdownCtx)
 		}
@@ -1579,9 +1742,15 @@ var goShareSpecificEnvKeys = map[string]struct{}{
 	"MDNS_ENABLED":       {},
 	"MDNS_HOSTNAME":      {},
 	"MDNS_INSTANCE_NAME": {},
-	"LAN_ONLY":            {},
-	"LAN_ALLOWED_CIDRS":   {},
-	"PREFERRED_INTERFACE": {},
+	"LAN_ONLY":                {},
+	"LAN_ALLOWED_CIDRS":       {},
+	"WAN_MODE":                {},
+	"TS_CONTROL_URL":          {},
+	"TS_HOSTNAME":             {},
+	"TS_STATE_DIR":            {},
+	"FUNNEL_MAX_UPLOAD_BYTES": {},
+	"FUNNEL_RATE_LIMIT_RPS":   {},
+	"PREFERRED_INTERFACE":     {},
 	"STARTUP_QR":         {},
 	"CLIPBOARD_SYNC":     {},
 	"STORAGE_BASE_PATH":  {},
