@@ -131,6 +131,8 @@ export interface UploadActionsValue {
   ) => void;
   togglePauseUpload: (clientId: string) => void;
   cancelUpload: (clientId: string) => void;
+  retryUpload: (clientId: string) => void;
+  dismissUpload: (clientId: string) => void;
   clearFinishedUploads: () => void;
 }
 
@@ -1098,11 +1100,12 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : "Upload failed";
+        // Retain retryable file & passphrase refs while status === "error";
+        // scrubbed on retry completion, cancel, dismiss, clearFinishedUploads, or logout.
         patchUpload(item.clientId, {
           status: "error",
           error: message,
-          passphrase: "",
-          file: undefined,
+          speedBps: 0,
         });
         toast.error(`Upload failed (${item.fileName}): ${message}`);
       } finally {
@@ -1169,10 +1172,53 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
       pausedRef.current.delete(clientId);
       controllersRef.current.get(clientId)?.abort();
       controllersRef.current.delete(clientId);
-      patchUpload(clientId, { status: "cancelled", passphrase: "", file: undefined });
+      patchUpload(clientId, { status: "cancelled", passphrase: "", file: undefined, speedBps: 0 });
     },
     [patchUpload]
   );
+
+  const retryUpload = React.useCallback(
+    (clientId: string) => {
+      const current = uploadsRef.current.find((u) => u.clientId === clientId);
+      if (!current || current.status !== "error") return;
+      if (!current.file) {
+        toast.error("File handle is no longer available — please select the file again.");
+        return;
+      }
+      cancelledRef.current.delete(clientId);
+      pausedRef.current.delete(clientId);
+      const staleSession =
+        !current.sessionId ||
+        current.offset === 0 ||
+        current.syncPolicy === "replicate" ||
+        /404|not found|expired|conflict/i.test(current.error || "");
+      const retryItem: QueuedUploadItem = {
+        ...current,
+        sessionId: staleSession ? undefined : current.sessionId,
+        offset: staleSession ? 0 : current.offset,
+        speedBps: 0,
+        error: undefined,
+        status: "uploading",
+      };
+      patchUpload(clientId, {
+        sessionId: retryItem.sessionId,
+        offset: retryItem.offset,
+        speedBps: 0,
+        error: undefined,
+        status: "uploading",
+      });
+      void runItem(retryItem);
+    },
+    [patchUpload, runItem]
+  );
+
+  const dismissUpload = React.useCallback((clientId: string) => {
+    cancelledRef.current.add(clientId);
+    pausedRef.current.delete(clientId);
+    controllersRef.current.get(clientId)?.abort();
+    controllersRef.current.delete(clientId);
+    setUploads((prev) => prev.filter((u) => u.clientId !== clientId));
+  }, []);
 
   const clearFinishedUploads = React.useCallback(() => {
     setUploads((prev) =>
@@ -1236,9 +1282,11 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
       enqueueUploads,
       togglePauseUpload,
       cancelUpload,
+      retryUpload,
+      dismissUpload,
       clearFinishedUploads,
     }),
-    [enqueueUploads, togglePauseUpload, cancelUpload, clearFinishedUploads]
+    [enqueueUploads, togglePauseUpload, cancelUpload, retryUpload, dismissUpload, clearFinishedUploads]
   );
 
   const uploadValue = React.useMemo<UploadContextValue>(
@@ -1307,14 +1355,25 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
 
 function ThemedToaster() {
   const { resolvedTheme } = useTheme();
+  const [isMobileViewport, setIsMobileViewport] = React.useState(false);
+
+  React.useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 1023px)");
+    const update = () => setIsMobileViewport(mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
+
   const theme = resolvedTheme === "light" ? "light" : resolvedTheme === "dark" ? "dark" : "system";
   return (
     <Toaster
       theme={theme}
       richColors
-      position="bottom-right"
+      position={isMobileViewport ? "top-center" : "bottom-right"}
       mobileOffset={{
-        bottom: "calc(4.75rem + env(safe-area-inset-bottom, 0px))",
+        top: "calc(3.75rem + env(safe-area-inset-top, 0px))",
         left: 16,
         right: 16,
       }}

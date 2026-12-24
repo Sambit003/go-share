@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  ExternalLink,
   FileText,
   Loader2,
   Lock,
@@ -14,6 +15,7 @@ import {
   Share2,
 } from "lucide-react";
 import { toast } from "sonner";
+import { MiddleTruncate } from "@/components/middle-truncate";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -55,6 +57,7 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
   const [streamPath, setStreamPath] = React.useState("");
   const [streamShareURL, setStreamShareURL] = React.useState("");
   const [copiedStream, setCopiedStream] = React.useState(false);
+  const [copiedText, setCopiedText] = React.useState(false);
   const [textContent, setTextContent] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState("");
@@ -62,11 +65,12 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
   const abortRef = React.useRef<AbortController | null>(null);
   const reqGenRef = React.useRef(0);
   const copyTimerRef = React.useRef<number | null>(null);
+  const copyTextTimerRef = React.useRef<number | null>(null);
   const blobURLRef = React.useRef("");
   blobURLRef.current = blobURL;
 
-  const navStateRef = React.useRef({ index, count: files.length, onIndexChange });
-  navStateRef.current = { index, count: files.length, onIndexChange };
+  const navStateRef = React.useRef({ index, count: files.length, onIndexChange, onClose });
+  navStateRef.current = { index, count: files.length, onIndexChange, onClose };
 
   const kind = file ? detectPreviewKind(file) : "unsupported";
   const needsPassphrase = file?.encryption_mode === "passphrase";
@@ -185,6 +189,7 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
     setStreamPath("");
     setStreamShareURL("");
     setCopiedStream(false);
+    setCopiedText(false);
     revokeActiveBlob();
     if (!file || file.encryption_mode === "passphrase") return;
     void loadPreview(file, "");
@@ -194,23 +199,40 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
     return () => {
       abortRef.current?.abort();
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (copyTextTimerRef.current !== null) window.clearTimeout(copyTextTimerRef.current);
       if (blobURLRef.current) URL.revokeObjectURL(blobURLRef.current);
     };
   }, []);
 
-  // Keyboard arrow stepping (Left/Right) inside Quick Look without listener churn
+  // Keyboard navigation (Left/Right) + Finder-style Space-to-close without hijacking media seeking.
   const isOpen = !!file;
   React.useEffect(() => {
     if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      const { index: cur, count, onIndexChange: change } = navStateRef.current;
+      const target = e.target as HTMLElement | null;
+      const isFormInput =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target?.isContentEditable;
+      const isMedia =
+        target instanceof HTMLVideoElement ||
+        target instanceof HTMLAudioElement ||
+        Boolean(target?.closest?.("video, audio"));
+
+      if (isFormInput || isMedia) return;
+
+      const { index: cur, count, onIndexChange: change, onClose: close } = navStateRef.current;
       if (e.key === "ArrowLeft" && cur > 0) {
         e.preventDefault();
         change(cur - 1);
       } else if (e.key === "ArrowRight" && cur < count - 1) {
         e.preventDefault();
         change(cur + 1);
+      } else if (e.code === "Space") {
+        if (target instanceof HTMLButtonElement || target instanceof HTMLAnchorElement) return;
+        e.preventDefault();
+        close();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -221,22 +243,24 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
 
   return (
     <Dialog open={isOpen} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-3xl gap-4 p-4 sm:p-5">
-        <DialogHeader className="min-w-0 pr-8">
+      <DialogContent className="fixed inset-0 left-0 top-0 flex h-[100dvh] max-h-[100dvh] w-full max-w-none translate-x-0 translate-y-0 flex-col gap-3 rounded-none border-0 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] pt-[calc(0.75rem+env(safe-area-inset-top,0px))] sm:inset-auto sm:left-1/2 sm:top-1/2 sm:h-auto sm:max-h-[90dvh] sm:w-[calc(100%-2rem)] sm:max-w-4xl sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-xl sm:border sm:p-5">
+        <DialogHeader className="min-w-0 shrink-0 pr-10">
           <div className="flex min-w-0 items-center gap-2">
-            <DialogTitle className="min-w-0 truncate">{file.name}</DialogTitle>
+            <DialogTitle className="min-w-0 flex-1 py-0.5 text-base sm:text-lg" title={file.name}>
+              <MiddleTruncate text={file.name} tailLength={14} />
+            </DialogTitle>
             <Badge variant={file.encryption_mode === "none" ? "secondary" : "default"} className="shrink-0">
               {file.encryption_mode !== "none" && <Lock className="h-3 w-3" />}
               {file.encryption_mode}
             </Badge>
           </div>
-          <DialogDescription className="break-words tabular-nums">
+          <DialogDescription className="break-words text-xs tabular-nums sm:text-sm">
             {formatBytes(file.size)} · {file.content_type || "application/octet-stream"} · Modified{" "}
             {formatDateTime(file.updated_at)}
           </DialogDescription>
         </DialogHeader>
 
-        <div className="flex min-h-[240px] max-h-[60dvh] items-center justify-center overflow-auto overscroll-contain rounded-xl border bg-muted/25 p-3">
+        <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto overscroll-contain rounded-xl border bg-muted/25 p-2 sm:min-h-[280px] sm:max-h-[64dvh] sm:p-3">
           {needsPassphrase && !blobURL && textContent === null ? (
             <form
               className="w-full max-w-sm space-y-3 py-6 text-center"
@@ -252,11 +276,11 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
                   type="password"
                   placeholder="Enter passphrase to decrypt"
                   enterKeyHint="go"
-                  className="min-w-0 flex-1"
+                  className="h-11 min-w-0 flex-1 text-base sm:h-9 sm:text-sm"
                   value={passphrase}
                   onChange={(e) => setPassphrase(e.target.value)}
                 />
-                <Button type="submit" disabled={!passphrase || loading} className="shrink-0">
+                <Button type="submit" disabled={!passphrase || loading} className="h-11 shrink-0 sm:h-9">
                   {loading ? <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : "Unlock"}
                 </Button>
               </div>
@@ -271,22 +295,48 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
             <p className="px-4 text-center text-sm text-muted-foreground">{error}</p>
           ) : kind === "image" && blobURL ? (
             // eslint-disable-next-line @next/next/no-img-element
-            <img src={blobURL} alt={file.name} decoding="async" className="max-h-[55dvh] rounded-lg object-contain" />
+            <img
+              src={blobURL}
+              alt={file.name}
+              decoding="async"
+              onError={() => setError("Could not decode image preview — use Download below.")}
+              className="max-h-full max-w-full rounded-lg object-contain sm:max-h-[60dvh]"
+            />
           ) : kind === "video" && (streamPath || blobURL) ? (
-            <video src={streamPath || blobURL} controls playsInline preload="metadata" className="max-h-[55dvh] w-full rounded-lg bg-black" />
+            <video
+              src={streamPath || blobURL}
+              controls
+              playsInline
+              preload="metadata"
+              className="max-h-full w-full rounded-lg bg-black sm:max-h-[60dvh]"
+            />
           ) : kind === "audio" && (streamPath || blobURL) ? (
             <div className="flex w-full max-w-md flex-col items-center gap-3 py-6">
               <Play className="h-8 w-8 text-muted-foreground" />
               <audio src={streamPath || blobURL} controls preload="metadata" className="w-full" />
             </div>
           ) : kind === "pdf" && blobURL ? (
-            <iframe
-              src={blobURL}
-              title={file.name}
-              className="h-[55dvh] w-full rounded-lg border-0 bg-white"
-            />
+            <div className="flex h-full w-full flex-col gap-2">
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/80 px-3 py-2 sm:hidden">
+                <span className="text-xs text-muted-foreground">Mobile browser PDF viewer</span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-9 shrink-0 text-xs"
+                  onClick={() => window.open(blobURL, "_blank", "noopener,noreferrer")}
+                >
+                  <ExternalLink className="h-3.5 w-3.5" /> Open PDF
+                </Button>
+              </div>
+              <iframe
+                src={blobURL}
+                title={file.name}
+                className="min-h-0 w-full flex-1 rounded-lg border-0 bg-white sm:h-[58dvh] sm:flex-none"
+              />
+            </div>
           ) : kind === "text" && textContent !== null ? (
-            <pre className="max-h-[55dvh] w-full overflow-auto whitespace-pre-wrap break-words rounded-lg bg-background p-3 font-mono text-xs leading-relaxed">
+            <pre className="h-full max-h-full w-full overflow-auto whitespace-pre-wrap break-words rounded-lg bg-background p-3 font-mono text-xs leading-relaxed sm:max-h-[60dvh]">
               {textContent}
             </pre>
           ) : (
@@ -298,12 +348,12 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             <Button
               variant="outline"
               size="icon"
-              className="h-8 w-8"
+              className="h-11 w-11 sm:h-8 sm:w-8"
               disabled={index <= 0}
               onClick={() => onIndexChange(index - 1)}
               title="Previous file (←)"
@@ -317,7 +367,7 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
             <Button
               variant="outline"
               size="icon"
-              className="h-8 w-8"
+              className="h-11 w-11 sm:h-8 sm:w-8"
               disabled={index >= files.length - 1}
               onClick={() => onIndexChange(index + 1)}
               title="Next file (→)"
@@ -328,10 +378,37 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {kind === "text" && textContent !== null && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-10 sm:h-8"
+                onClick={() => {
+                  void safeCopyText(textContent).then((ok) => {
+                    if (!ok) {
+                      toast.error("Clipboard unavailable on this origin");
+                      return;
+                    }
+                    setCopiedText(true);
+                    if (copyTextTimerRef.current !== null) window.clearTimeout(copyTextTimerRef.current);
+                    copyTextTimerRef.current = window.setTimeout(() => setCopiedText(false), 1800);
+                    toast.success("Copied file text to clipboard");
+                  });
+                }}
+              >
+                {copiedText ? (
+                  <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                Copy Text
+              </Button>
+            )}
             {isStreamableMedia && streamShareURL && (
               <Button
                 variant="outline"
                 size="sm"
+                className="h-10 sm:h-8"
                 onClick={() => {
                   void safeCopyText(streamShareURL).then((ok) => {
                     if (!ok) {
@@ -353,10 +430,10 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
                 Stream URL (VLC)
               </Button>
             )}
-            <Button variant="outline" size="sm" onClick={() => onShare(file)}>
+            <Button variant="outline" size="sm" className="h-10 sm:h-8" onClick={() => onShare(file)}>
               <Share2 className="h-4 w-4" /> Share &amp; QR
             </Button>
-            <Button size="sm" onClick={() => onDownload(file)}>
+            <Button size="sm" className="h-10 sm:h-8" onClick={() => onDownload(file)}>
               <Download className="h-4 w-4" /> Download
             </Button>
           </div>

@@ -10,6 +10,7 @@ interface HoldButtonProps {
   className?: string;
   children: React.ReactNode;
   holdingLabel?: React.ReactNode;
+  ariaLabel?: string;
 }
 
 /**
@@ -23,6 +24,7 @@ export function HoldButton({
   className,
   children,
   holdingLabel,
+  ariaLabel,
 }: HoldButtonProps) {
   const [holding, setHolding] = React.useState(false);
   const timerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -38,7 +40,7 @@ export function HoldButton({
 
   const startHold = React.useCallback(
     (e: React.PointerEvent<HTMLButtonElement>) => {
-      if (disabled || e.button !== 0) return;
+      if (disabled || (e.pointerType === "mouse" && e.button !== 0)) return;
       confirmedRef.current = false;
       e.currentTarget.setPointerCapture?.(e.pointerId);
       setHolding(true);
@@ -61,6 +63,7 @@ export function HoldButton({
       onPointerDown={startHold}
       onPointerUp={cancelHold}
       onPointerCancel={cancelHold}
+      onContextMenu={(e) => e.preventDefault()}
       onKeyDown={(e) => {
         if ((e.key === "Enter" || e.key === " ") && !e.repeat && !disabled) {
           e.preventDefault();
@@ -78,10 +81,10 @@ export function HoldButton({
         }
       }}
       className={cn(
-        "relative inline-flex h-8 select-none items-center justify-center gap-1.5 overflow-hidden rounded-md border border-destructive/40 bg-destructive/10 px-3 text-xs font-medium text-destructive transition-[transform,border-color] duration-150 ease-out-quint active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
+        "relative inline-flex h-10 touch-none select-none items-center justify-center gap-1.5 overflow-hidden rounded-md border border-destructive/40 bg-destructive/10 px-3 text-xs font-medium text-destructive transition-[transform,border-color] duration-150 ease-out-quint active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 sm:h-8",
         className
       )}
-      aria-label="Hold to confirm destructive action"
+      aria-label={ariaLabel}
     >
       <span className="relative z-10 inline-flex items-center gap-1.5">{children}</span>
       <span

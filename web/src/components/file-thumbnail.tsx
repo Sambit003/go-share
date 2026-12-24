@@ -179,7 +179,12 @@ export const FileThumbnail = React.memo(function FileThumbnail({
           loading="lazy"
           decoding="async"
           onLoad={() => setLoaded(true)}
-          className={`h-full w-full object-cover transition-[transform,opacity] duration-200 ease-out-quint group-hover:scale-[1.03] ${
+          onError={() => {
+            cachePut(cacheKey, null);
+            setSrc(null);
+            setLoaded(false);
+          }}
+          className={`h-full w-full object-cover transition-[transform,opacity] duration-200 ease-out-quint [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[1.03] ${
             loaded ? "opacity-100" : "opacity-0"
           }`}
         />

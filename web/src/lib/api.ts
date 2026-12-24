@@ -1040,7 +1040,15 @@ export const api = {
 
   // Files & Folders
   listFiles: (
-    params: { q?: string; folder?: string; scope?: "mesh" | "local"; limit?: number; offset?: number },
+    params: {
+      q?: string;
+      folder?: string;
+      scope?: "mesh" | "local";
+      sort_by?: "created_at" | "name" | "size";
+      order?: "asc" | "desc";
+      limit?: number;
+      offset?: number;
+    },
     signal?: AbortSignal
   ) => {
     const qs = new URLSearchParams();
@@ -1049,6 +1057,8 @@ export const api = {
     if (params.q) qs.set("q", params.q);
     if (params.folder) qs.set("folder", params.folder);
     if (params.scope === "local") qs.set("scope", "local");
+    if (params.sort_by) qs.set("sort_by", params.sort_by);
+    if (params.order) qs.set("order", params.order);
     return apiJSON<Page<FileRecord>>(`/api/v1/files?${qs.toString()}`, { signal });
   },
   updateFile: (id: string, body: { name?: string; description?: string }) =>
