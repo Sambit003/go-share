@@ -2,11 +2,20 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"go-share/internal/config"
+	"go-share/internal/crypto"
+	"go-share/internal/mesh"
 	"go-share/internal/wan"
 )
 
@@ -81,5 +90,124 @@ func TestRenderTSNetAuthQR(t *testing.T) {
 	renderTSNetAuthQR(&buf, "https://login.tailscale.com/a/test12345", false, true, false)
 	if buf.Len() != 0 {
 		t.Fatalf("expected detached mode to suppress QR output, got %q", buf.String())
+	}
+}
+
+func TestRefreshCLIPeerDirectorySkipsTOFUOverPlainHTTPAndPinsOverHTTPS(t *testing.T) {
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "peer-directory.json")
+	t.Setenv(mesh.EnvPeerDirectoryFile, cachePath)
+
+	prePinnedSigner, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner prePinned: %v", err)
+	}
+	unpinnedSigner, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner unpinned: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	prePinnedRec := mesh.PeerDirectoryRecord{
+		NodeID:     prePinnedSigner.KeyID(),
+		LocalAlias: "goshare-pinned.local",
+		LANAddrs:   []string{"192.168.1.40:8443"},
+		CertSHA256: strings.Repeat("11", 32),
+		IssuedAt:   now,
+		ExpiresAt:  now.Add(24 * time.Hour),
+	}
+	if err := mesh.SignPeerDirectoryRecord(prePinnedSigner, &prePinnedRec); err != nil {
+		t.Fatalf("SignPeerDirectoryRecord prePinned: %v", err)
+	}
+	unpinnedRec := mesh.PeerDirectoryRecord{
+		NodeID:     unpinnedSigner.KeyID(),
+		LocalAlias: "goshare-unpinned.local",
+		LANAddrs:   []string{"192.168.1.99:8443"},
+		CertSHA256: strings.Repeat("22", 32),
+		IssuedAt:   now,
+		ExpiresAt:  now.Add(24 * time.Hour),
+	}
+	if err := mesh.SignPeerDirectoryRecord(unpinnedSigner, &unpinnedRec); err != nil {
+		t.Fatalf("SignPeerDirectoryRecord unpinned: %v", err)
+	}
+
+	// Pre-pin ONLY prePinnedSigner in the CLI pinned keys file.
+	keysPath := cliPinnedKeysPath(cachePath)
+	if err := saveCLIPinnedKeys(keysPath, map[string][]byte{
+		strings.ToLower(prePinnedSigner.KeyID()): prePinnedSigner.PublicKeyBytes(),
+	}); err != nil {
+		t.Fatalf("saveCLIPinnedKeys: %v", err)
+	}
+
+	dirHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/mesh/directory" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"records": []mesh.PeerDirectoryRecord{prePinnedRec, unpinnedRec},
+			"public_keys": map[string]crypto.PublicKeyRecord{
+				strings.ToLower(prePinnedSigner.KeyID()): crypto.PublicKeyRecordFromSigner(prePinnedSigner),
+				strings.ToLower(unpinnedSigner.KeyID()):  crypto.PublicKeyRecordFromSigner(unpinnedSigner),
+			},
+		})
+	})
+
+	// 1. Plain http:// MUST NOT TOFU-pin unpinnedSigner, while still accepting already-pinned prePinnedSigner.
+	httpSrv := httptest.NewServer(dirHandler)
+	t.Cleanup(httpSrv.Close)
+
+	if err := refreshCLIPeerDirectory(context.Background(), httpSrv.Client(), httpSrv.URL, "test-token"); err != nil {
+		t.Fatalf("refreshCLIPeerDirectory over http: %v", err)
+	}
+	keysAfterHTTP := loadCLIPinnedKeys(keysPath)
+	if _, leaked := keysAfterHTTP[strings.ToLower(unpinnedSigner.KeyID())]; leaked {
+		t.Fatal("plain HTTP refreshCLIPeerDirectory must NOT TOFU-pin unpinned public keys")
+	}
+	storeAfterHTTP := loadCLIPeerDirectoryStore()
+	if _, ok := storeAfterHTTP.LookupByAlias("goshare-unpinned.local"); ok {
+		t.Fatal("plain HTTP refreshCLIPeerDirectory must NOT persist unpinned peer record")
+	}
+	if got, ok := storeAfterHTTP.LookupByAlias("goshare-pinned.local"); !ok || got.NodeID != prePinnedSigner.KeyID() {
+		t.Fatalf("plain HTTP refreshCLIPeerDirectory should still verify already-pinned peer: ok=%v got=%+v", ok, got)
+	}
+
+	// 2. HTTPS (https://) MAY TOFU-pin unpinnedSigner and persist its verified record.
+	httpsSrv := httptest.NewTLSServer(dirHandler)
+	t.Cleanup(httpsSrv.Close)
+
+	if err := refreshCLIPeerDirectory(context.Background(), httpsSrv.Client(), httpsSrv.URL, "test-token"); err != nil {
+		t.Fatalf("refreshCLIPeerDirectory over https: %v", err)
+	}
+	keysAfterHTTPS := loadCLIPinnedKeys(keysPath)
+	if _, pinned := keysAfterHTTPS[strings.ToLower(unpinnedSigner.KeyID())]; !pinned {
+		t.Fatal("HTTPS refreshCLIPeerDirectory should TOFU-pin verified peer key")
+	}
+	storeAfterHTTPS := loadCLIPeerDirectoryStore()
+	if got, ok := storeAfterHTTPS.LookupByAlias("goshare-unpinned.local"); !ok || got.NodeID != unpinnedSigner.KeyID() {
+		t.Fatalf("HTTPS refreshCLIPeerDirectory did not store verified peer record: ok=%v got=%+v", ok, got)
+	}
+}
+
+func TestGoShareSpecificEnvKeysIncludesWANAndLocalSendKeys(t *testing.T) {
+	keys := []string{
+		"TS_AUTHKEY",
+		"COMPAT_LOCALSEND",
+		"LOCALSEND_PORT",
+		"LOCALSEND_ALIAS",
+		"LOCALSEND_PIN",
+		"LOCALSEND_AUTO_ACCEPT",
+		"LOCALSEND_TARGET_FOLDER",
+	}
+	dir := t.TempDir()
+	for _, k := range keys {
+		p := filepath.Join(dir, k+".env")
+		if err := os.WriteFile(p, []byte(k+"=1\n"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+		if !looksLikeGoShareEnvFile(p) {
+			t.Errorf("looksLikeGoShareEnvFile(%s) = false, want true", k)
+		}
 	}
 }

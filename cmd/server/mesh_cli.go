@@ -720,22 +720,25 @@ func refreshCLIPeerDirectory(ctx context.Context, client *http.Client, baseURL, 
 	keysPath := cliPinnedKeysPath(store.Path())
 	pinnedKeys := loadCLIPinnedKeys(keysPath)
 	candidateKeys := make(map[string][]byte)
+	allowTOFU := strings.HasPrefix(strings.ToLower(strings.TrimSpace(baseURL)), "https://")
 
-	for id, rec := range payload.PublicKeys {
-		normID := strings.ToLower(strings.TrimSpace(id))
-		if normID == "" {
-			normID = strings.ToLower(strings.TrimSpace(rec.KeyID))
-		}
-		if normID == "" || strings.TrimSpace(rec.PublicKeyB64) == "" {
-			continue
-		}
-		pubBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rec.PublicKeyB64))
-		if err != nil || len(pubBytes) == 0 {
-			continue
-		}
-		if err := store.PinPeerKeyIfAbsent(normID, pubBytes); err == nil {
-			if _, existed := pinnedKeys[normID]; !existed {
-				candidateKeys[normID] = pubBytes
+	if allowTOFU {
+		for id, rec := range payload.PublicKeys {
+			normID := strings.ToLower(strings.TrimSpace(id))
+			if normID == "" {
+				normID = strings.ToLower(strings.TrimSpace(rec.KeyID))
+			}
+			if normID == "" || strings.TrimSpace(rec.PublicKeyB64) == "" {
+				continue
+			}
+			pubBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rec.PublicKeyB64))
+			if err != nil || len(pubBytes) == 0 {
+				continue
+			}
+			if err := store.PinPeerKeyIfAbsent(normID, pubBytes); err == nil {
+				if _, existed := pinnedKeys[normID]; !existed {
+					candidateKeys[normID] = pubBytes
+				}
 			}
 		}
 	}
@@ -745,17 +748,19 @@ func refreshCLIPeerDirectory(ctx context.Context, client *http.Client, baseURL, 
 	for _, rec := range payload.Records {
 		if err := store.Upsert(rec); err == nil {
 			inserted++
-			normID := strings.ToLower(strings.TrimSpace(rec.NodeID))
-			if pub, isNew := candidateKeys[normID]; isNew {
-				pinnedKeys[normID] = pub
-				keysChanged = true
+			if allowTOFU {
+				normID := strings.ToLower(strings.TrimSpace(rec.NodeID))
+				if pub, isNew := candidateKeys[normID]; isNew {
+					pinnedKeys[normID] = pub
+					keysChanged = true
+				}
 			}
 		}
 	}
 	if inserted == 0 {
 		return nil
 	}
-	if keysChanged {
+	if allowTOFU && keysChanged {
 		_ = saveCLIPinnedKeys(keysPath, pinnedKeys)
 	}
 	return store.Save()

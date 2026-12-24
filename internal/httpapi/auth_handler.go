@@ -21,6 +21,7 @@ import (
 	"go-share/internal/qr"
 	"go-share/internal/service"
 	"go-share/internal/tlsutil"
+	"go-share/internal/wan"
 )
 
 const (
@@ -54,6 +55,7 @@ type authHandler struct {
 	reachableURLs     func() []string
 	tlsMode           tlsutil.Mode
 	wanMode           string
+	guestFunnel       *wan.GuestFunnelController
 	httpRedirectAddr  string
 	recordDeviceOwner func(deviceID, userID string)
 	logger            *slog.Logger
@@ -436,10 +438,7 @@ func (h *authHandler) setupStatus(w http.ResponseWriter, r *http.Request) {
 	if tlsMode == "" {
 		tlsMode = string(tlsutil.ModeOff)
 	}
-	wanMode := strings.TrimSpace(h.wanMode)
-	if wanMode == "" {
-		wanMode = "off"
-	}
+	wanMode, _ := effectiveRuntimeWANMode(h.wanMode, h.guestFunnel)
 	baseURL := preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies)
 	httpBase := derivePlainHTTPBaseURL(baseURL, h.httpRedirectAddr)
 

@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -60,6 +61,10 @@ var (
 
 	// ErrStalePeerRecord is returned when a newer signed PeerDirectoryRecord for the same node is already cached.
 	ErrStalePeerRecord = errors.New("stale peer directory record (older issued_at than cached record)")
+
+	// ErrPeerAliasConflict is returned when a peer attempts to claim a .local alias
+	// already bound to a different pinned node whose directory record has not expired.
+	ErrPeerAliasConflict = errors.New("peer local alias conflict: already claimed by another unexpired peer")
 )
 
 // PeerDirectoryRecord is an ML-DSA-87 signed endpoint advertisement binding a paired Go-Share node's
@@ -101,17 +106,18 @@ func NormalizeLocalAlias(raw string) string {
 // IsLocalAlias reports whether host ends with the RFC 6762 ".local" pseudo-TLD.
 func IsLocalAlias(host string) bool {
 	norm := NormalizeLocalAlias(host)
-	return strings.HasSuffix(norm, ".local") && len(norm) > len(".local")
+	return strings.HasSuffix(norm, ".local") && len(norm) > len(".local") && !strings.HasPrefix(norm, ".")
 }
 
 // IsOverlayHostname reports whether host belongs to a recognized private WAN overlay DNS suffix
 // such as Tailscale MagicDNS (".ts.net") or RFC 9476 private-use (".internal").
 func IsOverlayHostname(host string) bool {
 	norm := NormalizeLocalAlias(host)
-	if norm == "" {
+	if norm == "" || strings.HasPrefix(norm, ".") {
 		return false
 	}
-	return strings.HasSuffix(norm, ".ts.net") || strings.HasSuffix(norm, ".internal")
+	return (strings.HasSuffix(norm, ".ts.net") && len(norm) > len(".ts.net")) ||
+		(strings.HasSuffix(norm, ".internal") && len(norm) > len(".internal"))
 }
 
 // CertSHA256FromDER computes the lowercase hex SHA-256 fingerprint of a raw DER-encoded X.509 certificate.
@@ -251,6 +257,33 @@ func hasForbiddenCanonicalChars(s string) bool {
 	return strings.ContainsAny(s, "\r\n,")
 }
 
+func validatePeerEndpointAddr(raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return errors.New("endpoint address must not be empty")
+	}
+	if hasForbiddenCanonicalChars(s) {
+		return errors.New("endpoint address contains forbidden canonical characters")
+	}
+	host, portStr, err := net.SplitHostPort(s)
+	if err != nil {
+		return fmt.Errorf("endpoint address %q must be host:port: %w", s, err)
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("endpoint address %q host must be a valid IP literal: %w", s, err)
+	}
+	unmapped := addr.Unmap()
+	if unmapped.IsUnspecified() || unmapped.IsMulticast() {
+		return fmt.Errorf("endpoint address %q must not be unspecified or multicast", s)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("endpoint address %q must have a valid numeric port (1..65535)", s)
+	}
+	return nil
+}
+
 func validatePeerDirectoryFields(rec PeerDirectoryRecord) error {
 	if strings.TrimSpace(rec.NodeID) == "" {
 		return errors.New("node_id is required")
@@ -261,14 +294,20 @@ func validatePeerDirectoryFields(rec PeerDirectoryRecord) error {
 		hasForbiddenCanonicalChars(rec.CertSHA256) {
 		return errors.New("peer directory record field contains forbidden canonical characters")
 	}
+	if !IsLocalAlias(rec.LocalAlias) {
+		return errors.New("local_alias must be a valid .local hostname")
+	}
+	if strings.TrimSpace(rec.OverlayFQDN) != "" && !IsOverlayHostname(rec.OverlayFQDN) {
+		return errors.New("overlay_fqdn must be a valid .ts.net or .internal hostname")
+	}
 	for _, a := range rec.LANAddrs {
-		if hasForbiddenCanonicalChars(a) {
-			return errors.New("lan_addrs entry contains forbidden canonical characters")
+		if err := validatePeerEndpointAddr(a); err != nil {
+			return fmt.Errorf("invalid lan_addrs entry: %w", err)
 		}
 	}
 	for _, a := range rec.OverlayAddrs {
-		if hasForbiddenCanonicalChars(a) {
-			return errors.New("overlay_addrs entry contains forbidden canonical characters")
+		if err := validatePeerEndpointAddr(a); err != nil {
+			return fmt.Errorf("invalid overlay_addrs entry: %w", err)
 		}
 	}
 	if fp := strings.TrimSpace(rec.CertSHA256); fp != "" {
@@ -627,8 +666,24 @@ func (s *PeerDirectoryStore) Upsert(rec PeerDirectoryRecord) error {
 	if existing, has := s.byNodeID[id]; has && !existing.IssuedAt.IsZero() && rec.IssuedAt.UTC().Before(existing.IssuedAt.UTC()) {
 		return ErrStalePeerRecord
 	}
+	if err := s.checkAliasConflictLocked(id, rec, now); err != nil {
+		return err
+	}
 
 	s.insertVerifiedLocked(id, rec)
+	return nil
+}
+
+func (s *PeerDirectoryStore) checkAliasConflictLocked(lowerNodeID string, rec PeerDirectoryRecord, now time.Time) error {
+	normAlias := NormalizeLocalAlias(rec.LocalAlias)
+	if normAlias == "" {
+		return nil
+	}
+	if ownerID, exists := s.byAlias[normAlias]; exists && ownerID != lowerNodeID {
+		if existing, ok := s.byNodeID[ownerID]; ok && now.Before(existing.ExpiresAt.UTC()) {
+			return fmt.Errorf("%w: %s is owned by %s", ErrPeerAliasConflict, normAlias, ownerID)
+		}
+	}
 	return nil
 }
 
@@ -802,6 +857,10 @@ func (s *PeerDirectoryStore) LoadVerified() (loaded int, rejected int, err error
 			continue
 		}
 		if existing, has := s.byNodeID[id]; has && !existing.IssuedAt.IsZero() && rec.IssuedAt.UTC().Before(existing.IssuedAt.UTC()) {
+			rejected++
+			continue
+		}
+		if err := s.checkAliasConflictLocked(id, rec, now); err != nil {
 			rejected++
 			continue
 		}

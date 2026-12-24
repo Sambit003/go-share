@@ -110,6 +110,8 @@ func (h *meshHandler) Directory(w http.ResponseWriter, r *http.Request) {
 		localAlias := mesh.NormalizeLocalAlias(self.Hostname)
 		if localAlias == "" {
 			localAlias = mesh.DefaultMDNSHostname() + ".local"
+		} else if !mesh.IsLocalAlias(localAlias) {
+			localAlias += ".local"
 		}
 		certSHA256 := mesh.CertSHA256FromPEM(h.pairing.CACertPEM())
 

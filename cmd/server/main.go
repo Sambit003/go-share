@@ -1120,6 +1120,34 @@ func runServe(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("initialize mesh pairing service: %w", err)
 	}
+	var peerDirPath string
+	if envPath := strings.TrimSpace(os.Getenv(mesh.EnvPeerDirectoryFile)); envPath != "" {
+		peerDirPath = envPath
+	} else if strings.TrimSpace(dataDir) != "" {
+		peerDirPath = filepath.Join(strings.TrimSpace(dataDir), "peer-directory.json")
+	} else if strings.TrimSpace(cfg.DBLocalDir) != "" {
+		peerDirPath = filepath.Join(filepath.Dir(filepath.Clean(cfg.DBLocalDir)), "peer-directory.json")
+	} else if p, pErr := mesh.PeerDirectoryPath(); pErr == nil {
+		peerDirPath = p
+	}
+	meshDirectoryStore := mesh.NewPeerDirectoryStore(peerDirPath)
+	if peers, pErr := peerRepo.List(ctx); pErr == nil {
+		meshDirectoryStore.PinTrustedPeers(peers)
+	}
+	if _, _, lErr := meshDirectoryStore.LoadVerified(); lErr != nil {
+		logger.Warn("failed to load cached peer directory", "path", peerDirPath, "error", lErr)
+	}
+	meshPairing.SetHooks(
+		func(peer domain.TrustedPeer) {
+			_ = meshDirectoryStore.PinTrustedPeer(peer)
+		},
+		func(nodeID string) {
+			meshDirectoryStore.UnpinPeerKey(nodeID)
+			if peerDirPath != "" {
+				_ = meshDirectoryStore.Save()
+			}
+		},
+	)
 	if tlsMgr != nil {
 		meshPairing.SetCACertProvider(tlsMgr.CACertPEM)
 	}
@@ -1478,6 +1506,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		MeshIdentitySync:   meshIdentitySync,
 		MeshCatalog:        meshCatalog,
 		MeshTransfers:      meshTransfers,
+		MeshDirectoryStore: meshDirectoryStore,
 		EventBroker:        eventBroker,
 		Clipboard:          clipboardStore,
 		ClipboardBridge:    clipBridge,
@@ -1748,8 +1777,15 @@ var goShareSpecificEnvKeys = map[string]struct{}{
 	"TS_CONTROL_URL":          {},
 	"TS_HOSTNAME":             {},
 	"TS_STATE_DIR":            {},
+	"TS_AUTHKEY":              {},
 	"FUNNEL_MAX_UPLOAD_BYTES": {},
 	"FUNNEL_RATE_LIMIT_RPS":   {},
+	"COMPAT_LOCALSEND":        {},
+	"LOCALSEND_PORT":          {},
+	"LOCALSEND_ALIAS":         {},
+	"LOCALSEND_PIN":           {},
+	"LOCALSEND_AUTO_ACCEPT":   {},
+	"LOCALSEND_TARGET_FOLDER": {},
 	"PREFERRED_INTERFACE":     {},
 	"STARTUP_QR":         {},
 	"CLIPBOARD_SYNC":     {},

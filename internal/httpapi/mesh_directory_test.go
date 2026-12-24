@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"go-share/internal/auth"
 	"go-share/internal/crypto"
 	"go-share/internal/domain"
 	"go-share/internal/mesh"
@@ -339,5 +341,143 @@ func TestNearbyHandlerStageCLANVsOverlayAndOverlayFQDN(t *testing.T) {
 		if dev.OverlayFQDN != c.wantOverlayFQDN {
 			t.Fatalf("device %q overlay_fqdn = %q, want %q", c.id, dev.OverlayFQDN, c.wantOverlayFQDN)
 		}
+	}
+}
+
+func TestDefaultNewHandlerWiresMeshDirectoryAndNearbyPeerDirectoryStore(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 15, 14, 0, 0, 0, time.UTC)
+
+	selfSigner, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner self: %v", err)
+	}
+	pairedSigner, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner paired: %v", err)
+	}
+	caPEM := makeTestRootCAPEM(t)
+
+	selfInfo := mesh.BuildLocalNodeInfo(selfSigner, "Studio", "goshare-studio", []string{"https://192.168.1.42:8443", "https://100.80.12.5:8443"}, true)
+	registry := mesh.NewPeerRegistry(selfInfo, nil)
+	registry.SetClock(func() time.Time { return now })
+	registry.UpsertDiscovered(mesh.NodeInfo{
+		NodeID: pairedSigner.KeyID(),
+		Name:   "Remote Studio",
+		OS:     "darwin",
+		Paired: true,
+		URLs:   []string{"https://goshare-remote.local:8443"},
+	})
+
+	memStore := memory.NewStore()
+	pairedPeer := domain.TrustedPeer{
+		NodeID:           pairedSigner.KeyID(),
+		Name:             "Remote Studio",
+		Hostname:         "goshare-remote.local",
+		BaseURLs:         []string{"https://100.80.12.77:8443"},
+		SigningAlgorithm: string(crypto.SignMLDSA87),
+		SigningPublicKey: pairedSigner.PublicKeyBytes(),
+		PairedAt:         now,
+	}
+	if err := memStore.TrustedPeers().Upsert(ctx, &pairedPeer); err != nil {
+		t.Fatalf("upsert paired peer: %v", err)
+	}
+
+	pairing, err := mesh.NewPairingService(ctx, registry, memStore.TrustedPeers(), selfSigner, caPEM)
+	if err != nil {
+		t.Fatalf("NewPairingService: %v", err)
+	}
+	pairing.SetClock(func() time.Time { return now })
+
+	dirStore := mesh.NewPeerDirectoryStore("")
+	dirStore.SetClock(func() time.Time { return now })
+	dirStore.PinTrustedPeers([]domain.TrustedPeer{pairedPeer})
+	pairedRec := mesh.PeerDirectoryRecord{
+		NodeID:       pairedSigner.KeyID(),
+		LocalAlias:   "goshare-remote.local",
+		OverlayAddrs: []string{"100.80.12.77:8443"},
+		OverlayFQDN:  "goshare-remote.tailnet.ts.net",
+		CertSHA256:   strings.Repeat("ab", 32),
+		IssuedAt:     now,
+		ExpiresAt:    now.Add(24 * time.Hour),
+	}
+	if err := mesh.SignPeerDirectoryRecord(pairedSigner, &pairedRec); err != nil {
+		t.Fatalf("SignPeerDirectoryRecord: %v", err)
+	}
+	if err := dirStore.Upsert(pairedRec); err != nil {
+		t.Fatalf("dirStore.Upsert: %v", err)
+	}
+
+	tokens, err := auth.NewTokenManager(bytes.Repeat([]byte("m"), 32), "mesh-dir-default-test", 15*time.Minute, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	pair, err := tokens.IssuePair("00000000-0000-0000-0000-000000000001", "admin@lan.local", domain.RoleAdmin)
+	if err != nil {
+		t.Fatalf("IssuePair: %v", err)
+	}
+	accessToken := pair.AccessToken
+
+	// Default NewHandler with MeshDirectoryHandler == nil MUST mount GET /api/v1/mesh/directory
+	// and wire MeshDirectoryStore into both meshH and nearbyH.
+	handler := NewHandler(Dependencies{
+		Tokens:             tokens,
+		MeshRegistry:       registry,
+		MeshPairing:        pairing,
+		MeshDirectoryStore: dirStore,
+		RateLimitRPS:       100,
+		RateLimitBurst:     200,
+	})
+
+	// Unauthenticated request returns 401.
+	unauthRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/api/v1/mesh/directory", nil))
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth GET /api/v1/mesh/directory = %d, want 401", unauthRec.Code)
+	}
+
+	// Authenticated GET /api/v1/mesh/directory returns 200 with self + paired peer records.
+	dirReq := httptest.NewRequest(http.MethodGet, "/api/v1/mesh/directory", nil)
+	dirReq.Header.Set("Authorization", "Bearer "+accessToken)
+	dirRec := httptest.NewRecorder()
+	handler.ServeHTTP(dirRec, dirReq)
+	if dirRec.Code != http.StatusOK {
+		t.Fatalf("authed GET /api/v1/mesh/directory = %d, want 200 (body=%s)", dirRec.Code, dirRec.Body.String())
+	}
+	var dirResp struct {
+		Records []mesh.PeerDirectoryRecord `json:"records"`
+	}
+	if err := json.NewDecoder(dirRec.Body).Decode(&dirResp); err != nil {
+		t.Fatalf("decode directory response: %v", err)
+	}
+	if len(dirResp.Records) != 2 {
+		t.Fatalf("expected 2 directory records (self + paired peer), got %d: %+v", len(dirResp.Records), dirResp.Records)
+	}
+
+	// Authenticated GET /api/v1/nearby enriches peer from MeshDirectoryStore.
+	nearbyReq := httptest.NewRequest(http.MethodGet, "/api/v1/nearby", nil)
+	nearbyReq.Header.Set("Authorization", "Bearer "+accessToken)
+	nearbyRec := httptest.NewRecorder()
+	handler.ServeHTTP(nearbyRec, nearbyReq)
+	if nearbyRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/nearby = %d, want 200 (body=%s)", nearbyRec.Code, nearbyRec.Body.String())
+	}
+	var nearbyResp struct {
+		Devices []nearbyDevice `json:"devices"`
+	}
+	if err := json.NewDecoder(nearbyRec.Body).Decode(&nearbyResp); err != nil {
+		t.Fatalf("decode nearby response: %v", err)
+	}
+	found := false
+	for _, dev := range nearbyResp.Devices {
+		if dev.ID == pairedSigner.KeyID() {
+			found = true
+			if dev.Transport != "overlay" || dev.OverlayFQDN != "goshare-remote.tailnet.ts.net" {
+				t.Fatalf("nearby peer not enriched from MeshDirectoryStore: %+v", dev)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("paired peer missing from /api/v1/nearby: %+v", nearbyResp.Devices)
 	}
 }

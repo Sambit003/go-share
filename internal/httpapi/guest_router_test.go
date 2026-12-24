@@ -446,6 +446,78 @@ func TestGuestFunnelStrictPINAndPasswordRateLimit(t *testing.T) {
 	}
 }
 
+func TestGuestFunnelShareInspectAndDownloadNoStoreCacheControl(t *testing.T) {
+	env := newGuestRouterTestEnv(t, 1<<20, 100, 200)
+
+	uploaded, err := env.fileSvc.Upload(t.Context(), service.UploadInput{
+		OwnerID:     env.adminID,
+		FileName:    "secret.txt",
+		ContentType: "text/plain",
+		Content:     bytes.NewReader([]byte("confidential payload")),
+	})
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	link, err := env.shareSvc.CreateLink(t.Context(), env.adminID, uploaded.ID, service.CreateShareLinkInput{
+		Password: "pw-123",
+	})
+	if err != nil {
+		t.Fatalf("CreateLink: %v", err)
+	}
+
+	// 1. GET /api/v1/s/{token} (200) must include Cache-Control: no-store.
+	inspectReq := httptest.NewRequest(http.MethodGet, "/api/v1/s/"+link.Token, nil)
+	inspectReq.RemoteAddr = "198.51.100.21:41001"
+	inspectRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(inspectRec, inspectReq)
+	if inspectRec.Code != http.StatusOK {
+		t.Fatalf("GET inspect status = %d, want 200", inspectRec.Code)
+	}
+	if cc := inspectRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("GET /api/v1/s/{token} Cache-Control = %q, want no-store", cc)
+	}
+
+	// 2. GET /api/v1/s/{token}/download without password (401) must still include Cache-Control: no-store.
+	unauthDLReq := httptest.NewRequest(http.MethodGet, "/api/v1/s/"+link.Token+"/download", nil)
+	unauthDLReq.RemoteAddr = "198.51.100.21:41002"
+	unauthDLRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(unauthDLRec, unauthDLReq)
+	if unauthDLRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth GET download status = %d, want 401", unauthDLRec.Code)
+	}
+	if cc := unauthDLRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("401 GET /api/v1/s/{token}/download Cache-Control = %q, want no-store", cc)
+	}
+
+	// 3. POST /api/v1/s/{token}/download with valid password (200) must include Cache-Control: no-store.
+	okDLReq := httptest.NewRequest(http.MethodPost, "/api/v1/s/"+link.Token+"/download", strings.NewReader(`{"password":"pw-123"}`))
+	okDLReq.Header.Set("Content-Type", "application/json")
+	okDLReq.RemoteAddr = "198.51.100.21:41003"
+	okDLRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(okDLRec, okDLReq)
+	if okDLRec.Code != http.StatusOK {
+		t.Fatalf("POST download status = %d, want 200", okDLRec.Code)
+	}
+	if cc := okDLRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("200 POST /api/v1/s/{token}/download Cache-Control = %q, want no-store", cc)
+	}
+
+	// 4. Revoked token inspect (410) must include Cache-Control: no-store.
+	if err := env.shareSvc.RevokeLink(t.Context(), env.adminID, link.Link.ID); err != nil {
+		t.Fatalf("RevokeLink: %v", err)
+	}
+	revokedReq := httptest.NewRequest(http.MethodGet, "/api/v1/s/"+link.Token, nil)
+	revokedReq.RemoteAddr = "198.51.100.21:41004"
+	revokedRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(revokedRec, revokedReq)
+	if revokedRec.Code != http.StatusGone {
+		t.Fatalf("revoked inspect status = %d, want 410", revokedRec.Code)
+	}
+	if cc := revokedRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("410 GET /api/v1/s/{token} Cache-Control = %q, want no-store", cc)
+	}
+}
+
 func newMultipartDropRequest(t *testing.T, target, filename string, data []byte) *http.Request {
 	t.Helper()
 	var buf bytes.Buffer

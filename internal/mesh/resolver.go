@@ -462,7 +462,7 @@ func (r *LocalFirstResolver) VerifyConnection(cs tls.ConnectionState) error {
 	}
 	pin := strings.ToLower(strings.TrimSpace(rec.CertSHA256))
 	if pin == "" {
-		return nil
+		return ErrCertPinMismatch
 	}
 	return verifyCertPin(pin, cs.VerifiedChains, cs.PeerCertificates)
 }
@@ -470,7 +470,7 @@ func (r *LocalFirstResolver) VerifyConnection(cs tls.ConnectionState) error {
 func verifyCertPin(expectedSHA256 string, verifiedChains [][]*x509.Certificate, peerCerts []*x509.Certificate) error {
 	want := []byte(strings.ToLower(strings.TrimSpace(expectedSHA256)))
 	if len(want) == 0 {
-		return nil
+		return ErrCertPinMismatch
 	}
 	matchesCert := func(c *x509.Certificate) bool {
 		if c == nil || len(c.Raw) == 0 {
@@ -480,6 +480,7 @@ func verifyCertPin(expectedSHA256 string, verifiedChains [][]*x509.Certificate, 
 		return subtle.ConstantTimeCompare(got, want) == 1
 	}
 
+	// CA and intermediate pins are accepted ONLY via cryptographically verified chains.
 	for _, chain := range verifiedChains {
 		for _, c := range chain {
 			if matchesCert(c) {
@@ -487,10 +488,10 @@ func verifyCertPin(expectedSHA256 string, verifiedChains [][]*x509.Certificate, 
 			}
 		}
 	}
-	for _, c := range peerCerts {
-		if matchesCert(c) {
-			return nil
-		}
+	// Leaf pins are checked ONLY against peerCerts[0], never unverified peerCerts[1:]
+	// appended by an attacker in a TLS handshake.
+	if len(peerCerts) > 0 && matchesCert(peerCerts[0]) {
+		return nil
 	}
 	return ErrCertPinMismatch
 }

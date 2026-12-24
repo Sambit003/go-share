@@ -483,3 +483,118 @@ func TestLocalFirstResolverConcurrentDialsRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestLocalFirstResolverRejectsUnverifiedPeerCert1CAPinInjection(t *testing.T) {
+	const alias = "goshare-studio.local"
+	legit := makeTestCertBundle(t, alias)
+	rogue := makeTestCertBundle(t, alias)
+
+	// Attacker presents a rogue leaf cert signed by a CA in RootCAs, PLUS appends
+	// the victim's public caCert DER bytes as an extra handshake cert (peerCerts[1]).
+	injectedCert := rogue.tlsCert
+	injectedCert.Certificate = append(append([][]byte(nil), rogue.tlsCert.Certificate...), legit.caCert.Raw)
+	injectedBundle := testCertBundle{
+		caCert:   rogue.caCert,
+		caPEM:    rogue.caPEM,
+		leafCert: rogue.leafCert,
+		tlsCert:  injectedCert,
+	}
+	attackerAddr := startTaggedTLSServer(t, injectedBundle, "ATTACKER_MITM")
+
+	// Standard x509 chain verification trusts rogue.caPEM (simulating a system CA).
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(legit.caPEM)
+	roots.AppendCertsFromPEM(rogue.caPEM)
+
+	signer, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner: %v", err)
+	}
+	store := NewPeerDirectoryStore("")
+	_ = store.PinPeerKey(signer.KeyID(), signer.PublicKeyBytes())
+	rec := PeerDirectoryRecord{
+		NodeID:       signer.KeyID(),
+		LocalAlias:   alias,
+		LANAddrs:     []string{attackerAddr},
+		CertSHA256:   CertSHA256FromDER(legit.caCert.Raw),
+		IssuedAt:     time.Now().UTC(),
+		ExpiresAt:    time.Now().UTC().Add(time.Hour),
+	}
+	if err := SignPeerDirectoryRecord(signer, &rec); err != nil {
+		t.Fatalf("SignPeerDirectoryRecord: %v", err)
+	}
+	if err := store.Upsert(rec); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	resolver := NewLocalFirstResolver(store, WithLANTimeout(150*time.Millisecond))
+	tr := &http.Transport{
+		DialContext:     resolver.DialContext,
+		TLSClientConfig: resolver.TLSConfig(&tls.Config{RootCAs: roots}),
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+	client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+
+	if _, err := client.Get("https://" + alias + ":8443/secret"); !errors.Is(err, ErrCertPinMismatch) {
+		t.Fatalf("expected ErrCertPinMismatch when attacker injects legit CA into peerCerts[1], got %v", err)
+	}
+
+	// Direct unit check on verifyCertPin: unverified peerCerts[1] MUST NOT match,
+	// whereas verifiedChains CA pin and peerCerts[0] leaf pin MUST match.
+	caPin := CertSHA256FromDER(legit.caCert.Raw)
+	if err := verifyCertPin(caPin, [][]*x509.Certificate{{rogue.leafCert, rogue.caCert}}, []*x509.Certificate{rogue.leafCert, legit.caCert}); !errors.Is(err, ErrCertPinMismatch) {
+		t.Fatalf("verifyCertPin accepted unverified peerCerts[1]: got %v, want ErrCertPinMismatch", err)
+	}
+	if err := verifyCertPin(caPin, [][]*x509.Certificate{{legit.leafCert, legit.caCert}}, []*x509.Certificate{legit.leafCert}); err != nil {
+		t.Fatalf("verifyCertPin rejected verified CA chain: %v", err)
+	}
+	leafPin := CertSHA256FromDER(legit.leafCert.Raw)
+	if err := verifyCertPin(leafPin, nil, []*x509.Certificate{legit.leafCert}); err != nil {
+		t.Fatalf("verifyCertPin rejected matching leaf peerCerts[0]: %v", err)
+	}
+	if err := verifyCertPin("", [][]*x509.Certificate{{legit.leafCert, legit.caCert}}, []*x509.Certificate{legit.leafCert}); !errors.Is(err, ErrCertPinMismatch) {
+		t.Fatalf("verifyCertPin with empty pin must fail closed: got %v, want ErrCertPinMismatch", err)
+	}
+}
+
+func TestLocalFirstResolverEmptyCertSHA256FailsClosed(t *testing.T) {
+	const alias = "goshare-empty-pin.local"
+	legit := makeTestCertBundle(t, alias)
+	lanAddr := startTaggedTLSServer(t, legit, "SHOULD_FAIL_CLOSED")
+
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(legit.caPEM)
+
+	signer, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner: %v", err)
+	}
+	store := NewPeerDirectoryStore("")
+	_ = store.PinPeerKey(signer.KeyID(), signer.PublicKeyBytes())
+	rec := PeerDirectoryRecord{
+		NodeID:     signer.KeyID(),
+		LocalAlias: alias,
+		LANAddrs:   []string{lanAddr},
+		CertSHA256: "", // empty pin must fail closed
+		IssuedAt:   time.Now().UTC(),
+		ExpiresAt:  time.Now().UTC().Add(time.Hour),
+	}
+	if err := SignPeerDirectoryRecord(signer, &rec); err != nil {
+		t.Fatalf("SignPeerDirectoryRecord: %v", err)
+	}
+	if err := store.Upsert(rec); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	resolver := NewLocalFirstResolver(store, WithLANTimeout(150*time.Millisecond))
+	tr := &http.Transport{
+		DialContext:     resolver.DialContext,
+		TLSClientConfig: resolver.TLSConfig(&tls.Config{RootCAs: roots}),
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+	client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+
+	if _, err := client.Get("https://" + alias + ":8443/ping"); !errors.Is(err, ErrCertPinMismatch) {
+		t.Fatalf("expected ErrCertPinMismatch for empty cert_sha256, got %v", err)
+	}
+}

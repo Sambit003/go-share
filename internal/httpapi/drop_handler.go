@@ -21,6 +21,7 @@ import (
 	"go-share/internal/lan"
 	"go-share/internal/qr"
 	"go-share/internal/service"
+	"go-share/internal/wan"
 )
 
 const headerDropToken = "X-GoShare-Drop-Token"
@@ -58,6 +59,7 @@ type dropHandler struct {
 	publicBaseURL  string
 	reachableURLs  func() []string
 	wanMode        string
+	guestFunnel    *wan.GuestFunnelController
 
 	mu           sync.Mutex
 	guestUploads map[string]guestDropUploadMeta // uploadID -> drop session binding
@@ -156,7 +158,8 @@ func (h *dropHandler) createSession(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
-	dropURL := preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies) + "/drop?pin=" + sess.PIN
+	baseURL, scope := effectiveShareBaseAndScope(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies, h.wanMode, h.guestFunnel)
+	dropURL := baseURL + "/drop?pin=" + sess.PIN
 	qrSVG := ""
 	if sym, qErr := qr.Encode(dropURL, qr.Medium); qErr == nil {
 		qrSVG = sym.RenderSVG(6, 3)
@@ -176,7 +179,7 @@ func (h *dropHandler) createSession(w http.ResponseWriter, r *http.Request) {
 		"created_at":     sess.CreatedAt,
 		"drop_url":       dropURL,
 		"qr_svg":         qrSVG,
-		"scope":          resolveShareScope(h.wanMode),
+		"scope":          scope,
 	})
 }
 
@@ -191,8 +194,7 @@ func (h *dropHandler) listSessions(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
-	baseURL := preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies)
-	scope := resolveShareScope(h.wanMode)
+	baseURL, scope := effectiveShareBaseAndScope(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies, h.wanMode, h.guestFunnel)
 	enriched := make([]map[string]any, 0, len(items))
 	for _, s := range items {
 		dropURL := baseURL + "/drop"
@@ -833,7 +835,8 @@ func (h *dropHandler) shareLinkQR(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
-	shareURL := preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies) + "/s/" + token
+	baseURL, _ := effectiveShareBaseAndScope(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies, h.wanMode, h.guestFunnel)
+	shareURL := baseURL + "/s/" + token
 	sym, err := qr.Encode(shareURL, qr.Medium)
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "qr_error", "failed to generate QR code", "")

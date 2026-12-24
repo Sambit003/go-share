@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
-	"strings"
 
 	"go-share/api"
 	"go-share/internal/audit"
@@ -16,6 +15,7 @@ import (
 	"go-share/internal/service"
 	"go-share/internal/storage"
 	"go-share/internal/tlsutil"
+	"go-share/internal/wan"
 )
 
 type healthHandler struct {
@@ -25,6 +25,7 @@ type healthHandler struct {
 	logger           *slog.Logger
 	lanOnly          bool
 	wanMode          string
+	guestFunnel      *wan.GuestFunnelController
 	bindMode         string
 	lanEndpoints     func() []lan.Endpoint
 	reachableURLs    func() []string
@@ -108,10 +109,7 @@ func (h *healthHandler) networkInfo(w http.ResponseWriter, r *http.Request) {
 			discovery.Backend = "off"
 		}
 	}
-	wanMode := strings.TrimSpace(h.wanMode)
-	if wanMode == "" {
-		wanMode = "off"
-	}
+	wanMode, _ := effectiveRuntimeWANMode(h.wanMode, h.guestFunnel)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"lan_only":       h.lanOnly,
 		"wan_mode":       wanMode,

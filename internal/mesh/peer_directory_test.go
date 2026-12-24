@@ -364,3 +364,167 @@ func TestSplitPeerEndpoints(t *testing.T) {
 		t.Fatalf("overlayFQDN = %q, want goshare-studio.tailnet.ts.net", ovFQDN)
 	}
 }
+
+func TestPeerDirectoryAliasHijackRejectedWithErrPeerAliasConflict(t *testing.T) {
+	signerA, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner A: %v", err)
+	}
+	signerB, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner B: %v", err)
+	}
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	cachePath := filepath.Join(t.TempDir(), "peer-directory.json")
+	store := NewPeerDirectoryStore(cachePath)
+	store.SetClock(func() time.Time { return now })
+	_ = store.PinPeerKey(signerA.KeyID(), signerA.PublicKeyBytes())
+	_ = store.PinPeerKey(signerB.KeyID(), signerB.PublicKeyBytes())
+
+	recA := PeerDirectoryRecord{
+		NodeID:     signerA.KeyID(),
+		LocalAlias: "goshare-studio.local",
+		LANAddrs:   []string{"192.168.1.42:8443"},
+		CertSHA256: strings.Repeat("aa", 32),
+		IssuedAt:   now,
+		ExpiresAt:  now.Add(24 * time.Hour),
+	}
+	if err := SignPeerDirectoryRecord(signerA, &recA); err != nil {
+		t.Fatalf("SignPeerDirectoryRecord A: %v", err)
+	}
+	if err := store.Upsert(recA); err != nil {
+		t.Fatalf("Upsert A: %v", err)
+	}
+
+	// Node B tries to hijack Node A's active .local alias.
+	recB := PeerDirectoryRecord{
+		NodeID:     signerB.KeyID(),
+		LocalAlias: "GoShare-Studio.LOCAL.",
+		LANAddrs:   []string{"192.168.1.99:8443"},
+		CertSHA256: strings.Repeat("bb", 32),
+		IssuedAt:   now,
+		ExpiresAt:  now.Add(24 * time.Hour),
+	}
+	if err := SignPeerDirectoryRecord(signerB, &recB); err != nil {
+		t.Fatalf("SignPeerDirectoryRecord B: %v", err)
+	}
+	if err := store.Upsert(recB); !errors.Is(err, ErrPeerAliasConflict) {
+		t.Fatalf("expected ErrPeerAliasConflict on cross-node alias hijack, got %v", err)
+	}
+
+	// Alias must still resolve to Node A.
+	got, ok := store.LookupByAlias("goshare-studio.local")
+	if !ok || got.NodeID != signerA.KeyID() {
+		t.Fatalf("alias lookup after hijack attempt: ok=%v node=%q, want %q", ok, got.NodeID, signerA.KeyID())
+	}
+
+	// Same node updating its own alias record still succeeds.
+	recA2 := recA.Clone()
+	recA2.IssuedAt = now.Add(time.Minute)
+	recA2.ExpiresAt = now.Add(24 * time.Hour)
+	if err := SignPeerDirectoryRecord(signerA, &recA2); err != nil {
+		t.Fatalf("SignPeerDirectoryRecord A2: %v", err)
+	}
+	if err := store.Upsert(recA2); err != nil {
+		t.Fatalf("same-node update failed: %v", err)
+	}
+
+	// LoadVerified must also reject conflicting second node claiming the same unexpired alias.
+	conflictDisk, err := json.MarshalIndent(peerDirectoryDiskFile{
+		Version: peerDirectoryFileVersion,
+		Records: []PeerDirectoryRecord{recA2, recB},
+	}, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal conflict disk file: %v", err)
+	}
+	if err := os.WriteFile(cachePath, conflictDisk, 0o600); err != nil {
+		t.Fatalf("write conflict disk file: %v", err)
+	}
+	reloaded := NewPeerDirectoryStore(cachePath)
+	reloaded.SetClock(func() time.Time { return now.Add(2 * time.Minute) })
+	_ = reloaded.PinPeerKey(signerA.KeyID(), signerA.PublicKeyBytes())
+	_ = reloaded.PinPeerKey(signerB.KeyID(), signerB.PublicKeyBytes())
+	loaded, rejected, err := reloaded.LoadVerified()
+	if err != nil {
+		t.Fatalf("LoadVerified: %v", err)
+	}
+	if loaded != 1 || rejected != 1 {
+		t.Fatalf("LoadVerified = (loaded=%d, rejected=%d), want (1, 1)", loaded, rejected)
+	}
+	if got, ok := reloaded.LookupByAlias("goshare-studio.local"); !ok || got.NodeID != signerA.KeyID() {
+		t.Fatalf("reloaded alias owner = %q (ok=%v), want %q", got.NodeID, ok, signerA.KeyID())
+	}
+
+	// Once Node A's record expires, Node B may legitimately bind the alias.
+	later := now.Add(25 * time.Hour)
+	store.SetClock(func() time.Time { return later })
+	recBLater := PeerDirectoryRecord{
+		NodeID:     signerB.KeyID(),
+		LocalAlias: "goshare-studio.local",
+		LANAddrs:   []string{"192.168.1.99:8443"},
+		CertSHA256: strings.Repeat("bb", 32),
+		IssuedAt:   later,
+		ExpiresAt:  later.Add(24 * time.Hour),
+	}
+	if err := SignPeerDirectoryRecord(signerB, &recBLater); err != nil {
+		t.Fatalf("SignPeerDirectoryRecord B later: %v", err)
+	}
+	if err := store.Upsert(recBLater); err != nil {
+		t.Fatalf("expected expired alias to be claimable by Node B, got %v", err)
+	}
+	if got, ok := store.LookupByAlias("goshare-studio.local"); !ok || got.NodeID != signerB.KeyID() {
+		t.Fatalf("alias after expiry takeover: ok=%v node=%q, want %q", ok, got.NodeID, signerB.KeyID())
+	}
+}
+
+func TestPeerDirectoryRejectsInvalidAliasOverlayFQDNAndEndpoints(t *testing.T) {
+	signer, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner: %v", err)
+	}
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	invalidCases := []struct {
+		name   string
+		mutate func(*PeerDirectoryRecord)
+	}{
+		{"empty local_alias", func(r *PeerDirectoryRecord) { r.LocalAlias = "" }},
+		{"non-local alias", func(r *PeerDirectoryRecord) { r.LocalAlias = "studio.example.com" }},
+		{"bare dot local", func(r *PeerDirectoryRecord) { r.LocalAlias = ".local" }},
+		{"arbitrary overlay_fqdn", func(r *PeerDirectoryRecord) { r.OverlayFQDN = "evil.example.com" }},
+		{"bare dot ts.net", func(r *PeerDirectoryRecord) { r.OverlayFQDN = ".ts.net" }},
+		{"dns name in lan_addrs", func(r *PeerDirectoryRecord) { r.LANAddrs = []string{"evil.example.com:8443"} }},
+		{"dns name in overlay_addrs", func(r *PeerDirectoryRecord) { r.OverlayAddrs = []string{"attacker.ts.net:8443"} }},
+		{"unspecified ipv4 in lan_addrs", func(r *PeerDirectoryRecord) { r.LANAddrs = []string{"0.0.0.0:8443"} }},
+		{"unspecified ipv6 in overlay_addrs", func(r *PeerDirectoryRecord) { r.OverlayAddrs = []string{"[::]:8443"} }},
+		{"multicast ipv4 in lan_addrs", func(r *PeerDirectoryRecord) { r.LANAddrs = []string{"224.0.0.251:8443"} }},
+		{"multicast ipv6 in overlay_addrs", func(r *PeerDirectoryRecord) { r.OverlayAddrs = []string{"[ff02::fb]:8443"} }},
+		{"missing port", func(r *PeerDirectoryRecord) { r.LANAddrs = []string{"192.168.1.42"} }},
+		{"zero port", func(r *PeerDirectoryRecord) { r.LANAddrs = []string{"192.168.1.42:0"} }},
+		{"port out of range", func(r *PeerDirectoryRecord) { r.OverlayAddrs = []string{"100.80.12.5:65536"} }},
+		{"non-numeric port", func(r *PeerDirectoryRecord) { r.LANAddrs = []string{"192.168.1.42:https"} }},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := PeerDirectoryRecord{
+				NodeID:       signer.KeyID(),
+				LocalAlias:   "goshare-studio.local",
+				LANAddrs:     []string{"192.168.1.42:8443"},
+				OverlayAddrs: []string{"100.80.12.5:8443"},
+				OverlayFQDN:  "goshare-studio.tailnet.ts.net",
+				CertSHA256:   strings.Repeat("a1", 32),
+				IssuedAt:     now,
+				ExpiresAt:    now.Add(24 * time.Hour),
+			}
+			tc.mutate(&rec)
+			if err := SignPeerDirectoryRecord(signer, &rec); err == nil {
+				t.Fatalf("SignPeerDirectoryRecord accepted invalid case %q", tc.name)
+			}
+			if err := VerifyPeerDirectoryRecord(rec, signer.PublicKeyBytes(), now.Add(time.Minute)); !errors.Is(err, ErrInvalidPeerSignature) {
+				t.Fatalf("VerifyPeerDirectoryRecord(%s) = %v, want ErrInvalidPeerSignature", tc.name, err)
+			}
+		})
+	}
+}

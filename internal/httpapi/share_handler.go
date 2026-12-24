@@ -11,6 +11,7 @@ import (
 
 	"go-share/internal/domain"
 	"go-share/internal/service"
+	"go-share/internal/wan"
 )
 
 type shareHandler struct {
@@ -21,6 +22,7 @@ type shareHandler struct {
 	trustedProxies []netip.Prefix
 	reachableURLs  func() []string
 	wanMode        string
+	guestFunnel    *wan.GuestFunnelController
 }
 
 type shareLinkListItem struct {
@@ -29,11 +31,42 @@ type shareLinkListItem struct {
 	Scope string `json:"scope"`
 }
 
-func resolveShareScope(wanMode string) string {
-	if strings.EqualFold(strings.TrimSpace(wanMode), "overlay") {
-		return "overlay"
+func effectiveRuntimeWANMode(configured string, funnel *wan.GuestFunnelController) (mode string, funnelPublicURL string) {
+	mode = strings.ToLower(strings.TrimSpace(configured))
+	if mode == "" {
+		mode = "off"
 	}
-	return "lan"
+	if funnel != nil {
+		st := funnel.Status()
+		pub := strings.TrimRight(strings.TrimSpace(st.PublicURL), "/")
+		if (st.Running && pub != "") || st.Enabled {
+			return "guest-funnel", pub
+		}
+		if mode == "guest-funnel" && !st.Enabled {
+			return "off", ""
+		}
+	}
+	return mode, ""
+}
+
+func resolveShareScope(wanMode string) string {
+	switch strings.ToLower(strings.TrimSpace(wanMode)) {
+	case "guest-funnel":
+		return "public"
+	case "overlay", "tsnet":
+		return "overlay"
+	default:
+		return "lan"
+	}
+}
+
+func effectiveShareBaseAndScope(r *http.Request, reachableURLs []string, publicBaseURL string, trustedProxies []netip.Prefix, configuredWANMode string, funnel *wan.GuestFunnelController) (baseURL string, scope string) {
+	mode, funnelURL := effectiveRuntimeWANMode(configuredWANMode, funnel)
+	scope = resolveShareScope(mode)
+	if mode == "guest-funnel" && funnelURL != "" {
+		return funnelURL, scope
+	}
+	return preferredShareBaseURL(r, reachableURLs, publicBaseURL, trustedProxies), scope
 }
 
 func (h *shareHandler) createLink(w http.ResponseWriter, r *http.Request) {
@@ -56,12 +89,13 @@ func (h *shareHandler) createLink(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
+	baseURL, scope := effectiveShareBaseAndScope(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies, h.wanMode, h.guestFunnel)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"link":      created.Link,
 		"token":     created.Token,
 		"url":       "/api/v1/s/" + created.Token,
-		"share_url": preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies) + "/s/" + created.Token,
-		"scope":     resolveShareScope(h.wanMode),
+		"share_url": baseURL + "/s/" + created.Token,
+		"scope":     scope,
 	})
 }
 
@@ -76,8 +110,7 @@ func (h *shareHandler) listLinks(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
-	baseURL := preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies)
-	scope := resolveShareScope(h.wanMode)
+	baseURL, scope := effectiveShareBaseAndScope(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies, h.wanMode, h.guestFunnel)
 	items := make([]shareLinkListItem, 0, len(links))
 	for _, l := range links {
 		item := shareLinkListItem{
@@ -106,6 +139,7 @@ func (h *shareHandler) revokeLink(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *shareHandler) inspectPublicLink(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	token := PathParam(r, "token")
 	preview, err := h.svc.InspectPublicLink(r.Context(), token)
 	if err != nil {
@@ -116,6 +150,7 @@ func (h *shareHandler) inspectPublicLink(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *shareHandler) downloadPublicLink(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	token := PathParam(r, "token")
 	linkPassword := r.Header.Get("X-Link-Password")
 	filePassphrase := r.Header.Get("X-File-Passphrase")

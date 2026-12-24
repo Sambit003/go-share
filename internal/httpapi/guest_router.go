@@ -165,6 +165,7 @@ func NewGuestFunnelRouter(deps GuestRouterDeps) http.Handler {
 			strings.TrimSpace(r.Header.Get("X-Link-Password")) != "" ||
 			strings.TrimSpace(r.Header.Get("X-File-Passphrase")) != "" {
 			if !pinLimiter.Allow(lan.ClientIPString(r, deps.TrustedProxies)) {
+				w.Header().Set("Cache-Control", "no-store")
 				w.Header().Set("Retry-After", "60")
 				writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many password attempts, please retry shortly", "")
 				return

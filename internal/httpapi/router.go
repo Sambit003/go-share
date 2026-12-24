@@ -78,6 +78,7 @@ type Dependencies struct {
 	MeshIdentitySync   *mesh.IdentitySyncService
 	MeshCatalog          *mesh.CatalogService
 	MeshTransfers        *mesh.TransferQueue
+	MeshDirectoryStore   *mesh.PeerDirectoryStore
 	MeshDirectoryHandler http.Handler
 	GuestFunnel          *wan.GuestFunnelController
 	GuestFunnelMaxBytes  int64
@@ -254,6 +255,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		logger:           deps.Logger,
 		lanOnly:          deps.LANOnly,
 		wanMode:          deps.WANMode,
+		guestFunnel:      deps.GuestFunnel,
 		bindMode:         deps.BindMode,
 		lanEndpoints:     endpointsProvider,
 		reachableURLs:    urlProvider,
@@ -284,6 +286,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		reachableURLs:     urlProvider,
 		tlsMode:           deps.TLSMode,
 		wanMode:           deps.WANMode,
+		guestFunnel:       deps.GuestFunnel,
 		httpRedirectAddr:  deps.HTTPRedirectAddr,
 		recordDeviceOwner: deviceH.recordOwner,
 		logger:            deps.Logger,
@@ -305,6 +308,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		trustedProxies: deps.TrustedProxies,
 		reachableURLs:  urlProvider,
 		wanMode:        deps.WANMode,
+		guestFunnel:    deps.GuestFunnel,
 	}
 	pqcH := &pqcHandler{
 		svc:    deps.PQCService,
@@ -332,6 +336,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		publicBaseURL:  deps.PublicBaseURL,
 		reachableURLs:  urlProvider,
 		wanMode:        deps.WANMode,
+		guestFunnel:    deps.GuestFunnel,
 	}
 	eventsH := &eventsHandler{
 		broker:            deps.EventBroker,
@@ -371,11 +376,13 @@ func NewHandler(deps Dependencies) http.Handler {
 		broker:          deps.EventBroker,
 		auditLog:        deps.AuditLog,
 		discoveryStatus: deps.DiscoveryStatusProvider,
+		directoryStore:  deps.MeshDirectoryStore,
 		trustedProxies:  deps.TrustedProxies,
 		logger:          deps.Logger,
 	}
 	nearbyH := &nearbyHandler{
 		meshRegistry:    deps.MeshRegistry,
+		peerDirectory:   deps.MeshDirectoryStore,
 		presence:        presReg,
 		localSend:       deps.LocalSend,
 		discoveryStatus: deps.DiscoveryStatusProvider,
@@ -510,9 +517,11 @@ func NewHandler(deps Dependencies) http.Handler {
 	// Multi-node LAN mesh discovery, pairing & ML-DSA-87 signed peer RPC
 	rt.handle(http.MethodGet, "/api/v1/mesh/self", limitMW(http.HandlerFunc(meshH.self)))
 	rt.handle(http.MethodGet, "/api/v1/mesh/peers", limitMW(requireAuth(http.HandlerFunc(meshH.peers))))
-	if deps.MeshDirectoryHandler != nil {
-		rt.handle(http.MethodGet, "/api/v1/mesh/directory", limitMW(requireAuth(deps.MeshDirectoryHandler)))
+	meshDirH := deps.MeshDirectoryHandler
+	if meshDirH == nil {
+		meshDirH = http.HandlerFunc(meshH.Directory)
 	}
+	rt.handle(http.MethodGet, "/api/v1/mesh/directory", limitMW(requireAuth(meshDirH)))
 	rt.handle(http.MethodPost, "/api/v1/mesh/pair/start", limitMW(requireAdmin(http.HandlerFunc(meshH.startPairing))))
 	rt.handle(http.MethodDelete, "/api/v1/mesh/pair/start", limitMW(requireAdmin(http.HandlerFunc(meshH.cancelPairing))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/pair/accept", limitMW(requireAdmin(http.HandlerFunc(meshH.acceptPairing))))
