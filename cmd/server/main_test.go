@@ -48,8 +48,17 @@ func TestCLIInitDoctorAndHelp(t *testing.T) {
 	if err := runCLI([]string{"help"}, strings.NewReader(""), &out, &errOut); err != nil {
 		t.Fatalf("help failed: %v", err)
 	}
-	if !strings.Contains(out.String(), "go-share init") {
-		t.Fatalf("unexpected help output: %s", out.String())
+	helpOut := out.String()
+	if !strings.Contains(helpOut, "go-share init") {
+		t.Fatalf("unexpected help output: %s", helpOut)
+	}
+	if strings.Contains(helpOut, "\x1b[") {
+		t.Fatalf("non-TTY help output must contain zero ANSI escapes:\n%s", helpOut)
+	}
+	for _, line := range strings.Split(helpOut, "\n") {
+		if len([]rune(line)) > 80 {
+			t.Fatalf("help line exceeds 80 columns (%d cols): %q", len([]rune(line)), line)
+		}
 	}
 
 	// Non-interactive init creates config cleanly

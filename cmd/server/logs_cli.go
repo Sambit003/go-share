@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"go-share/internal/logging"
+	"go-share/internal/termui"
 )
 
 func runLogs(args []string, out, errOut io.Writer) error {
@@ -106,7 +107,12 @@ func runLogs(args []string, out, errOut io.Writer) error {
 		if err := os.Truncate(resolvedLog, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("clear log file %s: %w", resolvedLog, err)
 		}
-		fmt.Fprintf(out, "Cleared log file: %s\n", resolvedLog)
+		ui := termui.NewWithOptions(out, noColor)
+		if ui.Caps.IsTTY {
+			fmt.Fprintf(out, "  %s Cleared log file: %s\n", ui.Signal("✓"), ui.Muted(resolvedLog))
+		} else {
+			fmt.Fprintf(out, "Cleared log file: %s\n", resolvedLog)
+		}
 		return nil
 	}
 
@@ -114,26 +120,15 @@ func runLogs(args []string, out, errOut io.Writer) error {
 }
 
 func isInteractiveTTY(w io.Writer) bool {
-	f, ok := w.(*os.File)
-	if !ok {
-		return false
-	}
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return info.Mode()&os.ModeCharDevice != 0
+	return termui.IsTTY(w)
 }
 
 func shouldUseColor(w io.Writer) bool {
-	if os.Getenv("NO_COLOR") != "" || strings.EqualFold(os.Getenv("TERM"), "dumb") {
-		return false
-	}
-	return isInteractiveTTY(w)
+	return termui.Detect(w).Profile != termui.ProfileNone
 }
 
 func isAppleTerminal() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv("TERM_PROGRAM")), "Apple_Terminal")
+	return termui.IsAppleTerminal(os.Getenv)
 }
 
 // supportsTrueColor reports whether the active terminal safely handles 24-bit
@@ -141,11 +136,7 @@ func isAppleTerminal() bool {
 // (TERM_PROGRAM=Apple_Terminal) misparses 24-bit SGR sequences and must fall
 // back to universal 256-color SGR escapes.
 func supportsTrueColor() bool {
-	if isAppleTerminal() {
-		return false
-	}
-	ct := strings.ToLower(strings.TrimSpace(os.Getenv("COLORTERM")))
-	return ct == "truecolor" || ct == "24bit"
+	return termui.SupportsTrueColor(os.Getenv)
 }
 
 func renderLogEntry(e logging.Entry, rawJSON, useColor bool, out io.Writer) {
@@ -159,7 +150,18 @@ func renderLogEntry(e logging.Entry, rawJSON, useColor bool, out io.Writer) {
 		}
 		return
 	}
-	fmt.Fprintln(out, logging.FormatPretty(e, useColor))
+	profile := termui.ProfileNone
+	if useColor {
+		profile = termui.Detect(out).Profile
+		if profile == termui.ProfileNone {
+			if supportsTrueColor() {
+				profile = termui.ProfileTrueColor
+			} else {
+				profile = termui.Profile256
+			}
+		}
+	}
+	fmt.Fprintln(out, logging.FormatPrettyWithProfile(e, profile))
 }
 
 func readLastLines(path string, maxLines int) ([]string, error) {
@@ -203,6 +205,14 @@ func tailLocalLogFile(
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) && follow {
 			// Wait for log file creation if user starts `go-share logs -f` before server startup.
+			if isInteractiveTTY(out) && !rawJSON {
+				ui := termui.NewWithOptions(out, !useColor)
+				ell := "…"
+				if !ui.Caps.Unicode {
+					ell = "..."
+				}
+				fmt.Fprintf(out, "  %s\n", ui.Muted("Waiting for "+path+ell))
+			}
 			for {
 				select {
 				case <-ctx.Done():

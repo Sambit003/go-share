@@ -21,6 +21,7 @@ import (
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/qr"
+	"go-share/internal/termui"
 	"go-share/internal/tlsutil"
 )
 
@@ -42,6 +43,8 @@ type nodeRuntimeDetails struct {
 	QuickVerifyCode  string
 	QuickExpiresAt   time.Time
 	QuickStagedCount int
+	WANMode          string
+	CompatLocalSend  bool
 	PID              int
 	LogFile          string
 }
@@ -370,105 +373,72 @@ func renderConnectionCard(out io.Writer, title, qrURL string, details nodeRuntim
 		QuietZone: 2,
 	})
 
-	infoLines := buildConnectionInfoLines(title, qrURL, details, useColor)
-
-	// Prefix every rendered line with two unstyled spaces so column 0 always keeps
-	// the default terminal background. Otherwise terminals like Windows Terminal
-	// extend column-0 background colors into the left viewport padding on full rows
-	// but not on the trailing half-block row (creating an asymmetric notch).
-	const leftPad = "  "
-
-	// Side-by-side layout for compact/invert QR styles; stacked for wide large/ascii modes.
-	sideBySide := style == qr.TerminalCompact || style == qr.TerminalInvert
-	if !sideBySide {
-		fmt.Fprintln(out)
-		for _, line := range infoLines {
-			if line == "" {
-				fmt.Fprintln(out)
-			} else {
-				fmt.Fprintf(out, "%s%s\n", leftPad, line)
-			}
-		}
-		fmt.Fprintln(out)
-		for _, ql := range qrLines {
-			fmt.Fprintf(out, "%s%s\n", leftPad, ql)
-		}
-		fmt.Fprintln(out)
-		return nil
+	caps := termui.Detect(out)
+	if !useColor {
+		caps.Profile = termui.ProfileNone
+	} else if caps.Profile == termui.ProfileNone {
+		caps.Profile = termui.Profile256
 	}
+	ui := termui.NewWithCaps(out, caps)
 
-	fmt.Fprintln(out)
-	const gutter = "   "
-	totalRows := len(qrLines)
-	if len(infoLines) > totalRows {
-		totalRows = len(infoLines)
-	}
-	infoOffset := 0
-	if len(qrLines) > len(infoLines) {
-		infoOffset = (len(qrLines) - len(infoLines)) / 2
-	}
-	blankLeft := strings.Repeat(" ", qrWidth)
+	infoLines := buildConnectionInfoLines(ui, title, qrURL, details)
 
-	for row := 0; row < totalRows; row++ {
-		left := blankLeft
-		if row < len(qrLines) {
-			left = qrLines[row]
-		}
-		infoIdx := row - infoOffset
-		if infoIdx >= 0 && infoIdx < len(infoLines) {
-			fmt.Fprintf(out, "%s%s%s%s\n", leftPad, left, gutter, infoLines[infoIdx])
-		} else {
-			fmt.Fprintf(out, "%s%s\n", leftPad, left)
-		}
-	}
-	fmt.Fprintln(out)
+	// Side-by-side layout for compact/invert QR styles when viewport fits;
+	// auto-stacks on narrow terminals (< qrWidth + 40) or large/ascii styles.
+	allowSideBySide := style == qr.TerminalCompact || style == qr.TerminalInvert
+	ui.SideBySideQR(qrLines, qrWidth, infoLines, allowSideBySide)
 	return nil
 }
 
-func buildConnectionInfoLines(title, qrURL string, d nodeRuntimeDetails, useColor bool) []string {
-	bold := func(s string) string {
-		if !useColor {
-			return s
-		}
-		return "\x1b[1m" + s + "\x1b[0m"
-	}
-	cyan := func(s string) string {
-		if !useColor {
-			return s
-		}
-		return "\x1b[1;36m" + s + "\x1b[0m"
-	}
-	dim := func(s string) string {
-		if !useColor {
-			return s
-		}
-		return "\x1b[2m" + s + "\x1b[0m"
-	}
+func buildConnectionInfoLines(ui *termui.Renderer, title, qrURL string, d nodeRuntimeDetails) []string {
 	label := func(k, v string) string {
-		return fmt.Sprintf("%s %s", dim(fmt.Sprintf("%-10s", k+":")), v)
+		return fmt.Sprintf("%s  %s", ui.Muted(fmt.Sprintf("%-10s", k)), v)
+	}
+
+	subtitle := "Scan with your phone camera to connect"
+	if d.QuickPIN != "" {
+		subtitle = "Scan with any phone — no certificate install needed"
 	}
 
 	lines := []string{
-		bold(title),
-		dim("Scan with your phone camera to connect"),
-		"",
-		label("QR URL", cyan(qrURL)),
+		ui.Bold(title),
+		ui.Muted(subtitle),
+		ui.Rule(41),
 	}
+
 	if d.QuickPIN != "" {
 		pinDisplay := d.QuickPIN
 		if len(pinDisplay) == 6 {
 			pinDisplay = pinDisplay[:3] + " " + pinDisplay[3:]
 		}
-		lines = append(lines, label("Quick PIN", cyan(pinDisplay)))
+		var plate string
 		if d.QuickVerifyCode != "" {
-			lines = append(lines, label("Verify", bold(d.QuickVerifyCode)))
+			plate = fmt.Sprintf(" %s  %s      %s  %s ",
+				ui.Muted("PIN"),
+				ui.SignalBold(pinDisplay),
+				ui.Muted("VERIFY"),
+				ui.Bold(d.QuickVerifyCode),
+			)
+		} else {
+			plate = fmt.Sprintf(" %s  %s ", ui.Muted("PIN"), ui.SignalBold(pinDisplay))
 		}
+		lines = append(lines, ui.Box([]string{plate})...)
+	}
+
+	lines = append(lines, label("QR URL", ui.Bold(qrURL)))
+
+	if d.QuickPIN != "" {
 		if !d.QuickExpiresAt.IsZero() {
-			lines = append(lines, label("Expires", d.QuickExpiresAt.Local().Format("15:04:05")))
+			expStr := d.QuickExpiresAt.Local().Format("15:04:05")
+			if rem := time.Until(d.QuickExpiresAt); rem > 0 {
+				expStr = fmt.Sprintf("%s (%s remaining)", expStr, termui.FormatDuration(rem.Round(time.Second)))
+			}
+			lines = append(lines, label("Expires", expStr))
 		}
 		if d.QuickStagedCount > 0 {
 			lines = append(lines, label("Staged", fmt.Sprintf("%d file(s) ready to fetch", d.QuickStagedCount)))
 		}
+		lines = append(lines, label("Scope", ui.Muted("Pure LAN only (--wan=off enforced)")))
 	}
 	if d.PortalURL != "" && d.PortalURL != qrURL {
 		lines = append(lines, label("Portal", d.PortalURL))
@@ -483,12 +453,16 @@ func buildConnectionInfoLines(title, qrURL string, d nodeRuntimeDetails, useColo
 		lines = append(lines, label("Trust CA", d.TrustURL))
 	}
 	if d.TLSMode != "" || d.PQCProfile != "" {
-		tlsDesc := d.TLSMode
-		if tlsDesc == "" {
-			tlsDesc = "auto"
+		tlsMode := d.TLSMode
+		if tlsMode == "" {
+			tlsMode = "auto"
 		}
+		tlsDesc := tlsMode
 		if d.PQCProfile != "" {
-			tlsDesc = fmt.Sprintf("TLS 1.3 (%s · %s)", tlsDesc, d.PQCProfile)
+			tlsDesc = fmt.Sprintf("TLS 1.3 · %s · %s", tlsMode, d.PQCProfile)
+		}
+		if strings.EqualFold(tlsMode, "auto") || strings.EqualFold(tlsMode, "custom") {
+			tlsDesc += "  " + ui.BadgeSignal("[VERIFIED]")
 		}
 		lines = append(lines, label("Security", tlsDesc))
 	}
@@ -502,11 +476,27 @@ func buildConnectionInfoLines(title, qrURL string, d nodeRuntimeDetails, useColo
 		}
 		lines = append(lines, label("Node", nodeVal))
 	}
-	if d.PID > 0 {
-		lines = append(lines, label("PID", fmt.Sprintf("%d", d.PID)))
+	if d.WANMode != "" || d.CompatLocalSend {
+		var modeParts []string
+		switch strings.ToLower(strings.TrimSpace(d.WANMode)) {
+		case "", "off":
+			modeParts = append(modeParts, "Pure LAN (--wan=off)")
+		default:
+			modeParts = append(modeParts, fmt.Sprintf("WAN (%s)", d.WANMode))
+		}
+		if d.CompatLocalSend {
+			modeParts = append(modeParts, "LocalSend bridge")
+		}
+		lines = append(lines, label("Mode", strings.Join(modeParts, " · ")))
 	}
 	if d.LogFile != "" {
-		lines = append(lines, label("Logs", "go-share logs -f"))
+		logVal := "go-share logs -f"
+		if d.PID > 0 {
+			logVal = fmt.Sprintf("go-share logs -f  (pid %d)", d.PID)
+		}
+		lines = append(lines, label("Logs", logVal))
+	} else if d.PID > 0 {
+		lines = append(lines, label("PID", fmt.Sprintf("%d", d.PID)))
 	}
 	return lines
 }

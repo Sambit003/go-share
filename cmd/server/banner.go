@@ -6,35 +6,72 @@ import (
 	"strings"
 
 	"go-share/internal/buildinfo"
+	"go-share/internal/termui"
 )
 
-// brandTileGrid defines the 10x8 rounded monochrome relay mark matching
-// web/src/components/brand-logo.tsx:
+const bannerCompactThreshold = 62
+
+// brandTileGrid defines the 10x8 Brand Book v0.3.3 rounded relay mark:
 //   '.' = transparent terminal background (rounded corners)
-//   '1' = pure #FFFFFF white badge tile
-//   '0' = pure #000000 black ↗ relay cutout
+//   'B' = Obsidian (#09090B) tile ground
+//   'P' = Porcelain (#FAFAFA) ↗ relay arrow
+//   'S' = Signal (#10B981) origin dot
 var brandTileGrid = [8]string{
-	".11111111.",
-	"1110000011",
-	"1111110011",
-	"1111101011",
-	"1111011011",
-	"1110111011",
-	"1100111111",
-	".11111111.",
+	".BBBBBBBB.",
+	"BBBPPPPPBB",
+	"BBBBBBPPBB",
+	"BBBBBPBPBB",
+	"BBBBPBBPBB",
+	"BBBPBBBPBB",
+	"BBSSBBBBBB",
+	".BBBBBBBB.",
+}
+
+func tileFGCode(ch byte, trueColor bool) string {
+	switch ch {
+	case 'B':
+		if trueColor {
+			return "38;2;9;9;11"
+		}
+		return "38;5;16"
+	case 'P':
+		if trueColor {
+			return "38;2;250;250;250"
+		}
+		return "38;5;255"
+	case 'S':
+		if trueColor {
+			return "38;2;16;185;129"
+		}
+		return "38;5;36"
+	default:
+		return "39"
+	}
+}
+
+func tileBGCode(ch byte, trueColor bool) string {
+	switch ch {
+	case 'B':
+		if trueColor {
+			return "48;2;9;9;11"
+		}
+		return "48;5;16"
+	case 'P':
+		if trueColor {
+			return "48;2;250;250;250"
+		}
+		return "48;5;255"
+	case 'S':
+		if trueColor {
+			return "48;2;16;185;129"
+		}
+		return "48;5;36"
+	default:
+		return "49"
+	}
 }
 
 func renderBrandTileRows(trueColor bool) [4]string {
-	var (
-		whiteFGDefBG = "\x1b[38;5;231;49m"
-		whiteFGBlkBG = "\x1b[38;5;231;48;5;16m"
-		blkBG        = "\x1b[48;5;16m"
-	)
-	if trueColor {
-		whiteFGDefBG = "\x1b[38;2;255;255;255;49m"
-		whiteFGBlkBG = "\x1b[38;2;255;255;255;48;2;0;0;0m"
-		blkBG = "\x1b[48;2;0;0;0m"
-	}
 	const reset = "\x1b[0m"
 
 	var rows [4]string
@@ -53,20 +90,20 @@ func renderBrandTileRows(trueColor bool) [4]string {
 		for x := 0; x < len(topRow); x++ {
 			t, b := topRow[x], botRow[x]
 			switch {
-			case t == '1' && b == '1':
-				emit(whiteFGDefBG, '█')
-			case t == '1' && b == '.':
-				emit(whiteFGDefBG, '▀')
-			case t == '.' && b == '1':
-				emit(whiteFGDefBG, '▄')
-			case t == '1' && b == '0':
-				emit(whiteFGBlkBG, '▀')
-			case t == '0' && b == '1':
-				emit(whiteFGBlkBG, '▄')
-			case t == '0' && b == '0':
-				emit(blkBG, ' ')
-			default:
+			case t == '.' && b == '.':
 				emit(reset, ' ')
+			case t == b:
+				seq := "\x1b[" + tileFGCode(t, trueColor) + ";49m"
+				emit(seq, '█')
+			case t != '.' && b == '.':
+				seq := "\x1b[" + tileFGCode(t, trueColor) + ";49m"
+				emit(seq, '▀')
+			case t == '.' && b != '.':
+				seq := "\x1b[" + tileFGCode(b, trueColor) + ";49m"
+				emit(seq, '▄')
+			default:
+				seq := "\x1b[" + tileFGCode(t, trueColor) + ";" + tileBGCode(b, trueColor) + "m"
+				emit(seq, '▀')
 			}
 		}
 		sb.WriteString(reset)
@@ -83,10 +120,34 @@ func renderBrandBanner(version string, useColor bool) string {
 }
 
 func renderBrandBannerWithPalette(version string, useColor, trueColor bool) string {
+	return renderBrandBannerForWidth(version, useColor, trueColor, 80)
+}
+
+func renderBrandBannerForWidth(version string, useColor, trueColor bool, width int) string {
 	ver := strings.TrimSpace(version)
 	if ver == "" {
 		ver = buildinfo.Version
 	}
+	if width <= 0 {
+		width = 80
+	}
+
+	// Compact 2-line fallback for narrow panes (< 62 cols).
+	if width < bannerCompactThreshold {
+		if !useColor {
+			return fmt.Sprintf("\n  -> GO-SHARE  %s\n  Zero-cloud encrypted LAN file mesh\n", ver)
+		}
+		profile := termui.Profile256
+		if trueColor {
+			profile = termui.ProfileTrueColor
+		}
+		mark := termui.Style(profile, termui.TokenSignal, false, "↗")
+		title := termui.Style(profile, termui.TokenDefault, true, "GO-SHARE")
+		verStyled := termui.Style(profile, termui.TokenZinc, false, ver)
+		subStyled := termui.Style(profile, termui.TokenZinc, false, "Zero-cloud encrypted LAN file mesh")
+		return fmt.Sprintf("\n  %s %s  %s\n  %s\n", mark, title, verStyled, subStyled)
+	}
+
 	subtitle := "Zero-cloud encrypted LAN file mesh · " + ver
 
 	if !useColor {
@@ -100,24 +161,24 @@ func renderBrandBannerWithPalette(version string, useColor, trueColor bool) stri
 		return "\n" + strings.Join(lines, "\n") + "\n"
 	}
 
-	var (
-		bright = "\x1b[1;38;5;231m"
-		dash   = "\x1b[38;5;103m"
-		muted  = "\x1b[38;5;146m"
-	)
+	profile := termui.Profile256
 	if trueColor {
-		bright = "\x1b[1;38;2;255;255;255m"
-		dash = "\x1b[38;2;122;130;150m"
-		muted = "\x1b[38;2;148;163;184m"
+		profile = termui.ProfileTrueColor
 	}
-	const reset = "\x1b[0m"
+	const (
+		bold  = "\x1b[1m"
+		reset = "\x1b[0m"
+	)
+	zinc := termui.FG(profile, termui.TokenZinc)
+	hairline := termui.FG(profile, termui.TokenHairline)
 
 	tile := renderBrandTileRows(trueColor)
 	lines := []string{
-		fmt.Sprintf("  %s   %s▄▀▀▀ ▄▀▀▄     ▄▀▀▀ █  █ ▄▀▀▄ █▀▀▄ █▀▀▀%s", tile[0], bright, reset),
-		fmt.Sprintf("  %s   %s█ ▀█ █  █ %s▀▀▀%s %s▀▀▀█ █▀▀█ █▀▀█ █▄▄▀ █▀▀%s", tile[1], bright, dash, reset, bright, reset),
-		fmt.Sprintf("  %s   %s▀▄▄▀ ▀▄▄▀     ▄▄▄▀ █  █ █  █ █  █ █▄▄▄%s", tile[2], bright, reset),
-		fmt.Sprintf("  %s   %s%s%s", tile[3], muted, subtitle, reset),
+		fmt.Sprintf("  %s   %s▄▀▀▀ ▄▀▀▄     ▄▀▀▀ █  █ ▄▀▀▄ █▀▀▄ █▀▀▀%s", tile[0], bold, reset),
+		fmt.Sprintf("  %s   %s█ ▀█ █  █ %s▀▀▀%s %s▀▀▀█ █▀▀█ █▀▀█ █▄▄▀ █▀▀%s", tile[1], bold, zinc, reset, bold, reset),
+		fmt.Sprintf("  %s   %s▀▄▄▀ ▀▄▄▀     ▄▄▄▀ █  █ █  █ █  █ █▄▄▄%s", tile[2], bold, reset),
+		fmt.Sprintf("  %s   %s%s%s", tile[3], zinc, subtitle, reset),
+		fmt.Sprintf("  %s%s%s", hairline, strings.Repeat("─", 56), reset),
 	}
 	return "\n" + strings.Join(lines, "\n") + "\n"
 }
@@ -129,5 +190,5 @@ func printBrandBanner(out io.Writer, noBanner, noColor bool) {
 		return
 	}
 	useColor := !noColor && shouldUseColor(out)
-	fmt.Fprint(out, renderBrandBanner(buildinfo.Version, useColor))
+	fmt.Fprint(out, renderBrandBannerForWidth(buildinfo.Version, useColor, supportsTrueColor(), termui.Width(out)))
 }

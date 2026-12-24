@@ -21,6 +21,8 @@ import (
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/qr"
+	"go-share/internal/termui"
+	"go-share/internal/tlsutil"
 )
 
 func runStatus(args []string, out, errOut io.Writer) error {
@@ -63,12 +65,39 @@ func runStatus(args []string, out, errOut io.Writer) error {
 		}
 	}
 
+	ui := termui.NewWithOptions(out, noColor)
+	sep := " · "
+	if !ui.Caps.Unicode {
+		sep = " - "
+	}
+	ruleW := ui.Caps.Width - 4
+	if ruleW > 68 {
+		ruleW = 68
+	}
+	if ruleW < 24 {
+		ruleW = 24
+	}
+
 	details, err := inspectRunningNode(baseURL, configPath, timeout)
 	if err != nil {
-		fmt.Fprintf(out, "Go-Share Status: OFFLINE (%s)\n", details.TargetURL)
-		if details.ConfigPath != "" {
-			fmt.Fprintf(out, "Config:          %s\n", details.ConfigPath)
+		if ui.Caps.IsTTY {
+			fmt.Fprintf(out, "\n  %s %s%s%s   %s\n", ui.BrandMark(), ui.Bold("Go-Share"), ui.Muted(sep), ui.Bold("Status"), ui.BadgeMuted("OFFLINE"))
+			fmt.Fprintf(out, "  %s\n", ui.Rule(ruleW))
+			rows := []termui.KVRow{
+				{Key: "Target", Value: details.TargetURL},
+			}
+			if details.ConfigPath != "" {
+				rows = append(rows, termui.KVRow{Key: "Config", Value: details.ConfigPath})
+			}
+			ui.KV(rows)
+			fmt.Fprintln(out)
+		} else {
+			fmt.Fprintf(out, "Go-Share Status: OFFLINE (%s)\n", details.TargetURL)
+			if details.ConfigPath != "" {
+				fmt.Fprintf(out, "Config:          %s\n", details.ConfigPath)
+			}
 		}
+		ui.Hint("start the server with `go-share start` or `go-share serve`")
 		return fmt.Errorf("server unreachable at %s: %w", details.TargetURL, err)
 	}
 	if strings.TrimSpace(ifaceName) != "" {
@@ -82,20 +111,47 @@ func runStatus(args []string, out, errOut io.Writer) error {
 	}
 
 	info := details.Info
-	fmt.Fprintf(out, "Go-Share Status: RUNNING\n")
-	fmt.Fprintf(out, "Node:            %s (%s/%s)\n", info.Name, info.OS, info.Arch)
-	fmt.Fprintf(out, "Version:         %s\n", info.Version)
-	fmt.Fprintf(out, "Node ID:         %s\n", info.NodeID)
-	if info.Hostname != "" {
-		fmt.Fprintf(out, "mDNS Hostname:   %s\n", info.Hostname)
-	}
-	if len(info.URLs) > 0 {
-		fmt.Fprintf(out, "Reachable URLs:  %s\n", strings.Join(info.URLs, ", "))
+	if ui.Caps.IsTTY {
+		fmt.Fprintf(out, "\n  %s %s%s%s   %s\n", ui.BrandMark(), ui.Bold("Go-Share"), ui.Muted(sep), ui.Bold("Status"), ui.BadgeSignal("RUNNING"))
+		fmt.Fprintf(out, "  %s\n", ui.Rule(ruleW))
 	} else {
-		fmt.Fprintf(out, "Endpoint:        %s\n", details.TargetURL)
+		fmt.Fprintf(out, "Go-Share Status: RUNNING\n")
+	}
+
+	nodeLine := fmt.Sprintf("%s (%s/%s)", info.Name, info.OS, info.Arch)
+	if info.Version != "" {
+		nodeLine += sep + info.Version
+	}
+	rows := []termui.KVRow{
+		{Key: "Node", Value: nodeLine, Bold: true},
+		{Key: "Node ID", Value: info.NodeID},
+	}
+
+	shownURLs := make(map[string]bool)
+	if details.PortalURL != "" {
+		rows = append(rows, termui.KVRow{Key: "Portal", Value: details.PortalURL, Bold: true})
+		shownURLs[details.PortalURL] = true
+	}
+	if details.MDNSURL != "" && !shownURLs[details.MDNSURL] {
+		rows = append(rows, termui.KVRow{Key: "mDNS", Value: details.MDNSURL})
+		shownURLs[details.MDNSURL] = true
+	}
+	if details.LocalURL != "" && !shownURLs[details.LocalURL] {
+		rows = append(rows, termui.KVRow{Key: "Local", Value: details.LocalURL})
+		shownURLs[details.LocalURL] = true
+	}
+	for _, rawURL := range info.URLs {
+		u := strings.TrimSpace(rawURL)
+		if u != "" && !shownURLs[u] {
+			rows = append(rows, termui.KVRow{Key: "URL", Value: u})
+			shownURLs[u] = true
+		}
+	}
+	if len(shownURLs) == 0 {
+		rows = append(rows, termui.KVRow{Key: "Endpoint", Value: details.TargetURL})
 	}
 	if details.TrustURL != "" {
-		fmt.Fprintf(out, "Trust / CA URL:  %s\n", details.TrustURL)
+		rows = append(rows, termui.KVRow{Key: "Trust / CA", Value: details.TrustURL})
 	}
 	if details.TLSMode != "" || details.PQCProfile != "" {
 		tlsSummary := details.TLSMode
@@ -103,22 +159,23 @@ func runStatus(args []string, out, errOut io.Writer) error {
 			tlsSummary = "auto"
 		}
 		if details.PQCProfile != "" {
-			tlsSummary = fmt.Sprintf("%s (PQC: %s)", tlsSummary, details.PQCProfile)
+			tlsSummary = fmt.Sprintf("%s%s%s PQC", tlsSummary, sep, details.PQCProfile)
 		}
-		fmt.Fprintf(out, "TLS / PQC:       %s\n", tlsSummary)
+		rows = append(rows, termui.KVRow{Key: "TLS / PQC", Value: tlsSummary})
 	}
 	if details.CASHA256 != "" {
-		fmt.Fprintf(out, "CA SHA-256:      %s\n", details.CASHA256)
+		rows = append(rows, termui.KVRow{Key: "CA SHA-256", Value: tlsutil.FormatShortFingerprint(details.CASHA256)})
 	}
 	if details.ConfigPath != "" {
-		fmt.Fprintf(out, "Config:          %s\n", details.ConfigPath)
+		rows = append(rows, termui.KVRow{Key: "Config", Value: details.ConfigPath})
 	}
 	if details.PID > 0 {
-		fmt.Fprintf(out, "PID:             %d\n", details.PID)
+		rows = append(rows, termui.KVRow{Key: "PID", Value: fmt.Sprintf("%d", details.PID)})
 	}
 	if details.LogFile != "" {
-		fmt.Fprintf(out, "Log File:        %s\n", details.LogFile)
+		rows = append(rows, termui.KVRow{Key: "Log File", Value: details.LogFile})
 	}
+	ui.KV(rows)
 
 	if showQR {
 		title, qrURL, qrErr := pickQRTargetURL(details, wantTrust, wantMDNS)
@@ -149,7 +206,8 @@ func runOpen(args []string, out, errOut io.Writer) error {
 	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
 		return errors.New("url must start with http:// or https://")
 	}
-	fmt.Fprintf(out, "Opening %s ...\n", targetURL)
+	ui := termui.New(out)
+	fmt.Fprintf(out, "  %s Opening %s\n", ui.BrandMark(), ui.Bold(targetURL))
 	return openBrowser(targetURL)
 }
 

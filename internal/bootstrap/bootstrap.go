@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"go-share/internal/config"
+	"go-share/internal/termui"
 )
 
 var (
@@ -237,27 +238,28 @@ func RunInteractive(in io.Reader, out io.Writer, opts InitOptions) (Result, erro
 		return Result{ConfigPath: paths.ConfigFile, Created: false, Paths: paths}, fmt.Errorf("%w: %s", ErrConfigExists, paths.ConfigFile)
 	}
 
+	ui := termui.New(out)
 	opts = applyDefaults(opts)
 	if !opts.NonInteractive {
 		reader := bufio.NewReader(in)
-		fmt.Fprintln(out, "Go-Share First-Run Setup")
-		fmt.Fprintln(out, "------------------------")
+		fmt.Fprintln(out)
+		ui.Header("First-Run Setup", "Generate configuration with random 256-bit secrets")
 
-		opts.HTTPAddr, err = promptLine(reader, out, "HTTP listen address", opts.HTTPAddr)
+		opts.HTTPAddr, err = promptLine(reader, out, ui, "HTTP listen address", opts.HTTPAddr)
 		if err != nil {
 			return Result{}, err
 		}
-		dataDir, err := promptLine(reader, out, "Data directory", paths.DataDir)
+		dataDir, err := promptLine(reader, out, ui, "Data directory", paths.DataDir)
 		if err != nil {
 			return Result{}, err
 		}
 		opts.DataDir = dataDir
 
-		opts.DBDriver, err = promptChoice(reader, out, "Database driver (local/memory/postgres)", opts.DBDriver, []string{"local", "memory", "postgres"})
+		opts.DBDriver, err = promptChoice(reader, out, ui, "Database driver (local/memory/postgres)", opts.DBDriver, []string{"local", "memory", "postgres"})
 		if err != nil {
 			return Result{}, err
 		}
-		opts.StorageDriver, err = promptChoice(reader, out, "Storage driver (local/s3)", opts.StorageDriver, []string{"local", "s3"})
+		opts.StorageDriver, err = promptChoice(reader, out, ui, "Storage driver (local/s3)", opts.StorageDriver, []string{"local", "s3"})
 		if err != nil {
 			return Result{}, err
 		}
@@ -268,13 +270,21 @@ func RunInteractive(in io.Reader, out io.Writer, opts InitOptions) (Result, erro
 		return Result{}, err
 	}
 
-	fmt.Fprintf(out, "\nConfiguration initialized cleanly:\n")
-	fmt.Fprintf(out, "  Config file:          %s\n", res.ConfigPath)
-	fmt.Fprintf(out, "  Uploads directory:    %s\n", res.Paths.UploadsDir)
-	fmt.Fprintf(out, "  Certs directory:      %s\n", res.Paths.CertsDir)
-	fmt.Fprintf(out, "  JWT secret ID:        sha256:%s (256-bit random)\n", res.JWTSecretFingerprint)
-	fmt.Fprintf(out, "  Master key ID:        sha256:%s (256-bit random)\n", res.MasterKeyFingerprint)
-	fmt.Fprintf(out, "\nNext step: run `go-share serve --config %q`\n", res.ConfigPath)
+	fmt.Fprintln(out)
+	if ui.Caps.IsTTY {
+		fmt.Fprintf(out, "  %s %s\n", ui.Signal("✓"), ui.Bold("Configuration initialized cleanly"))
+	} else {
+		fmt.Fprintf(out, "Configuration initialized cleanly:\n")
+	}
+	ui.KV([]termui.KVRow{
+		{Key: "Config file", Value: res.ConfigPath, Bold: true},
+		{Key: "Uploads dir", Value: res.Paths.UploadsDir},
+		{Key: "Certs dir", Value: res.Paths.CertsDir},
+		{Key: "JWT secret ID", Value: fmt.Sprintf("sha256:%s (256-bit random)", res.JWTSecretFingerprint)},
+		{Key: "Master key ID", Value: fmt.Sprintf("sha256:%s (256-bit random)", res.MasterKeyFingerprint)},
+	})
+	fmt.Fprintln(out)
+	ui.Hint(fmt.Sprintf("run `go-share serve --config %q`", res.ConfigPath))
 	return res, nil
 }
 
@@ -450,8 +460,8 @@ func validateInitOptions(opts InitOptions) error {
 	return nil
 }
 
-func promptLine(r *bufio.Reader, out io.Writer, label, fallback string) (string, error) {
-	fmt.Fprintf(out, "%s [%s]: ", label, fallback)
+func promptLine(r *bufio.Reader, out io.Writer, ui *termui.Renderer, label, fallback string) (string, error) {
+	fmt.Fprintf(out, "  %s %s: ", ui.Bold(label), ui.Muted("["+fallback+"]"))
 	line, err := r.ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
@@ -463,8 +473,8 @@ func promptLine(r *bufio.Reader, out io.Writer, label, fallback string) (string,
 	return val, nil
 }
 
-func promptChoice(r *bufio.Reader, out io.Writer, label, fallback string, allowed []string) (string, error) {
-	val, err := promptLine(r, out, label, fallback)
+func promptChoice(r *bufio.Reader, out io.Writer, ui *termui.Renderer, label, fallback string, allowed []string) (string, error) {
+	val, err := promptLine(r, out, ui, label, fallback)
 	if err != nil {
 		return "", err
 	}

@@ -41,4 +41,28 @@ func TestRunStatusReportsRunningNode(t *testing.T) {
 			t.Fatalf("expected status output to contain %q, got:\n%s", want, got)
 		}
 	}
+	if strings.Contains(got, "\x1b[") {
+		t.Fatalf("non-TTY status output must contain zero ANSI escapes:\n%s", got)
+	}
+}
+
+func TestRunStatusOfflinePrintsHintAndPlainStatus(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	deadURL := srv.URL
+	srv.Close()
+
+	var out, errOut bytes.Buffer
+	err := runStatus([]string{"--url", deadURL, "--timeout", "200ms"}, &out, &errOut)
+	if err == nil {
+		t.Fatal("expected offline status to return error")
+	}
+	got := out.String()
+	for _, want := range []string{"Go-Share Status: OFFLINE", "hint:", "go-share start"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected offline status output to contain %q, got:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "\x1b[") {
+		t.Fatalf("non-TTY offline status must contain zero ANSI escapes:\n%s", got)
+	}
 }

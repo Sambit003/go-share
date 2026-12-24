@@ -49,6 +49,7 @@ import (
 	"go-share/internal/rooms"
 	"go-share/internal/service"
 	"go-share/internal/storage"
+	"go-share/internal/termui"
 	"go-share/internal/tlsutil"
 	"go-share/internal/wan"
 	"go-share/migrations"
@@ -56,7 +57,7 @@ import (
 
 func main() {
 	if err := runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
-		fmt.Fprintf(os.Stderr, "go-share error: %v\n", err)
+		termui.New(os.Stderr).ErrorWithHint(err)
 		os.Exit(1)
 	}
 }
@@ -142,77 +143,106 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 }
 
 func printUsage(w io.Writer) {
-	printBrandBanner(w, false, false)
-	if isInteractiveTTY(w) {
+	ui := termui.New(w)
+	sep := " · "
+	if !ui.Caps.Unicode {
+		sep = " - "
+	}
+
+	fmt.Fprintf(w, "\n  %s %s %s  %s  %s\n\n",
+		ui.BrandMark(),
+		ui.Bold("Go-Share"),
+		ui.Muted(buildinfo.Version),
+		ui.Muted(strings.TrimSpace(sep)),
+		ui.Muted("Zero-cloud encrypted LAN file mesh"),
+	)
+
+	type helpItem struct {
+		cmd  string
+		desc string
+	}
+	type helpGroup struct {
+		title string
+		items []helpItem
+	}
+
+	fmt.Fprintf(w, "  %s\n", ui.Bold("Usage"))
+	fmt.Fprintf(w, "    %s\n", "go-share [command] [flags]")
+	fmt.Fprintf(w, "    %s\n\n", ui.Muted("go-share init | go-share login | go-share logout"))
+
+	groups := []helpGroup{
+		{
+			title: "Server & Lifecycle",
+			items: []helpItem{
+				{"serve", "Start HTTPS server (-d, --quick, --wan, --compat localsend)"},
+				{"start", "Start detached in background with rotating JSONL logs"},
+				{"stop", "Gracefully stop a running detached server"},
+				{"restart", "Gracefully restart a running server"},
+				{"status", "Inspect node health, URLs, and TLS posture (--qr)"},
+				{"qr", "Print scannable QR code (--trust, --portal, --mdns)"},
+				{"open", "Open the running Go-Share web portal in your browser"},
+				{"logs", "Tail structured logs locally or over SSE (-f, --json)"},
+			},
+		},
+		{
+			title: "Transfer & Sync",
+			items: []helpItem{
+				{"send <path>", "Upload file or folder via SHA-384 chunks (--to | --all)"},
+				{"watch <dir>", "Watch a directory and auto-upload changes (--to | --all)"},
+				{"sync <dir>", "Two-way folder sync with .goshareignore & conflicts"},
+				{"clip", "Get, set, or live-sync OS clipboard across paired nodes"},
+				{"beam <target>", "Beam a URL or note to a paired device (1-click toast)"},
+			},
+		},
+		{
+			title: "Mesh, Auth & TLS",
+			items: []helpItem{
+				{"login", "Authenticate and save local CLI credentials (0600)"},
+				{"logout", "Clear saved local CLI credentials (--all)"},
+				{"discover", "Browse the LAN for active nodes via mDNS/DNS-SD"},
+				{"mesh", "Manage Dual-CA PKI & peers (status, peers, pair, unpair)"},
+				{"tls", "Enable LAN HTTPS or rotate Root CA (enable, --overlay)"},
+				{"trust-ca", "Install local or peer Root CA into OS trust store"},
+			},
+		},
+		{
+			title: "Setup, Verification & Backup",
+			items: []helpItem{
+				{"init", "Generate first-run config with random 256-bit secrets"},
+				{"doctor", "Audit config, permissions, CA trust, and mDNS"},
+				{"verify", "Verify a file against its ML-DSA-87 manifest offline"},
+				{"audit-verify", "Verify a hash-chained ML-DSA-87 audit log offline"},
+				{"sign-file", "Sign a local file with ML-DSA-87 (FIPS 204)"},
+				{"backup", "Create a SHA-256 verified tar.gz backup archive"},
+				{"restore", "Extract and verify a go-share backup archive"},
+			},
+		},
+		{
+			title: "Desktop & Utilities",
+			items: []helpItem{
+				{"tray", "Launch native system tray (--install-autostart)"},
+				{"context-menu", "Manage right-click 'Send with Go-Share' menu"},
+				{"update", "Download, SHA-384 verify, and install latest release"},
+				{"version", "Print version, commit, and Go toolchain metadata"},
+			},
+		},
+	}
+
+	for _, g := range groups {
+		fmt.Fprintf(w, "  %s\n", ui.Bold(g.title))
+		for _, it := range g.items {
+			fmt.Fprintf(w, "    %-15s %s\n", it.cmd, ui.Muted(it.desc))
+		}
 		fmt.Fprintln(w)
 	}
-	fmt.Fprint(w, `go-share — Encrypted local-network-first file-sharing server
 
-Usage:
-  go-share [serve] [--config PATH] [--wan off|overlay|tsnet|guest-funnel] [--compat localsend] [--quick] [--quick-ttl 30m] [--quick-file PATH] [--auto-init=true|false] [--insecure-http] [-d|--detach] [--quiet] [--no-qr] [--no-banner] [--log-file PATH]
-  go-share start    [--config PATH] [--wan off|overlay|tsnet|guest-funnel] [--auto-init=true|false] [--insecure-http] [--no-qr] [--no-banner] [--log-file PATH]
-  go-share stop     [--config PATH] [--timeout 10s] [--force]
-  go-share restart  [--config PATH] [--foreground] [--no-qr] [--no-banner] [--force]
-  go-share logs     [-f|--follow] [-n 100] [--level info] [--grep TEXT] [--since 15m] [--json] [--url URL]
-  go-share login    [--url URL] [--email EMAIL] [--ca PATH] [--config PATH]
-  go-share logout   [--url URL] [--all] [--config PATH]
-  go-share qr       [--trust] [--portal] [--mdns] [--interface NAME] [--style compact|large|invert|ascii] [--no-banner] [--url URL] [--config PATH]
-  go-share init     [--config PATH] [--data-dir PATH] [--http-addr ADDR] [--insecure-http] [--non-interactive] [--force]
-  go-share doctor   [--config PATH] [--healthcheck] [--timeout 3s]
-  go-share status   [--qr] [--trust] [--mdns] [--interface NAME] [--style compact|large|invert|ascii] [--url URL] [--config PATH]
-  go-share open     [--url URL] [--config PATH]
-  go-share tls      <enable|rotate-root> [--overlay] [--config PATH] [--https-addr :8443] [--redirect-addr :8080]
-  go-share trust-ca [--config PATH] [--ca PATH] [--url URL] [--system] [--print-only]
-  go-share discover  [--timeout 2s] [--service _goshare._tcp]
-  go-share mesh      <status|peers|pair|unpair|rotate-root> [--url URL] [--token JWT | --email E --password P]
-  go-share send      <file-or-dir> (--to <node-name-or-url> | --all) [--token JWT | --email E --password P]
-  go-share watch     <dir> (--to <node-name-or-url> | --all) [--interval 2s] [--once]
-  go-share sync      <dir> [--to URL] [--folder PREFIX] [--interval 3s] [--all] [--once]
-  go-share clip      <sync|get|set> [--interval 1s] [--url URL] [--token JWT | --email E --password P]
-  go-share beam      <https://url-or-note> [--to NODE_ID | --all] [--title TITLE]
-  go-share verify       --file PATH --manifest PATH --pubkey PATH_OR_URL
-  go-share audit-verify --log PATH --pubkey PATH_OR_URL
-  go-share sign-file    --file PATH [--key PATH] [--out PATH]
-  go-share backup    --output ARCHIVE.tar.gz [--config PATH] [--data-dir PATH] [--include-blobs=true]
-  go-share restore   --input ARCHIVE.tar.gz --target-dir PATH [--force]
-  go-share update    [--check] [--version vX.Y.Z] [--force]
-  go-share tray      [--config PATH] [--install-autostart | --uninstall-autostart]
-  go-share context-menu <install|uninstall|status> [--to NODE_OR_URL] [--exe PATH]
-  go-share version
-  go-share help
+	fmt.Fprintf(w, "  %s\n", ui.Bold("Key Flags"))
+	fmt.Fprintf(w, "    %-38s %s\n", "--wan off|overlay|tsnet|guest-funnel", ui.Muted("WAN mode (default: off, pure LAN)"))
+	fmt.Fprintf(w, "    %-38s %s\n", "--compat localsend", ui.Muted("Enable opt-in LocalSend LAN bridge"))
+	fmt.Fprintf(w, "    %-38s %s\n", "--quick [--quick-ttl 30m]", ui.Muted("Zero-CA LAN Quick Drop PIN session"))
+	fmt.Fprintf(w, "    %s\n\n", ui.Muted("-d, --detach  ·  --no-qr  ·  --no-banner  ·  --insecure-http  ·  --config"))
 
-Commands:
-  serve     Start the HTTP API server (default command; pass -d/--detach for background mode)
-  start     Start the server detached in the background with rotating file logs
-  stop      Gracefully stop a running detached server (draining SSE, mDNS, and local DB WAL)
-  restart   Gracefully restart a running server
-  logs      Inspect or live-tail structured server logs locally or remotely via SSE (-f)
-  login     Authenticate once with a Go-Share server and save local CLI credentials (0600)
-  logout    Clear saved local CLI credentials and notify the server
-  qr        Print a crisp terminal QR code & connection details card for the running server (or --trust / --portal)
-  init      Generate a secure first-run configuration file with random 256-bit secrets
-  doctor    Validate configuration, file permissions, key strength, and storage writability
-  status    Check whether a local go-share server is running and print node/mesh info
-  open      Open the running go-share web portal in your default browser
-  tls       Upgrade an existing go-share.env config to enforced HTTPS-first LAN TLS
-  trust-ca  Install this node's (or a peer's) local Root CA into your OS trust store
-  discover  Browse the local network for active go-share nodes via mDNS/DNS-SD
-  mesh      Inspect Dual-CA PKI status, list/pair/unpair mesh peers, or live-rotate the Mesh Root CA headlessly
-  send      Upload a file or directory to a LAN node via verified resumable chunks (or --all paired nodes)
-  watch     Watch a local directory and automatically upload new/modified files to a LAN node
-  sync      Bidirectionally sync a local directory with Go-Share (.goshareignore + conflict copies)
-  clip      Get, set, or live-sync your real OS clipboard across paired LAN devices
-  beam      Beam a URL or note to a paired device (pops a 1-click Open/Copy toast)
-  verify       Verify a local file against its ML-DSA-87 signed provenance manifest offline
-  audit-verify Verify a hash-chained, ML-DSA-87 signed audit log for tampering offline
-  sign-file    Sign a local file or release checksum list with ML-DSA-87 (FIPS 204)
-  backup    Create a verified tar.gz backup of config, local DB state, certs, and blobs
-  restore   Extract and SHA-256 verify a go-share backup archive
-  update    Download, SHA-384 verify, and atomically install the latest Go-Share release
-  tray          Launch native Windows/Linux system tray icon (Open Portal, Paste & Broadcast, Start/Stop)
-  context-menu  Install/uninstall OS file-manager right-click 'Send with Go-Share' menu (Windows HKCU / Linux / macOS)
-  version   Print embedded version, commit, and Go toolchain build metadata
-`)
+	ui.Hint("run `go-share <command> --help` for full flag details.")
 }
 
 func runInit(args []string, in io.Reader, out, errOut io.Writer) error {
@@ -262,11 +292,86 @@ func runDoctor(args []string, out, errOut io.Writer) error {
 		return err
 	}
 
-	fmt.Fprintln(out, "Go-Share Configuration Doctor")
-	fmt.Fprintln(out, "-----------------------------")
+	ui := termui.New(out)
+	var passed, warnings, failed int
+	nameW := 20
 	for _, c := range report.Checks {
-		fmt.Fprintf(out, "[%-4s] %-22s %s\n", c.Status, c.Name, c.Message)
+		if len(c.Name) > nameW {
+			nameW = len(c.Name)
+		}
+		switch c.Status {
+		case bootstrap.StatusOK:
+			passed++
+		case bootstrap.StatusWarn:
+			warnings++
+		case bootstrap.StatusFail:
+			failed++
+		}
 	}
+
+	ruleW := ui.Caps.Width - 4
+	if ruleW > 68 {
+		ruleW = 68
+	}
+	if ruleW < 24 {
+		ruleW = 24
+	}
+	sep := " · "
+	if !ui.Caps.Unicode {
+		sep = " - "
+	}
+
+	if ui.Caps.IsTTY {
+		fmt.Fprintln(out)
+		ui.Header("Configuration Doctor", "")
+		for _, c := range report.Checks {
+			var badge string
+			switch c.Status {
+			case bootstrap.StatusOK:
+				badge = ui.BadgeSignal("OK  ")
+			case bootstrap.StatusWarn:
+				badge = ui.BadgeWarn("WARN")
+			case bootstrap.StatusFail:
+				badge = ui.BadgeDanger("FAIL")
+			default:
+				badge = ui.BadgeMuted(fmt.Sprintf("%-4s", c.Status))
+			}
+			paddedName := fmt.Sprintf("%-*s", nameW, c.Name)
+			fmt.Fprintf(out, "  %s  %s  %s\n", badge, ui.Muted(paddedName), termui.Sanitize(c.Message))
+		}
+	} else {
+		fmt.Fprintln(out, "Go-Share Configuration Doctor")
+		fmt.Fprintln(out, "-----------------------------")
+		for _, c := range report.Checks {
+			fmt.Fprintf(out, "[%-4s] %-*s  %s\n", c.Status, nameW, c.Name, termui.Sanitize(c.Message))
+		}
+	}
+
+	fmt.Fprintf(out, "  %s\n", ui.Rule(ruleW))
+	warnLabel := "warnings"
+	if warnings == 1 {
+		warnLabel = "warning"
+	}
+	passPart := fmt.Sprintf("%d passed", passed)
+	if passed > 0 && failed == 0 {
+		passPart = ui.Signal(passPart)
+	} else {
+		passPart = ui.Muted(passPart)
+	}
+	warnPart := fmt.Sprintf("%d %s", warnings, warnLabel)
+	if warnings > 0 {
+		warnPart = ui.Warn(warnPart)
+	} else {
+		warnPart = ui.Muted(warnPart)
+	}
+	failPart := fmt.Sprintf("%d failed", failed)
+	if failed > 0 {
+		failPart = ui.DangerBold(failPart)
+	} else {
+		failPart = ui.Muted(failPart)
+	}
+	fmt.Fprintf(out, "  %s%s%s%s%s\n", passPart, ui.Muted(sep), warnPart, ui.Muted(sep), failPart)
+
 	if !report.Healthy {
 		return errors.New("one or more health checks failed")
 	}
@@ -409,15 +514,41 @@ func runDiscover(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("mDNS discovery failed: %w", err)
 	}
+	ui := termui.New(out)
 	if len(peers) == 0 {
-		fmt.Fprintf(out, "No %s instances discovered on the local network.\n", serviceType)
+		fmt.Fprintf(out, "  No %s instances discovered on the local network.\n", serviceType)
+		ui.Hint("ensure another go-share node is running on the same LAN with mDNS enabled")
 		return nil
 	}
-	fmt.Fprintf(out, "Discovered %d go-share node(s) on the local network:\n", len(peers))
+	ui.Header("LAN Discovery", fmt.Sprintf("Discovered %d go-share node(s) via %s", len(peers), serviceType))
+	rows := make([][]string, 0, len(peers))
 	for _, p := range peers {
-		fmt.Fprintf(out, "  - %s  %s  (addrs=%v node_id=%s os=%s/%s version=%s tls=%s)\n",
-			p.InstanceName, p.URL(), p.Addrs, p.TXT["node_id"], p.TXT["os"], p.TXT["arch"], p.TXT["version"], p.TXT["tls"])
+		tlsVal := p.TXT["tls"]
+		if tlsVal == "" {
+			tlsVal = "-"
+		}
+		platform := "-"
+		if p.TXT["os"] != "" || p.TXT["arch"] != "" {
+			platform = strings.Trim(p.TXT["os"]+"/"+p.TXT["arch"], "/")
+		}
+		ver := p.TXT["version"]
+		if ver == "" {
+			ver = "-"
+		}
+		nodeID := p.TXT["node_id"]
+		if nodeID == "" {
+			nodeID = "-"
+		}
+		rows = append(rows, []string{
+			p.InstanceName,
+			p.URL(),
+			tlsVal,
+			platform,
+			ver,
+			nodeID,
+		})
 	}
+	ui.Table([]string{"NODE", "URL", "TLS", "PLATFORM", "VERSION", "NODE ID"}, rows)
 	return nil
 }
 
@@ -481,27 +612,42 @@ func renderTSNetAuthQR(w io.Writer, authURL string, noQR, detached, quiet bool) 
 	if authURL == "" || w == nil || detached || quiet {
 		return
 	}
-	fmt.Fprintf(w, "\n  Tailscale/Headscale authentication required:\n  %s\n", authURL)
+	caps := termui.Detect(w)
+	// Strictly cap at Profile256 so TSNet auth QR never emits 24-bit ;2; escapes.
+	if caps.Profile > termui.Profile256 {
+		caps.Profile = termui.Profile256
+	}
+	ui := termui.NewWithCaps(w, caps)
+	ui.Header("Tailscale / Headscale Auth", "Authenticate this node to join your overlay network")
 	if noQR {
+		ui.KV([]termui.KVRow{
+			{Key: "Auth URL", Value: authURL, Bold: true},
+		})
 		return
 	}
 	sym, err := qr.Encode(authURL, qr.Low)
 	if err != nil {
+		ui.KV([]termui.KVRow{
+			{Key: "Auth URL", Value: authURL, Bold: true},
+		})
 		return
 	}
 	style, err := resolveQRStyle("", false, w)
 	if err != nil {
 		style = qr.TerminalCompact
 	}
-	lines, _ := sym.RenderTerminalLines(qr.TerminalOptions{
+	lines, qrWidth := sym.RenderTerminalLines(qr.TerminalOptions{
 		Style:     style,
 		QuietZone: 2,
 	})
-	fmt.Fprintln(w)
-	for _, line := range lines {
-		fmt.Fprintf(w, "  %s\n", line)
+	infoLines := []string{
+		ui.Bold("Overlay Authentication Required"),
+		ui.Muted("Scan QR or open the URL below in your browser"),
+		ui.Rule(41),
+		fmt.Sprintf("%s  %s", ui.Muted("Auth URL"), ui.Bold(authURL)),
 	}
-	fmt.Fprintln(w)
+	allowSideBySide := style == qr.TerminalCompact || style == qr.TerminalInvert
+	ui.SideBySideQR(lines, qrWidth, infoLines, allowSideBySide)
 }
 
 func runServe(args []string, out, errOut io.Writer) error {
@@ -1632,15 +1778,17 @@ func runServe(args []string, out, errOut io.Writer) error {
 	errCh := make(chan error, 1)
 	if cfg.StartupQR && !noQR && !detached && !quiet && len(reachableURLs) > 0 {
 		details := nodeRuntimeDetails{
-			Info:          &localNode,
-			TargetURL:     reachableURLs[0],
-			PublicBaseURL: strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/"),
-			ConfigPath:    cfgFile,
-			TLSMode:       string(cfg.TLSMode),
-			PQCProfile:    string(posture.Profile),
-			RedirectAddr:  cfg.HTTPRedirectAddr,
-			PID:           os.Getpid(),
-			LogFile:       effectiveLogFile,
+			Info:            &localNode,
+			TargetURL:       reachableURLs[0],
+			PublicBaseURL:   strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/"),
+			ConfigPath:      cfgFile,
+			TLSMode:         string(cfg.TLSMode),
+			PQCProfile:      string(posture.Profile),
+			RedirectAddr:    cfg.HTTPRedirectAddr,
+			WANMode:         effWANMode,
+			CompatLocalSend: cfg.CompatLocalSend,
+			PID:             os.Getpid(),
+			LogFile:         effectiveLogFile,
 		}
 		if tlsCertInfo != nil {
 			details.CASHA256 = tlsCertInfo.CAFingerprintSHA256

@@ -226,12 +226,19 @@ func TestResolveQRStyleAppleTerminalAndSupportsTrueColor(t *testing.T) {
 }
 
 func TestRenderBrandBanner(t *testing.T) {
-	t.Run("TrueColor terminal", func(t *testing.T) {
+	t.Run("TrueColor Brand Book v0.3.3 Obsidian and Signal tile", func(t *testing.T) {
 		t.Setenv("COLORTERM", "truecolor")
 		t.Setenv("TERM_PROGRAM", "iTerm.app")
 		colored := renderBrandBanner("v1.2.3", true)
-		if !strings.Contains(colored, "\x1b[38;2;255;255;255;48;2;0;0;0m") {
-			t.Fatalf("expected TrueColor monochrome tile cutout in colored banner, got:\n%s", colored)
+		// Obsidian #09090B ground + Porcelain #FAFAFA arrow + Signal #10B981 origin dot.
+		if !strings.Contains(colored, "38;2;250;250;250;48;2;9;9;11m") {
+			t.Fatalf("expected TrueColor Obsidian/Porcelain tile cutout in colored banner, got:\n%s", colored)
+		}
+		if !strings.Contains(colored, "38;2;16;185;129") {
+			t.Fatalf("expected TrueColor Signal #10B981 origin dot in colored banner, got:\n%s", colored)
+		}
+		if !strings.Contains(colored, "38;2;138;143;152m") {
+			t.Fatalf("expected Zinc #8A8F98 subtitle styling in colored banner, got:\n%s", colored)
 		}
 		if !strings.Contains(colored, "Zero-cloud encrypted LAN file mesh · v1.2.3") {
 			t.Fatalf("expected subtitle with version in colored banner, got:\n%s", colored)
@@ -250,8 +257,39 @@ func TestRenderBrandBanner(t *testing.T) {
 		if strings.Contains(colored, ";2;") {
 			t.Fatalf("Apple_Terminal banner must not emit 24-bit TrueColor (;2;) escapes, got:\n%s", colored)
 		}
-		if !strings.Contains(colored, "\x1b[38;5;231;48;5;16m") {
-			t.Fatalf("expected 256-color monochrome tile cutout on Apple_Terminal, got:\n%s", colored)
+		if !strings.Contains(colored, "38;5;255;48;5;16m") {
+			t.Fatalf("expected 256-color Obsidian/Porcelain tile cutout on Apple_Terminal, got:\n%s", colored)
+		}
+		if !strings.Contains(colored, "38;5;36") {
+			t.Fatalf("expected 256-color Signal origin dot (38;5;36) on Apple_Terminal, got:\n%s", colored)
+		}
+		for _, line := range strings.Split(colored, "\n") {
+			if strings.HasPrefix(line, "\x1b[") {
+				t.Fatalf("Apple_Terminal banner line must start with unstyled 2-space padding: %q", line)
+			}
+		}
+	})
+
+	t.Run("Compact fallback on narrow terminal (< 62 cols)", func(t *testing.T) {
+		compact := renderBrandBannerForWidth("v1.2.3", true, false, 50)
+		if strings.Contains(compact, ";2;") {
+			t.Fatalf("256-color compact banner must not contain ;2; escapes: %q", compact)
+		}
+		if !strings.Contains(compact, "GO-SHARE") || !strings.Contains(compact, "v1.2.3") {
+			t.Fatalf("expected compact banner to include GO-SHARE and version, got:\n%s", compact)
+		}
+		nonEmpty := 0
+		for _, line := range strings.Split(compact, "\n") {
+			if line == "" {
+				continue
+			}
+			nonEmpty++
+			if !strings.HasPrefix(line, "  ") || strings.HasPrefix(line, "\x1b[") {
+				t.Fatalf("compact banner line must start with 2 unstyled spaces: %q", line)
+			}
+		}
+		if nonEmpty != 2 {
+			t.Fatalf("expected 2 non-empty lines in compact banner, got %d:\n%s", nonEmpty, compact)
 		}
 	})
 
@@ -268,6 +306,53 @@ func TestRenderBrandBanner(t *testing.T) {
 	printBrandBanner(&nonTTY, false, false)
 	if nonTTY.Len() != 0 {
 		t.Fatalf("expected printBrandBanner to stay silent on non-TTY writer, got %q", nonTTY.String())
+	}
+}
+
+func TestRenderConnectionCardNoCyanAndNarrowAutoStack(t *testing.T) {
+	details := nodeRuntimeDetails{
+		PortalURL:        "https://192.168.0.129:8443",
+		TLSMode:          "auto",
+		PQCProfile:       "hybrid",
+		QuickURL:         "http://192.168.0.129:8080/quick?s=abc123",
+		QuickPIN:         "482910",
+		QuickVerifyCode:  "A1B2-C3D4",
+		QuickStagedCount: 2,
+		WANMode:          "off",
+	}
+
+	// Colored quick card must contain zero Cyan and frame PIN + VERIFY with Signal.
+	t.Setenv("COLUMNS", "120")
+	var wide bytes.Buffer
+	if err := renderConnectionCard(&wide, "Go-Share Quick Drop (Zero-CA)", details.QuickURL, details, qr.TerminalCompact, true); err != nil {
+		t.Fatalf("renderConnectionCard wide: %v", err)
+	}
+	wideStr := wide.String()
+	if strings.Contains(wideStr, "1;36m") || strings.Contains(wideStr, "[36m") {
+		t.Fatalf("connection card must not emit Cyan ANSI escapes:\n%s", wideStr)
+	}
+	for _, want := range []string{"482 910", "A1B2-C3D4", "2 file(s)", "PIN", "VERIFY"} {
+		if !strings.Contains(wideStr, want) {
+			t.Fatalf("wide quick card missing %q:\n%s", want, wideStr)
+		}
+	}
+	for _, line := range strings.Split(wideStr, "\n") {
+		if strings.HasPrefix(line, "\x1b[") {
+			t.Fatalf("connection card line must start with unstyled 2-space pad: %q", line)
+		}
+	}
+
+	// Narrow terminal (< qrWidth + 40) auto-stacks info block above QR code.
+	t.Setenv("COLUMNS", "50")
+	var narrow bytes.Buffer
+	if err := renderConnectionCard(&narrow, "Go-Share Quick Drop (Zero-CA)", details.QuickURL, details, qr.TerminalCompact, false); err != nil {
+		t.Fatalf("renderConnectionCard narrow: %v", err)
+	}
+	narrowStr := narrow.String()
+	titleIdx := strings.Index(narrowStr, "Go-Share Quick Drop (Zero-CA)")
+	qrIdx := strings.Index(narrowStr, "\x1b[38;5;16;48;5;231m")
+	if titleIdx < 0 || qrIdx < 0 || titleIdx > qrIdx {
+		t.Fatalf("expected narrow terminal to stack info block above QR (titleIdx=%d, qrIdx=%d):\n%s", titleIdx, qrIdx, narrowStr)
 	}
 }
 

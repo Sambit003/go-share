@@ -20,7 +20,9 @@ import (
 	"time"
 
 	"go-share/internal/config"
+	"go-share/internal/logging"
 	"go-share/internal/qr"
+	"go-share/internal/termui"
 )
 
 const (
@@ -328,10 +330,23 @@ func spawnDetachedServe(configPath, dataDir string, autoInit, autoInitExplicit, 
 	}()
 
 	// Wait up to 8 seconds for the detached child to initialize and write its PID + control state.
+	ui := termui.New(out)
+	var spin *termui.Spinner
+	if !quiet {
+		spinMsg := "Starting Go-Share daemon…"
+		if !ui.Caps.Unicode {
+			spinMsg = "Starting Go-Share daemon..."
+		}
+		spin = termui.NewSpinner(ui, spinMsg)
+		spin.Start()
+		defer spin.Stop()
+	}
+
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
 		case exitErr := <-waitCh:
+			spin.Stop()
 			dumpRecentLogTail(logFile, 20, errOut)
 			if exitErr != nil {
 				return fmt.Errorf("detached server exited prematurely (pid=%d): %w", childPID, exitErr)
@@ -340,6 +355,7 @@ func spawnDetachedServe(configPath, dataDir string, autoInit, autoInitExplicit, 
 		default:
 		}
 		if st, err := readDaemonState(pidFile); err == nil && st.PID == childPID && pingDaemonControl(*st, 500*time.Millisecond) {
+			spin.Stop()
 			if cfg.StartupQR && !noQR && !quiet && isInteractiveTTY(out) {
 				details, qErr := inspectRunningNode("", cfgFile, 2*time.Second)
 				if qErr != nil {
@@ -350,6 +366,7 @@ func spawnDetachedServe(configPath, dataDir string, autoInit, autoInitExplicit, 
 						TLSMode:      string(cfg.TLSMode),
 						PQCProfile:   string(cfg.PQCProfile),
 						RedirectAddr: cfg.HTTPRedirectAddr,
+						WANMode:      cfg.EffectiveWANMode(),
 						PID:          st.PID,
 						LogFile:      st.LogFile,
 					}
@@ -359,7 +376,7 @@ func spawnDetachedServe(configPath, dataDir string, autoInit, autoInitExplicit, 
 				}
 				if title, qrURL, pErr := pickQRTargetURL(details, false, false); pErr == nil {
 					printBrandBanner(out, noBanner, false)
-					fmt.Fprintf(out, "\n  Go-Share started in background (pid=%d) — logs: `go-share logs -f` | stop: `go-share stop`\n", st.PID)
+					fmt.Fprintf(out, "\n  %s %s %s\n", ui.Signal("✓"), ui.Bold("Go-Share started in background"), ui.Muted(fmt.Sprintf("(pid %d · logs: go-share logs -f · stop: go-share stop)", st.PID)))
 					style, _ := resolveQRStyle("", false, out)
 					useColor := shouldUseColor(out) && style != qr.TerminalASCII
 					_ = renderConnectionCard(out, title, qrURL, details, style, useColor)
@@ -368,27 +385,38 @@ func spawnDetachedServe(configPath, dataDir string, autoInit, autoInitExplicit, 
 			}
 
 			printBrandBanner(out, noBanner || quiet, false)
-			fmt.Fprintf(out, "Go-Share started in background:\n")
-			fmt.Fprintf(out, "  PID:      %d\n", st.PID)
+			if ui.Caps.IsTTY {
+				fmt.Fprintf(out, "\n  %s %s\n", ui.Signal("✓"), ui.Bold("Go-Share started in background"))
+			} else {
+				fmt.Fprintf(out, "Go-Share started in background:\n")
+			}
+			rows := []termui.KVRow{
+				{Key: "PID", Value: fmt.Sprintf("%d", st.PID)},
+			}
 			if st.URL != "" {
-				fmt.Fprintf(out, "  Portal:   %s\n", st.URL)
+				rows = append(rows, termui.KVRow{Key: "Portal", Value: st.URL, Bold: true})
 			}
 			if st.LogFile != "" {
-				fmt.Fprintf(out, "  Log File: %s\n", st.LogFile)
+				rows = append(rows, termui.KVRow{Key: "Log File", Value: st.LogFile})
 			}
-			fmt.Fprintf(out, "  Live Log: go-share logs -f\n")
-			fmt.Fprintf(out, "  QR Code:  go-share qr\n")
-			fmt.Fprintf(out, "  Stop:     go-share stop\n")
+			rows = append(rows,
+				termui.KVRow{Key: "Live Log", Value: "go-share logs -f"},
+				termui.KVRow{Key: "QR Code", Value: "go-share qr"},
+				termui.KVRow{Key: "Stop", Value: "go-share stop"},
+			)
+			ui.KV(rows)
 			return nil
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
 
+	spin.Stop()
 	if !processAlive(childPID) {
 		dumpRecentLogTail(logFile, 20, errOut)
 		return fmt.Errorf("detached server failed to stay running (pid=%d)", childPID)
 	}
-	fmt.Fprintf(out, "Go-Share background process launched (pid=%d); inspect startup with `go-share logs -f`.\n", childPID)
+	fmt.Fprintf(out, "  %s Go-Share background process launched (pid=%d)\n", ui.BrandMark(), childPID)
+	ui.Hint("inspect startup with `go-share logs -f`")
 	return nil
 }
 
@@ -400,11 +428,24 @@ func dumpRecentLogTail(logFile string, lines int, w io.Writer) {
 	if err != nil || len(tail) == 0 {
 		return
 	}
-	fmt.Fprintf(w, "\n--- Last %d lines of %s ---\n", len(tail), logFile)
-	for _, line := range tail {
-		fmt.Fprintln(w, line)
+	ui := termui.New(w)
+	ruleW := ui.Caps.Width - 4
+	if ruleW > 68 {
+		ruleW = 68
 	}
-	fmt.Fprintln(w, "--- end log ---")
+	if ruleW < 24 {
+		ruleW = 24
+	}
+	fmt.Fprintf(w, "\n  %s\n", ui.Muted(fmt.Sprintf("Last %d lines of %s", len(tail), logFile)))
+	fmt.Fprintf(w, "  %s\n", ui.Rule(ruleW))
+	for _, line := range tail {
+		if e, ok := logging.ParseEntry(line); ok {
+			fmt.Fprintf(w, "  %s\n", logging.FormatPrettyWithProfile(e, ui.Caps.Profile))
+		} else {
+			fmt.Fprintf(w, "  %s\n", termui.Sanitize(line))
+		}
+	}
+	fmt.Fprintf(w, "  %s\n", ui.Rule(ruleW))
 }
 
 func runStart(args []string, out, errOut io.Writer) error {
@@ -438,17 +479,31 @@ func stopDaemonByPIDFile(pidFile string, timeout time.Duration, force bool, out 
 		}
 		return err
 	}
+	ui := termui.New(out)
 	if !processAlive(st.PID) {
 		_ = os.Remove(pidFile)
-		fmt.Fprintf(out, "Removed stale PID file (pid=%d was not running).\n", st.PID)
+		if ui.Caps.IsTTY {
+			fmt.Fprintf(out, "  %s Removed stale PID file %s\n", ui.Muted("·"), ui.Muted(fmt.Sprintf("(pid=%d was not running)", st.PID)))
+		} else {
+			fmt.Fprintf(out, "Removed stale PID file (pid=%d was not running).\n", st.PID)
+		}
 		return nil
 	}
+
+	spinMsg := fmt.Sprintf("Stopping Go-Share (pid=%d)…", st.PID)
+	if !ui.Caps.Unicode {
+		spinMsg = fmt.Sprintf("Stopping Go-Share (pid=%d)...", st.PID)
+	}
+	spin := termui.NewSpinner(ui, spinMsg)
+	spin.Start()
+	defer spin.Stop()
 
 	// 1. Prefer authenticated loopback control shutdown for clean WAL/mDNS/SSE drain on Windows & Unix.
 	shutdownErr := requestDaemonShutdown(*st, 2*time.Second)
 	if shutdownErr != nil {
 		// 2. Fallback to SIGTERM on Unix if control socket wasn't reachable.
 		if sigErr := signalGracefulOS(st.PID); sigErr != nil && !force {
+			spin.Stop()
 			return fmt.Errorf("graceful stop failed for pid %d (%v; pass --force to terminate): %w", st.PID, sigErr, shutdownErr)
 		}
 	}
@@ -459,20 +514,30 @@ func stopDaemonByPIDFile(pidFile string, timeout time.Duration, force bool, out 
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if !processAlive(st.PID) {
+			spin.Stop()
 			_ = os.Remove(pidFile)
-			fmt.Fprintf(out, "Stopped go-share server cleanly (pid=%d).\n", st.PID)
+			if ui.Caps.IsTTY {
+				fmt.Fprintf(out, "  %s Stopped go-share server cleanly %s\n", ui.Signal("✓"), ui.Muted(fmt.Sprintf("(pid=%d)", st.PID)))
+			} else {
+				fmt.Fprintf(out, "Stopped go-share server cleanly (pid=%d).\n", st.PID)
+			}
 			return nil
 		}
 		time.Sleep(120 * time.Millisecond)
 	}
 
+	spin.Stop()
 	if force {
 		if proc, err := os.FindProcess(st.PID); err == nil {
 			_ = proc.Kill()
 		}
 		time.Sleep(200 * time.Millisecond)
 		_ = os.Remove(pidFile)
-		fmt.Fprintf(out, "Force-stopped go-share server (pid=%d).\n", st.PID)
+		if ui.Caps.IsTTY {
+			fmt.Fprintf(out, "  %s Force-stopped go-share server %s\n", ui.Warn("!"), ui.Muted(fmt.Sprintf("(pid=%d)", st.PID)))
+		} else {
+			fmt.Fprintf(out, "Force-stopped go-share server (pid=%d).\n", st.PID)
+		}
 		return nil
 	}
 	return fmt.Errorf("timed out waiting for go-share (pid=%d) to exit; retry with --force", st.PID)

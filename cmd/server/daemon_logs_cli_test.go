@@ -238,3 +238,27 @@ func TestBuildDetachedServeArgsForwardsAutoInitFalseAndInsecureHTTP(t *testing.T
 		t.Fatalf("expected --auto-init=true and --insecure-http forwarded, got %v", argsExplicit)
 	}
 }
+
+func TestDumpRecentLogTailPrettyFormatsJSONL(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "server.log")
+	content := `{"time":"2026-12-24T10:00:01Z","level":"INFO","msg":"booting listener","addr":":8443"}` + "\n" +
+		`{"time":"2026-12-24T10:00:02Z","level":"ERROR","msg":"port already in use","addr":":8443"}` + "\n"
+	if err := os.WriteFile(logPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write log: %v", err)
+	}
+
+	var buf bytes.Buffer
+	dumpRecentLogTail(logPath, 10, &buf)
+	got := buf.String()
+	if strings.Contains(got, `{"time":`) {
+		t.Fatalf("dumpRecentLogTail should pretty-format JSONL instead of dumping raw JSON:\n%s", got)
+	}
+	if strings.Contains(got, "\x1b[") {
+		t.Fatalf("non-TTY dumpRecentLogTail must not emit ANSI escapes:\n%s", got)
+	}
+	for _, want := range []string{"INF booting listener", "ERR port already in use", "addr=:8443"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected pretty-formatted log tail to contain %q, got:\n%s", want, got)
+		}
+	}
+}
