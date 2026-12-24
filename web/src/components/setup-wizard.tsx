@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { BrandLogo } from "@/components/brand-logo";
 import { ConnectPhonePanel } from "@/components/connect-phone-dialog";
 import { useAuth, useMesh } from "@/components/providers";
+import { PasswordInput } from "@/components/security-dialogs";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
@@ -86,121 +87,122 @@ export function SetupWizard({ onFinished }: { onFinished: () => void }) {
         </div>
 
         <div className="rounded-2xl border border-border/80 bg-card p-5 shadow-sm sm:p-6">
-          {step === 1 ? (
-            <form className="space-y-4" onSubmit={(e) => void handleCreateAdmin(e)} noValidate>
-              <div className="space-y-1.5">
-                <label htmlFor="wizard-email" className="text-xs font-medium text-foreground">
-                  Admin email
-                </label>
-                <Input
-                  id="wizard-email"
-                  type="email"
-                  placeholder="you@lan.local"
-                  autoComplete="email"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  enterKeyHint="next"
-                  value={email}
-                  onBlur={() => setTouched((t) => ({ ...t, email: true }))}
-                  onChange={(e) => {
-                    setEmail(e.target.value);
-                    setFormError("");
-                  }}
-                  aria-invalid={Boolean(emailErr)}
-                />
-                {emailErr && <p className="text-xs text-destructive">{emailErr}</p>}
-              </div>
-
-              <div className="space-y-1.5">
-                <label htmlFor="wizard-name" className="text-xs font-medium text-foreground">
-                  Display name <span className="font-normal text-muted-foreground">(optional)</span>
-                </label>
-                <Input
-                  id="wizard-name"
-                  type="text"
-                  placeholder="Studio MacBook"
-                  autoComplete="name"
-                  enterKeyHint="next"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label htmlFor="wizard-password" className="text-xs font-medium text-foreground">
-                  Vault password
-                </label>
-                <Input
-                  id="wizard-password"
-                  type="password"
-                  placeholder="At least 8 characters"
-                  autoComplete="new-password"
-                  enterKeyHint="go"
-                  value={password}
-                  onBlur={() => setTouched((t) => ({ ...t, password: true }))}
-                  onChange={(e) => {
-                    setPassword(e.target.value);
-                    setFormError("");
-                  }}
-                  aria-invalid={Boolean(passwordErr)}
-                />
-                {passwordErr ? (
-                  <p className="text-xs text-destructive">{passwordErr}</p>
-                ) : (
-                  <p className="text-[11px] text-muted-foreground">
-                    First account becomes the vault administrator and locks open sign-ups automatically.
-                  </p>
-                )}
-              </div>
-
-              {formError && (
-                <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                  {formError}
+          <div key={step} className="gs-bar-enter">
+            {step === 1 ? (
+              <form className="space-y-4" onSubmit={(e) => void handleCreateAdmin(e)} noValidate>
+                <div className="space-y-1.5">
+                  <label htmlFor="wizard-email" className="text-xs font-medium text-foreground">
+                    Admin email
+                  </label>
+                  <Input
+                    id="wizard-email"
+                    type="email"
+                    placeholder="you@lan.local"
+                    autoComplete="email"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    enterKeyHint="next"
+                    value={email}
+                    onBlur={() => setTouched((t) => ({ ...t, email: true }))}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      setFormError("");
+                    }}
+                    aria-invalid={Boolean(emailErr)}
+                  />
+                  {emailErr && <p className="text-xs text-destructive">{emailErr}</p>}
                 </div>
-              )}
 
-              <Button type="submit" className="w-full" disabled={busy}>
-                {busy ? (
-                  <>
-                    <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" /> Creating Admin Vault…
-                  </>
-                ) : (
-                  <>
-                    <Lock className="h-4 w-4" /> Create Admin Vault
-                  </>
+                <div className="space-y-1.5">
+                  <label htmlFor="wizard-name" className="text-xs font-medium text-foreground">
+                    Display name <span className="font-normal text-muted-foreground">(optional)</span>
+                  </label>
+                  <Input
+                    id="wizard-name"
+                    type="text"
+                    placeholder="Studio MacBook"
+                    autoComplete="name"
+                    enterKeyHint="next"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="wizard-password" className="text-xs font-medium text-foreground">
+                    Vault password
+                  </label>
+                  <PasswordInput
+                    id="wizard-password"
+                    placeholder="At least 8 characters"
+                    autoComplete="new-password"
+                    enterKeyHint="go"
+                    value={password}
+                    onBlur={() => setTouched((t) => ({ ...t, password: true }))}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      setFormError("");
+                    }}
+                    aria-invalid={Boolean(passwordErr)}
+                  />
+                  {passwordErr ? (
+                    <p className="text-xs text-destructive">{passwordErr}</p>
+                  ) : (
+                    <p className="text-[11px] text-muted-foreground">
+                      First account becomes the vault administrator and locks open sign-ups automatically.
+                    </p>
+                  )}
+                </div>
+
+                {formError && (
+                  <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                    {formError}
+                  </div>
                 )}
-              </Button>
 
-              <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 pt-1 text-[11px] text-muted-foreground">
-                <span className="inline-flex items-center gap-1">
-                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" /> AES-256-GCM at rest
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" /> ML-DSA-87 signed
-                </span>
-              </div>
-            </form>
-          ) : (
-            <div className="space-y-4">
-              <ConnectPhonePanel active={step === 2} compact onDone={onFinished} />
-
-              <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-4">
-                {setupStatus?.quick_mode && setupStatus.quick_drop_url ? (
-                  <a
-                    href={setupStatus.quick_drop_url}
-                    className="inline-flex items-center gap-1.5 text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-                  >
-                    <Smartphone className="h-3.5 w-3.5" /> Zero-CA Quick Drop
-                  </a>
-                ) : (
-                  <span className="text-[11px] text-muted-foreground">You can connect phones anytime from the header.</span>
-                )}
-                <Button size="sm" variant="default" onClick={onFinished}>
-                  Skip to Vault <ArrowRight className="h-3.5 w-3.5" />
+                <Button type="submit" className="w-full" disabled={busy}>
+                  {busy ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" /> Creating Admin Vault…
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="h-4 w-4" /> Create Admin Vault
+                    </>
+                  )}
                 </Button>
+
+                <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 pt-1 text-[11px] text-muted-foreground">
+                  <span className="inline-flex items-center gap-1">
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" /> AES-256-GCM at rest
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" /> ML-DSA-87 signed
+                  </span>
+                </div>
+              </form>
+            ) : (
+              <div className="space-y-4">
+                <ConnectPhonePanel active={step === 2} compact onDone={onFinished} />
+
+                <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-4">
+                  {setupStatus?.quick_mode && setupStatus.quick_drop_url ? (
+                    <a
+                      href={setupStatus.quick_drop_url}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline sm:min-h-0"
+                    >
+                      <Smartphone className="h-3.5 w-3.5 shrink-0" /> Zero-CA Quick Drop
+                    </a>
+                  ) : (
+                    <span className="text-[11px] text-muted-foreground">Connect phones anytime from the menu.</span>
+                  )}
+                  <Button size="sm" variant="default" className="shrink-0" onClick={onFinished}>
+                    Skip to Vault <ArrowRight className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
               </div>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       </div>
     </div>

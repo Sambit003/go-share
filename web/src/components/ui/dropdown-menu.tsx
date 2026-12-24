@@ -12,11 +12,12 @@ const DropdownMenuSub = DropdownMenuPrimitive.Sub;
 const DropdownMenuContent = React.forwardRef<
   React.ElementRef<typeof DropdownMenuPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Content>
->(({ className, sideOffset = 4, ...props }, ref) => (
+>(({ className, sideOffset = 4, collisionPadding = 12, ...props }, ref) => (
   <DropdownMenuPrimitive.Portal>
     <DropdownMenuPrimitive.Content
       ref={ref}
       sideOffset={sideOffset}
+      collisionPadding={collisionPadding}
       className={cn(
         "gs-popover z-50 min-w-[11rem] origin-[var(--radix-dropdown-menu-content-transform-origin)] overflow-hidden overscroll-contain rounded-lg border bg-popover p-1 text-popover-foreground shadow-xl",
         className
@@ -34,7 +35,7 @@ const DropdownMenuItem = React.forwardRef<
   <DropdownMenuPrimitive.Item
     ref={ref}
     className={cn(
-      "relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2.5 py-2 text-sm outline-none transition-colors duration-100 focus:bg-accent focus:text-accent-foreground active:scale-[0.98] data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
+      "relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2.5 py-2 text-sm outline-none transition-[background-color,color,transform] duration-100 ease-out-quint focus:bg-accent focus:text-accent-foreground active:scale-[0.98] data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
       className
     )}
     {...props}

@@ -76,6 +76,13 @@ if(!nextMode&&window.location&&window.location.search){
 var activeTab=app.getAttribute("data-active-tab")||"macos";
 var tabs=app.querySelectorAll("[data-tab]");
 var panels=app.querySelectorAll("[data-panel]");
+var iosOnly=app.querySelectorAll("[data-ios-only]");
+var verifyNum=document.getElementById("verify-step-num");
+function verifyStepFor(id){
+  if(id==="ios"){return 4;}
+  if(id==="android"){return 3;}
+  return 2;
+}
 function setTab(id){
   activeTab=id;
   for(var i=0;i<tabs.length;i++){
@@ -87,6 +94,10 @@ function setTab(id){
     var show=panels[j].getAttribute("data-panel")===id;
     if(show){panels[j].removeAttribute("hidden");}else{panels[j].setAttribute("hidden","");}
   }
+  for(var k=0;k<iosOnly.length;k++){
+    if(id==="ios"){iosOnly[k].removeAttribute("hidden");}else{iosOnly[k].setAttribute("hidden","");}
+  }
+  if(verifyNum){verifyNum.textContent=String(verifyStepFor(id));}
 }
 for(var t=0;t<tabs.length;t++){
   (function(btn){
@@ -275,6 +286,17 @@ func platformTabID(p TrustPlatform) string {
 	}
 }
 
+func verifyStepForTab(tab string) int {
+	switch tab {
+	case "ios":
+		return 4
+	case "android":
+		return 3
+	default:
+		return 2
+	}
+}
+
 func sanitizeSafeLinkURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -391,20 +413,26 @@ func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
 	}
 
 	iosNonSafariBanner := ""
+	iosStepsClass := "steps"
+	iosDimHint := ""
 	if platform == PlatformIOSNonSafari {
-		iosNonSafariBanner = `<div class="safari-banner" role="alert">
+		iosNonSafariBanner = `<div class="safari-banner" role="alert" data-ios-only="1">
         <div class="safari-title">Open this link in Safari</div>
         <p>Only Apple Safari on iPhone/iPad can download and install <code>.mobileconfig</code> security profiles. Copy this URL and open it in Safari.</p>
         <button type="button" class="btn safari-btn" data-copy-current-url="1">Copy URL for Safari</button>
       </div>`
+		iosStepsClass = "steps steps-dimmed"
+		iosDimHint = `<p class="dim-hint">Steps 1–3 below unlock once opened in Safari:</p>`
 	}
 
 	qrBlock := renderDesktopQRBlock(opts.TrustURL, httpsURL)
 
 	quickHatch := ""
 	if quickURL := sanitizeSafeLinkURL(opts.QuickDropURL); quickURL != "" {
-		quickHatch = fmt.Sprintf(`<div class="quick-hatch">Just sending one file? <a href="%s">Skip CA install and use Quick Drop &rarr;</a></div>`, html.EscapeString(quickURL))
+		quickHatch = fmt.Sprintf(`<div class="quick-hatch">Just sending one file? <a href="%s">Skip CA install and use Quick&nbsp;Drop&nbsp;&rarr;</a></div>`, html.EscapeString(quickURL))
 	}
+
+	verifyStep := verifyStepForTab(activeTab)
 
 	tabAttr := func(id string) string {
 		if id == activeTab {
@@ -424,13 +452,17 @@ func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f3f1ec">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#09090b">
+<meta name="color-scheme" content="light dark">
 <link rel="icon" href="data:,">
 <title>Trust %s — Go-Share HTTPS</title>
 <style>
-  :root{color-scheme:light dark;--bg:#fcfcfc;--fg:#09090b;--card:#fff;--muted:#6b7280;--bd:#e4e4e7;--btn-bg:#09090b;--btn-fg:#fafafa;--soft:#f4f4f5;--amber-bg:#fffbeb;--amber-bd:#f59e0b;--amber-fg:#92400e;--ok-bg:#ecfdf5;--ok-bd:#10b981;--ok-fg:#065f46;--err-bg:#fef2f2;--err-bd:#ef4444;--err-fg:#991b1b}
-  @media(prefers-color-scheme:dark){:root{--bg:#09090b;--fg:#fafafa;--card:#101012;--muted:#a1a1aa;--bd:#27272a;--btn-bg:#fafafa;--btn-fg:#09090b;--soft:#18181b;--amber-bg:#2a1d05;--amber-bd:#d97706;--amber-fg:#fde68a;--ok-bg:#052e1e;--ok-bd:#10b981;--ok-fg:#a7f3d0;--err-bg:#2c0b0e;--err-bd:#f87171;--err-fg:#fecaca}}
+  :root{color-scheme:light dark;--bg:#f3f1ec;--fg:#09090b;--card:#ffffff;--muted:#60646c;--bd:#dad7cf;--btn-bg:#09090b;--btn-fg:#fafafa;--soft:#e9e6de;--amber-bg:#fffbeb;--amber-bd:#f59e0b;--amber-fg:#92400e;--ok-bg:#ecfdf5;--ok-bd:#10b981;--ok-fg:#065f46;--err-bg:#fef2f2;--err-bd:#ef4444;--err-fg:#991b1b}
+  @media(prefers-color-scheme:dark){:root{--bg:#09090b;--fg:#fafafa;--card:#0e0f12;--muted:#8a8f98;--bd:#23252a;--btn-bg:#fafafa;--btn-fg:#09090b;--soft:#14171c;--amber-bg:#2a1d05;--amber-bd:#d97706;--amber-fg:#fde68a;--ok-bg:#052e1e;--ok-bd:#10b981;--ok-fg:#a7f3d0;--err-bg:#2c0b0e;--err-bd:#f87171;--err-fg:#fecaca}}
   *{box-sizing:border-box}
-  body{margin:0;min-height:100svh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--fg);font:14px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:20px}
+  html{-webkit-tap-highlight-color:transparent;-webkit-text-size-adjust:100%%;overscroll-behavior:none}
+  body{margin:0;min-height:100svh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--fg);font:14px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overscroll-behavior:none;padding:calc(20px + env(safe-area-inset-top,0px)) max(16px,env(safe-area-inset-right,0px)) calc(20px + env(safe-area-inset-bottom,0px)) max(16px,env(safe-area-inset-left,0px))}
   .wrap{width:100%%;max-width:500px}
   .brand{display:flex;align-items:center;justify-content:space-between;gap:10px;font-weight:600;font-size:15px;margin-bottom:16px;letter-spacing:-.02em}
   .brand-left{display:flex;align-items:center;gap:10px}
@@ -438,8 +470,9 @@ func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
   .card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:22px}
   h1{margin:0 0 6px;font-size:20px;letter-spacing:-.03em}
   .sub{margin:0 0 16px;color:var(--muted);font-size:13px}
-  .pills{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 16px}
-  .pill{appearance:none;border:1px solid var(--bd);background:var(--soft);color:var(--muted);padding:6px 11px;border-radius:999px;font:600 12px/1 system-ui,-apple-system,sans-serif;cursor:pointer}
+  .pills{display:flex;flex-wrap:nowrap;gap:6px;margin:0 0 16px;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+  .pills::-webkit-scrollbar{display:none}
+  .pill{appearance:none;border:1px solid var(--bd);background:var(--soft);color:var(--muted);min-height:38px;padding:8px 13px;border-radius:999px;font:600 12px/1 system-ui,-apple-system,sans-serif;cursor:pointer;white-space:nowrap;flex-shrink:0}
   .pill.active{background:var(--btn-bg);color:var(--btn-fg);border-color:var(--btn-bg)}
   .fp-box{background:var(--soft);border:1px solid var(--bd);border-radius:10px;padding:10px 12px;margin:0 0 16px}
   .fp-head{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:4px}
@@ -449,7 +482,9 @@ func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
   .safari-title{font-weight:700;font-size:15px;margin-bottom:4px}
   .safari-banner p{margin:0 0 10px;font-size:13px;color:inherit}
   .safari-btn{background:var(--amber-bd);color:#111;border:none;font-weight:700}
+  .dim-hint{margin:0 0 10px;font-size:12px;color:var(--muted)}
   .steps{display:flex;flex-direction:column;gap:10px;margin:0 0 16px}
+  .steps-dimmed{opacity:.55}
   .step{border:1px solid var(--bd);border-radius:12px;padding:12px 14px;background:var(--card)}
   .step-head{display:flex;align-items:center;gap:8px;font-weight:600;font-size:13px;margin-bottom:6px}
   .num{width:20px;height:20px;border-radius:999px;background:var(--btn-bg);color:var(--btn-fg);display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;flex-shrink:0}
@@ -459,31 +494,37 @@ func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
   .callout-amber p{color:inherit}
   .callout-amber .num{background:var(--amber-bd);color:#111}
   .note{font-size:12px;color:var(--muted);margin-top:8px}
-  .btn{display:flex;align-items:center;justify-content:center;width:100%%;padding:11px 16px;border-radius:9px;text-decoration:none;font-weight:600;font-size:14px;cursor:pointer;border:1px solid transparent;text-align:center}
+  .btn{display:flex;align-items:center;justify-content:center;width:100%%;min-height:44px;padding:12px 16px;border-radius:9px;text-decoration:none;font-weight:600;font-size:14px;cursor:pointer;border:1px solid transparent;text-align:center}
   .primary{background:var(--btn-bg);color:var(--btn-fg)}
-  .secondary{background:var(--soft);color:var(--fg);border-color:var(--bd);margin-top:8px;font-size:13px;padding:9px 14px}
+  .secondary{background:var(--soft);color:var(--fg);border-color:var(--bd);margin-top:8px;font-size:13px}
   .verify-box{border-top:1px solid var(--bd);padding-top:16px;margin-top:16px}
   .verify-btn{background:#10b981;color:#052e16;border:none;font-weight:700}
   .verify-btn:disabled{opacity:.65;cursor:wait}
-  .probe-status{margin-top:10px;font-size:12.5px;border-radius:9px;padding:0;transition:all .15s}
+  .probe-status{margin-top:10px;font-size:12.5px;border-radius:9px;padding:0;transition:opacity 150ms cubic-bezier(0.23,1,0.32,1),background-color 150ms ease,border-color 150ms ease}
   .probe-status.pending{padding:9px 12px;background:var(--soft);border:1px solid var(--bd);color:var(--muted)}
   .probe-status.ok{padding:10px 12px;background:var(--ok-bg);border:1px solid var(--ok-bd);color:var(--ok-fg);font-weight:600}
   .probe-status.err{padding:10px 12px;background:var(--err-bg);border:1px solid var(--err-bd);color:var(--err-fg)}
-  .direct-link{display:block;text-align:center;margin-top:10px;font-size:12.5px;color:var(--muted);text-decoration:underline}
-  .cmd-row{display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--soft);border:1px solid var(--bd);border-radius:8px;padding:9px 10px;margin:6px 0}
-  .cmd-row code{font-size:12.5px;color:var(--fg)}
-  .copy-mini{appearance:none;border:1px solid var(--bd);background:var(--card);color:var(--fg);border-radius:6px;padding:5px 9px;font-size:11.5px;font-weight:600;cursor:pointer;flex-shrink:0}
+  .direct-link{display:flex;align-items:center;justify-content:center;min-height:40px;padding:10px 0;margin-top:6px;font-size:12.5px;color:var(--muted);text-decoration:underline}
+  .cmd-row{display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--soft);border:1px solid var(--bd);border-radius:8px;padding:8px 10px;margin:6px 0}
+  .cmd-row code{font-size:12.5px;color:var(--fg);overflow-x:auto}
+  .copy-mini{appearance:none;border:1px solid var(--bd);background:var(--card);color:var(--fg);border-radius:6px;min-height:36px;padding:6px 12px;font-size:11.5px;font-weight:600;cursor:pointer;flex-shrink:0}
+  .btn,.pill,.copy-mini,.direct-link,details.meta summary{touch-action:manipulation;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+  .btn,.pill,.copy-mini{transition:transform 140ms cubic-bezier(0.23,1,0.32,1),opacity 140ms ease,background-color 140ms ease,border-color 140ms ease}
+  .btn:active,.pill:active,.copy-mini:active{transform:scale(0.97)}
+  @media(hover:hover) and (pointer:fine){.btn:hover{opacity:.92}.pill:not(.active):hover{color:var(--fg);border-color:var(--muted)}.copy-mini:hover{background:var(--soft)}.direct-link:hover{color:var(--fg)}}
+  @media(prefers-reduced-motion:reduce){.btn:active,.pill:active,.copy-mini:active{transform:none}}
   .qr-box{display:flex;align-items:center;gap:14px;background:var(--soft);border:1px solid var(--bd);border-radius:12px;padding:12px;margin-top:12px}
   .qr-svg{background:#fff;padding:6px;border-radius:8px;line-height:0;flex-shrink:0}
   .qr-svg svg{width:96px;height:96px;display:block}
   .qr-meta{font-size:12px;color:var(--muted);min-width:0}
   .qr-meta strong{display:block;color:var(--fg);margin-bottom:3px;font-size:12.5px}
-  .qr-meta code{display:block;margin-top:5px;font-size:11px;word-break:break-all}
-  details.meta{border-top:1px solid var(--bd);margin-top:14px;padding-top:10px;font-size:12px}
-  details.meta summary{cursor:pointer;color:var(--muted);font-weight:500}
+  .qr-meta code{display:block;margin-top:5px;font-size:11px}
+  details.meta{border-top:1px solid var(--bd);margin-top:14px;padding-top:6px;font-size:12px}
+  details.meta summary{cursor:pointer;color:var(--muted);font-weight:500;padding:10px 0;min-height:40px;display:flex;align-items:center}
   .row{display:flex;justify-content:space-between;gap:12px;padding:4px 0}
   .row span{color:var(--muted);flex-shrink:0}
-  code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;word-break:break-all}
+  code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;word-break:normal;white-space:nowrap}
+  .row code,.qr-meta code{white-space:normal;overflow-wrap:anywhere;word-break:normal}
   .quick-hatch{text-align:center;margin-top:14px;font-size:12.5px;color:var(--muted)}
   .quick-hatch a{color:var(--fg);font-weight:600}
   [hidden]{display:none !important}
@@ -493,7 +534,7 @@ func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
 <main id="trust-app" class="wrap" data-https-url="%s" data-next="%s" data-platform="%s" data-active-tab="%s">
   <div class="brand">
     <div class="brand-left">
-      <svg width="24" height="24" viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="currentColor"/><path d="M11.5 11.5H20.5V20.5" stroke="var(--bg)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M20.5 11.5L11.5 20.5" stroke="var(--bg)" stroke-width="2.5" stroke-linecap="round"/><circle cx="11.5" cy="20.5" r="2" fill="var(--bg)"/></svg>
+      <svg width="24" height="24" viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="currentColor"/><path d="M11.5 11.5H20.5V20.5" stroke="var(--bg)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M20.5 11.5L11.5 20.5" stroke="var(--bg)" stroke-width="2.5" stroke-linecap="round"/><circle cx="11.5" cy="20.5" r="2" fill="#10b981"/></svg>
       <span>Go-Share</span>
     </div>
     <span class="badge">Hybrid PQC TLS 1.3</span>
@@ -511,10 +552,11 @@ func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
     </div>
 
     %s
+    %s
 
     <section data-panel="ios"%s>
       %s
-      <div class="steps">
+      <div class="%s">
         <div class="step">
           <div class="step-head"><span class="num">1</span>Download Apple Security Profile</div>
           <a class="btn primary" href="/ca.mobileconfig">Download Security Profile (.mobileconfig)</a>
@@ -582,7 +624,7 @@ func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
     </section>
 
     <div class="verify-box">
-      <div class="step-head"><span class="num">4</span>Verify Trust &amp; Open Portal</div>
+      <div class="step-head"><span id="verify-step-num" class="num">%d</span>Verify Trust &amp; Open Portal</div>
       <button id="verify-btn" type="button" class="btn verify-btn">Verify Padlock &amp; Open Go-Share &rarr;</button>
       <div id="probe-status" class="probe-status" role="status" aria-live="polite"></div>
       <a id="open-direct-link" class="direct-link" href="%s">Open HTTPS Portal directly &rarr;</a>
@@ -603,12 +645,14 @@ func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
 		escHTTPS, escNext, escPlatform, escActiveTab,
 		escName,
 		tabAttr("ios"), tabAttr("android"), tabAttr("macos"), tabAttr("windows"), tabAttr("linux"),
+		iosNonSafariBanner,
 		verifyBanner,
-		panelAttr("ios"), iosNonSafariBanner,
+		panelAttr("ios"), iosDimHint, iosStepsClass,
 		panelAttr("android"),
 		panelAttr("macos"), qrBlock,
 		panelAttr("windows"), qrBlock,
 		panelAttr("linux"), qrBlock,
+		verifyStep,
 		escHTTPS,
 		escSHA256, sha384Row,
 		quickHatch,

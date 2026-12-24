@@ -32,7 +32,7 @@ import { BrandLogo, BrandWordmark } from "@/components/brand-logo";
 import { ConnectPhoneDialog } from "@/components/connect-phone-dialog";
 import { ConnectedDevicesPopover } from "@/components/connected-devices-popover";
 import { useAuth, useMesh, useSecurityUX, useSSE, useUploads } from "@/components/providers";
-import { VaultLockScreen } from "@/components/security-dialogs";
+import { PasswordInput, VaultLockScreen } from "@/components/security-dialogs";
 import { SetupWizard } from "@/components/setup-wizard";
 import { UploadDock } from "@/components/upload-dock";
 import { Button } from "@/components/ui/button";
@@ -167,11 +167,14 @@ function AuthGate() {
 
   return (
     <div className="flex min-h-[100svh] flex-col items-center justify-center bg-background px-4 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[calc(1.5rem+env(safe-area-inset-top,0px))]">
-      <div className="w-full max-w-[360px] space-y-6">
+      <div className="w-full max-w-[380px] space-y-6">
         <div className="flex flex-col items-center text-center">
           <BrandLogo size={40} />
           <h1 className="mt-5 font-display text-2xl font-semibold tracking-[-0.035em]">Sign in to Go-Share</h1>
-          <p className="mt-1.5 max-w-full truncate text-sm text-muted-foreground">
+          <p
+            className="mt-1.5 max-w-full truncate text-sm text-muted-foreground"
+            title={selfNode ? `${selfNode.name} · ${selfNode.hostname}` : undefined}
+          >
             {selfNode ? `${selfNode.name} · ${selfNode.hostname}` : "Private file sharing for your own network"}
           </p>
         </div>
@@ -180,7 +183,7 @@ function AuthGate() {
         {mobileClaimError && (
           <div
             role="alert"
-            className="gs-bar-enter relative flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 pr-8 text-xs text-amber-800 dark:text-amber-300"
+            className="gs-bar-enter relative flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 pr-10 text-xs text-amber-800 dark:text-amber-300"
           >
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
             <div className="space-y-0.5">
@@ -194,7 +197,7 @@ function AuthGate() {
               type="button"
               onClick={clearMobileClaimError}
               aria-label="Dismiss message"
-              className="absolute right-2.5 top-2.5 rounded p-0.5 opacity-70 hover:opacity-100"
+              className="absolute right-1.5 top-1.5 flex h-8 w-8 items-center justify-center rounded-md opacity-70 transition-[opacity,transform] duration-150 ease-out-quint hover:opacity-100 active:scale-95"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -215,7 +218,7 @@ function AuthGate() {
               {localhostURL && (
                 <a
                   href={localhostURL}
-                  className="inline-flex h-7 items-center rounded-md bg-foreground px-2.5 text-xs font-medium text-background transition-[opacity,transform] duration-150 ease-out-quint hover:opacity-90 active:scale-[0.97]"
+                  className="inline-flex h-8 items-center rounded-md bg-foreground px-3 text-xs font-medium text-background transition-[opacity,transform] duration-150 ease-out-quint hover:opacity-90 active:scale-[0.97]"
                 >
                   Open localhost
                 </a>
@@ -224,7 +227,7 @@ function AuthGate() {
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-7 px-2.5 text-xs"
+                className="h-8 px-2.5 text-xs"
                 onClick={() => void probeReachability()}
               >
                 <RefreshCw className="mr-1.5 h-3 w-3" />
@@ -234,16 +237,137 @@ function AuthGate() {
           </div>
         )}
 
-        {registrationOpen ? (
-          <Tabs defaultValue="login" className="w-full">
-            <TabsList className="grid w-full grid-cols-2">
-              <TabsTrigger value="login">Sign In</TabsTrigger>
-              <TabsTrigger value="register">Create Account</TabsTrigger>
-            </TabsList>
+        <div className="rounded-2xl border border-border/80 bg-card p-5 shadow-sm sm:p-6">
+          {registrationOpen ? (
+            <Tabs defaultValue="login" className="w-full">
+              <TabsList className="grid w-full grid-cols-2">
+                <TabsTrigger value="login">Sign In</TabsTrigger>
+                <TabsTrigger value="register">Create Account</TabsTrigger>
+              </TabsList>
 
-            <TabsContent value="login" className="mt-4 space-y-3">
-              <div className="space-y-1">
+              <TabsContent value="login" className="mt-4 space-y-3.5">
+                <div className="space-y-1.5">
+                  <label htmlFor="auth-login-email" className="text-xs font-medium text-foreground">
+                    Email
+                  </label>
+                  <Input
+                    id="auth-login-email"
+                    type="email"
+                    placeholder="you@lan.local"
+                    autoComplete="username"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    enterKeyHint="next"
+                    value={email}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      setEmailError("");
+                      setFormError("");
+                    }}
+                  />
+                  {emailError && <p className="text-xs text-destructive">{emailError}</p>}
+                </div>
+                <div className="space-y-1.5">
+                  <label htmlFor="auth-login-password" className="text-xs font-medium text-foreground">
+                    Password
+                  </label>
+                  <PasswordInput
+                    id="auth-login-password"
+                    placeholder="Password"
+                    autoComplete="current-password"
+                    enterKeyHint="go"
+                    value={password}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      setPasswordError("");
+                      setFormError("");
+                    }}
+                    onKeyDown={(e) => e.key === "Enter" && void handleSubmit("login")}
+                  />
+                  {passwordError && <p className="text-xs text-destructive">{passwordError}</p>}
+                </div>
+                {formError && <p role="alert" className="text-xs text-destructive">{formError}</p>}
+                <Button className="w-full" disabled={busy} onClick={() => void handleSubmit("login")}>
+                  {busy ? "Signing in..." : "Continue"}
+                </Button>
+              </TabsContent>
+
+              <TabsContent value="register" className="mt-4 space-y-3.5">
+                <div className="space-y-1.5">
+                  <label htmlFor="auth-reg-email" className="text-xs font-medium text-foreground">
+                    Email
+                  </label>
+                  <Input
+                    id="auth-reg-email"
+                    type="email"
+                    placeholder="you@lan.local"
+                    autoComplete="email"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    enterKeyHint="next"
+                    value={email}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      setEmailError("");
+                      setFormError("");
+                    }}
+                  />
+                  {emailError && <p className="text-xs text-destructive">{emailError}</p>}
+                </div>
+                <div className="space-y-1.5">
+                  <label htmlFor="auth-reg-name" className="text-xs font-medium text-foreground">
+                    Display name
+                  </label>
+                  <Input
+                    id="auth-reg-name"
+                    type="text"
+                    placeholder="Display name"
+                    autoComplete="name"
+                    enterKeyHint="next"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label htmlFor="auth-reg-password" className="text-xs font-medium text-foreground">
+                    Password
+                  </label>
+                  <PasswordInput
+                    id="auth-reg-password"
+                    placeholder="Password (min 8 characters)"
+                    autoComplete="new-password"
+                    enterKeyHint="go"
+                    value={password}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      setPasswordError("");
+                      setFormError("");
+                    }}
+                    onKeyDown={(e) => e.key === "Enter" && void handleSubmit("register")}
+                  />
+                  {passwordError && <p className="text-xs text-destructive">{passwordError}</p>}
+                </div>
+                {formError && <p role="alert" className="text-xs text-destructive">{formError}</p>}
+                <Button className="w-full" disabled={busy} onClick={() => void handleSubmit("register")}>
+                  {busy ? "Creating account..." : "Create Account"}
+                </Button>
+              </TabsContent>
+            </Tabs>
+          ) : (
+            <form
+              className="space-y-3.5"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleSubmit("login");
+              }}
+              noValidate
+            >
+              <div className="space-y-1.5">
+                <label htmlFor="auth-email" className="text-xs font-medium text-foreground">
+                  Email
+                </label>
                 <Input
+                  id="auth-email"
                   type="email"
                   placeholder="you@lan.local"
                   autoComplete="username"
@@ -259,9 +383,12 @@ function AuthGate() {
                 />
                 {emailError && <p className="text-xs text-destructive">{emailError}</p>}
               </div>
-              <div className="space-y-1">
-                <Input
-                  type="password"
+              <div className="space-y-1.5">
+                <label htmlFor="auth-password" className="text-xs font-medium text-foreground">
+                  Password
+                </label>
+                <PasswordInput
+                  id="auth-password"
                   placeholder="Password"
                   autoComplete="current-password"
                   enterKeyHint="go"
@@ -271,130 +398,44 @@ function AuthGate() {
                     setPasswordError("");
                     setFormError("");
                   }}
-                  onKeyDown={(e) => e.key === "Enter" && void handleSubmit("login")}
                 />
                 {passwordError && <p className="text-xs text-destructive">{passwordError}</p>}
               </div>
-              {formError && <p role="alert" className="text-xs text-destructive">{formError}</p>}
-              <Button className="w-full" disabled={busy} onClick={() => void handleSubmit("login")}>
-                {busy ? "Signing in..." : "Continue"}
+              {formError && (
+                <p role="alert" className="text-xs text-destructive">
+                  {formError}
+                </p>
+              )}
+              <Button type="submit" className="w-full" disabled={busy}>
+                {busy ? "Signing in..." : "Sign In"}
               </Button>
-            </TabsContent>
+            </form>
+          )}
+        </div>
 
-            <TabsContent value="register" className="mt-4 space-y-3">
-              <div className="space-y-1">
-                <Input
-                  type="email"
-                  placeholder="you@lan.local"
-                  autoComplete="email"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  enterKeyHint="next"
-                  value={email}
-                  onChange={(e) => {
-                    setEmail(e.target.value);
-                    setEmailError("");
-                    setFormError("");
-                  }}
-                />
-                {emailError && <p className="text-xs text-destructive">{emailError}</p>}
-              </div>
-              <Input
-                type="text"
-                placeholder="Display name"
-                autoComplete="name"
-                enterKeyHint="next"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-              />
-              <div className="space-y-1">
-                <Input
-                  type="password"
-                  placeholder="Password (min 8 characters)"
-                  autoComplete="new-password"
-                  enterKeyHint="go"
-                  value={password}
-                  onChange={(e) => {
-                    setPassword(e.target.value);
-                    setPasswordError("");
-                    setFormError("");
-                  }}
-                  onKeyDown={(e) => e.key === "Enter" && void handleSubmit("register")}
-                />
-                {passwordError && <p className="text-xs text-destructive">{passwordError}</p>}
-              </div>
-              {formError && <p role="alert" className="text-xs text-destructive">{formError}</p>}
-              <Button className="w-full" disabled={busy} onClick={() => void handleSubmit("register")}>
-                {busy ? "Creating account..." : "Create Account"}
-              </Button>
-            </TabsContent>
-          </Tabs>
-        ) : (
-          <form
-            className="space-y-3"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void handleSubmit("login");
-            }}
-            noValidate
-          >
-            <div className="space-y-1">
-              <Input
-                type="email"
-                placeholder="you@lan.local"
-                autoComplete="username"
-                autoCapitalize="none"
-                autoCorrect="off"
-                enterKeyHint="next"
-                value={email}
-                onChange={(e) => {
-                  setEmail(e.target.value);
-                  setEmailError("");
-                  setFormError("");
-                }}
-              />
-              {emailError && <p className="text-xs text-destructive">{emailError}</p>}
-            </div>
-            <div className="space-y-1">
-              <Input
-                type="password"
-                placeholder="Password"
-                autoComplete="current-password"
-                enterKeyHint="go"
-                value={password}
-                onChange={(e) => {
-                  setPassword(e.target.value);
-                  setPasswordError("");
-                  setFormError("");
-                }}
-              />
-              {passwordError && <p className="text-xs text-destructive">{passwordError}</p>}
-            </div>
-            {formError && (
-              <p role="alert" className="text-xs text-destructive">
-                {formError}
-              </p>
-            )}
-            <Button type="submit" className="w-full" disabled={busy}>
-              {busy ? "Signing in..." : "Sign In"}
-            </Button>
-          </form>
-        )}
-
-        <div className="space-y-2 border-t border-border/60 pt-5 text-center text-xs text-muted-foreground">
-          <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
-            <Link href="/drop" className="font-medium text-foreground underline underline-offset-4">
+        <div className="space-y-1 border-t border-border/60 pt-4 text-center text-xs text-muted-foreground">
+          <div className="flex flex-wrap items-center justify-center gap-x-1 gap-y-0.5">
+            <Link
+              href="/drop"
+              className="inline-flex min-h-[40px] items-center px-1.5 font-medium text-foreground underline underline-offset-4"
+            >
               Quick-Drop PIN
             </Link>
             <span aria-hidden="true">·</span>
-            <Link href="/room" className="font-medium text-foreground underline underline-offset-4">
+            <Link
+              href="/room"
+              className="inline-flex min-h-[40px] items-center px-1.5 font-medium text-foreground underline underline-offset-4"
+            >
               Broadcast Room
             </Link>
           </div>
           {showTrustLink && (
-            <div>
-              New device?{" "}
-              <a href={trustHref} className="font-medium text-foreground underline underline-offset-4">
+            <div className="flex items-center justify-center">
+              <span>New device?</span>
+              <a
+                href={trustHref}
+                className="inline-flex min-h-[40px] items-center px-1.5 font-medium text-foreground underline underline-offset-4"
+              >
                 Trust this server (Install CA)
               </a>
             </div>
@@ -658,7 +699,7 @@ const CommandPalette = React.memo(function CommandPalette({
                 executeEntry(paletteEntries[cmdIndex]);
               }
             }}
-            className="w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+            className="w-full bg-transparent text-base outline-none placeholder:text-muted-foreground sm:text-sm"
           />
         </div>
 
@@ -679,7 +720,9 @@ const CommandPalette = React.memo(function CommandPalette({
                   <button
                     type="button"
                     data-palette-idx={idx}
-                    onMouseEnter={() => setCmdIndex(idx)}
+                    onPointerMove={(e) => {
+                      if (e.pointerType === "mouse") setCmdIndex(idx);
+                    }}
                     onClick={() => executeEntry(entry)}
                     className={cn(
                       "flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-sm transition-colors duration-75",
@@ -729,7 +772,7 @@ export function AppShell({
   allowGuest?: boolean;
 }) {
   const { user, isAdmin, authLoading, setupStatus, logout } = useAuth();
-  const { selfNode } = useMesh();
+  const { selfNode, refreshPeers } = useMesh();
   const { sseStatus, eventTick } = useSSE();
   const { privacyMode, togglePrivacyMode, vaultLocked, lockVault, unlockVaultWithPassword } = useSecurityUX();
   const { uploads } = useUploads();
@@ -740,6 +783,33 @@ export function AppShell({
   const [connectPhoneOpen, setConnectPhoneOpen] = React.useState(false);
   const [wizardActive, setWizardActive] = React.useState(false);
   const [storage, setStorage] = React.useState<StorageSummary | null>(null);
+  const [isOnline, setIsOnline] = React.useState(true);
+  const [showConnectionStrip, setShowConnectionStrip] = React.useState(false);
+
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    setIsOnline(navigator.onLine);
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
+
+  // Debounce mobile/tablet connection banner by 2.5s so normal initial SSE handshake never flashes.
+  React.useEffect(() => {
+    if (!user || (isOnline && sseStatus === "connected")) {
+      setShowConnectionStrip(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setShowConnectionStrip(true);
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [user, isOnline, sseStatus]);
 
   const fileCreatedTick = eventTick["file.created"] || 0;
   const fileDeletedTick = eventTick["file.deleted"] || 0;
@@ -881,7 +951,7 @@ export function AppShell({
                 key={item.href}
                 href={item.href}
                 className={cn(
-                  "flex items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
+                  "flex select-none items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98] [-webkit-touch-callout:none]",
                   active
                     ? "bg-secondary text-foreground"
                     : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground"
@@ -914,7 +984,9 @@ export function AppShell({
           {selfNode && (
             <div className="space-y-0.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="truncate font-medium text-foreground">{selfNode.name}</span>
+                <span className="truncate font-medium text-foreground" title={selfNode.name}>
+                  {selfNode.name}
+                </span>
                 <span
                   className={cn(
                     "h-1.5 w-1.5 shrink-0 rounded-full",
@@ -923,7 +995,9 @@ export function AppShell({
                   title={sseStatus === "connected" ? "Live mesh connected" : "Reconnecting..."}
                 />
               </div>
-              <p className="truncate font-mono text-[11px] text-muted-foreground">{selfNode.hostname}</p>
+              <p className="truncate font-mono text-[11px] text-muted-foreground" title={selfNode.hostname}>
+                {selfNode.hostname}
+              </p>
             </div>
           )}
 
@@ -953,7 +1027,7 @@ export function AppShell({
             <button
               type="button"
               onClick={() => setAdminOpen(true)}
-              className="flex w-full items-center justify-between rounded-md px-1.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground"
+              className="flex w-full items-center justify-between rounded-md px-1.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary/60 hover:text-foreground active:scale-[0.98]"
             >
               <span className="flex items-center gap-1.5">
                 <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
@@ -966,8 +1040,8 @@ export function AppShell({
 
       {/* Main Content Column */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="glass-chrome sticky top-0 z-30 flex min-h-[3.25rem] items-center justify-between gap-2 border-b border-border/60 pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[env(safe-area-inset-top,0px)] lg:px-8">
-          <div className="flex min-w-0 items-center gap-3">
+        <header className="glass-chrome sticky top-0 z-30 flex min-h-14 items-center justify-between gap-2 border-b border-border/60 pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[env(safe-area-inset-top,0px)] lg:px-8">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-3">
             <Link href="/" className="shrink-0 lg:hidden">
               <BrandWordmark size={22} />
             </Link>
@@ -986,11 +1060,11 @@ export function AppShell({
             </button>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <div className="flex min-w-0 shrink items-center gap-1 sm:shrink-0 sm:gap-2">
             <Button
               variant="ghost"
               size="icon"
-              className="h-8 w-8 sm:hidden"
+              className="h-10 w-10 shrink-0 sm:hidden"
               onClick={() => setCmdOpen(true)}
               aria-label="Quick search"
             >
@@ -1002,7 +1076,7 @@ export function AppShell({
               <Button
                 variant="secondary"
                 size="sm"
-                className="h-8 gap-1.5 border border-amber-500/40 bg-amber-500/10 px-2 text-xs text-amber-600 hover:bg-amber-500/20 dark:text-amber-400"
+                className="h-9 shrink-0 gap-1.5 border border-amber-500/40 bg-amber-500/10 px-2 text-xs text-amber-600 hover:bg-amber-500/20 dark:text-amber-400 sm:h-8"
                 onClick={() => {
                   togglePrivacyMode();
                   toast.info("Privacy Mode off");
@@ -1021,7 +1095,7 @@ export function AppShell({
                 <Button
                   variant="outline"
                   size="sm"
-                  className="hidden h-8 gap-1.5 text-xs sm:inline-flex"
+                  className="hidden h-8 shrink-0 gap-1.5 text-xs sm:inline-flex lg:hidden"
                   onClick={() => setConnectPhoneOpen(true)}
                 >
                   <Smartphone className="h-3.5 w-3.5 text-emerald-500" />
@@ -1031,7 +1105,7 @@ export function AppShell({
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                  className="hidden h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground lg:inline-flex"
                   onClick={() => setAdminOpen(true)}
                   title={isAdmin ? "Admin & Security Drawer" : "Settings & Device Trust"}
                   aria-label={isAdmin ? "Open Admin & Security" : "Open Settings & Device Trust"}
@@ -1045,7 +1119,7 @@ export function AppShell({
                     <Button
                       variant="ghost"
                       size="icon"
-                      className="h-8 w-8 rounded-full border border-border/70 bg-secondary/50 text-foreground"
+                      className="h-10 w-10 shrink-0 rounded-full border border-border/70 bg-secondary/50 text-foreground sm:h-8 sm:w-8"
                       title="Account & Security"
                       aria-label="Account & Security menu"
                     >
@@ -1054,8 +1128,13 @@ export function AppShell({
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end" className="w-56">
                     <DropdownMenuLabel className="font-normal">
-                      <p className="truncate text-xs font-semibold text-foreground">{user.name || "Vault User"}</p>
-                      <p className={cn("truncate font-mono text-[11px] text-muted-foreground", privacyMode && "blur-[4px]")}>
+                      <p className="truncate text-xs font-semibold text-foreground" title={user.name || "Vault User"}>
+                        {user.name || "Vault User"}
+                      </p>
+                      <p
+                        className={cn("truncate font-mono text-[11px] text-muted-foreground", privacyMode && "blur-[4px]")}
+                        title={privacyMode ? undefined : user.email}
+                      >
                         {user.email}
                       </p>
                     </DropdownMenuLabel>
@@ -1094,20 +1173,50 @@ export function AppShell({
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                  className="h-10 w-10 shrink-0 text-muted-foreground hover:text-foreground sm:h-8 sm:w-8"
                   onClick={toggleTheme}
                   title="Toggle theme"
                   aria-label="Toggle theme"
                 >
                   {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
                 </Button>
-                <Button size="sm" variant="outline" asChild>
+                <Button size="sm" variant="outline" className="h-9 sm:h-8" asChild>
                   <Link href="/">Sign In</Link>
                 </Button>
               </>
             )}
           </div>
         </header>
+
+        {/* Debounced mobile/tablet offline & SSE reconnecting indicator */}
+        {user && showConnectionStrip && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="gs-bar-enter flex items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 py-1.5 pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] text-xs text-amber-800 dark:text-amber-300 lg:hidden"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-amber-500 motion-reduce:animate-none" />
+              <span className="truncate font-medium">
+                {!isOnline
+                  ? "Offline — waiting for Wi-Fi…"
+                  : `Reconnecting to ${selfNode?.name || "vault"}…`}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                if (typeof window !== "undefined") {
+                  window.dispatchEvent(new Event("online"));
+                }
+                void refreshPeers();
+              }}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-background/70 px-2.5 text-[11px] font-medium text-foreground transition-[background-color,transform] duration-150 ease-out-quint active:scale-[0.96]"
+            >
+              <RefreshCw className="h-3 w-3" /> Retry
+            </button>
+          </div>
+        )}
 
         <main className="mx-auto w-full max-w-5xl flex-1 py-6 pb-[calc(5.5rem+env(safe-area-inset-bottom,0px))] pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] lg:px-8 lg:py-8 lg:pb-8">
           {children}
@@ -1128,7 +1237,7 @@ export function AppShell({
                 key={item.href}
                 href={item.href}
                 className={cn(
-                  "relative flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-lg px-1 py-1.5 text-[11px] font-medium transition-[transform,color] duration-150 ease-out-quint active:scale-[0.94]",
+                  "relative flex min-h-[48px] select-none flex-col items-center justify-center gap-0.5 rounded-lg px-1 py-1.5 text-[11px] font-medium transition-[transform,color] duration-150 ease-out-quint active:scale-[0.94] [-webkit-touch-callout:none]",
                   active ? "text-foreground" : "text-muted-foreground"
                 )}
               >

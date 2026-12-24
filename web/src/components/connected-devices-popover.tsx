@@ -12,7 +12,7 @@ import {
   Tablet,
 } from "lucide-react";
 import { toast } from "sonner";
-import { useDevices } from "@/components/providers";
+import { useDevices, useSecurityUX } from "@/components/providers";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { api, ConnectedDevice } from "@/lib/api";
@@ -32,6 +32,7 @@ export function ConnectedDevicesPopover({
   onConnectPhone: () => void;
 }) {
   const { connectedDevices, selfDeviceId, refreshConnectedDevices } = useDevices();
+  const { privacyMode } = useSecurityUX();
   const router = useRouter();
   const [open, setOpen] = React.useState(false);
   const [sendingTo, setSendingTo] = React.useState<string | null>(null);
@@ -116,10 +117,14 @@ export function ConnectedDevicesPopover({
     return null;
   }
 
-  const label =
+  const desktopLabel =
     mobileCount === 1
       ? remoteDevices[0].device_name || "1 Device Connected"
       : `${mobileCount} Devices Connected`;
+  const mobileLabel =
+    mobileCount === 1
+      ? remoteDevices[0].device_name || "1 live"
+      : `${mobileCount} live`;
 
   return (
     <>
@@ -138,28 +143,35 @@ export function ConnectedDevicesPopover({
         <PopoverTrigger asChild>
           <button
             type="button"
-            className="inline-flex h-8 max-w-[190px] items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 text-xs font-medium text-emerald-700 transition-[background-color,transform] duration-150 ease-out-quint hover:bg-emerald-500/15 active:scale-[0.97] dark:text-emerald-400"
-            title="View live connected devices"
+            className="inline-flex h-9 min-w-0 max-w-[108px] items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 text-xs font-medium text-emerald-700 transition-[background-color,transform] duration-150 ease-out-quint hover:bg-emerald-500/15 active:scale-[0.97] dark:text-emerald-400 sm:h-8 sm:max-w-[190px]"
+            title={privacyMode ? "View live connected devices" : desktopLabel}
           >
             <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
-            <span className="truncate">{label}</span>
+            <span className="truncate sm:hidden">{mobileLabel}</span>
+            <span className="hidden truncate sm:inline">{desktopLabel}</span>
           </button>
         </PopoverTrigger>
-        <PopoverContent align="end" className="w-80 space-y-3 p-3.5">
+        <PopoverContent
+          align="end"
+          collisionPadding={12}
+          className="w-[min(20rem,calc(100vw-1.5rem))] space-y-3 p-3.5"
+        >
           <div className="flex items-center justify-between gap-2">
             <div>
               <p className="text-xs font-semibold text-foreground">Connected Devices</p>
               <p className="text-[11px] text-muted-foreground">Live SSE sessions signed into your vault</p>
             </div>
-            <span className="font-mono text-[11px] text-emerald-600 tabular-nums dark:text-emerald-400">
+            <span className="shrink-0 font-mono text-[11px] text-emerald-600 tabular-nums dark:text-emerald-400">
               {mobileCount} live
             </span>
           </div>
 
-          <div className="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/80 bg-background/50">
+          <div className="max-h-[min(22rem,52dvh)] divide-y divide-border/60 overflow-y-auto overscroll-contain rounded-lg border border-border/80 bg-background/50">
             {remoteDevices.map((dev) => {
               const devId = dev.device_id || dev.id || "";
               const isBusy = busyId === devId || sendingTo === devId;
+              const deviceName = dev.device_name || "Connected Device";
+              const metaText = `${dev.platform}${dev.ip ? ` · ${dev.ip}` : ""}`;
               return (
                 <div key={devId} className="space-y-2 p-2.5">
                   <div className="flex items-center justify-between gap-2">
@@ -168,22 +180,30 @@ export function ConnectedDevicesPopover({
                         <DeviceIcon platform={dev.platform} className="h-3.5 w-3.5" />
                       </span>
                       <div className="min-w-0">
-                        <p className="flex items-center gap-1.5 truncate text-xs font-medium text-foreground">
+                        <p
+                          className="flex items-center gap-1.5 truncate text-xs font-medium text-foreground"
+                          title={privacyMode ? undefined : deviceName}
+                        >
                           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
-                          <span className="truncate">{dev.device_name || "Connected Device"}</span>
+                          <span className="truncate">{deviceName}</span>
                         </p>
-                        <p className="truncate font-mono text-[10px] text-muted-foreground">
-                          {dev.platform}
-                          {dev.ip ? ` · ${dev.ip}` : ""}
+                        <p
+                          className={cn(
+                            "truncate font-mono text-[10px] text-muted-foreground",
+                            privacyMode && dev.ip && "blur-[4px]"
+                          )}
+                          title={privacyMode ? undefined : metaText}
+                        >
+                          {metaText}
                         </p>
                       </div>
                     </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex items-center gap-1.5">
                     <Button
                       size="sm"
                       variant="secondary"
-                      className="h-7 flex-1 gap-1 px-2 text-[11px]"
+                      className="h-9 flex-1 gap-1 px-2.5 text-xs sm:h-7 sm:px-2 sm:text-[11px]"
                       disabled={isBusy}
                       onClick={() => triggerSendFile(dev)}
                     >
@@ -192,7 +212,7 @@ export function ConnectedDevicesPopover({
                     <Button
                       size="sm"
                       variant="outline"
-                      className="h-7 gap-1 px-2 text-[11px]"
+                      className="h-9 gap-1 px-2.5 text-xs sm:h-7 sm:px-2 sm:text-[11px]"
                       onClick={() => {
                         setOpen(false);
                         router.push("/clipboard");
@@ -200,16 +220,17 @@ export function ConnectedDevicesPopover({
                     >
                       <Clipboard className="h-3 w-3" /> Clipboard
                     </Button>
+                    <span className="mx-0.5 h-5 w-px shrink-0 bg-border/70 sm:h-4" aria-hidden="true" />
                     <Button
                       size="sm"
                       variant="ghost"
                       className={cn(
-                        "h-7 w-7 px-0 text-muted-foreground hover:text-destructive",
+                        "h-9 w-9 shrink-0 px-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive sm:h-7 sm:w-7",
                         busyId === devId && "opacity-50"
                       )}
                       disabled={isBusy}
-                      title="Sign out this device"
-                      aria-label={`Sign out ${dev.device_name}`}
+                      title={privacyMode ? "Sign out this device" : `Sign out ${deviceName}`}
+                      aria-label={`Sign out ${deviceName}`}
                       onClick={() => void handleSignOutDevice(dev)}
                     >
                       <LogOut className="h-3.5 w-3.5" />
@@ -223,7 +244,7 @@ export function ConnectedDevicesPopover({
           <Button
             size="sm"
             variant="outline"
-            className="w-full gap-1.5 text-xs"
+            className="h-9 w-full gap-1.5 text-xs sm:h-8"
             onClick={() => {
               setOpen(false);
               onConnectPhone();

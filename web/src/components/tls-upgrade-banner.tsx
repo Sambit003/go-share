@@ -20,11 +20,6 @@ function resolveTrustHref(trustUrl?: string): string {
   return "/trust";
 }
 
-function isMobileUA(): boolean {
-  if (typeof navigator === "undefined") return false;
-  return /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || "");
-}
-
 /**
  * Dismissible, non-blocking post-transfer Dual-CA HTTPS upgrade card.
  * Shown after completing a --quick / plain-HTTP transfer or when browsing over HTTP.
@@ -40,17 +35,34 @@ export function TlsUpgradeBanner({
 }) {
   const [dismissed, setDismissed] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
-  const [mobile, setMobile] = React.useState(false);
+  const [isCoarsePointer, setIsCoarsePointer] = React.useState(false);
 
   React.useEffect(() => {
-    setMobile(isMobileUA());
-    if (!forceShow && typeof window !== "undefined") {
-      try {
-        if (sessionStorage.getItem(DISMISS_KEY) === "1") {
-          setDismissed(true);
+    if (typeof window !== "undefined") {
+      if (typeof window.matchMedia === "function") {
+        const mq = window.matchMedia("(pointer: coarse)");
+        setIsCoarsePointer(mq.matches);
+        const onChange = (e: MediaQueryListEvent) => setIsCoarsePointer(e.matches);
+        mq.addEventListener?.("change", onChange);
+        if (!forceShow) {
+          try {
+            if (sessionStorage.getItem(DISMISS_KEY) === "1") {
+              setDismissed(true);
+            }
+          } catch {
+            // ignore
+          }
         }
-      } catch {
-        // ignore
+        return () => mq.removeEventListener?.("change", onChange);
+      }
+      if (!forceShow) {
+        try {
+          if (sessionStorage.getItem(DISMISS_KEY) === "1") {
+            setDismissed(true);
+          }
+        } catch {
+          // ignore
+        }
       }
     }
   }, [forceShow]);
@@ -88,12 +100,12 @@ export function TlsUpgradeBanner({
         type="button"
         onClick={handleDismiss}
         aria-label="Dismiss HTTPS upgrade suggestion"
-        className="absolute right-3 top-3 rounded-md p-1 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+        className="absolute right-2 top-2 flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary hover:text-foreground active:scale-[0.95]"
       >
         <X className="h-3.5 w-3.5" />
       </button>
 
-      <div className="flex items-start gap-3 pr-6">
+      <div className="flex items-start gap-3 pr-8">
         <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
           <ShieldCheck className="h-4 w-4" />
         </div>
@@ -106,17 +118,25 @@ export function TlsUpgradeBanner({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 pt-0.5">
-            <Button size="sm" className="h-7 gap-1.5 text-xs" asChild>
+            <Button size="sm" className="h-9 gap-1.5 text-xs sm:h-7" asChild>
               <a href={href}>
-                <Lock className="h-3 w-3" /> {mobile ? "Install Phone Profile (/trust)" : "Enable HTTPS Trust"}
+                <Lock className="h-3 w-3" />
+                {isCoarsePointer ? (
+                  <span>Install Phone Profile (/trust)</span>
+                ) : (
+                  <>
+                    <span className="sm:hidden">Install Phone Profile (/trust)</span>
+                    <span className="hidden sm:inline">Enable HTTPS Trust</span>
+                  </>
+                )}
               </a>
             </Button>
-            {!mobile && (
+            {!isCoarsePointer && (
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-7 gap-1.5 font-mono text-[11px]"
+                className="hidden h-9 gap-1.5 font-mono text-[11px] sm:inline-flex sm:h-7"
                 onClick={() => void handleCopyCLI()}
               >
                 {copied ? <Check className="gs-check-pop h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
@@ -165,7 +185,7 @@ export function SecureContextPrompt({
                 "Browsers only unlock camera, Web Crypto, and clipboard access on a trusted HTTPS origin. Trust this server's local Root CA once to enable it."}
             </p>
           </div>
-          <Button size="sm" className="h-8 gap-1.5 text-xs" asChild>
+          <Button size="sm" className="h-9 gap-1.5 text-xs sm:h-8" asChild>
             <a href={href}>
               <ShieldCheck className="h-3.5 w-3.5" /> Enable HTTPS Trust
             </a>

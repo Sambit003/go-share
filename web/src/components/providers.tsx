@@ -9,6 +9,7 @@ import { clearThumbnailCache } from "@/components/file-thumbnail";
 import { SudoConfirmDialog, SudoPromptState } from "@/components/security-dialogs";
 import {
   api,
+  APIError,
   clearTokens,
   ConnectedDevice,
   EncryptionMode,
@@ -657,15 +658,18 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
             return;
           } catch (err) {
             if (!active) return;
-            const msg =
-              err instanceof Error && err.message
-                ? err.message
-                : "QR expired — scan again on laptop";
-            setMobileClaimError(
-              msg.toLowerCase().includes("expired") || msg.toLowerCase().includes("invalid") || msg.toLowerCase().includes("used")
-                ? "QR expired — scan again on laptop"
-                : msg
-            );
+            const expiredMsg = "QR code expired or already used — scan a fresh code on your laptop";
+            const isExpiredStatus =
+              err instanceof APIError && (err.status === 401 || err.status === 404 || err.status === 410);
+            const rawMsg = err instanceof Error && err.message ? err.message : "";
+            const lower = rawMsg.toLowerCase();
+            const isExpiredText =
+              !rawMsg ||
+              lower.includes("authentication") ||
+              lower.includes("expired") ||
+              lower.includes("invalid") ||
+              lower.includes("used");
+            setMobileClaimError(isExpiredStatus || isExpiredText ? expiredMsg : rawMsg);
           }
         }
       }
@@ -1308,7 +1312,7 @@ function ThemedToaster() {
     <Toaster
       theme={theme}
       richColors
-      position="bottom-left"
+      position="bottom-right"
       mobileOffset={{
         bottom: "calc(4.75rem + env(safe-area-inset-bottom, 0px))",
         left: 16,

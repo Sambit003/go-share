@@ -213,13 +213,26 @@ func TestTrustOnboardingUserAgentAndOptions(t *testing.T) {
 		"callout-amber",
 		"Certificate Trust Settings",
 		"Verify Padlock &amp; Open Go-Share",
+		`<span id="verify-step-num" class="num">4</span>Verify Trust`,
+		`<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f3f1ec">`,
+		`<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#09090b">`,
+		`--bg:#f3f1ec`,
+		`--card:#0e0f12`,
+		`--soft:#14171c`,
+		`fill="#10b981"`,
+		`env(safe-area-inset-top,0px)`,
+		`-webkit-tap-highlight-color:transparent`,
+		`overscroll-behavior:none`,
 		"/?mobile_login=1",
 		"window.location.hash",
-		"Just sending one file? <a href=\"http://192.168.1.20:8080/quick?s=abc123\">Skip CA install and use Quick Drop &rarr;</a>",
+		"Just sending one file? <a href=\"http://192.168.1.20:8080/quick?s=abc123\">Skip CA install and use Quick&nbsp;Drop&nbsp;&rarr;</a>",
 	} {
 		if !strings.Contains(bodyIOS, want) {
 			t.Errorf("iOS Safari /trust missing expected snippet %q", want)
 		}
+	}
+	if strings.Contains(bodyIOS, "transition:all") {
+		t.Error("/trust HTML must not use transition:all")
 	}
 	if strings.Contains(bodyIOS, "Open this link in Safari") {
 		t.Error("iOS Safari should not render non-Safari warning banner")
@@ -240,10 +253,14 @@ func TestTrustOnboardingUserAgentAndOptions(t *testing.T) {
 		`data-next="portal"`,
 		"Open this link in Safari",
 		`data-copy-current-url="1"`,
+		`class="steps steps-dimmed"`,
 	} {
 		if !strings.Contains(bodyCriOS, want) {
 			t.Errorf("iOS CriOS /trust missing expected snippet %q", want)
 		}
+	}
+	if strings.Index(bodyCriOS, "safari-banner") > strings.Index(bodyCriOS, `class="steps steps-dimmed"`) {
+		t.Error("iOS non-Safari banner must appear above the iOS steps")
 	}
 
 	// 4. Android renders active Android 2-step card with primary /ca.der, fallback /ca.crt, and Settings search hint
@@ -261,6 +278,7 @@ func TestTrustOnboardingUserAgentAndOptions(t *testing.T) {
 		`data-active-tab="android"`,
 		`<section data-panel="android">`,
 		`<section data-panel="ios" hidden>`,
+		`<span id="verify-step-num" class="num">3</span>Verify Trust`,
 		`href="/ca.der"`,
 		`href="/ca.crt"`,
 		"CA certificate",
@@ -285,6 +303,7 @@ func TestTrustOnboardingUserAgentAndOptions(t *testing.T) {
 	for _, want := range []string{
 		`data-platform="macos"`,
 		`<section data-panel="macos">`,
+		`<span id="verify-step-num" class="num">2</span>Verify Trust`,
 		"go-share trust-ca",
 		`<div class="qr-svg"><svg`,
 		"http://192.168.1.20:8080/trust",

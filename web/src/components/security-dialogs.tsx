@@ -14,6 +14,36 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { APIError } from "@/lib/api";
+import { cn } from "@/lib/utils";
+
+export const PasswordInput = React.forwardRef<
+  HTMLInputElement,
+  Omit<React.ComponentProps<"input">, "type">
+>(({ className, disabled, ...props }, ref) => {
+  const [showPass, setShowPass] = React.useState(false);
+  return (
+    <div className="relative">
+      <Input
+        ref={ref}
+        type={showPass ? "text" : "password"}
+        disabled={disabled}
+        className={cn("pr-11", className)}
+        {...props}
+      />
+      <button
+        type="button"
+        tabIndex={-1}
+        disabled={disabled}
+        onClick={() => setShowPass((v) => !v)}
+        aria-label={showPass ? "Hide password" : "Show password"}
+        className="absolute right-1 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground transition-[color,transform] duration-150 ease-out-quint hover:text-foreground active:scale-95 disabled:pointer-events-none disabled:opacity-50"
+      >
+        {showPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+      </button>
+    </div>
+  );
+});
+PasswordInput.displayName = "PasswordInput";
 
 export interface SudoPromptState {
   open: boolean;
@@ -91,7 +121,9 @@ export function SudoConfirmDialog({
 
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
           {userEmail && (
-            <p className="truncate font-mono text-[11px] text-muted-foreground">Account: {userEmail}</p>
+            <p className="truncate font-mono text-[11px] text-muted-foreground" title={userEmail}>
+              Account: {userEmail}
+            </p>
           )}
           <div className="relative">
             <Input
@@ -104,7 +136,7 @@ export function SudoConfirmDialog({
                 setPassword(e.target.value);
                 if (error) setError("");
               }}
-              className="pr-10"
+              className="pr-11"
               disabled={busy}
             />
             <button
@@ -112,7 +144,7 @@ export function SudoConfirmDialog({
               tabIndex={-1}
               onClick={() => setShowPass((v) => !v)}
               aria-label={showPass ? "Hide password" : "Show password"}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              className="absolute right-1 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground transition-[color,transform] duration-150 ease-out-quint hover:text-foreground active:scale-95"
             >
               {showPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
             </button>
@@ -179,7 +211,7 @@ export function VaultLockScreen({
       role="dialog"
       aria-modal="true"
       aria-label="Vault Locked"
-      className="fixed inset-0 z-50 flex min-h-[100dvh] flex-col items-center justify-center bg-background/95 px-4 backdrop-blur-xl"
+      className="fixed inset-0 z-50 flex min-h-[100dvh] flex-col items-center justify-center bg-background/95 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[calc(1.5rem+env(safe-area-inset-top,0px))] backdrop-blur-xl"
     >
       <div className="w-full max-w-[360px] space-y-6">
         <div className="flex flex-col items-center text-center">
@@ -189,8 +221,11 @@ export function VaultLockScreen({
               <Lock className="h-3 w-3" />
             </span>
           </div>
-          <h1 className="mt-5 text-2xl font-semibold tracking-[-0.03em]">Vault Locked</h1>
-          <p className="mt-1.5 max-w-full truncate text-xs text-muted-foreground">
+          <h1 className="mt-5 font-display text-2xl font-semibold tracking-[-0.035em]">Vault Locked</h1>
+          <p
+            className="mt-1.5 max-w-full truncate text-xs text-muted-foreground"
+            title={`${userEmail}${nodeName ? ` · ${nodeName}` : ""}`}
+          >
             {userEmail}
             {nodeName ? ` · ${nodeName}` : ""}
           </p>
@@ -209,7 +244,7 @@ export function VaultLockScreen({
                 setPassword(e.target.value);
                 if (error) setError("");
               }}
-              className="pr-10"
+              className="pr-11"
               disabled={busy}
             />
             <button
@@ -217,7 +252,7 @@ export function VaultLockScreen({
               tabIndex={-1}
               onClick={() => setShowPass((v) => !v)}
               aria-label={showPass ? "Hide password" : "Show password"}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              className="absolute right-1 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground transition-[color,transform] duration-150 ease-out-quint hover:text-foreground active:scale-95"
             >
               {showPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
             </button>
