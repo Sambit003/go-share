@@ -28,6 +28,7 @@ import {
   RotateCcw,
   Send,
   Settings2,
+  ShieldCheck,
   SlidersHorizontal,
   Trash2,
   UploadCloud,
@@ -1006,11 +1007,11 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
 
       {/* PIN Input or Verified Sticky PIN Banner */}
       {pinInfo ? (
-        <div className="gs-bar-enter space-y-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/5 px-4 py-3">
+        <div className="gs-bar-enter space-y-2.5 rounded-xl border border-signal/30 bg-signal/10 px-4 py-3">
           <div className="flex flex-wrap items-start justify-between gap-2.5">
             <div className="min-w-0 flex-1 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-signal-ink" />
                 <span className="min-w-0 break-words text-sm font-semibold text-foreground [overflow-wrap:anywhere]">
                   Drop to {pinInfo.host_name || "Go-Share"}
                 </span>
@@ -1043,7 +1044,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
           </div>
 
           {/* Optional Sender Metadata tucked below verified banner */}
-          <div className="border-t border-emerald-500/15 pt-2">
+          <div className="border-t border-signal/20 pt-2">
             <button
               type="button"
               onClick={() => setShowSenderMeta((v) => !v)}
@@ -1086,7 +1087,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
         <div className="space-y-3 rounded-xl border border-border/80 bg-card p-5">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="min-w-0 flex-1">
-              <h2 className="text-sm font-semibold tracking-tight">Enter 6-Digit Inbox PIN</h2>
+              <h2 className="font-display text-sm font-semibold tracking-tight">Enter 6-Digit Inbox PIN</h2>
               <p className="mt-0.5 text-xs text-muted-foreground">
                 Scan a Quick-Drop QR or enter the recipient&apos;s PIN — paste works with spaces or dots.
               </p>
@@ -1109,7 +1110,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
               enterKeyHint="done"
               placeholder="123 · 456"
               aria-label="6-digit inbox PIN"
-              className="h-14 pl-[0.18em] pr-11 text-center font-mono text-2xl tracking-[0.18em] tabular-nums"
+              className="h-14 pl-[0.18em] pr-11 text-center font-pixel text-2xl font-semibold tracking-[0.18em] tabular-nums"
               value={formatPinDisplay(guestPin)}
               onChange={(e) => handlePinRawInput(e.target.value)}
               onPaste={(e) => {
@@ -1193,7 +1194,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
               "flex flex-col items-center justify-center rounded-xl border border-dashed bg-card px-5 py-8 text-center transition-[border-color,background-color,opacity,transform] duration-150 ease-out-quint",
               canDropFiles
                 ? dropActive
-                  ? "cursor-pointer border-emerald-500 bg-emerald-500/10"
+                  ? "cursor-pointer border-signal bg-signal/10"
                   : "cursor-pointer border-border hover:border-foreground/40 active:scale-[0.99]"
                 : "cursor-not-allowed border-border/60 opacity-60"
             )}
@@ -1298,7 +1299,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                           )}
                         </div>
                         <div className="flex shrink-0 items-center gap-1">
-                          {item.status === "done" && <CheckCircle2 className="h-4 w-4 text-emerald-500" />}
+                          {item.status === "done" && <CheckCircle2 className="h-4 w-4 text-signal-ink" />}
                           {(item.status === "error" || item.status === "cancelled") && (
                             <Button
                               type="button"
@@ -1339,7 +1340,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                         </>
                       )}
                       {item.status === "done" && (
-                        <p className="font-mono text-[10px] text-emerald-600 tabular-nums dark:text-emerald-400">
+                        <p className="font-mono text-[10px] text-signal-ink tabular-nums">
                           Delivered · {formatBytes(item.file.size)}
                         </p>
                       )}
@@ -1403,7 +1404,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                       <p className="min-w-0 flex-1 break-words text-foreground [overflow-wrap:anywhere]">
                         {note.preview}
                       </p>
-                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-signal-ink" />
                     </div>
                     <p className="font-mono text-[10px] text-muted-foreground tabular-nums">
                       Delivered · {formatBytes(note.bytes)}
@@ -1424,7 +1425,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
     <div className="space-y-3.5 rounded-xl border border-border/80 bg-card p-4 sm:p-5">
       <div className="space-y-1">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold tracking-tight">Open a Receiving PIN Inbox</h2>
+          <h2 className="font-display text-sm font-semibold tracking-tight">Open a Receiving PIN Inbox</h2>
           {setupStatus?.wan_mode === "guest-funnel" && (
             <Badge variant="warning" className="gap-1">
               <Globe className="h-3 w-3" />
@@ -1571,7 +1572,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
         <>
           {/* Promoted Active PIN + QR Stage ABOVE the creation form once open */}
           {createdSession?.pin && (
-            <div className="gs-bar-enter flex flex-col items-center gap-4 rounded-xl border border-emerald-500/30 bg-card p-5 text-center">
+            <div className="gs-bar-enter flex flex-col items-center gap-4 rounded-xl border border-signal/30 bg-card p-5 text-center">
               <div className="flex w-full min-w-0 items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                   <Badge
@@ -1640,7 +1641,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
               )}
 
               {createdQRSrc && (
-                <div className="relative rounded-2xl bg-white p-3.5 shadow-sm ring-1 ring-border/20">
+                <div className="relative rounded-xl border border-border bg-white p-3.5">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src={createdQRSrc}
@@ -1655,7 +1656,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                       type="button"
                       disabled={privacyMode}
                       onClick={() => setPinRevealed(true)}
-                      className="absolute inset-0 flex flex-col items-center justify-center gap-1 rounded-2xl bg-background/60 text-xs font-medium text-foreground backdrop-blur-[2px] disabled:cursor-not-allowed"
+                      className="absolute inset-0 flex flex-col items-center justify-center gap-1 rounded-xl bg-background/60 text-xs font-medium text-foreground backdrop-blur-[2px] disabled:cursor-not-allowed"
                     >
                       <Eye className="h-4 w-4" />
                       <span>{privacyMode ? "Masked" : "Reveal QR"}</span>
@@ -1665,7 +1666,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
               )}
 
               <div className="w-full space-y-2.5">
-                <p className="pl-[0.14em] text-center font-mono text-3xl font-semibold tracking-[0.14em] text-foreground tabular-nums">
+                <p className="pl-[0.14em] text-center font-pixel text-3xl font-semibold tracking-[0.14em] text-foreground tabular-nums">
                   {pinRevealed && !privacyMode ? formatPinDisplay(createdSession.pin) : "••• · •••"}
                 </p>
 
@@ -1675,14 +1676,14 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                     variant="secondary"
                     className={cn(
                       "h-10 gap-1.5 px-3.5 text-xs transition-[border-color,color,transform] duration-150 sm:h-9",
-                      copiedKey === "pin" && "border border-emerald-500/40 text-emerald-700 dark:text-emerald-300"
+                      copiedKey === "pin" && "border border-signal/40 text-signal-ink"
                     )}
                     onClick={() =>
                       void copyValue("pin", createdSession.pin!, `Copied PIN ${formatPinDisplay(createdSession.pin!)}`)
                     }
                   >
                     {copiedKey === "pin" ? (
-                      <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                      <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
                     ) : (
                       <Copy className="h-3.5 w-3.5" />
                     )}
@@ -1694,12 +1695,12 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                       variant="outline"
                       className={cn(
                         "h-10 gap-1.5 px-3.5 text-xs transition-[border-color,color,transform] duration-150 sm:h-9",
-                        copiedKey === "link" && "border-emerald-500/40 text-emerald-700 dark:text-emerald-300"
+                        copiedKey === "link" && "border-signal/40 text-signal-ink"
                       )}
                       onClick={() => void copyValue("link", createdDropURL, "Copied Quick-Drop link")}
                     >
                       {copiedKey === "link" ? (
-                        <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                        <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
                       ) : (
                         <Link2 className="h-3.5 w-3.5" />
                       )}
@@ -1740,12 +1741,11 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
           {(liveReceived.length > 0 || uploadingHint) && (
             <div className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                  Live Received Files ({liveReceived.length})
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  Received Files ({liveReceived.length})
                 </h3>
                 {uploadingHint && (
-                  <span className="inline-flex items-center gap-1.5 text-xs text-emerald-600 dark:text-emerald-400">
+                  <span className="inline-flex items-center gap-1.5 text-xs text-signal-ink">
                     <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none" /> {uploadingHint}
                   </span>
                 )}
@@ -1916,7 +1916,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                             onClick={() => void copyValue(`sess-${s.id}`, s.drop_url!, "Copied inbox link")}
                           >
                             {copiedKey === `sess-${s.id}` ? (
-                              <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                              <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
                             ) : (
                               <Link2 className="h-3.5 w-3.5" />
                             )}
@@ -1970,7 +1970,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
         {!singleFocusGuest && (
           <Button variant="outline" size="sm" className="h-9 shrink-0 gap-1.5 sm:h-8" asChild>
             <Link href="/room">
-              <Radio className="h-3.5 w-3.5 text-emerald-500" /> Live Room
+              <Radio className="h-3.5 w-3.5 text-muted-foreground" /> Live Room
             </Link>
           </Button>
         )}
@@ -1986,10 +1986,10 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
               type="button"
               onClick={() => setActiveTab("receive")}
               className={cn(
-                "min-h-[38px] flex-1 rounded-lg py-2 text-center text-xs font-semibold transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
+                "min-h-[38px] flex-1 rounded-lg border py-2 text-center text-xs font-semibold transition-[background-color,border-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
                 activeTab === "receive"
-                  ? "bg-background text-foreground shadow-sm"
-                  : "text-muted-foreground hover:text-foreground"
+                  ? "border-border/80 bg-background text-foreground"
+                  : "border-transparent text-muted-foreground hover:text-foreground"
               )}
             >
               Receive (My Inbox)
@@ -1998,10 +1998,10 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
               type="button"
               onClick={() => setActiveTab("send")}
               className={cn(
-                "min-h-[38px] flex-1 rounded-lg py-2 text-center text-xs font-semibold transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
+                "min-h-[38px] flex-1 rounded-lg border py-2 text-center text-xs font-semibold transition-[background-color,border-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
                 activeTab === "send"
-                  ? "bg-background text-foreground shadow-sm"
-                  : "text-muted-foreground hover:text-foreground"
+                  ? "border-border/80 bg-background text-foreground"
+                  : "border-transparent text-muted-foreground hover:text-foreground"
               )}
             >
               Send to PIN
@@ -2016,12 +2016,12 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
           {/* Admin LocalSend v2 Interop Status Pill / Quick Enable Card */}
           {user && isAdmin && localSendStatus && (
             localSendStatus.enabled ? (
-              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-3.5 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border/80 bg-card px-3.5 py-2.5 text-xs">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <span
+                  <Radio
                     className={cn(
-                      "h-2 w-2 shrink-0 rounded-full",
-                      localSendStatus.running ? "bg-emerald-500" : "bg-amber-500"
+                      "h-3.5 w-3.5 shrink-0",
+                      localSendStatus.running ? "text-muted-foreground" : "text-amber-500"
                     )}
                   />
                   <span className="min-w-0 leading-snug text-foreground">

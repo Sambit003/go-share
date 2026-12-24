@@ -385,7 +385,7 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
             onClick={handleCopy}
             title={isMasked ? "Copy without revealing" : isImage ? "Copy image to OS clipboard" : "Copy"}
           >
-            {copied ? <Check className="gs-check-pop h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+            {copied ? <Check className="gs-check-pop h-3 w-3 text-signal-ink" /> : <Copy className="h-3 w-3" />}
             <span>{copied ? "Copied" : isImage ? "Copy Image" : "Copy"}</span>
           </Button>
           {!privacyMode && (
@@ -482,7 +482,7 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
                   />
                   <span
                     aria-hidden="true"
-                    className="pointer-events-none absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-md border border-border/60 bg-background/85 px-2 py-1 text-[11px] font-medium text-foreground opacity-0 shadow-sm backdrop-blur-sm transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100"
+                    className="pointer-events-none absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-md border border-border/60 bg-background/85 px-2 py-1 text-[11px] font-medium text-foreground opacity-0 backdrop-blur-sm transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100"
                   >
                     <ZoomIn className="h-3 w-3" /> Zoom
                   </span>
@@ -1188,10 +1188,10 @@ function ClipboardWorkspace() {
       {dragActive && (
         <div
           aria-live="polite"
-          className="gs-bar-enter pointer-events-none fixed inset-4 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-emerald-500/80 bg-background/85 backdrop-blur-sm"
+          className="gs-bar-enter pointer-events-none fixed inset-4 z-40 flex items-center justify-center rounded-xl border-2 border-dashed border-signal bg-background/85 backdrop-blur-sm"
         >
           <div className="flex flex-col items-center gap-2 px-6 text-center">
-            <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-500">
+            <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-signal/30 bg-signal/10 text-signal-ink">
               <ImagePlus className="h-6 w-6" />
             </div>
             <p className="font-display text-base font-semibold tracking-tight text-foreground">
@@ -1219,7 +1219,7 @@ function ClipboardWorkspace() {
         <div className="min-w-0">
           <h1 className="font-display text-2xl font-semibold tracking-[-0.035em]">Universal Clipboard</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            AES-256-GCM volatile RAM ring · text &amp; screenshots · password-manager safe · mesh-wide wipe
+            Volatile AES-256-GCM RAM clipboard for text and screenshots.
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -1227,7 +1227,7 @@ function ClipboardWorkspace() {
             <Smartphone className="h-3.5 w-3.5" /> Mobile Shortcuts
           </Button>
           <span className="hidden items-center gap-1.5 text-xs text-muted-foreground sm:inline-flex">
-            <Lock className="h-3.5 w-3.5 text-emerald-500" /> Zero-Disk RAM
+            <Lock className="h-3.5 w-3.5 text-muted-foreground" /> Zero-Disk RAM
           </span>
         </div>
       </div>
@@ -1249,16 +1249,8 @@ function ClipboardWorkspace() {
               <Monitor className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-medium text-foreground">
-                  <span className="inline-flex min-w-0 max-w-full items-center gap-2">
-                    <span
-                      className={cn(
-                        "h-2 w-2 shrink-0 rounded-full",
-                        bridgeActive ? "bg-emerald-500" : "bg-muted-foreground/40"
-                      )}
-                    />
-                    <span className="truncate" title={`OS Auto-Sync · ${bridge.adapter}`}>
-                      OS Auto-Sync · {bridge.adapter}
-                    </span>
+                  <span className="min-w-0 max-w-full truncate" title={`OS Auto-Sync · ${bridge.adapter}`}>
+                    OS Auto-Sync · {bridge.adapter}
                   </span>
                   {bridgeActive && (
                     <Tooltip>
@@ -1336,7 +1328,7 @@ function ClipboardWorkspace() {
       <div
         className={cn(
           "overflow-hidden rounded-xl border bg-card transition-colors",
-          dragActive ? "border-emerald-500/80 ring-1 ring-emerald-500/30" : "border-border/80"
+          dragActive ? "border-signal ring-1 ring-signal/30" : "border-border/80"
         )}
       >
         {stagedImage ? (
@@ -1467,7 +1459,7 @@ function ClipboardWorkspace() {
       {/* Encrypted RAM History Ring */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold tracking-tight">
+          <h2 className="font-display text-sm font-semibold tracking-tight">
             RAM History Ring{" "}
             <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">
               {history.length} / 20
@@ -1530,7 +1522,7 @@ function ClipboardWorkspace() {
             <>
               <DialogHeader className="min-w-0 pr-8">
                 <DialogTitle className="flex flex-wrap items-center gap-2 text-base">
-                  <ImageIcon className="h-4 w-4 shrink-0 text-emerald-500" />
+                  <ImageIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
                   <span>Encrypted RAM Screenshot</span>
                   <Badge
                     variant="outline"
@@ -1576,11 +1568,14 @@ function ClipboardWorkspace() {
                   type="button"
                   variant="default"
                   size="sm"
-                  className="h-9 min-w-[116px] justify-center gap-1.5 sm:h-8"
+                  className={cn(
+                    "h-9 min-w-[116px] justify-center gap-1.5 sm:h-8",
+                    lightboxCopied && "bg-signal text-signal-foreground hover:bg-signal/90"
+                  )}
                   onClick={handleLightboxCopy}
                 >
                   {lightboxCopied ? (
-                    <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-400" />
+                    <Check className="gs-check-pop h-3.5 w-3.5" />
                   ) : (
                     <Copy className="h-3.5 w-3.5" />
                   )}

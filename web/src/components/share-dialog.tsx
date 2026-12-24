@@ -613,7 +613,7 @@ export const ShareDialog = React.memo(function ShareDialog({
             }}
             className="inline-flex min-h-[28px] items-center gap-1 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground"
           >
-            <Sparkles className="h-3 w-3 text-emerald-500" /> Generate
+            <Sparkles className="h-3 w-3 text-muted-foreground" /> Generate
           </button>
         </div>
         <div className="relative">
@@ -680,7 +680,7 @@ export const ShareDialog = React.memo(function ShareDialog({
           <TabsContent value="links" className="space-y-4">
             {/* Promoted Created Link + QR Card ABOVE creation form */}
             {shareURL && (
-              <div className="gs-bar-enter flex flex-col items-center gap-3 rounded-xl border border-emerald-500/25 bg-muted/30 p-4">
+              <div className="gs-bar-enter flex flex-col items-center gap-3 rounded-xl border border-signal/30 bg-muted/30 p-4">
                 <div className="flex w-full min-w-0 items-center justify-between gap-2">
                   <Badge
                     variant={
@@ -727,7 +727,7 @@ export const ShareDialog = React.memo(function ShareDialog({
                 )}
 
                 {createdToken && (
-                  <div className="relative rounded-xl bg-white p-3 shadow-sm ring-1 ring-border/20">
+                  <div className="relative rounded-xl border border-border bg-white p-3">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
                       src={`/api/v1/s/${encodeURIComponent(createdToken)}/qr`}
@@ -761,7 +761,7 @@ export const ShareDialog = React.memo(function ShareDialog({
                     variant="default"
                     className={cn(
                       "h-10 shrink-0 gap-1.5 px-3.5 text-xs transition-[background-color,color,transform] duration-150 sm:h-9",
-                      copiedId === "created" && "bg-emerald-600 text-white hover:bg-emerald-600"
+                      copiedId === "created" && "bg-signal text-signal-foreground hover:bg-signal/90"
                     )}
                     onClick={() => void copyValue("created", shareURL, "Share URL copied")}
                   >
@@ -777,7 +777,7 @@ export const ShareDialog = React.memo(function ShareDialog({
                 {createdPassword && (
                   <div className="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-background/70 px-3 py-2 text-xs">
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <KeyRound className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                      <KeyRound className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                       <span className="text-muted-foreground">Password:</span>
                       <span className="truncate font-mono font-medium text-foreground">
                         {linkRevealed && !privacyMode ? createdPassword : "••••••••"}
@@ -797,7 +797,7 @@ export const ShareDialog = React.memo(function ShareDialog({
                       }
                     >
                       {copiedId === "created-both" ? (
-                        <Check className="gs-check-pop h-3 w-3 text-emerald-500" />
+                        <Check className="gs-check-pop h-3 w-3 text-signal-ink" />
                       ) : (
                         <Copy className="h-3 w-3" />
                       )}
@@ -879,7 +879,7 @@ export const ShareDialog = React.memo(function ShareDialog({
                                 aria-label={`Copy link ${l.id.slice(0, 8)}`}
                               >
                                 {copiedId === l.id ? (
-                                  <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                                  <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
                                 ) : (
                                   <Copy className="h-3.5 w-3.5" />
                                 )}
@@ -963,7 +963,7 @@ export const ShareDialog = React.memo(function ShareDialog({
                       title="Copy SHA-384"
                     >
                       {copiedId === "manifest-sha" ? (
-                        <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                        <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
                       ) : (
                         <Copy className="h-3.5 w-3.5" />
                       )}

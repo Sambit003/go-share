@@ -447,7 +447,7 @@ export default function PublicSharePage() {
           <BrandWordmark size={26} />
         </div>
 
-        <div className="overflow-hidden rounded-2xl border border-border/80 bg-card shadow-sm">
+        <div className="overflow-hidden rounded-xl border border-border bg-card">
           {errorState ? (
             <div className="flex flex-col items-center px-6 py-12 text-center">
               {renderErrorIcon(errorState.kind)}
@@ -481,7 +481,7 @@ export default function PublicSharePage() {
 
               <div className="min-w-0">
                 <h1
-                  className="line-clamp-2 break-words text-lg font-semibold leading-snug tracking-[-0.02em] text-foreground [overflow-wrap:anywhere]"
+                  className="line-clamp-2 break-words font-display text-lg font-semibold leading-snug tracking-[-0.03em] text-foreground [overflow-wrap:anywhere]"
                   title={preview.file_name}
                 >
                   {preview.file_name}
@@ -554,7 +554,7 @@ export default function PublicSharePage() {
                           onClick={() => void copyWithFeedback("text-preview", textPreview, "Copied preview text")}
                         >
                           {copiedKey === "text-preview" ? (
-                            <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                            <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
                           ) : (
                             <Copy className="h-3.5 w-3.5" />
                           )}
@@ -587,7 +587,7 @@ export default function PublicSharePage() {
                         title="Copy SHA-384"
                       >
                         {copiedKey === "sha384" ? (
-                          <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                          <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
                         ) : (
                           <Copy className="h-3.5 w-3.5" />
                         )}
@@ -755,7 +755,7 @@ export default function PublicSharePage() {
 
               {showQR && token && (
                 <div className="gs-bar-enter flex flex-col items-center gap-2 pt-1">
-                  <div className="rounded-xl bg-white p-3 shadow-sm ring-1 ring-border/20">
+                  <div className="rounded-xl border border-border bg-white p-3">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img src={`/api/v1/s/${encodeURIComponent(token)}/qr`} alt="Share QR" className="h-40 w-40" />
                   </div>
@@ -773,7 +773,7 @@ export default function PublicSharePage() {
                     className="flex min-h-[40px] w-full items-center justify-between gap-2 px-3 py-2 text-left text-[11px] text-muted-foreground transition-colors hover:text-foreground"
                   >
                     <span className="inline-flex min-w-0 items-center gap-1.5">
-                      <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                      <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-signal-ink" />
                       <span className="truncate font-medium text-foreground">
                         {manifest.algorithm} signed
                       </span>

@@ -340,7 +340,7 @@ export default function QuickDropStandalonePage() {
           <p className="mt-2 text-xs text-muted-foreground">Instant Zero-CA LAN Quick Drop</p>
         </div>
 
-        <div className="overflow-hidden rounded-2xl border border-border/80 bg-card shadow-sm">
+        <div className="overflow-hidden rounded-xl border border-border bg-card">
           {loadingInfo ? (
             <div className="flex flex-col items-center justify-center gap-3 px-6 py-14 text-center text-xs text-muted-foreground">
               <Loader2 className="h-5 w-5 animate-spin motion-reduce:animate-none" />
@@ -390,7 +390,7 @@ export default function QuickDropStandalonePage() {
                     autoFocus
                     placeholder="123 · 456"
                     aria-label="6-digit Quick Drop PIN"
-                    className="h-14 pl-[0.18em] pr-11 text-center font-mono text-2xl tracking-[0.18em] tabular-nums"
+                    className="h-14 pl-[0.18em] pr-11 text-center font-pixel text-2xl font-semibold tracking-[0.18em] tabular-nums"
                     value={formatPinDisplay(pin)}
                     onChange={(e) => handlePinRawInput(e.target.value)}
                     onPaste={(e) => {
@@ -446,19 +446,16 @@ export default function QuickDropStandalonePage() {
             <div className="space-y-5 p-5 sm:p-6">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-3.5">
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
-                    <h1 className="truncate font-display text-base font-semibold tracking-tight text-foreground">
-                      Connected to {info.host_name}
-                    </h1>
-                  </div>
+                  <h1 className="truncate font-display text-base font-semibold tracking-tight text-foreground">
+                    Connected to {info.host_name}
+                  </h1>
                   {info.expires_at && (
                     <p className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
                       Session expires {formatDateTime(info.expires_at)}
                     </p>
                   )}
                 </div>
-                <Badge variant="success" className="shrink-0">
+                <Badge variant="signal" className="shrink-0">
                   Verified
                 </Badge>
               </div>
@@ -503,7 +500,7 @@ export default function QuickDropStandalonePage() {
                 className={cn(
                   "flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-5 py-8 text-center transition-[border-color,background-color,transform] duration-150 ease-out-quint active:scale-[0.99]",
                   dropActive
-                    ? "border-emerald-500 bg-emerald-500/10"
+                    ? "border-signal bg-signal/10"
                     : "border-border bg-background/40 hover:border-foreground/40"
                 )}
               >
@@ -563,7 +560,7 @@ export default function QuickDropStandalonePage() {
                               {truncateFilenameMiddle(item.file.name, 34)}
                             </span>
                             <div className="flex shrink-0 items-center gap-1">
-                              {item.status === "done" && <CheckCircle2 className="h-4 w-4 text-emerald-500" />}
+                              {item.status === "done" && <CheckCircle2 className="h-4 w-4 text-signal-ink" />}
                               {(item.status === "error" || item.status === "cancelled") && (
                                 <Button
                                   type="button"
@@ -603,7 +600,7 @@ export default function QuickDropStandalonePage() {
                             </>
                           )}
                           {item.status === "done" && (
-                            <p className="font-mono text-[10px] text-emerald-600 tabular-nums dark:text-emerald-400">
+                            <p className="font-mono text-[10px] text-signal-ink tabular-nums">
                               Delivered · {formatBytes(item.file.size)}
                             </p>
                           )}
@@ -680,8 +677,8 @@ export default function QuickDropStandalonePage() {
               )}
 
               <div className="flex items-center justify-center gap-1.5 text-[11px] text-muted-foreground">
-                <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
-                <span>Strictly scoped to Quick Drop · zero access to private vault</span>
+                <ShieldCheck className="h-3.5 w-3.5 text-signal-ink" />
+                <span>Scoped to Quick Drop only — no vault access.</span>
               </div>
             </div>
           )}

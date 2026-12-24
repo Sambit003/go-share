@@ -176,7 +176,7 @@ const RoomFeedItem = React.memo(function RoomFeedItem({
                       onClick={() => copyPayload(`code-${idx}`, seg.content, "Code snippet copied")}
                     >
                       {copiedKey === `code-${idx}` ? (
-                        <Check className="gs-check-pop h-3 w-3 text-emerald-500" />
+                        <Check className="gs-check-pop h-3 w-3 text-signal-ink" />
                       ) : (
                         <Copy className="h-3 w-3" />
                       )}{" "}
@@ -224,7 +224,7 @@ const RoomFeedItem = React.memo(function RoomFeedItem({
               onClick={() => copyPayload("main", safeItemUrl, "Link copied")}
             >
               {copiedKey === "main" ? (
-                <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
               ) : (
                 <Copy className="h-3.5 w-3.5" />
               )}
@@ -242,7 +242,7 @@ const RoomFeedItem = React.memo(function RoomFeedItem({
             onClick={() => copyPayload("main", item.text || "", "Copied text")}
           >
             {copiedKey === "main" ? (
-              <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+              <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
             ) : (
               <Copy className="h-3.5 w-3.5" />
             )}{" "}
@@ -302,7 +302,7 @@ const RoomComposer = React.memo(function RoomComposer({
   return (
     <form
       onSubmit={handleSendMessage}
-      className="sticky bottom-[calc(0.75rem+env(safe-area-inset-bottom,0px))] space-y-2 rounded-xl border border-border bg-card/95 p-3 shadow-sm backdrop-blur"
+      className="sticky bottom-[calc(0.75rem+env(safe-area-inset-bottom,0px))] space-y-2 rounded-xl border border-border bg-card/95 p-3 backdrop-blur"
     >
       <div className="flex flex-wrap items-center gap-2">
         <Input
@@ -610,7 +610,7 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
             <BrandLogo size={24} />
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5">
-                <h1 className="max-w-[140px] truncate text-sm font-semibold tracking-tight sm:max-w-[260px]">
+                <h1 className="max-w-[140px] truncate font-display text-sm font-semibold tracking-tight sm:max-w-[260px]">
                   {room?.name || `Room ${code}`}
                 </h1>
                 <span className="shrink-0 rounded border border-border bg-secondary/70 px-1.5 py-0.5 font-mono text-[11px] font-medium tracking-wider tabular-nums">
@@ -620,7 +620,6 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
               {room && !closedMsg && (
                 <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
                   <span className="inline-flex shrink-0 items-center gap-1">
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
                     <Users className="h-3 w-3" /> {participants} live
                   </span>
                   <span className="truncate">· Expires {formatDateTime(room.expires_at)}</span>
@@ -637,7 +636,7 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
               </Button>
               <Button variant="outline" size="sm" onClick={copyShareLink} aria-label="Copy room link">
                 {copiedLink ? (
-                  <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                  <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
                 ) : (
                   <Copy className="h-3.5 w-3.5" />
                 )}
@@ -667,7 +666,7 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
         ) : closedMsg || !room ? (
           <div className="my-auto flex flex-col items-center justify-center rounded-xl border border-border/80 bg-card px-6 py-14 text-center">
             <Radio className="h-8 w-8 text-muted-foreground" />
-            <h2 className="mt-3 text-base font-semibold tracking-tight">Room Unavailable</h2>
+            <h2 className="mt-3 font-display text-base font-semibold tracking-tight">Room Unavailable</h2>
             <p className="mt-1 max-w-sm text-xs text-muted-foreground">{closedMsg}</p>
             <Button variant="outline" size="sm" className="mt-5" asChild>
               <Link href="/room">Back to Broadcast Rooms</Link>
@@ -680,7 +679,7 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
           >
             <Lock className="mx-auto h-7 w-7 text-muted-foreground" />
             <div className="space-y-1">
-              <h2 className="text-base font-semibold tracking-tight">Passphrase Required</h2>
+              <h2 className="font-display text-base font-semibold tracking-tight">Passphrase Required</h2>
               <p className="text-xs text-muted-foreground">
                 Room <span className="font-mono font-medium text-foreground">{room.code}</span> is protected by the host.
               </p>
@@ -752,8 +751,8 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
           data-state="open"
           className="gs-overlay pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-4 backdrop-blur-sm"
         >
-          <div className="gs-bar-enter w-full max-w-sm rounded-2xl border-2 border-dashed border-foreground/40 bg-card px-6 py-8 text-center">
-            <UploadCloud className="mx-auto h-9 w-9 text-foreground" />
+          <div className="gs-bar-enter w-full max-w-sm rounded-xl border-2 border-dashed border-signal bg-card px-6 py-8 text-center">
+            <UploadCloud className="mx-auto h-9 w-9 text-signal-ink" />
             <p className="mt-2 text-sm font-semibold">Drop to broadcast to room {room?.code}</p>
           </div>
         </div>
@@ -831,7 +830,7 @@ function BroadcastRoomsHub() {
     <div className="space-y-10">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-5">
         <div className="min-w-0">
-          <h1 className="text-2xl font-semibold tracking-[-0.03em]">Broadcast Room</h1>
+          <h1 className="font-display text-2xl font-semibold tracking-[-0.035em]">Broadcast Room</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             Ephemeral 1-to-many LAN sessions — scan a QR to stream files and links live without accounts or pairing
           </p>
@@ -841,7 +840,7 @@ function BroadcastRoomsHub() {
       <section className="grid grid-cols-1 gap-8 border-b border-border/60 pb-8 lg:grid-cols-2 lg:gap-12">
         <form onSubmit={handleCreate} className="min-w-0 space-y-4">
           <div>
-            <h2 className="text-sm font-semibold tracking-tight">Start a Live Broadcast Room</h2>
+            <h2 className="font-display text-sm font-semibold tracking-tight">Start a Live Broadcast Room</h2>
             <p className="mt-1 text-xs text-muted-foreground">
               Generates a 6-character code &amp; QR. Ephemeral files auto-wipe when the room closes or expires.
             </p>
@@ -885,7 +884,7 @@ function BroadcastRoomsHub() {
         <div className="min-w-0 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="min-w-0 flex-1">
-              <h2 className="text-sm font-semibold tracking-tight">Join an Existing Room</h2>
+              <h2 className="font-display text-sm font-semibold tracking-tight">Join an Existing Room</h2>
               <p className="mt-1 text-xs text-muted-foreground">
                 Scan a room QR or enter a 6-character code shared on this network.
               </p>
@@ -919,7 +918,7 @@ function BroadcastRoomsHub() {
       </section>
 
       <section className="space-y-3">
-        <h2 className="text-sm font-semibold tracking-tight">
+        <h2 className="font-display text-sm font-semibold tracking-tight">
           Active Rooms{" "}
           <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">{rooms.length}</span>
         </h2>

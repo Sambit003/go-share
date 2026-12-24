@@ -112,7 +112,7 @@ export function ClipboardShortcutDialog({
       <DialogContent className="max-h-[90dvh] max-w-xl overflow-y-auto overscroll-contain p-4 sm:p-6">
         <DialogHeader className="min-w-0 pr-6">
           <DialogTitle className="flex flex-wrap items-center gap-2 text-base">
-            <Smartphone className="h-4 w-4 shrink-0 text-emerald-500" />
+            <Smartphone className="h-4 w-4 shrink-0 text-muted-foreground" />
             <span>Mobile Clipboard Shortcuts</span>
             <Badge variant="outline" className="shrink-0 font-mono text-[10px]">
               Clipboard-Only Scope
@@ -153,8 +153,8 @@ export function ClipboardShortcutDialog({
             </div>
 
             {createdToken && (
-              <div className="gs-bar-enter space-y-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3">
-                <p className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+              <div className="gs-bar-enter space-y-2 rounded-lg border border-border bg-secondary/40 p-3">
+                <p className="text-[11px] font-medium text-signal-ink">
                   Shown once — copy into your iOS/Android Shortcut now:
                 </p>
                 <div className="flex items-center gap-1.5">
@@ -183,7 +183,7 @@ export function ClipboardShortcutDialog({
                     title="Copy token without revealing"
                   >
                     {copiedKey === "new-tok" ? (
-                      <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                      <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
                     ) : (
                       <Copy className="h-3.5 w-3.5" />
                     )}
@@ -233,7 +233,7 @@ export function ClipboardShortcutDialog({
                 className="h-9 text-xs sm:h-7"
                 onClick={() => copyVal("ios-url", endpointURL, "Copied clipboard endpoint URL")}
               >
-                {copiedKey === "ios-url" ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                {copiedKey === "ios-url" ? <Check className="h-3 w-3 text-signal-ink" /> : <Copy className="h-3 w-3" />}
                 Copy Endpoint URL
               </Button>
             </TabsContent>
@@ -265,7 +265,7 @@ export function ClipboardShortcutDialog({
                     className="inline-flex h-8 items-center gap-1 rounded px-2 -mr-2 text-foreground hover:opacity-80 sm:h-6"
                     onClick={() => copyVal("curl-push", curlPush, "Copied push curl command")}
                   >
-                    {copiedKey === "curl-push" ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />} Copy
+                    {copiedKey === "curl-push" ? <Check className="h-3 w-3 text-signal-ink" /> : <Copy className="h-3 w-3" />} Copy
                   </button>
                 </div>
                 <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md bg-muted/50 p-2 font-mono text-[11px] text-foreground">
@@ -280,7 +280,7 @@ export function ClipboardShortcutDialog({
                     className="inline-flex h-8 items-center gap-1 rounded px-2 -mr-2 text-foreground hover:opacity-80 sm:h-6"
                     onClick={() => copyVal("curl-pull", curlPull, "Copied pull curl command")}
                   >
-                    {copiedKey === "curl-pull" ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />} Copy
+                    {copiedKey === "curl-pull" ? <Check className="h-3 w-3 text-signal-ink" /> : <Copy className="h-3 w-3" />} Copy
                   </button>
                 </div>
                 <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md bg-muted/50 p-2 font-mono text-[11px] text-foreground">

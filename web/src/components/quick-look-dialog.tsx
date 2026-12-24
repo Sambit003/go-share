@@ -420,7 +420,7 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
                 }}
               >
                 {copiedText ? (
-                  <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                  <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
                 ) : (
                   <Copy className="h-3.5 w-3.5" />
                 )}
@@ -446,7 +446,7 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
                 }}
               >
                 {copiedStream ? (
-                  <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                  <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
                 ) : (
                   <Copy className="h-3.5 w-3.5" />
                 )}

@@ -187,7 +187,7 @@ function ShareTargetWorkspace() {
     <div className="space-y-8">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-5">
         <div className="min-w-0">
-          <h1 className="text-2xl font-semibold tracking-[-0.03em]">Incoming Share</h1>
+          <h1 className="font-display text-2xl font-semibold tracking-[-0.035em]">Incoming Share</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             Received from your device&apos;s OS Share Sheet — upload to your vault or beam across your LAN mesh.
           </p>
@@ -218,7 +218,7 @@ function ShareTargetWorkspace() {
             <section className="space-y-3 rounded-xl border border-border/80 bg-card p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <h2 className="text-sm font-semibold">Shared Files</h2>
+                  <h2 className="font-display text-sm font-semibold">Shared Files</h2>
                   <Badge variant="secondary" className="font-mono tabular-nums">
                     {files.length} · {formatBytes(totalBytes)}
                   </Badge>
@@ -261,7 +261,7 @@ function ShareTargetWorkspace() {
           {(sharedURL || text || title) && (
             <section className="space-y-4 rounded-xl border border-border/80 bg-card p-5">
               <div className="space-y-1">
-                <h2 className="text-sm font-semibold">{title || "Shared Link / Text"}</h2>
+                <h2 className="font-display text-sm font-semibold">{title || "Shared Link / Text"}</h2>
                 {sharedURL && (
                   <a
                     href={sharedURL}
