@@ -275,7 +275,7 @@ export function SidebarPhoneSection({
 
   if (otherDevices.length === 0) {
     return (
-      <div className="pt-4">
+      <div className="pt-4" data-tour="connect-phone-desktop">
         <button
           type="button"
           onClick={onConnectPhone}
@@ -289,7 +289,7 @@ export function SidebarPhoneSection({
   }
 
   return (
-    <div className="pt-4">
+    <div className="pt-4" data-tour="connect-phone-desktop">
       <input
         ref={fileInputRef}
         type="file"
@@ -384,7 +384,7 @@ export function SidebarPhoneSection({
                         {dev.ip}
                       </span>
                     ) : (
-                      <span className="truncate">LAN</span>
+                      <span className="truncate">Wi-Fi</span>
                     )}
                   </p>
                 </div>
@@ -417,7 +417,7 @@ export function SidebarPhoneSection({
                   </div>
                   <div className="h-1 w-full overflow-hidden rounded-full bg-secondary">
                     <div
-                      className="h-full w-full origin-left rounded-full bg-signal transition-transform duration-150 ease-out"
+                      className="h-full w-full origin-left bg-signal transition-transform duration-150 ease-out"
                       style={{
                         transform: `scaleX(${Math.max(0.04, Math.min(1, transfer.percent / 100))})`,
                       }}

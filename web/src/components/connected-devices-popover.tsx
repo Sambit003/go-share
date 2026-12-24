@@ -80,7 +80,7 @@ export function ConnectedDevicesPopover({
       );
       if (uploaded?.id) {
         await api.beamFileToDevice(devId, uploaded.id);
-        toast.success(`Offered "${file.name}" to ${dev.device_name}`, { id: toastId });
+        toast.success(`Sent "${file.name}" to ${dev.device_name}`, { id: toastId });
       } else {
         toast.dismiss(toastId);
       }
@@ -158,7 +158,7 @@ export function ConnectedDevicesPopover({
           <div className="flex items-center justify-between gap-2">
             <div>
               <p className="text-xs font-semibold text-foreground">Connected Devices</p>
-              <p className="text-[11px] text-muted-foreground">Live SSE sessions signed into your vault</p>
+              <p className="text-[11px] text-muted-foreground">Devices signed into your account right now</p>
             </div>
             <span className="shrink-0 font-mono text-[11px] text-signal-ink tabular-nums">
               {mobileCount} live

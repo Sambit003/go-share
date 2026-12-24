@@ -26,10 +26,12 @@ import { cn } from "@/lib/utils";
 export function ConnectPhonePanel({
   active,
   onDone,
+  onConnected,
   compact = false,
 }: {
   active: boolean;
   onDone?: () => void;
+  onConnected?: (info: { device_name: string; platform?: string }) => void;
   compact?: boolean;
 }) {
   const { setupStatus } = useAuth();
@@ -118,16 +120,21 @@ export function ConnectPhonePanel({
     return () => window.clearInterval(timer);
   }, [handoff?.expires_at, connectedInfo]);
 
+  const onConnectedRef = React.useRef(onConnected);
+  onConnectedRef.current = onConnected;
+
   // Live morph when SSE device.connected fires for a newly connected phone
   React.useEffect(() => {
     if (!active || !lastDeviceConnected) return;
     if (lastDeviceConnected.at < openedAtRef.current) return;
     if (lastDeviceConnected.device_id && lastDeviceConnected.device_id === selfDeviceId) return;
     handoffIdRef.current = ""; // Already consumed
-    setConnectedInfo({
+    const info = {
       device_name: lastDeviceConnected.device_name || "Phone",
       platform: lastDeviceConnected.platform,
-    });
+    };
+    setConnectedInfo(info);
+    onConnectedRef.current?.(info);
   }, [active, lastDeviceConnected, selfDeviceId]);
 
   const activeURL = firstTimePhone && handoff?.trust_claim_url ? handoff.trust_claim_url : handoff?.claim_url || "";
@@ -151,7 +158,7 @@ export function ConnectPhonePanel({
   if (connectedInfo) {
     return (
       <div className="gs-bar-enter flex flex-col items-center space-y-4 py-4 text-center">
-        <div className="flex h-12 w-12 items-center justify-center rounded-full border border-signal/30 bg-signal/10 text-signal-ink">
+        <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-signal/30 bg-signal/10 text-signal-ink">
           <CheckCircle2 className="gs-check-pop h-6 w-6" />
         </div>
         <div className="max-w-full space-y-1">
@@ -159,7 +166,7 @@ export function ConnectPhonePanel({
             {connectedInfo.device_name} connected!
           </p>
           <p className="text-xs text-muted-foreground">
-            Signed in with zero typing. Your phone is now live in the sidebar and Nearby Devices strip.
+            Your phone is connected and ready to send or receive files.
           </p>
         </div>
         <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
@@ -234,7 +241,7 @@ export function ConnectPhonePanel({
           <div className="flex h-44 flex-col items-center justify-center gap-3 px-4 text-center">
             <p className="text-xs font-medium text-foreground">QR code expired</p>
             <p className="text-[11px] text-muted-foreground">
-              Single-use handoff tokens expire automatically to keep your vault safe.
+              QR codes expire after a short time to keep your account safe.
             </p>
             <Button size="sm" className="h-9 sm:h-8" onClick={() => void mintQR(tlsAuto, false)}>
               <RefreshCw className="h-3.5 w-3.5" /> Generate Fresh QR
@@ -322,8 +329,8 @@ export function ConnectPhonePanel({
         <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
         <span>
           {firstTimePhone && tlsAuto
-            ? "Scan with your phone's camera. On iOS, open in Safari to install the local Root CA once, then you'll be signed in automatically."
-            : "The one-time sign-in token stays inside the URL #fragment (never logged by servers) and never grants admin Sudo privileges."}
+            ? "Point your phone camera at this code. On iPhone, open the link in Safari for a quick one-time setup — then you'll be signed in automatically."
+            : "This code works once and can't change admin settings. Your sign-in token stays privately on your device."}
         </span>
       </p>
     </div>

@@ -37,6 +37,21 @@ export { detectPreviewKind } from "@/lib/preview";
 
 const MAX_INLINE_BLOB_BYTES = 32 * 1024 * 1024; // 32 MiB cap prevents mobile browser OOM
 
+function formatEncryptionLabel(mode: string): string {
+  switch (mode) {
+    case "managed":
+      return "Auto-Encrypted";
+    case "passphrase":
+      return "Passphrase-Locked";
+    case "pqc":
+      return "Quantum-Locked";
+    case "none":
+      return "Unencrypted";
+    default:
+      return mode;
+  }
+}
+
 interface QuickLookDialogProps {
   files: FileRecord[];
   index: number;
@@ -94,7 +109,7 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
       const k = detectPreviewKind(target);
       if (k === "unsupported") return;
       if (k === "text" && target.size > 512 * 1024) {
-        setError("Text file is larger than 512 KiB — download to inspect locally.");
+        setError("Text file is larger than 500 KB — download it to open on your device.");
         return;
       }
 
@@ -127,7 +142,7 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
         }
 
         if (target.size > MAX_INLINE_BLOB_BYTES) {
-          setError("File exceeds 32 MiB inline preview limit — use Download below to stream directly.");
+          setError("File is larger than 32 MB — use Download below to open it on your device.");
           return;
         }
 
@@ -155,7 +170,7 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
             const header = await blob.slice(0, 5).text();
             if (reqGenRef.current !== myGen || controller.signal.aborted) return;
             if (!header.startsWith("%PDF-")) {
-              throw new Error("Invalid PDF signature — download to inspect locally.");
+              throw new Error("Couldn't preview this PDF — download it to open on your device.");
             }
             // Force application/pdf so an uploaded HTML/SVG file named *.pdf can never
             // execute same-origin script inside the Quick Look <iframe>.
@@ -257,7 +272,7 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
             </DialogTitle>
             <Badge variant={file.encryption_mode === "none" ? "secondary" : "default"} className="shrink-0">
               {file.encryption_mode !== "none" && <Lock className="h-3 w-3" />}
-              {file.encryption_mode}
+              {formatEncryptionLabel(file.encryption_mode)}
             </Badge>
           </div>
           <DialogDescription className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 break-words text-xs tabular-nums sm:text-sm">
@@ -293,11 +308,11 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
               }}
             >
               <Lock className="mx-auto h-6 w-6 text-muted-foreground" />
-              <p className="text-sm font-medium">Zero-Knowledge Passphrase Required</p>
+              <p className="text-sm font-medium">This File Is Locked</p>
               <div className="flex flex-col gap-2 sm:flex-row">
                 <Input
                   type="password"
-                  placeholder="Enter passphrase to decrypt"
+                  placeholder="Enter passphrase to unlock"
                   enterKeyHint="go"
                   className="h-11 min-w-0 flex-1 text-base sm:h-9 sm:text-sm"
                   value={passphrase}
@@ -312,7 +327,7 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
           ) : loading ? (
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
-              <span>Decrypting preview…</span>
+              <span>Opening preview…</span>
             </div>
           ) : error ? (
             <p className="px-4 text-center text-sm text-muted-foreground">{error}</p>
@@ -365,8 +380,8 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
           ) : (
             <div className="flex flex-col items-center gap-2 py-10 text-center text-muted-foreground">
               <FileText className="h-10 w-10 opacity-50" />
-              <p className="text-sm font-medium text-foreground">Inline preview unavailable for this file type</p>
-              <p className="text-xs">Use Download below to stream the decrypted file locally.</p>
+              <p className="text-sm font-medium text-foreground">Preview unavailable for this file type</p>
+              <p className="text-xs">Download this file to open it on your device.</p>
             </div>
           )}
         </div>
@@ -432,6 +447,7 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
                 variant="outline"
                 size="sm"
                 className="h-10 sm:h-8"
+                title="Paste into VLC or another video player"
                 onClick={() => {
                   void safeCopyText(streamShareURL).then((ok) => {
                     if (!ok) {
@@ -441,7 +457,7 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
                     setCopiedStream(true);
                     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
                     copyTimerRef.current = window.setTimeout(() => setCopiedStream(false), 1800);
-                    toast.success("Copied direct stream URL (paste into VLC / MPV)");
+                    toast.success("Copied video link (paste into VLC or another player)");
                   });
                 }}
               >
@@ -450,7 +466,7 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
                 ) : (
                   <Copy className="h-3.5 w-3.5" />
                 )}
-                Stream URL (VLC)
+                Copy Video Link
               </Button>
             )}
             <Button variant="outline" size="sm" className="h-10 sm:h-8" onClick={() => onShare(file)}>
