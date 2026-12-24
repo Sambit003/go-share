@@ -32,6 +32,7 @@ import (
 	"go-share/internal/domain"
 	"go-share/internal/mesh"
 	"go-share/internal/service"
+	"go-share/internal/termui"
 )
 
 type meshCLIOptions struct {
@@ -192,7 +193,27 @@ func runWatch(args []string, out, errOut io.Writer) error {
 		})
 	}
 
-	fmt.Fprintf(out, "Watching %s -> %s (interval=%s)\n", dirPath, baseURL, interval)
+	ui := termui.New(out)
+	errUI := termui.New(errOut)
+	if ui.Caps.IsTTY {
+		sub := "Auto-uploading new and modified files · Ctrl+C to stop"
+		if !ui.Caps.Unicode {
+			sub = "Auto-uploading new and modified files - Ctrl+C to stop"
+		}
+		ui.Header("Watch", sub)
+		rows := []termui.KVRow{
+			{Key: "Directory", Value: dirPath, Bold: true},
+			{Key: "Target", Value: baseURL},
+			{Key: "Interval", Value: termui.FormatDuration(interval)},
+		}
+		if opts.broadcastAll {
+			rows = append(rows, termui.KVRow{Key: "Broadcast", Value: "all paired nodes", Tone: termui.TokenSignal})
+		}
+		ui.KV(rows)
+		fmt.Fprintln(out)
+	} else {
+		fmt.Fprintf(out, "Watching %s -> %s (interval=%s)\n", termui.Sanitize(dirPath), termui.Sanitize(baseURL), interval)
+	}
 	if err := scanAndSync(); err != nil {
 		return err
 	}
@@ -205,17 +226,32 @@ func runWatch(args []string, out, errOut io.Writer) error {
 	for {
 		select {
 		case <-ctx.Done():
-			fmt.Fprintln(out, "Watch stopped.")
+			if ui.Caps.IsTTY {
+				fmt.Fprintf(out, "\n  %s\n", ui.Muted("Watch stopped."))
+			} else {
+				fmt.Fprintln(out, "Watch stopped.")
+			}
 			return nil
 		case <-ticker.C:
 			if err := scanAndSync(); err != nil {
-				fmt.Fprintf(errOut, "watch sync warning: %v\n", err)
+				if errUI.Caps.IsTTY {
+					errUI.WarningBox("watch sync", err.Error())
+				} else {
+					fmt.Fprintf(errOut, "watch sync warning: %v\n", err)
+				}
 			}
 		}
 	}
 }
 
 func sendPath(ctx context.Context, client *http.Client, baseURL, token, srcPath string, opts meshCLIOptions, out io.Writer) error {
+	return sendPathWithUI(ctx, client, baseURL, token, srcPath, opts, termui.New(out))
+}
+
+func sendPathWithUI(ctx context.Context, client *http.Client, baseURL, token, srcPath string, opts meshCLIOptions, ui *termui.Renderer) error {
+	if ui == nil {
+		ui = termui.NewPlain(io.Discard)
+	}
 	info, err := os.Stat(srcPath)
 	if err != nil {
 		return fmt.Errorf("stat %q: %w", srcPath, err)
@@ -225,7 +261,8 @@ func sendPath(ctx context.Context, client *http.Client, baseURL, token, srcPath 
 		if err != nil {
 			return err
 		}
-		return uploadFileResumable(ctx, client, baseURL, token, srcPath, folder, opts, out)
+		_, err = uploadFileResumableWithUI(ctx, client, baseURL, token, srcPath, folder, opts, ui)
+		return err
 	}
 
 	rootBase := filepath.Base(filepath.Clean(srcPath))
@@ -252,7 +289,7 @@ func sendPath(ctx context.Context, client *http.Client, baseURL, token, srcPath 
 			relDir = ""
 		}
 		folder := joinRemoteFolder(opts.folderPrefix, rootBase, relDir)
-		if err := uploadFileResumable(ctx, client, baseURL, token, p, folder, opts, out); err != nil {
+		if _, err := uploadFileResumableWithUI(ctx, client, baseURL, token, p, folder, opts, ui); err != nil {
 			return err
 		}
 		count++
@@ -261,7 +298,17 @@ func sendPath(ctx context.Context, client *http.Client, baseURL, token, srcPath 
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Sent %d file(s) from %s to %s.\n", count, srcPath, baseURL)
+	safeSrc := termui.Sanitize(srcPath)
+	safeURL := termui.Sanitize(baseURL)
+	if ui.Caps.IsTTY {
+		fmt.Fprintf(ui.Out, "\n  %s %s %s\n",
+			ui.BrandMark(),
+			ui.Bold(fmt.Sprintf("Sent %d file(s)", count)),
+			ui.Muted(fmt.Sprintf("from %s to %s", safeSrc, safeURL)),
+		)
+	} else {
+		fmt.Fprintf(ui.Out, "Sent %d file(s) from %s to %s.\n", count, safeSrc, safeURL)
+	}
 	return nil
 }
 
@@ -271,6 +318,13 @@ func uploadFileResumable(ctx context.Context, client *http.Client, baseURL, toke
 }
 
 func uploadFileResumableWithResult(ctx context.Context, client *http.Client, baseURL, token, localPath, folderPath string, opts meshCLIOptions, out io.Writer) (*domain.File, error) {
+	return uploadFileResumableWithUI(ctx, client, baseURL, token, localPath, folderPath, opts, termui.New(out))
+}
+
+func uploadFileResumableWithUI(ctx context.Context, client *http.Client, baseURL, token, localPath, folderPath string, opts meshCLIOptions, ui *termui.Renderer) (*domain.File, error) {
+	if ui == nil {
+		ui = termui.NewPlain(io.Discard)
+	}
 	f, err := os.Open(localPath)
 	if err != nil {
 		return nil, fmt.Errorf("open %q: %w", localPath, err)
@@ -283,6 +337,11 @@ func uploadFileResumableWithResult(ctx context.Context, client *http.Client, bas
 	}
 	totalSize := fi.Size()
 	fileName := filepath.Base(localPath)
+	displayPath := fileName
+	if folderPath != "" {
+		displayPath = folderPath + "/" + fileName
+	}
+	safeDisplayPath := termui.Sanitize(displayPath)
 
 	createBody, err := json.Marshal(service.CreateUploadRequest{
 		FileName:       fileName,
@@ -324,6 +383,12 @@ func uploadFileResumableWithResult(ctx context.Context, client *http.Client, bas
 	var offset int64
 	started := time.Now()
 
+	pb := termui.NewProgressBar(ui, safeDisplayPath, totalSize)
+	defer pb.Abort()
+	if totalSize > 0 {
+		pb.Update(0)
+	}
+
 	for offset < totalSize {
 		n, readErr := f.Read(buf)
 		if n > 0 {
@@ -333,6 +398,7 @@ func uploadFileResumableWithResult(ctx context.Context, client *http.Client, bas
 			patchURL := strings.TrimRight(baseURL, "/") + "/api/v1/uploads/" + sess.ID
 			patchReq, err := http.NewRequestWithContext(ctx, http.MethodPatch, patchURL, bytes.NewReader(chunk))
 			if err != nil {
+				pb.Abort()
 				return nil, err
 			}
 			patchReq.Header.Set("Authorization", "Bearer "+token)
@@ -341,19 +407,23 @@ func uploadFileResumableWithResult(ctx context.Context, client *http.Client, bas
 			patchReq.Header.Set("Expect", "100-continue")
 			patchResp, err := client.Do(patchReq)
 			if err != nil {
+				pb.Abort()
 				return nil, fmt.Errorf("upload chunk at offset %d: %w", offset, err)
 			}
 			_, _ = io.Copy(io.Discard, patchResp.Body)
 			_ = patchResp.Body.Close()
 			if patchResp.StatusCode != http.StatusOK {
+				pb.Abort()
 				return nil, fmt.Errorf("patch upload chunk failed (HTTP %d)", patchResp.StatusCode)
 			}
 			offset += int64(n)
+			pb.Update(offset)
 		}
 		if errors.Is(readErr, io.EOF) {
 			break
 		}
 		if readErr != nil {
+			pb.Abort()
 			return nil, fmt.Errorf("read local file %q: %w", localPath, readErr)
 		}
 	}
@@ -361,25 +431,30 @@ func uploadFileResumableWithResult(ctx context.Context, client *http.Client, bas
 	compURL := strings.TrimRight(baseURL, "/") + "/api/v1/uploads/" + sess.ID + "/complete"
 	compReq, err := http.NewRequestWithContext(ctx, http.MethodPost, compURL, nil)
 	if err != nil {
+		pb.Abort()
 		return nil, err
 	}
 	compReq.Header.Set("Authorization", "Bearer "+token)
 	compResp, err := client.Do(compReq)
 	if err != nil {
+		pb.Abort()
 		return nil, fmt.Errorf("complete upload: %w", err)
 	}
 	defer compResp.Body.Close()
 	if compResp.StatusCode != http.StatusCreated {
+		pb.Abort()
 		msg, _ := io.ReadAll(io.LimitReader(compResp.Body, 4096))
 		return nil, fmt.Errorf("complete upload failed (HTTP %d): %s", compResp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	var uploaded domain.File
 	if err := json.NewDecoder(compResp.Body).Decode(&uploaded); err != nil {
+		pb.Abort()
 		return nil, fmt.Errorf("decode completed file: %w", err)
 	}
 
 	localSHA384 := hex.EncodeToString(hasher384.Sum(nil))
 	if uploaded.SHA384 != "" && !strings.EqualFold(uploaded.SHA384, localSHA384) {
+		pb.Abort()
 		return nil, fmt.Errorf("SHA-384 verification mismatch for %s (local=%s remote=%s)", fileName, localSHA384, uploaded.SHA384)
 	}
 	if uploaded.SHA384 == "" {
@@ -390,14 +465,25 @@ func uploadFileResumableWithResult(ctx context.Context, client *http.Client, bas
 	if elapsed < 0.001 {
 		elapsed = 0.001
 	}
+	bytesPerSec := float64(totalSize) / elapsed
 	mbps := (float64(totalSize) / (1024 * 1024)) / elapsed
-	displayPath := fileName
-	if folderPath != "" {
-		displayPath = folderPath + "/" + fileName
+	if ui.Caps.IsTTY {
+		check, sep := "✓", " · "
+		if !ui.Caps.Unicode {
+			check, sep = "OK", " - "
+		}
+		meta := termui.FormatBytes(totalSize) + sep + termui.FormatRate(bytesPerSec) + sep
+		pb.Finish(fmt.Sprintf("  %s %s  %s%s",
+			ui.Signal(check),
+			ui.Bold(safeDisplayPath),
+			ui.Muted(meta),
+			ui.Signal("SHA-384 verified"),
+		))
+	} else {
+		pb.Finish(fmt.Sprintf("  [OK] %s (%d bytes, %.2f MiB/s, SHA-384 verified)", safeDisplayPath, totalSize, mbps))
 	}
-	fmt.Fprintf(out, "  [OK] %s (%d bytes, %.2f MiB/s, SHA-384 verified)\n", displayPath, totalSize, mbps)
 	if opts.broadcastAll && uploaded.ID != "" {
-		if err := broadcastUploadedFile(ctx, client, baseURL, token, uploaded.ID, out); err != nil {
+		if err := broadcastUploadedFileWithUI(ctx, client, baseURL, token, uploaded.ID, ui); err != nil {
 			return nil, err
 		}
 	}
@@ -405,6 +491,13 @@ func uploadFileResumableWithResult(ctx context.Context, client *http.Client, bas
 }
 
 func broadcastUploadedFile(ctx context.Context, client *http.Client, baseURL, token, fileID string, out io.Writer) error {
+	return broadcastUploadedFileWithUI(ctx, client, baseURL, token, fileID, termui.New(out))
+}
+
+func broadcastUploadedFileWithUI(ctx context.Context, client *http.Client, baseURL, token, fileID string, ui *termui.Renderer) error {
+	if ui == nil {
+		ui = termui.NewPlain(io.Discard)
+	}
 	payload, err := json.Marshal(map[string]any{
 		"file_id":          fileID,
 		"queue_if_offline": true,
@@ -438,11 +531,37 @@ func broadcastUploadedFile(ctx context.Context, client *http.Client, baseURL, to
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&summary); err != nil {
 		return fmt.Errorf("decode broadcast response: %w", err)
 	}
-	if summary.TotalPeers == 0 {
-		fmt.Fprintf(out, "       -> broadcast: no paired peers configured\n")
+	if ui.Caps.IsTTY {
+		if summary.TotalPeers == 0 {
+			dot := "·"
+			if !ui.Caps.Unicode {
+				dot = "."
+			}
+			fmt.Fprintf(ui.Out, "    %s\n", ui.Muted(dot+" broadcast: no paired peers configured"))
+			return nil
+		}
+		stats := fmt.Sprintf("pushed=%d queued=%d skipped=%d failed=%d",
+			len(summary.Pushed), len(summary.Queued), len(summary.Skipped), len(summary.Failed))
+		if len(summary.Failed) > 0 {
+			fmt.Fprintf(ui.Out, "    %s %s %s\n",
+				ui.WarnBold("!"),
+				fmt.Sprintf("broadcast to %d paired node(s):", summary.TotalPeers),
+				ui.Warn(stats),
+			)
+		} else {
+			fmt.Fprintf(ui.Out, "    %s %s %s\n",
+				ui.BrandMark(),
+				ui.Muted(fmt.Sprintf("broadcast to %d paired node(s):", summary.TotalPeers)),
+				ui.Muted(stats),
+			)
+		}
 		return nil
 	}
-	fmt.Fprintf(out, "       -> broadcast to %d paired node(s): pushed=%d queued=%d skipped=%d failed=%d\n",
+	if summary.TotalPeers == 0 {
+		fmt.Fprintf(ui.Out, "       -> broadcast: no paired peers configured\n")
+		return nil
+	}
+	fmt.Fprintf(ui.Out, "       -> broadcast to %d paired node(s): pushed=%d queued=%d skipped=%d failed=%d\n",
 		summary.TotalPeers, len(summary.Pushed), len(summary.Queued), len(summary.Skipped), len(summary.Failed))
 	return nil
 }

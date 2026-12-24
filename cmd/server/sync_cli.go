@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"go-share/internal/domain"
+	"go-share/internal/termui"
 )
 
 const (
@@ -221,16 +222,19 @@ func runSync(args []string, out, errOut io.Writer) error {
 	}
 
 	var outMu sync.Mutex
-	logOut := func(format string, a ...any) {
-		outMu.Lock()
-		fmt.Fprintf(out, format, a...)
-		outMu.Unlock()
-	}
+	ui := termui.New(out)
+	errUI := termui.New(errOut)
+	var totalStats syncPassStats
 
-	logOut("Two-way syncing %s <-> %s (folder=/%s, interval=%s)\n", dirPath, baseURL, sanitizedRoot, interval)
-	if _, err := runSyncPass(ctx, client, baseURL, token, dirPath, sanitizedRoot, opts, out, &outMu); err != nil {
+	outMu.Lock()
+	renderSyncHeader(ui, dirPath, baseURL, sanitizedRoot, interval, opts.broadcastAll)
+	outMu.Unlock()
+
+	st, err := runSyncPassWithUI(ctx, client, baseURL, token, dirPath, sanitizedRoot, opts, ui, &outMu)
+	if err != nil {
 		return err
 	}
+	totalStats.add(st)
 	if once {
 		return nil
 	}
@@ -261,33 +265,97 @@ func runSync(args []string, out, errOut io.Writer) error {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	warnPass := func(err error) {
+		outMu.Lock()
+		if errUI.Caps.IsTTY {
+			errUI.WarningBox("sync pass", err.Error())
+		} else {
+			fmt.Fprintf(errOut, "sync pass warning: %v\n", err)
+		}
+		outMu.Unlock()
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			<-sseDone
-			logOut("Two-way sync stopped.\n")
+			outMu.Lock()
+			renderSyncStopSummary(ui, totalStats)
+			outMu.Unlock()
 			return nil
 		case <-triggerCh:
-			if _, err := runSyncPass(ctx, client, baseURL, token, dirPath, sanitizedRoot, opts, out, &outMu); err != nil {
-				outMu.Lock()
-				fmt.Fprintf(errOut, "sync pass warning: %v\n", err)
-				outMu.Unlock()
+			if st, err := runSyncPassWithUI(ctx, client, baseURL, token, dirPath, sanitizedRoot, opts, ui, &outMu); err != nil {
+				warnPass(err)
+			} else {
+				totalStats.add(st)
 			}
 		case <-ticker.C:
-			if _, err := runSyncPass(ctx, client, baseURL, token, dirPath, sanitizedRoot, opts, out, &outMu); err != nil {
-				outMu.Lock()
-				fmt.Fprintf(errOut, "sync pass warning: %v\n", err)
-				outMu.Unlock()
+			if st, err := runSyncPassWithUI(ctx, client, baseURL, token, dirPath, sanitizedRoot, opts, ui, &outMu); err != nil {
+				warnPass(err)
+			} else {
+				totalStats.add(st)
 			}
 		}
 	}
 }
 
+func renderSyncHeader(ui *termui.Renderer, dirPath, baseURL, sanitizedRoot string, interval time.Duration, broadcastAll bool) {
+	if ui == nil {
+		return
+	}
+	if ui.Caps.IsTTY {
+		sub := "Two-way encrypted sync · Ctrl+C to stop"
+		if !ui.Caps.Unicode {
+			sub = "Two-way encrypted sync - Ctrl+C to stop"
+		}
+		ui.Header("Folder Sync", sub)
+		rows := []termui.KVRow{
+			{Key: "Directory", Value: dirPath, Bold: true},
+			{Key: "Target", Value: baseURL},
+			{Key: "Remote Root", Value: "/" + sanitizedRoot},
+			{Key: "Interval", Value: termui.FormatDuration(interval)},
+		}
+		if broadcastAll {
+			rows = append(rows, termui.KVRow{Key: "Broadcast", Value: "all paired nodes", Tone: termui.TokenSignal})
+		}
+		ui.KV(rows)
+		fmt.Fprintln(ui.Out)
+		return
+	}
+	fmt.Fprintf(ui.Out, "Two-way syncing %s <-> %s (folder=/%s, interval=%s)\n",
+		termui.Sanitize(dirPath), termui.Sanitize(baseURL), termui.Sanitize(sanitizedRoot), interval)
+}
+
+func renderSyncStopSummary(ui *termui.Renderer, total syncPassStats) {
+	if ui == nil {
+		return
+	}
+	if ui.Caps.IsTTY {
+		sep := " · "
+		if !ui.Caps.Unicode {
+			sep = " - "
+		}
+		summary := fmt.Sprintf("Two-way sync stopped%s%d uploaded%s%d downloaded%s%d conflicts%s%d removed",
+			sep, total.Uploaded, sep, total.Downloaded, sep, total.Conflicts, sep, total.Removed)
+		fmt.Fprintf(ui.Out, "\n  %s\n", ui.Muted(summary))
+		return
+	}
+	fmt.Fprintf(ui.Out, "Two-way sync stopped (uploaded=%d downloaded=%d conflicts=%d removed=%d).\n",
+		total.Uploaded, total.Downloaded, total.Conflicts, total.Removed)
+}
+
 type syncPassStats struct {
-	Uploaded  int
+	Uploaded   int
 	Downloaded int
-	Conflicts int
-	Removed   int
+	Conflicts  int
+	Removed    int
+}
+
+func (s *syncPassStats) add(other syncPassStats) {
+	s.Uploaded += other.Uploaded
+	s.Downloaded += other.Downloaded
+	s.Conflicts += other.Conflicts
+	s.Removed += other.Removed
 }
 
 func runSyncPass(
@@ -298,6 +366,20 @@ func runSyncPass(
 	out io.Writer,
 	outMu *sync.Mutex,
 ) (syncPassStats, error) {
+	return runSyncPassWithUI(ctx, client, baseURL, token, localDir, remoteRoot, opts, termui.New(out), outMu)
+}
+
+func runSyncPassWithUI(
+	ctx context.Context,
+	client *http.Client,
+	baseURL, token, localDir, remoteRoot string,
+	opts meshCLIOptions,
+	ui *termui.Renderer,
+	outMu *sync.Mutex,
+) (syncPassStats, error) {
+	if ui == nil {
+		ui = termui.NewPlain(io.Discard)
+	}
 	var stats syncPassStats
 	state := loadSyncState(localDir)
 	ignore := loadSyncIgnore(localDir)
@@ -329,13 +411,19 @@ func runSyncPass(
 			outMu.Lock()
 			defer outMu.Unlock()
 		}
-		fmt.Fprintf(out, format, a...)
+		fmt.Fprintf(ui.Out, format, a...)
+	}
+
+	upGlyph, downGlyph, delGlyph, sep := "↑", "↓", "×", " · "
+	if !ui.Caps.Unicode {
+		upGlyph, downGlyph, delGlyph, sep = "^", "v", "x", " - "
 	}
 
 	for _, rel := range sortedPaths {
 		loc, hasLocal := localFiles[rel]
 		rem, hasRemote := remoteFiles[rel]
 		prev, hasState := state.Files[rel]
+		safeRel := termui.Sanitize(rel)
 
 		switch {
 		case hasLocal && !hasRemote:
@@ -344,7 +432,7 @@ func runSyncPass(
 				if err := os.Remove(loc.FullPath); err == nil || errors.Is(err, os.ErrNotExist) {
 					delete(state.Files, rel)
 					stats.Removed++
-					logf("  [x] Removed %s (deleted remotely)\n", rel)
+					logf("  %s %s  %s\n", ui.Muted(delGlyph), ui.Muted(safeRel), ui.Muted("removed"+sep+"deleted remotely"))
 				}
 				continue
 			}
@@ -361,7 +449,7 @@ func runSyncPass(
 				ModNano: loc.ModNano,
 			}
 			stats.Uploaded++
-			logf("  [↑] Uploaded %s (%d bytes)\n", rel, loc.Size)
+			logf("  %s %s  %s\n", ui.Signal(upGlyph), ui.Bold(safeRel), ui.Muted("uploaded"+sep+termui.FormatBytes(loc.Size)))
 
 		case !hasLocal && hasRemote:
 			if hasState && strings.EqualFold(rem.SHA384, prev.SHA384) {
@@ -371,7 +459,7 @@ func runSyncPass(
 				}
 				delete(state.Files, rel)
 				stats.Removed++
-				logf("  [x] Moved remote %s to Trash (deleted locally)\n", rel)
+				logf("  %s %s  %s\n", ui.Muted(delGlyph), ui.Muted(safeRel), ui.Muted("moved remote to Trash"+sep+"deleted locally"))
 				continue
 			}
 			// New remote file (or updated remotely after local delete) -> download
@@ -381,7 +469,7 @@ func runSyncPass(
 			}
 			state.Files[rel] = entry
 			stats.Downloaded++
-			logf("  [↓] Downloaded %s (%d bytes)\n", rel, entry.Size)
+			logf("  %s %s  %s\n", ui.Signal(downGlyph), ui.Bold(safeRel), ui.Muted("downloaded"+sep+termui.FormatBytes(entry.Size)))
 
 		case hasLocal && hasRemote:
 			if rem.SHA384 != "" && strings.EqualFold(loc.SHA384, rem.SHA384) {
@@ -410,7 +498,8 @@ func runSyncPass(
 					ModNano: loc.ModNano,
 				}
 				stats.Uploaded++
-				logf("  [↑] Updated remote %s (v%d)\n", rel, max(1, uploaded.Version))
+				logf("  %s %s  %s\n", ui.Signal(upGlyph), ui.Bold(safeRel),
+					ui.Muted(fmt.Sprintf("updated remote v%d%s%s", max(1, uploaded.Version), sep, termui.FormatBytes(loc.Size))))
 
 			case !localChanged && remoteChanged:
 				entry, err := downloadRemoteSyncFile(ctx, client, baseURL, token, localDir, rel, rem)
@@ -419,7 +508,7 @@ func runSyncPass(
 				}
 				state.Files[rel] = entry
 				stats.Downloaded++
-				logf("  [↓] Updated local %s (%d bytes)\n", rel, entry.Size)
+				logf("  %s %s  %s\n", ui.Signal(downGlyph), ui.Bold(safeRel), ui.Muted("updated local"+sep+termui.FormatBytes(entry.Size)))
 
 			default:
 				// Conflict: both sides modified independently -> preserve local edit as conflict copy, pull remote!
@@ -433,7 +522,12 @@ func runSyncPass(
 				}
 				state.Files[rel] = entry
 				stats.Conflicts++
-				logf("  [!] Conflict on %s -> saved local copy as %s and pulled remote\n", rel, filepath.Base(conflictPath))
+				safeConflict := termui.Sanitize(filepath.Base(conflictPath))
+				logf("  %s %s  %s\n",
+					ui.WarnBold("!"),
+					ui.Warn("Conflict on "+safeRel),
+					ui.Muted("saved local copy as "+safeConflict+sep+"pulled remote"),
+				)
 			}
 		}
 	}

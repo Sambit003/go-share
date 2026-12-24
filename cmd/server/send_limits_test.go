@@ -22,6 +22,7 @@ import (
 	"go-share/internal/repository/memory"
 	"go-share/internal/service"
 	"go-share/internal/storage"
+	"go-share/internal/termui"
 )
 
 // A node with a tight request limit, and an account on it.
@@ -163,5 +164,101 @@ func TestPeerDialURLFallsBackToAddress(t *testing.T) {
 	peer.Hostname = "localhost"
 	if got := peerDialURL(context.Background(), peer); got != peer.URL() {
 		t.Fatalf("got %s, want %s", got, peer.URL())
+	}
+}
+
+func TestUploadFileResumableWithUITTYProgressAndAbort(t *testing.T) {
+	srv := newRateLimitedNode(t, 50, 100)
+	client := newUploadHTTPClient(30 * time.Second)
+	token, err := resolveAuthToken(t.Context(), client, srv.URL, meshCLIOptions{
+		email:    "limits@example.com",
+		password: "Test-Only-Pass-4821",
+	})
+	if err != nil {
+		t.Fatalf("resolveAuthToken: %v", err)
+	}
+
+	srcPath := filepath.Join(t.TempDir(), "sample.bin")
+	payload := make([]byte, 384<<10) // 384 KiB across 3 chunks
+	_, _ = rand.Read(payload)
+	if err := os.WriteFile(srcPath, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := meshCLIOptions{
+		encryptionMode: "managed",
+		chunkSize:      128 << 10,
+	}
+
+	// 1. Simulated TrueColor TTY: emits live Signal progress bar + verified ✓ line, zero Cyan.
+	var ttyBuf bytes.Buffer
+	ttyUI := termui.NewWithCaps(&ttyBuf, termui.Caps{
+		IsTTY:   true,
+		Unicode: true,
+		Profile: termui.ProfileTrueColor,
+		Width:   100,
+	})
+	if _, err := uploadFileResumableWithUI(t.Context(), client, srv.URL, token, srcPath, "media", opts, ttyUI); err != nil {
+		t.Fatalf("uploadFileResumableWithUI (TTY): %v", err)
+	}
+	ttyOut := ttyBuf.String()
+	if !strings.Contains(ttyOut, "\r\x1b[2K") {
+		t.Fatalf("expected TTY progress bar redraw/clear escape, got %q", ttyOut)
+	}
+	if !strings.Contains(ttyOut, "\x1b[38;2;16;185;129m") {
+		t.Fatalf("expected Brand Signal #10B981 in TTY output, got %q", ttyOut)
+	}
+	if strings.Contains(ttyOut, "[36m") || strings.Contains(ttyOut, "1;36m") {
+		t.Fatalf("found forbidden Cyan ANSI in TTY output: %q", ttyOut)
+	}
+	plainTTY := termui.StripANSI(ttyOut)
+	for _, want := range []string{"✓ media/sample.bin", "384.0 KiB", "SHA-384 verified"} {
+		if !strings.Contains(plainTTY, want) {
+			t.Fatalf("TTY summary missing %q; got %q", want, plainTTY)
+		}
+	}
+
+	// 2. Non-TTY: zero ANSI, zero carriage returns, preserves [OK] compatibility line.
+	var plainBuf bytes.Buffer
+	if _, err := uploadFileResumableWithResult(t.Context(), client, srv.URL, token, srcPath, "media", opts, &plainBuf); err != nil {
+		t.Fatalf("uploadFileResumableWithResult (plain): %v", err)
+	}
+	plainOut := plainBuf.String()
+	if strings.Contains(plainOut, "\x1b[") || strings.Contains(plainOut, "\r") {
+		t.Fatalf("non-TTY upload emitted ANSI or CR: %q", plainOut)
+	}
+	if !strings.Contains(plainOut, "[OK] media/sample.bin (393216 bytes,") || !strings.Contains(plainOut, "SHA-384 verified)") {
+		t.Fatalf("non-TTY upload format mismatch: %q", plainOut)
+	}
+
+	// 3. Failing PATCH mid-upload calls pb.Abort() cleanly without committing a verified line.
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"sess-abort"}`))
+		case http.MethodPatch:
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer failSrv.Close()
+
+	var abortBuf bytes.Buffer
+	abortUI := termui.NewWithCaps(&abortBuf, termui.Caps{
+		IsTTY:   true,
+		Unicode: true,
+		Profile: termui.Profile256,
+		Width:   90,
+	})
+	if _, err := uploadFileResumableWithUI(t.Context(), failSrv.Client(), failSrv.URL, "tok", srcPath, "", opts, abortUI); err == nil {
+		t.Fatal("expected error on failing chunk upload")
+	}
+	if !strings.HasSuffix(abortBuf.String(), "\r\x1b[2K") {
+		t.Fatalf("expected pb.Abort() to clear partial TTY bar at end, got %q", abortBuf.String())
+	}
+	if strings.Contains(abortBuf.String(), "SHA-384 verified") {
+		t.Fatalf("aborted upload must not print verified summary: %q", abortBuf.String())
 	}
 }

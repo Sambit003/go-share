@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"go-share/internal/termui"
 )
 
 func TestClipboardBridgeSyncsLocalAndRemoteWithoutEchoLoop(t *testing.T) {
@@ -146,5 +149,121 @@ func TestClipboardBridgeSyncsLocalAndRemoteWithoutEchoLoop(t *testing.T) {
 	}
 	if finalPushes != 1 {
 		t.Fatalf("expected zero echo-loop pushes after remote write, got pushCount=%d", finalPushes)
+	}
+}
+
+func TestClipGetPreservesExactRawStdout(t *testing.T) {
+	const rawPayload = "exact-raw-line-1\nline-2-no-trailing-newline"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/clipboard" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"text": rawPayload})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	var out, errOut bytes.Buffer
+	err := runClip([]string{"get", "--url", srv.URL, "--token", "jwt-raw"}, strings.NewReader(""), &out, &errOut)
+	if err != nil {
+		t.Fatalf("runClip get: %v (stderr=%s)", err, errOut.String())
+	}
+	if out.String() != rawPayload {
+		t.Fatalf("clip get stdout mutated: got %q, want %q", out.String(), rawPayload)
+	}
+	if strings.Contains(out.String(), "\x1b[") {
+		t.Fatalf("clip get emitted ANSI escape sequences: %q", out.String())
+	}
+}
+
+func TestClipUsageAndSetUX(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if err := runClip([]string{"--help"}, strings.NewReader(""), &out, &errOut); err != nil {
+		t.Fatalf("clip --help: %v", err)
+	}
+	for _, want := range []string{"Go-Share", "Clipboard", "sync", "get", "set", "hint:"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("clip --help missing %q:\n%s", want, out.String())
+		}
+	}
+
+	var ttyBuf bytes.Buffer
+	ttyUI := termui.NewWithCaps(&ttyBuf, termui.Caps{
+		IsTTY:   true,
+		Unicode: true,
+		Profile: termui.ProfileTrueColor,
+		Width:   100,
+	})
+	renderClipSetResult(ttyUI, 2048, true)
+	if !strings.Contains(ttyBuf.String(), "\x1b[38;2;16;185;129m") {
+		t.Fatalf("expected Signal green check in TTY clip set, got %q", ttyBuf.String())
+	}
+	plain := termui.StripANSI(ttyBuf.String())
+	if !strings.Contains(plain, "✓ Updated LAN clipboard") || !strings.Contains(plain, "2.0 KiB") {
+		t.Fatalf("unexpected TTY clip set output: %q", plain)
+	}
+}
+
+func TestBeamWithUISpinnerSuccessAndPartialFailure(t *testing.T) {
+	var failedList []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/mesh/beam" {
+			time.Sleep(30 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"total_peers": 2,
+				"delivered":   []string{"node-a"},
+				"failed":      failedList,
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	// 1. Success on TTY: Signal ↗ + summary, zero Cyan.
+	failedList = nil
+	var okBuf bytes.Buffer
+	ttyOK := termui.NewWithCaps(&okBuf, termui.Caps{
+		IsTTY:   true,
+		Unicode: true,
+		Profile: termui.ProfileTrueColor,
+		Width:   100,
+	})
+	if err := executeBeamWithUI(t.Context(), srv.Client(), srv.URL, "tok", "https://example.com", "", "", "", true, ttyOK); err != nil {
+		t.Fatalf("executeBeamWithUI success: %v", err)
+	}
+	if !strings.Contains(okBuf.String(), "\x1b[38;2;16;185;129m") {
+		t.Fatalf("expected Signal #10B981 on beam success, got %q", okBuf.String())
+	}
+	if !strings.Contains(termui.StripANSI(okBuf.String()), "↗ Beamed to 1/2 paired node(s)") {
+		t.Fatalf("unexpected beam success text: %q", termui.StripANSI(okBuf.String()))
+	}
+
+	// 2. Partial failure on TTY: Amber #D97706 ↗ + (failed=1).
+	failedList = []string{"node-b timeout"}
+	var warnBuf bytes.Buffer
+	ttyWarn := termui.NewWithCaps(&warnBuf, termui.Caps{
+		IsTTY:   true,
+		Unicode: true,
+		Profile: termui.ProfileTrueColor,
+		Width:   100,
+	})
+	if err := executeBeamWithUI(t.Context(), srv.Client(), srv.URL, "tok", "https://example.com", "", "", "", true, ttyWarn); err != nil {
+		t.Fatalf("executeBeamWithUI partial failure: %v", err)
+	}
+	if !strings.Contains(warnBuf.String(), "\x1b[38;2;217;119;6m") {
+		t.Fatalf("expected Amber #D97706 on partial beam failure, got %q", warnBuf.String())
+	}
+	if !strings.Contains(termui.StripANSI(warnBuf.String()), "(failed=1)") {
+		t.Fatalf("missing failed count: %q", termui.StripANSI(warnBuf.String()))
+	}
+
+	// 3. Non-TTY: zero ANSI, zero CR.
+	var plainBuf bytes.Buffer
+	if err := executeBeamWithUI(t.Context(), srv.Client(), srv.URL, "tok", "https://example.com", "", "", "", true, termui.NewPlain(&plainBuf)); err != nil {
+		t.Fatalf("executeBeamWithUI plain: %v", err)
+	}
+	if strings.Contains(plainBuf.String(), "\x1b[") || strings.Contains(plainBuf.String(), "\r") {
+		t.Fatalf("non-TTY beam emitted ANSI or CR: %q", plainBuf.String())
 	}
 }

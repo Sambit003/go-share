@@ -21,6 +21,7 @@ import (
 	"go-share/internal/cli"
 	"go-share/internal/config"
 	"go-share/internal/service"
+	"go-share/internal/termui"
 )
 
 const (
@@ -37,8 +38,18 @@ func runLogin(args []string) error {
 }
 
 func runLoginIO(args []string, in io.Reader, out, errOut io.Writer) error {
+	return runLoginWithUI(args, in, termui.New(out), termui.New(errOut))
+}
+
+func runLoginWithUI(args []string, in io.Reader, ui, errUI *termui.Renderer) error {
+	if ui == nil {
+		ui = termui.NewPlain(io.Discard)
+	}
+	if errUI == nil {
+		errUI = termui.NewPlain(io.Discard)
+	}
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
-	fs.SetOutput(errOut)
+	fs.SetOutput(errUI.Out)
 
 	var (
 		baseURL       string
@@ -71,11 +82,28 @@ func runLoginIO(args []string, in io.Reader, out, errOut io.Writer) error {
 	}
 
 	email = strings.TrimSpace(email)
+	if email == "" && passwordStdin {
+		return errors.New("--email is required when using --password-stdin\nhint: pass --email <account@host> alongside --password-stdin")
+	}
+
+	prompting := email == "" || !passwordStdin
+	if prompting && errUI.Caps.IsTTY {
+		errUI.Header("Sign In", "")
+		errUI.KV([]termui.KVRow{
+			{Key: "Server", Value: normURL, Bold: true},
+		})
+		fmt.Fprintln(errUI.Out)
+	}
+
+	emailPrompt := "Email: "
+	passPrompt := "Password: "
+	if errUI.Caps.IsTTY {
+		emailPrompt = "  Email: "
+		passPrompt = "  Password: "
+	}
+
 	if email == "" {
-		if passwordStdin {
-			return errors.New("--email is required when using --password-stdin")
-		}
-		email, err = cli.ReadLine(in, errOut, "Email: ")
+		email, err = cli.ReadLine(in, errUI.Out, emailPrompt)
 		if err != nil {
 			return fmt.Errorf("read email: %w", err)
 		}
@@ -88,7 +116,7 @@ func runLoginIO(args []string, in io.Reader, out, errOut io.Writer) error {
 	if passwordStdin {
 		password, err = cli.ReadPassword(in, nil, "")
 	} else {
-		password, err = cli.ReadPassword(in, errOut, "Password: ")
+		password, err = cli.ReadPassword(in, errUI.Out, passPrompt)
 	}
 	if err != nil {
 		return fmt.Errorf("read password: %w", err)
@@ -116,7 +144,25 @@ func runLoginIO(args []string, in io.Reader, out, errOut io.Writer) error {
 		return fmt.Errorf("save credentials: %w", err)
 	}
 
-	fmt.Fprintf(out, "Logged in to %s as %s (saved to %s)\n", entry.ServerURL, entry.Email, store.Path())
+	safeURL := termui.Sanitize(entry.ServerURL)
+	safeEmail := termui.Sanitize(entry.Email)
+	safePath := termui.Sanitize(store.Path())
+	if ui.Caps.IsTTY {
+		check := "✓"
+		if !ui.Caps.Unicode {
+			check = "OK"
+		}
+		fmt.Fprintf(ui.Out, "\n  %s Logged in to %s as %s\n",
+			ui.Signal(check),
+			ui.Bold(safeURL),
+			ui.Bold(safeEmail),
+		)
+		ui.KV([]termui.KVRow{
+			{Key: "  Credentials", Value: fmt.Sprintf("%s (0600)", safePath), Tone: termui.TokenZinc},
+		})
+	} else {
+		fmt.Fprintf(ui.Out, "Logged in to %s as %s (saved to %s)\n", safeURL, safeEmail, safePath)
+	}
 	return nil
 }
 
@@ -126,8 +172,18 @@ func runLogout(args []string) error {
 }
 
 func runLogoutIO(args []string, out, errOut io.Writer) error {
+	return runLogoutWithUI(args, termui.New(out), termui.New(errOut))
+}
+
+func runLogoutWithUI(args []string, ui, errUI *termui.Renderer) error {
+	if ui == nil {
+		ui = termui.NewPlain(io.Discard)
+	}
+	if errUI == nil {
+		errUI = termui.NewPlain(io.Discard)
+	}
 	fs := flag.NewFlagSet("logout", flag.ContinueOnError)
-	fs.SetOutput(errOut)
+	fs.SetOutput(errUI.Out)
 
 	var (
 		baseURL    string
@@ -158,6 +214,11 @@ func runLogoutIO(args []string, out, errOut io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	check := "✓"
+	if !ui.Caps.Unicode {
+		check = "OK"
+	}
+
 	if logoutAll {
 		entries := store.List()
 		for _, entry := range entries {
@@ -165,13 +226,21 @@ func runLogoutIO(args []string, out, errOut io.Writer) error {
 		}
 		removed := store.DeleteAll()
 		if removed == 0 {
-			fmt.Fprintln(out, "No saved credentials found.")
+			if ui.Caps.IsTTY {
+				fmt.Fprintf(ui.Out, "  %s\n", ui.Muted("No saved credentials found."))
+			} else {
+				fmt.Fprintln(ui.Out, "No saved credentials found.")
+			}
 			return nil
 		}
 		if err := store.Save(); err != nil {
 			return fmt.Errorf("save credentials: %w", err)
 		}
-		fmt.Fprintf(out, "Logged out from %d server(s).\n", removed)
+		if ui.Caps.IsTTY {
+			fmt.Fprintf(ui.Out, "  %s Logged out from %s.\n", ui.Signal(check), ui.Bold(fmt.Sprintf("%d server(s)", removed)))
+		} else {
+			fmt.Fprintf(ui.Out, "Logged out from %d server(s).\n", removed)
+		}
 		return nil
 	}
 
@@ -180,9 +249,14 @@ func runLogoutIO(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		return err
 	}
+	safeURL := termui.Sanitize(normURL)
 	entry, ok := store.Get(normURL)
 	if !ok {
-		fmt.Fprintf(out, "No saved credentials for %s.\n", normURL)
+		if ui.Caps.IsTTY {
+			fmt.Fprintf(ui.Out, "  %s\n", ui.Muted(fmt.Sprintf("No saved credentials for %s.", safeURL)))
+		} else {
+			fmt.Fprintf(ui.Out, "No saved credentials for %s.\n", safeURL)
+		}
 		return nil
 	}
 	bestEffortRemoteLogout(ctx, client, entry)
@@ -190,7 +264,11 @@ func runLogoutIO(args []string, out, errOut io.Writer) error {
 	if err := store.Save(); err != nil {
 		return fmt.Errorf("save credentials: %w", err)
 	}
-	fmt.Fprintf(out, "Logged out from %s.\n", normURL)
+	if ui.Caps.IsTTY {
+		fmt.Fprintf(ui.Out, "  %s Logged out from %s.\n", ui.Signal(check), ui.Bold(safeURL))
+	} else {
+		fmt.Fprintf(ui.Out, "Logged out from %s.\n", safeURL)
+	}
 	return nil
 }
 
@@ -230,7 +308,7 @@ func resolveCLITokenPair(ctx context.Context, client *http.Client, serverURL, fl
 	}
 	entry, ok := store.Get(serverURL)
 	if !ok {
-		return "", "", fmt.Errorf("authentication required for %s: run `go-share login --url %s`, or provide --token (GOSHARE_TOKEN) or --email and --password", serverURL, serverURL)
+		return "", "", fmt.Errorf("authentication required for %s\nhint: run `go-share login --url %s`, or provide --token (GOSHARE_TOKEN) or --email and --password", serverURL, serverURL)
 	}
 
 	now := time.Now().UTC()
@@ -239,12 +317,12 @@ func resolveCLITokenPair(ctx context.Context, client *http.Client, serverURL, fl
 	}
 
 	if strings.TrimSpace(entry.RefreshToken) == "" {
-		return "", "", fmt.Errorf("saved session for %s has expired and has no refresh token; run `go-share login --url %s`", entry.ServerURL, entry.ServerURL)
+		return "", "", fmt.Errorf("saved session for %s has expired and has no refresh token\nhint: run `go-share login --url %s` to re-authenticate", entry.ServerURL, entry.ServerURL)
 	}
 
 	refreshed, err := performCLIRefresh(ctx, client, entry.ServerURL, entry.RefreshToken)
 	if err != nil {
-		return "", "", fmt.Errorf("refresh saved session for %s: %w (run `go-share login --url %s` to re-authenticate)", entry.ServerURL, err, entry.ServerURL)
+		return "", "", fmt.Errorf("refresh saved session for %s: %w\nhint: run `go-share login --url %s` to re-authenticate", entry.ServerURL, err, entry.ServerURL)
 	}
 
 	entry.AccessToken = refreshed.AccessToken
@@ -284,6 +362,10 @@ func performCLILogin(ctx context.Context, client *http.Client, baseURL, email, p
 
 	resp, err := client.Do(req)
 	if err != nil {
+		var unknownAuth x509.UnknownAuthorityError
+		if errors.As(err, &unknownAuth) {
+			return cli.CredentialEntry{}, fmt.Errorf("login to %s: %w\nhint: trust the server Root CA with `go-share trust-ca` or pass --ca <path/to/ca.crt>", normURL, err)
+		}
 		return cli.CredentialEntry{}, fmt.Errorf("login to %s: %w", normURL, err)
 	}
 	defer resp.Body.Close()
@@ -293,6 +375,9 @@ func performCLILogin(ctx context.Context, client *http.Client, baseURL, email, p
 		return cli.CredentialEntry{}, fmt.Errorf("read login response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusUnauthorized {
+			return cli.CredentialEntry{}, fmt.Errorf("login failed (HTTP %d): %s\nhint: verify your email and password, or check the target URL (%s)", resp.StatusCode, extractAPIErrorMessage(respBody), normURL)
+		}
 		return cli.CredentialEntry{}, fmt.Errorf("login failed (HTTP %d): %s", resp.StatusCode, extractAPIErrorMessage(respBody))
 	}
 

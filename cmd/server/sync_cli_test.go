@@ -20,6 +20,7 @@ import (
 	"go-share/internal/repository/memory"
 	"go-share/internal/service"
 	"go-share/internal/storage"
+	"go-share/internal/termui"
 )
 
 func TestTwoWayFolderSyncIgnoreDownloadAndConflictCopy(t *testing.T) {
@@ -202,6 +203,32 @@ func TestSyncResolveSafePathRejectsTraversalAndReservedNames(t *testing.T) {
 	}
 	if got := remoteRelPath("Sync", "../authorized_keys", "Sync"); got != "" {
 		t.Fatalf("expected remoteRelPath to reject traversal filename, got %q", got)
+	}
+}
+
+func TestSyncBrandUXHeaderAndStopSummary(t *testing.T) {
+	var buf bytes.Buffer
+	ttyUI := termui.NewWithCaps(&buf, termui.Caps{
+		IsTTY:   true,
+		Unicode: true,
+		Profile: termui.ProfileTrueColor,
+		Width:   100,
+	})
+	renderSyncHeader(ttyUI, "/tmp/docs", "https://192.168.0.10:8443", "docs", 3*time.Second, true)
+	renderSyncStopSummary(ttyUI, syncPassStats{Uploaded: 2, Downloaded: 1, Conflicts: 1, Removed: 1})
+
+	raw := buf.String()
+	if strings.Contains(raw, "[36m") || strings.Contains(raw, "1;36m") {
+		t.Fatalf("sync TTY output contained forbidden Cyan ANSI: %q", raw)
+	}
+	if !strings.Contains(raw, "\x1b[38;2;16;185;129m") {
+		t.Fatalf("sync TTY header missing Brand Signal #10B981: %q", raw)
+	}
+	plain := termui.StripANSI(raw)
+	for _, want := range []string{"Go-Share", "Folder Sync", "Directory", "/tmp/docs", "Target", "2 uploaded", "1 downloaded", "1 conflicts", "1 removed"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("sync TTY output missing %q:\n%s", want, plain)
+		}
 	}
 }
 

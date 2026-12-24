@@ -25,6 +25,7 @@ import (
 	"go-share/internal/repository/memory"
 	"go-share/internal/service"
 	"go-share/internal/storage"
+	"go-share/internal/termui"
 )
 
 func makeFakeJWT(exp time.Time) string {
@@ -551,5 +552,82 @@ func TestRunLoginTLSCAAndInsecureFlags(t *testing.T) {
 		&errOut,
 	); err != nil {
 		t.Fatalf("runLoginIO --insecure failed: %v", err)
+	}
+}
+
+func TestLoginLogoutTTYHeaderCardAndHints(t *testing.T) {
+	credsPath := filepath.Join(t.TempDir(), "go-share", "credentials.json")
+	t.Setenv(cli.EnvCredentialsFile, credsPath)
+	t.Setenv("GOSHARE_TOKEN", "")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/auth/login":
+			var in service.LoginInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			if in.Password != "GoodPass!1" {
+				http.Error(w, `{"error":"invalid credentials"}`, http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"user":   map[string]any{"email": in.Email},
+				"tokens": map[string]any{"access_token": "tty-tok", "expires_in": 900},
+			})
+		case "/api/v1/auth/logout":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Auth error carries actionable hint:
+	if _, err := resolveCLIToken(srv.Client(), srv.URL, "", "", ""); err == nil || !strings.Contains(err.Error(), "\nhint:") {
+		t.Fatalf("expected missing credentials error with hint:, got %v", err)
+	}
+
+	// 2. Interactive TTY login renders Sign In header + Server KV + prompts on errOut and success card on out.
+	var outBuf, errBuf bytes.Buffer
+	caps := termui.Caps{IsTTY: true, Unicode: true, Profile: termui.ProfileTrueColor, Width: 100}
+	err := runLoginWithUI(
+		[]string{"--url", srv.URL},
+		strings.NewReader("tty@lan.local\nGoodPass!1\n"),
+		termui.NewWithCaps(&outBuf, caps),
+		termui.NewWithCaps(&errBuf, caps),
+	)
+	if err != nil {
+		t.Fatalf("runLoginWithUI: %v", err)
+	}
+	plainErr := termui.StripANSI(errBuf.String())
+	for _, want := range []string{"Go-Share", "Sign In", "Server", srv.URL, "Email:", "Password:"} {
+		if !strings.Contains(plainErr, want) {
+			t.Fatalf("TTY login errOut missing %q:\n%s", want, plainErr)
+		}
+	}
+	plainOut := termui.StripANSI(outBuf.String())
+	for _, want := range []string{"✓ Logged in to", srv.URL, "tty@lan.local", "Credentials", "(0600)"} {
+		if !strings.Contains(plainOut, want) {
+			t.Fatalf("TTY login out missing %q:\n%s", want, plainOut)
+		}
+	}
+	if strings.Contains(outBuf.String(), "[36m") || strings.Contains(errBuf.String(), "[36m") {
+		t.Fatalf("found forbidden Cyan ANSI in login output")
+	}
+
+	// 3. TTY logout --all preserves "1 server(s)" and idempotent logout preserves "No saved credentials".
+	outBuf.Reset()
+	errBuf.Reset()
+	if err := runLogoutWithUI([]string{"--all"}, termui.NewWithCaps(&outBuf, caps), termui.NewWithCaps(&errBuf, caps)); err != nil {
+		t.Fatalf("runLogoutWithUI --all: %v", err)
+	}
+	if !strings.Contains(termui.StripANSI(outBuf.String()), "1 server(s)") {
+		t.Fatalf("TTY logout --all output mismatch: %q", termui.StripANSI(outBuf.String()))
+	}
+	outBuf.Reset()
+	if err := runLogoutWithUI([]string{"--url", srv.URL}, termui.NewWithCaps(&outBuf, caps), termui.NewWithCaps(&errBuf, caps)); err != nil {
+		t.Fatalf("second runLogoutWithUI: %v", err)
+	}
+	if !strings.Contains(termui.StripANSI(outBuf.String()), "No saved credentials") {
+		t.Fatalf("TTY empty logout output mismatch: %q", termui.StripANSI(outBuf.String()))
 	}
 }

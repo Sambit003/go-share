@@ -22,6 +22,7 @@ import (
 
 	"go-share/internal/clipbridge"
 	"go-share/internal/clipboard"
+	"go-share/internal/termui"
 )
 
 const maxClipboardSyncBytes = clipboard.MaxSnippetBytes
@@ -114,12 +115,36 @@ func (s *cliTokenSession) Refresh(ctx context.Context) (string, error) {
 	return out.Tokens.AccessToken, nil
 }
 
+func printClipUsage(w io.Writer) {
+	ui := termui.New(w)
+	ui.Header("Clipboard", "Sync, read, or push LAN clipboard snippets")
+	fmt.Fprintf(w, "\n  %s\n", ui.Bold("Usage"))
+	fmt.Fprintf(w, "    go-share clip <sync|get|set> [flags]\n\n")
+	fmt.Fprintf(w, "  %s\n", ui.Bold("Subcommands"))
+	ui.KV([]termui.KVRow{
+		{Key: "  sync", Value: "Live two-way OS clipboard bridge over LAN SSE (--interval, --ttl)"},
+		{Key: "  get", Value: "Write raw LAN clipboard bytes to stdout (pipe-safe)"},
+		{Key: "  set", Value: "Push text from arguments or stdin to LAN clipboard (--ttl, --gossip)"},
+	})
+	fmt.Fprintf(w, "\n  %s\n", ui.Bold("Common Flags"))
+	ui.KV([]termui.KVRow{
+		{Key: "  --url URL", Value: "Target Go-Share server URL (auto-detected from config if omitted)"},
+		{Key: "  --token JWT", Value: "Bearer JWT access token (or GOSHARE_TOKEN / saved login)"},
+		{Key: "  --ttl SECONDS", Value: "Snippet expiration TTL (set: 900s, sync: 1800s)"},
+	})
+	fmt.Fprintln(w)
+	ui.Hint("run `go-share clip <subcommand> --help` for full flag details")
+}
+
 func runClip(args []string, in io.Reader, out, errOut io.Writer) error {
 	if len(args) == 0 {
-		fmt.Fprintln(errOut, "Usage: go-share clip <sync|get|set> [flags]")
+		printClipUsage(errOut)
 		return errors.New("expected subcommand: sync, get, or set")
 	}
 	switch args[0] {
+	case "-h", "--help", "help":
+		printClipUsage(out)
+		return nil
 	case "sync":
 		return runClipSync(args[1:], out, errOut)
 	case "get":
@@ -127,7 +152,7 @@ func runClip(args []string, in io.Reader, out, errOut io.Writer) error {
 	case "set":
 		return runClipSet(args[1:], in, out, errOut)
 	default:
-		fmt.Fprintln(errOut, "Usage: go-share clip <sync|get|set> [flags]")
+		printClipUsage(errOut)
 		return fmt.Errorf("unknown clip subcommand %q", args[0])
 	}
 }
@@ -211,8 +236,31 @@ func runClipSet(args []string, in io.Reader, out, errOut io.Writer) error {
 	if err := pushRemoteClipboard(ctx, client, baseURL, token, text, ttlSeconds, gossip); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Updated LAN clipboard (%d bytes, gossip=%v).\n", len(text), gossip)
+	renderClipSetResult(termui.New(out), int64(len(text)), gossip)
 	return nil
+}
+
+func renderClipSetResult(ui *termui.Renderer, size int64, gossip bool) {
+	if ui == nil {
+		ui = termui.NewPlain(io.Discard)
+	}
+	scope := "local only"
+	if gossip {
+		scope = "broadcast to paired nodes"
+	}
+	if ui.Caps.IsTTY {
+		check, sep := "✓", " · "
+		if !ui.Caps.Unicode {
+			check, sep = "OK", " - "
+		}
+		fmt.Fprintf(ui.Out, "  %s %s  %s\n",
+			ui.Signal(check),
+			ui.Bold("Updated LAN clipboard"),
+			ui.Muted(termui.FormatBytes(size)+sep+scope),
+		)
+		return
+	}
+	fmt.Fprintf(ui.Out, "Updated LAN clipboard (%s, %s).\n", termui.FormatBytes(size), scope)
 }
 
 func runClipSync(args []string, out, errOut io.Writer) error {
@@ -279,22 +327,50 @@ func runClipboardBridgeWithSession(
 	adapter osClipboardAdapter,
 	out, errOut io.Writer,
 ) error {
+	return runClipboardBridgeWithUI(ctx, client, baseURL, sess, interval, ttlSeconds, adapter, termui.New(out), termui.New(errOut))
+}
+
+func runClipboardBridgeWithUI(
+	ctx context.Context,
+	client *http.Client,
+	baseURL string,
+	sess *cliTokenSession,
+	interval time.Duration,
+	ttlSeconds int64,
+	adapter osClipboardAdapter,
+	ui, errUI *termui.Renderer,
+) error {
+	if ui == nil {
+		ui = termui.NewPlain(io.Discard)
+	}
+	if errUI == nil {
+		errUI = termui.NewPlain(io.Discard)
+	}
 	var (
-		mu         sync.Mutex
-		outMu      sync.Mutex
-		lastHash   string
-		lastSeq    uint32
-		hasSeq     bool
+		mu       sync.Mutex
+		outMu    sync.Mutex
+		lastHash string
+		lastSeq  uint32
+		hasSeq   bool
 	)
 	logOut := func(format string, args ...any) {
 		outMu.Lock()
-		fmt.Fprintf(out, format, args...)
+		fmt.Fprintf(ui.Out, format, args...)
 		outMu.Unlock()
 	}
-	logErr := func(format string, args ...any) {
+	warnErr := func(label string, err error) {
 		outMu.Lock()
-		fmt.Fprintf(errOut, format, args...)
+		if errUI.Caps.IsTTY {
+			errUI.WarningBox(label, err.Error())
+		} else {
+			fmt.Fprintf(errUI.Out, "%s warning: %v\n", label, err)
+		}
 		outMu.Unlock()
+	}
+
+	pullGlyph, pushGlyph, skipGlyph, sep := "←", "→", "·", " · "
+	if !ui.Caps.Unicode {
+		pullGlyph, pushGlyph, skipGlyph, sep = "<-", "->", ".", " - "
 	}
 
 	readOS := func(c context.Context) (*clipbridge.Payload, error) {
@@ -346,7 +422,7 @@ func runClipboardBridgeWithSession(
 		lastHash = h
 		mu.Unlock()
 		if err := writeOS(ctx, *p); err != nil {
-			logErr("clip sync write warning: %v\n", err)
+			warnErr("clip sync write", err)
 			return
 		}
 		if adapter.seqNum != nil {
@@ -358,9 +434,10 @@ func runClipboardBridgeWithSession(
 			}
 		}
 		if p.Kind == clipboard.KindImage {
-			logOut("  [<-] Pulled %d-byte %s from LAN clipboard\n", len(p.Data), p.MimeType)
+			mime := termui.Sanitize(p.MimeType)
+			logOut("  %s %s  %s\n", ui.Signal(pullGlyph), ui.Bold("Pulled image"), ui.Muted(termui.FormatBytes(int64(len(p.Data)))+sep+mime))
 		} else {
-			logOut("  [<-] Pulled %d bytes from LAN clipboard\n", len(p.Text))
+			logOut("  %s %s  %s\n", ui.Signal(pullGlyph), ui.Bold("Pulled text"), ui.Muted(termui.FormatBytes(int64(len(p.Text)))))
 		}
 	}
 
@@ -376,7 +453,7 @@ func runClipboardBridgeWithSession(
 			err := listenClipboardSSE(ctx, sseClient, baseURL, sess.Token(), applyRemote)
 			if err != nil && strings.Contains(err.Error(), "HTTP 401") {
 				if _, rErr := sess.Refresh(ctx); rErr != nil {
-					logErr("clip sync token refresh warning: %v\n", rErr)
+					warnErr("clip sync token refresh", rErr)
 				}
 			}
 			select {
@@ -391,11 +468,28 @@ func runClipboardBridgeWithSession(
 	refreshTicker := time.NewTicker(10 * time.Minute)
 	defer refreshTicker.Stop()
 
-	adapterName := adapter.name
+	adapterName := termui.Sanitize(adapter.name)
 	if adapterName == "" {
 		adapterName = "OS clipboard"
 	}
-	logOut("Live OS clipboard bridge active (%s · %s, interval=%s). Press Ctrl+C to stop.\n", baseURL, adapterName, interval)
+	outMu.Lock()
+	if ui.Caps.IsTTY {
+		sub := "Live two-way OS clipboard bridge · Ctrl+C to stop"
+		if !ui.Caps.Unicode {
+			sub = "Live two-way OS clipboard bridge - Ctrl+C to stop"
+		}
+		ui.Header("Clipboard Sync", sub)
+		ui.KV([]termui.KVRow{
+			{Key: "Server", Value: baseURL, Bold: true},
+			{Key: "Adapter", Value: adapterName},
+			{Key: "Interval", Value: termui.FormatDuration(interval)},
+		})
+		fmt.Fprintln(ui.Out)
+	} else {
+		fmt.Fprintf(ui.Out, "Live OS clipboard bridge active (%s · %s, interval=%s). Press Ctrl+C to stop.\n",
+			termui.Sanitize(baseURL), adapterName, interval)
+	}
+	outMu.Unlock()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -403,7 +497,13 @@ func runClipboardBridgeWithSession(
 		select {
 		case <-ctx.Done():
 			<-sseDone
-			logOut("Clipboard bridge stopped.\n")
+			outMu.Lock()
+			if ui.Caps.IsTTY {
+				fmt.Fprintf(ui.Out, "\n  %s\n", ui.Muted("Clipboard bridge stopped."))
+			} else {
+				fmt.Fprintln(ui.Out, "Clipboard bridge stopped.")
+			}
+			outMu.Unlock()
 			return nil
 		case <-refreshTicker.C:
 			_, _ = sess.Refresh(ctx)
@@ -425,7 +525,7 @@ func runClipboardBridgeWithSession(
 			p, err := readOS(ctx)
 			if err != nil {
 				if errors.Is(err, clipbridge.ErrConcealed) {
-					logOut("  [skip] Ignored password-manager concealed clipboard entry\n")
+					logOut("  %s %s\n", ui.Muted(skipGlyph), ui.Muted("Skipped concealed password-manager clipboard entry"))
 				}
 				continue
 			}
@@ -449,13 +549,14 @@ func runClipboardBridgeWithSession(
 				continue
 			}
 			if err := pushRemoteClipboardPayloadWithSession(ctx, client, baseURL, sess, *p, ttlSeconds, true); err != nil {
-				logErr("clip sync push warning: %v\n", err)
+				warnErr("clip sync push", err)
 				continue
 			}
 			if p.Kind == clipboard.KindImage {
-				logOut("  [->] Broadcasted %d-byte %s to LAN clipboard\n", len(p.Data), p.MimeType)
+				mime := termui.Sanitize(p.MimeType)
+				logOut("  %s %s  %s\n", ui.Signal(pushGlyph), ui.Bold("Pushed image"), ui.Muted(termui.FormatBytes(int64(len(p.Data)))+sep+mime))
 			} else {
-				logOut("  [->] Broadcasted %d bytes to LAN clipboard\n", len(p.Text))
+				logOut("  %s %s  %s\n", ui.Signal(pushGlyph), ui.Bold("Pushed text"), ui.Muted(termui.FormatBytes(int64(len(p.Text)))))
 			}
 		}
 	}
@@ -701,6 +802,19 @@ func runBeam(args []string, out, errOut io.Writer) error {
 		return err
 	}
 
+	return executeBeamWithUI(ctx, client, baseURL, token, beamURL, title, note, targetNode, allPeers, termui.New(out))
+}
+
+func executeBeamWithUI(
+	ctx context.Context,
+	client *http.Client,
+	baseURL, token, beamURL, title, note, targetNode string,
+	allPeers bool,
+	ui *termui.Renderer,
+) error {
+	if ui == nil {
+		ui = termui.NewPlain(io.Discard)
+	}
 	payload, err := json.Marshal(map[string]any{
 		"url":            beamURL,
 		"title":          title,
@@ -717,12 +831,23 @@ func runBeam(args []string, out, errOut io.Writer) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
+
+	spinMsg := "Beaming to paired nodes…"
+	if strings.TrimSpace(targetNode) != "" && !allPeers {
+		spinMsg = fmt.Sprintf("Beaming to %s…", termui.Sanitize(targetNode))
+	}
+	sp := termui.NewSpinner(ui, spinMsg)
+	sp.Start()
+	defer sp.Stop()
+
 	resp, err := client.Do(req)
 	if err != nil {
+		sp.Stop()
 		return fmt.Errorf("beam request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		sp.Stop()
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("beam failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
@@ -732,9 +857,26 @@ func runBeam(args []string, out, errOut io.Writer) error {
 		Failed     []any    `json:"failed"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&res); err != nil {
+		sp.Stop()
 		return err
 	}
-	fmt.Fprintf(out, "Beamed to %d/%d paired node(s) (failed=%d).\n", len(res.Delivered), res.TotalPeers, len(res.Failed))
+
+	arrow := "↗"
+	if !ui.Caps.Unicode {
+		arrow = "->"
+	}
+	summary := fmt.Sprintf("Beamed to %d/%d paired node(s)", len(res.Delivered), res.TotalPeers)
+	if len(res.Failed) > 0 {
+		sp.StopWithMessage(fmt.Sprintf("  %s %s %s",
+			ui.WarnBold(arrow),
+			ui.Bold(summary),
+			ui.Warn(fmt.Sprintf("(failed=%d)", len(res.Failed))),
+		))
+	} else if ui.Caps.IsTTY {
+		sp.StopWithMessage(fmt.Sprintf("  %s %s", ui.Signal(arrow), ui.Bold(summary)))
+	} else {
+		sp.StopWithMessage(fmt.Sprintf("  %s %s (failed=%d).", arrow, summary, len(res.Failed)))
+	}
 	return nil
 }
 
