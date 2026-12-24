@@ -117,24 +117,24 @@ function SecurityAuditWorkspace() {
 
   const handleRotateRoot = async () => {
     const sudoToken = await requestSudo({
-      title: "Confirm Password to Rotate Root CA",
+      title: "Confirm Password to Renew Security Key",
       description:
-        "Rotating the Mesh Root CA generates a new 5-year CA₁ and 90-day transition CrossCert for zero-downtime rollover.",
+        "Creates a new 5-year security key. Existing phones and computers stay connected automatically for 90 days.",
     });
     if (!sudoToken) return;
     setRotatingRoot(true);
     try {
       const res = await api.rotateRootCA(sudoToken);
       if (res.has_transition_cross_cert) {
-        toast.success(`Rotated Mesh Root CA (${res.new_fingerprint_short}) with 90-day zero-downtime transition CrossCert`);
+        toast.success(`Renewed security key (${res.new_fingerprint_short}) — existing devices stay connected for 90 days`);
       } else if (res.upgraded_from_v1) {
-        toast.success(`Upgraded legacy v1 CA to v2 Mesh PKI (${res.new_fingerprint_short}) — re-trust /ca.crt once`);
+        toast.success(`Upgraded security key (${res.new_fingerprint_short}) — run Device Setup once on your phone`);
       } else {
-        toast.success(`Rotated Mesh Root CA (${res.new_fingerprint_short})`);
+        toast.success(`Renewed security key (${res.new_fingerprint_short})`);
       }
       await loadAll();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Root CA rotation failed");
+      toast.error(err instanceof Error ? err.message : "Security key renewal failed");
     } finally {
       setRotatingRoot(false);
     }
@@ -314,7 +314,7 @@ function SecurityAuditWorkspace() {
 
       {discovery && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-card px-4 py-3 text-xs">
-          <span className="font-medium text-foreground">LAN Discovery Telemetry</span>
+          <span className="font-medium text-foreground">Wi-Fi Visibility</span>
           <DiscoveryStatusPill discovery={discovery} />
         </div>
       )}
@@ -432,7 +432,7 @@ function SecurityAuditWorkspace() {
               onConfirm={handleRotateRoot}
               holdingLabel={
                 <>
-                  <RotateCw className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" /> Rotating...
+                  <RotateCw className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" /> Renewing...
                 </>
               }
             >
@@ -553,25 +553,25 @@ function SecurityAuditWorkspace() {
             {isTLSAuto && (
               <>
                 <Button variant="outline" size="sm" asChild>
-                  <a href={trustURL}>Open /trust Guide</a>
+                  <a href={trustURL}>Device Setup Guide</a>
                 </Button>
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => copyCommand("trust-url", trustURL, "Copied phone HTTPS onboarding URL (/trust)")}
+                  onClick={() => copyCommand("trust-url", trustURL, "Copied device setup URL")}
                 >
                   {copiedKey === "trust-url" ? (
                     <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
                   ) : (
                     <Copy className="h-3.5 w-3.5" />
                   )}{" "}
-                  Copy /trust URL
+                  Copy Setup URL
                 </Button>
               </>
             )}
             <Button size="sm" asChild>
               <a href="/ca.crt">
-                <Download className="h-3.5 w-3.5" /> Download Root CA (.crt)
+                <Download className="h-3.5 w-3.5" /> Download Certificate (.crt)
               </a>
             </Button>
             {isTLSAuto && (
@@ -626,14 +626,13 @@ function SecurityAuditWorkspace() {
         </Tabs>
       </section>
 
-      {/* Native OS Network Drive Mount (WebDAV) */}
+      {/* Native OS Network Drive Mount */}
       <section className="space-y-4 border-b border-border/60 pb-8">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <HardDrive className="h-4 w-4 shrink-0 text-muted-foreground" />
               <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Open as a Computer Drive</h2>
-              <Badge variant="outline" title="RFC 4918 WebDAV">WebDAV</Badge>
             </div>
             <p className="mt-0.5 text-xs text-muted-foreground">
               Connect in Finder, Windows Explorer, or iPhone Files using your Go-Share email &amp; password.
@@ -642,14 +641,14 @@ function SecurityAuditWorkspace() {
           <Button
             variant="outline"
             size="sm"
-            onClick={() => copyCommand("dav-url", davURL, "Copied WebDAV mount URL")}
+            onClick={() => copyCommand("dav-url", davURL, "Copied drive URL")}
           >
             {copiedKey === "dav-url" ? (
               <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
             ) : (
               <Copy className="h-3.5 w-3.5" />
             )}{" "}
-            Copy /dav/ URL
+            Copy Drive URL
           </Button>
         </div>
 
@@ -678,6 +677,17 @@ function SecurityAuditWorkspace() {
             {renderCopyableCmd("linux-dav", linuxMountCmd, "Linux GVFS mount command")}
           </TabsContent>
         </Tabs>
+
+        <details className="group border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
+          <summary className="flex min-h-[36px] cursor-pointer list-none items-center justify-between gap-2 font-medium hover:text-foreground sm:min-h-[28px]">
+            <span>Technical details</span>
+            <span className="font-mono text-[10px] opacity-70 group-open:hidden">Show</span>
+            <span className="hidden font-mono text-[10px] opacity-70 group-open:inline">Hide</span>
+          </summary>
+          <p className="mt-1.5 font-mono text-[11px]">
+            Protocol: WebDAV (RFC 4918) · Path: <span className="text-foreground">/dav/</span>
+          </p>
+        </details>
       </section>
 
       {/* Audit Log & Network Tabs (Admin Only) */}
@@ -711,8 +721,8 @@ function SecurityAuditWorkspace() {
 
           <Tabs defaultValue="audit">
             <TabsList>
-              <TabsTrigger value="audit">Audit Events</TabsTrigger>
-              {netInfo && <TabsTrigger value="network">Network Endpoints</TabsTrigger>}
+              <TabsTrigger value="audit">Activity Log</TabsTrigger>
+              {netInfo && <TabsTrigger value="network">Network Details</TabsTrigger>}
             </TabsList>
 
             <TabsContent value="audit">
@@ -727,7 +737,7 @@ function SecurityAuditWorkspace() {
                         <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Action</TableHead>
                         <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Detail</TableHead>
                         <TableHead className="hidden text-[11px] font-medium uppercase tracking-wider text-muted-foreground md:table-cell">Remote IP</TableHead>
-                        <TableHead className="hidden text-[11px] font-medium uppercase tracking-wider text-muted-foreground lg:table-cell">Chain SHA-384</TableHead>
+                        <TableHead className="hidden text-[11px] font-medium uppercase tracking-wider text-muted-foreground lg:table-cell">Check ID</TableHead>
                         <TableHead className="text-right text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Time</TableHead>
                       </TableRow>
                     </TableHeader>
@@ -748,7 +758,7 @@ function SecurityAuditWorkspace() {
                           <TableCell className={cn("hidden font-mono text-xs text-muted-foreground tabular-nums md:table-cell", privacyMode && "select-none blur-[4px]")}>
                             {e.remote_ip || "—"}
                           </TableCell>
-                          <TableCell className="hidden font-mono text-xs text-muted-foreground lg:table-cell">
+                          <TableCell className="hidden font-mono text-xs text-muted-foreground lg:table-cell" title={e.entry_hash_sha384}>
                             {truncateHash(e.entry_hash_sha384, 10, 8)}
                           </TableCell>
                           <TableCell className="whitespace-nowrap text-right text-xs text-muted-foreground tabular-nums">

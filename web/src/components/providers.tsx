@@ -1122,8 +1122,8 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   const peerDisplayName = React.useCallback(
     (nodeId?: string): string => {
-      if (!nodeId) return "This Node";
-      if (selfNode && nodeId === selfNode.node_id) return selfNode.name || "This Node";
+      if (!nodeId) return "This Device";
+      if (selfNode && nodeId === selfNode.node_id) return selfNode.name || "This Device";
       const match = peers.find((p) => p.node_id === nodeId);
       return match ? match.name || match.hostname || nodeId.slice(0, 8) : nodeId.slice(0, 8);
     },

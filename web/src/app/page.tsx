@@ -1642,7 +1642,7 @@ function FilesWorkspace() {
                       </span>
                     </>
                   ) : (
-                    "Browse these files in Finder, Windows Explorer, or rclone using your account password (WebDAV)."
+                    "Browse these files in Finder, Windows Explorer, or iPhone Files using your Go-Share email and password."
                   )}
                 </p>
                 <div className="inline-flex rounded-md border border-border/80 bg-secondary/40 p-0.5 text-[11px]">

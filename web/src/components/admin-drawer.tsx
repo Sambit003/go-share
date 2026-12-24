@@ -207,18 +207,18 @@ export function AdminDrawer({
 
   const handleRotateRoot = async () => {
     const sudoToken = await requestSudo({
-      title: "Confirm Password to Rotate Root CA",
+      title: "Confirm Password to Renew Security Key",
       description:
-        "Generates a new 5-year Mesh Root CA₁ and 90-day zero-downtime transition CrossCert.",
+        "Creates a new 5-year security key. Existing phones and computers stay connected automatically for 90 days.",
     });
     if (!sudoToken) return;
     setRotatingRoot(true);
     try {
       const res = await api.rotateRootCA(sudoToken);
-      toast.success(`Rotated Mesh Root CA (${res.new_fingerprint_short})`);
+      toast.success(`Renewed security key (${res.new_fingerprint_short})`);
       await loadDrawerData();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Root CA rotation failed");
+      toast.error(err instanceof Error ? err.message : "Security key renewal failed");
     } finally {
       setRotatingRoot(false);
     }
@@ -392,9 +392,9 @@ export function AdminDrawer({
         </div>
         <p
           className="mt-0.5 truncate text-xs text-muted-foreground"
-          title={privacyMode ? undefined : `${selfNode?.name || "This Node"} · ${userEmail}`}
+          title={privacyMode ? undefined : `${selfNode?.name || "This Device"} · ${userEmail}`}
         >
-          {selfNode?.name || "This Node"} ·{" "}
+          {selfNode?.name || "This Device"} ·{" "}
           <span className={cn(privacyMode && "select-none blur-[4px]")}>{userEmail}</span>
         </p>
       </div>
@@ -471,23 +471,23 @@ export function AdminDrawer({
                   size="sm"
                   variant="ghost"
                   className="h-8 gap-1 px-2 text-xs sm:h-7"
-                  onClick={() => copyItem("dav-url-member", davURL, "Copied WebDAV /dav/ URL")}
+                  onClick={() => copyItem("dav-url-member", davURL, "Copied drive URL")}
                 >
                   {copiedKey === "dav-url-member" ? (
                     <Check className="gs-check-pop h-3 w-3 text-signal-ink" />
                   ) : (
                     <Copy className="h-3 w-3" />
                   )}
-                  Copy /dav/ URL
+                  Copy Drive URL
                 </Button>
               </div>
               <div className="flex flex-wrap gap-2">
                 <Button size="sm" variant="outline" asChild>
-                  <a href={trustURL}>Open /trust Guide</a>
+                  <a href={trustURL}>Device Setup Guide</a>
                 </Button>
                 <Button size="sm" asChild>
                   <a href="/ca.crt">
-                    <Download className="h-3.5 w-3.5" /> Root CA (.crt)
+                    <Download className="h-3.5 w-3.5" /> Download Certificate
                   </a>
                 </Button>
               </div>
@@ -507,8 +507,8 @@ export function AdminDrawer({
                     size="icon"
                     variant="ghost"
                     className="h-9 w-9 shrink-0 sm:h-7 sm:w-7"
-                    aria-label="Copy Windows WebDAV mount command"
-                    onClick={() => copyItem("dav-member", winMountCmd, "Copied WebDAV mount command")}
+                    aria-label="Copy Windows drive command"
+                    onClick={() => copyItem("dav-member", winMountCmd, "Copied Windows drive command")}
                   >
                     {copiedKey === "dav-member" ? (
                       <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
@@ -517,6 +517,15 @@ export function AdminDrawer({
                     )}
                   </Button>
                 </div>
+              </div>
+              <div className="flex justify-end">
+                <Link
+                  href="/security"
+                  onClick={() => onOpenChange(false)}
+                  className="text-[11px] font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                >
+                  macOS &amp; iPhone steps →
+                </Link>
               </div>
             </section>
 
@@ -610,11 +619,11 @@ export function AdminDrawer({
                   </details>
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <Button size="sm" variant="outline" className="h-7 text-xs" asChild>
-                      <a href={trustURL}>Open /trust</a>
+                      <a href={trustURL}>Device Setup Guide</a>
                     </Button>
                     <Button size="sm" variant="outline" className="h-7 text-xs" asChild>
                       <a href="/ca.crt">
-                        <Download className="h-3 w-3" /> .crt
+                        <Download className="h-3 w-3" /> Certificate
                       </a>
                     </Button>
                     <Button size="sm" variant="outline" className="h-7 text-xs" asChild>
@@ -626,27 +635,27 @@ export function AdminDrawer({
                         onConfirm={handleRotateRoot}
                         holdingLabel={
                           <>
-                            <RotateCw className="h-3 w-3 animate-spin motion-reduce:animate-none" /> Rotating…
+                            <RotateCw className="h-3 w-3 animate-spin motion-reduce:animate-none" /> Renewing…
                           </>
                         }
                       >
-                        <RotateCw className="h-3 w-3" /> Rotate Root CA
+                        <RotateCw className="h-3 w-3" /> Renew Security Key
                       </HoldButton>
                     )}
                   </div>
                 </div>
 
-                {/* WebDAV Mount */}
+                {/* Open as a Computer Drive */}
                 <div className="space-y-2.5 rounded-xl border border-border/80 bg-card p-4">
                   <div className="flex items-center justify-between gap-2">
                     <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                      <HardDrive className="h-3.5 w-3.5 text-muted-foreground" /> Computer Drive (WebDAV)
+                      <HardDrive className="h-3.5 w-3.5 text-muted-foreground" /> Open as a Computer Drive
                     </span>
                     <Button
                       size="sm"
                       variant="ghost"
                       className="h-7 gap-1 px-2 text-xs"
-                      onClick={() => copyItem("dav-url", davURL, "Copied WebDAV URL")}
+                      onClick={() => copyItem("dav-url", davURL, "Copied drive URL")}
                     >
                       {copiedKey === "dav-url" ? <Check className="h-3 w-3 text-signal-ink" /> : <Copy className="h-3 w-3" />}
                       Copy URL
@@ -667,11 +676,21 @@ export function AdminDrawer({
                       size="icon"
                       variant="ghost"
                       className="h-9 w-9 shrink-0 sm:h-6 sm:w-6"
-                      aria-label="Copy Windows WebDAV mount command"
-                      onClick={() => copyItem("dav-win", winMountCmd, "Copied Windows WebDAV command")}
+                      aria-label="Copy Windows drive command"
+                      onClick={() => copyItem("dav-win", winMountCmd, "Copied Windows drive command")}
                     >
                       {copiedKey === "dav-win" ? <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink sm:h-3 sm:w-3" /> : <Copy className="h-3.5 w-3.5 sm:h-3 sm:w-3" />}
                     </Button>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                    <span>Windows Explorer command</span>
+                    <Link
+                      href="/security"
+                      onClick={() => onOpenChange(false)}
+                      className="font-medium underline-offset-4 hover:text-foreground hover:underline"
+                    >
+                      macOS &amp; iPhone steps →
+                    </Link>
                   </div>
                 </div>
 
@@ -886,9 +905,9 @@ export function AdminDrawer({
                         )}
                       </div>
                       <p className="text-[11px] leading-relaxed text-muted-foreground">
-                        Exposes ONLY <code className="font-mono text-foreground">/drop</code> and{" "}
-                        <code className="font-mono text-foreground">/s/&lt;token&gt;</code> — WebDAV, Clipboard, Vault
-                        &amp; Admin APIs remain strictly private.
+                        Shares ONLY <code className="font-mono text-foreground">/drop</code> and{" "}
+                        <code className="font-mono text-foreground">/s/&lt;token&gt;</code> — Computer Drive, Clipboard, Vault
+                        &amp; Settings stay private.
                       </p>
                     </div>
                   </div>

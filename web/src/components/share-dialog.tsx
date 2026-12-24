@@ -46,7 +46,7 @@ const DOWNLOAD_LIMIT_PRESETS = [
   { key: "five", label: "5", value: "5" },
 ] as const;
 
-// 256-word everyday dictionary (8 bits/word). 5 words + 4 digits = 40 + 13.29 = 53.29 bits CSPRNG entropy.
+// 256-word everyday dictionary. 5 unique words without replacement (39.94 bits) + 4 digits (13.29 bits) = 53.23 bits CSPRNG entropy.
 const PASSPHRASE_WORDS = [
   "acorn", "agate", "alder", "amber", "anchor", "apple", "apron", "arch",
   "aspen", "atlas", "attic", "autumn", "badge", "baker", "bamboo", "banjo",
@@ -99,9 +99,12 @@ function randomUintBelow(max: number): number {
 
 function generateMemorablePassword(): string {
   const wordCount = 5;
+  const pool = [...PASSPHRASE_WORDS];
   const words: string[] = [];
   for (let i = 0; i < wordCount; i++) {
-    words.push(PASSPHRASE_WORDS[randomUintBelow(PASSPHRASE_WORDS.length)]);
+    const j = i + randomUintBelow(pool.length - i);
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+    words.push(pool[i]);
   }
   const pin = String(randomUintBelow(10000)).padStart(4, "0");
   return `${words.join("-")}-${pin}`;

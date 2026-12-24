@@ -11,6 +11,7 @@ import {
   Smartphone,
 } from "lucide-react";
 import { toast } from "sonner";
+import { useAuth } from "@/components/providers";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -34,6 +35,7 @@ export function QuickGuideDialog({
   onConnectPhone?: () => void;
 }) {
   const router = useRouter();
+  const { setupStatus } = useAuth();
 
   const handleStartTour = () => {
     onOpenChange(false);
@@ -94,10 +96,7 @@ export function QuickGuideDialog({
       actionLabel: "Device Setup",
       onAction: () => {
         onOpenChange(false);
-        const href =
-          typeof window !== "undefined" && window.location.protocol === "https:"
-            ? `http://${window.location.hostname}:8080/trust`
-            : "/trust";
+        const href = setupStatus?.trust_url || "/trust";
         window.location.href = href;
       },
     },

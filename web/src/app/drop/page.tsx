@@ -1510,8 +1510,8 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
           <span className="truncate">
             Options ({maxFiles || "50"} files ·{" "}
             {inboxLabel.trim()
-              ? formatFolderDisplay(`Quick Drop/${inboxLabel.trim()}`).label
-              : "Quick Drop"}
+              ? `Instant Drop · ${inboxLabel.trim()}`
+              : "Instant Drop"}
             )
           </span>
           <ChevronDown
@@ -1971,7 +1971,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
             {singleFocusGuest
               ? pinInfo?.host_name
                 ? `Drop to ${pinInfo.host_name}`
-                : "Quick Drop"
+                : "Instant Drop"
               : "Drop"}
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">

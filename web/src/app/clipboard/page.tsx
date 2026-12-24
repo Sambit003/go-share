@@ -1201,7 +1201,7 @@ function ClipboardWorkspace() {
         enqueueUploads([{ file, folderPath: "clipboard" }], {
           encryptionMode: "managed",
           passphrase: "",
-          description: "Saved from LAN Clipboard",
+          description: "Saved from Shared Clipboard",
           syncPolicy: "local",
         });
         toast.success(`Saving "${file.name}" to Vault (Clipboard)`);
@@ -1626,7 +1626,7 @@ function ClipboardWorkspace() {
                 ? `From ${item.origin_device_name}`
                 : item.origin_node_id
                 ? peerDisplayName(item.origin_node_id)
-                : "This Node";
+                : "This Device";
               return (
                 <ClipboardHistoryCard
                   key={item.id}

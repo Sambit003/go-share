@@ -102,12 +102,12 @@ export default function QuickDropStandalonePage() {
         setInfo(res);
         setStagedFiles(res.staged_files || []);
         if (!res.active) {
-          setInfoError("This Quick Drop session has expired or is no longer active.");
+          setInfoError("This Instant Drop session has expired or is no longer active.");
         }
       })
       .catch((err) => {
         if (err instanceof DOMException && err.name === "AbortError") return;
-        setInfoError(err instanceof Error ? err.message : "Quick Drop session not found");
+        setInfoError(err instanceof Error ? err.message : "Instant Drop session not found");
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setLoadingInfo(false);
@@ -389,7 +389,7 @@ export default function QuickDropStandalonePage() {
                     enterKeyHint="go"
                     autoFocus
                     placeholder="123 · 456"
-                    aria-label="6-digit Quick Drop PIN"
+                    aria-label="6-digit Instant Drop PIN"
                     className="h-14 pl-[0.18em] pr-11 text-center font-pixel text-2xl font-semibold tracking-[0.18em] tabular-nums"
                     value={formatPinDisplay(pin)}
                     onChange={(e) => handlePinRawInput(e.target.value)}

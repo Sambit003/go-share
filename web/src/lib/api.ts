@@ -1040,11 +1040,15 @@ export const api = {
       xhr.send(fd);
     }),
   logout: async (): Promise<void> => {
+    const token = getAccessToken();
     try {
       await fetch("/api/v1/auth/logout", {
         method: "POST",
         credentials: "same-origin",
-        headers: { "X-GoShare-Client": "web" },
+        headers: {
+          "X-GoShare-Client": "web",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
       });
     } catch {
       // ignore network failure on logout
