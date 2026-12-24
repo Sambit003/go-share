@@ -265,6 +265,7 @@ func tailLocalLogFile(
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
 
+	const maxPartialLineBytes = 1 << 20 // 1 MiB cap against unbounded newline-free lines
 	var partial string
 	emitChunk := func(chunk []byte) {
 		if len(chunk) == 0 {
@@ -274,7 +275,12 @@ func tailLocalLogFile(
 		for {
 			idx := strings.IndexByte(data, '\n')
 			if idx < 0 {
-				partial = data
+				if len(data) > maxPartialLineBytes {
+					// Flush oversized newline-free segment to keep memory O(1).
+					partial = ""
+				} else {
+					partial = data
+				}
 				break
 			}
 			line := data[:idx]

@@ -16,6 +16,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path"
@@ -26,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	"go-share/internal/cli"
 	"go-share/internal/config"
 	"go-share/internal/crypto"
 	"go-share/internal/discovery/mdns"
@@ -38,6 +40,7 @@ import (
 type meshCLIOptions struct {
 	target          string
 	broadcastAll    bool
+	followSymlinks  bool
 	token           string
 	email           string
 	password        string
@@ -52,8 +55,9 @@ func runSend(args []string, out, errOut io.Writer) error {
 	flags.SetOutput(errOut)
 
 	var opts meshCLIOptions
-	flags.StringVar(&opts.target, "to", "", "Target peer URL (http(s)://...) or mDNS node name/ID (defaults to local node when --all is set)")
+	flags.StringVar(&opts.target, "to", "", "Target peer URL (http(s)://...) or LAN node name/ID (defaults to saved login server if omitted)")
 	flags.BoolVar(&opts.broadcastAll, "all", false, "Broadcast each uploaded file to every paired node (queuing offline peers automatically)")
+	flags.BoolVar(&opts.followSymlinks, "follow-symlinks", false, "Allow uploading the target of a symbolic link (disabled by default for safety)")
 	flags.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN; omit to use saved `go-share login` credentials)")
 	flags.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token and saved credentials are not used")
 	flags.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token and saved credentials are not used")
@@ -66,7 +70,7 @@ func runSend(args []string, out, errOut io.Writer) error {
 		return err
 	}
 	if flags.NArg() < 1 {
-		return errors.New("usage: go-share send <file-or-dir> (--to <node-name-or-url> | --all) [--token JWT | --email E --password P]")
+		return errors.New("usage: go-share send <file-or-dir> [--to <node-name-or-url> | --all] [--token JWT | --email E --password P]")
 	}
 	srcPath := flags.Arg(0)
 
@@ -75,8 +79,17 @@ func runSend(args []string, out, errOut io.Writer) error {
 		baseURL string
 		err     error
 	)
-	if strings.TrimSpace(opts.target) == "" && opts.broadcastAll {
-		baseURL, _ = resolveLocalServerURL("", "")
+	if strings.TrimSpace(opts.target) == "" {
+		if opts.broadcastAll {
+			baseURL, _ = resolveLocalServerURL("", "")
+		} else if savedURL := resolveDefaultSavedServerURL(); savedURL != "" {
+			baseURL = savedURL
+		} else {
+			baseURL, err = resolveSendTarget(ctx, opts.target, opts.discoverTimeout)
+			if err != nil {
+				return err
+			}
+		}
 	} else {
 		baseURL, err = resolveSendTarget(ctx, opts.target, opts.discoverTimeout)
 		if err != nil {
@@ -252,11 +265,23 @@ func sendPathWithUI(ctx context.Context, client *http.Client, baseURL, token, sr
 	if ui == nil {
 		ui = termui.NewPlain(io.Discard)
 	}
-	info, err := os.Stat(srcPath)
+	info, err := os.Lstat(srcPath)
 	if err != nil {
 		return fmt.Errorf("stat %q: %w", srcPath, err)
 	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		if !opts.followSymlinks {
+			return fmt.Errorf("refusing to upload symbolic link %q\nhint: pass --follow-symlinks if you intentionally want to upload the symlink target", srcPath)
+		}
+		info, err = os.Stat(srcPath)
+		if err != nil {
+			return fmt.Errorf("stat symlink target %q: %w", srcPath, err)
+		}
+	}
 	if !info.IsDir() {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing to upload non-regular file %q", srcPath)
+		}
 		folder, err := domain.SanitizeFolderPath(opts.folderPrefix)
 		if err != nil {
 			return err
@@ -334,6 +359,9 @@ func uploadFileResumableWithUI(ctx context.Context, client *http.Client, baseURL
 	fi, err := f.Stat()
 	if err != nil {
 		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to upload non-regular file %q", localPath)
 	}
 	totalSize := fi.Size()
 	fileName := filepath.Base(localPath)
@@ -566,10 +594,32 @@ func broadcastUploadedFileWithUI(ctx context.Context, client *http.Client, baseU
 	return nil
 }
 
+// resolveDefaultSavedServerURL returns the user's saved default server URL from
+// `go-share login` credentials when `go-share send <file>` is run without `--to`.
+func resolveDefaultSavedServerURL() string {
+	store, err := cli.LoadStore()
+	if err != nil {
+		return ""
+	}
+	entries := store.List()
+	if len(entries) == 0 {
+		return ""
+	}
+	if len(entries) == 1 {
+		return strings.TrimRight(strings.TrimSpace(entries[0].ServerURL), "/")
+	}
+	if localURL, _ := resolveLocalServerURL("", ""); localURL != "" {
+		if entry, ok := store.Get(localURL); ok && strings.TrimSpace(entry.ServerURL) != "" {
+			return strings.TrimRight(strings.TrimSpace(entry.ServerURL), "/")
+		}
+	}
+	return strings.TrimRight(strings.TrimSpace(entries[0].ServerURL), "/")
+}
+
 func resolveSendTarget(ctx context.Context, target string, timeout time.Duration) (string, error) {
 	t := strings.TrimSpace(target)
 	if t == "" {
-		return "", errors.New("--to target URL or LAN node name is required")
+		return "", errors.New("no target server specified\nhint: run `go-share login` once to save your default server, or pass `--to <url-or-device>`")
 	}
 	if strings.HasPrefix(t, "http://") || strings.HasPrefix(t, "https://") {
 		return strings.TrimRight(t, "/"), nil
@@ -679,8 +729,9 @@ func httpClientForMeshWithStore(timeout time.Duration, store *mesh.PeerDirectory
 	}
 	tr.TLSClientConfig = resolver.TLSConfig(baseTLS)
 	return &http.Client{
-		Timeout:   timeout,
-		Transport: tr,
+		Timeout:       timeout,
+		Transport:     tr,
+		CheckRedirect: cliCheckRedirect,
 	}
 }
 
@@ -841,17 +892,27 @@ func refreshCLIPeerDirectory(ctx context.Context, client *http.Client, baseURL, 
 	candidateKeys := make(map[string][]byte)
 	allowTOFU := strings.HasPrefix(strings.ToLower(strings.TrimSpace(baseURL)), "https://")
 
-	if allowTOFU {
+	// Scope CLI TOFU strictly to the direct origin server being queried (never transitively
+	// TOFU-pin arbitrary third-party NodeIDs or .local aliases advertised by an untrusted peer).
+	directOriginNodeID := matchDirectOriginNodeID(baseURL, payload.Records)
+
+	if allowTOFU && directOriginNodeID != "" {
 		for id, rec := range payload.PublicKeys {
 			normID := strings.ToLower(strings.TrimSpace(id))
 			if normID == "" {
 				normID = strings.ToLower(strings.TrimSpace(rec.KeyID))
 			}
-			if normID == "" || strings.TrimSpace(rec.PublicKeyB64) == "" {
+			if normID == "" || normID != directOriginNodeID || strings.TrimSpace(rec.PublicKeyB64) == "" {
 				continue
 			}
 			pubBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rec.PublicKeyB64))
 			if err != nil || len(pubBytes) == 0 {
+				continue
+			}
+			// Enforce self-certifying NodeID derivation: hex(SHA-384(pubKeyBytes)[:8]).
+			sum := sha512.Sum384(pubBytes)
+			expectedNodeID := hex.EncodeToString(sum[:8])
+			if !strings.EqualFold(normID, expectedNodeID) {
 				continue
 			}
 			if err := store.PinPeerKeyIfAbsent(normID, pubBytes); err == nil {
@@ -865,14 +926,18 @@ func refreshCLIPeerDirectory(ctx context.Context, client *http.Client, baseURL, 
 	inserted := 0
 	keysChanged := false
 	for _, rec := range payload.Records {
+		normID := strings.ToLower(strings.TrimSpace(rec.NodeID))
+		// Only accept records for peers already pinned locally or the verified direct origin.
+		_, alreadyPinned := pinnedKeys[normID]
+		_, isNewDirectOrigin := candidateKeys[normID]
+		if !alreadyPinned && !isNewDirectOrigin {
+			continue
+		}
 		if err := store.Upsert(rec); err == nil {
 			inserted++
-			if allowTOFU {
-				normID := strings.ToLower(strings.TrimSpace(rec.NodeID))
-				if pub, isNew := candidateKeys[normID]; isNew {
-					pinnedKeys[normID] = pub
-					keysChanged = true
-				}
+			if allowTOFU && isNewDirectOrigin {
+				pinnedKeys[normID] = candidateKeys[normID]
+				keysChanged = true
 			}
 		}
 	}
@@ -883,6 +948,63 @@ func refreshCLIPeerDirectory(ctx context.Context, client *http.Client, baseURL, 
 		_ = saveCLIPinnedKeys(keysPath, pinnedKeys)
 	}
 	return store.Save()
+}
+
+// matchDirectOriginNodeID identifies the single PeerDirectoryRecord whose advertised
+// alias, overlay FQDN, or endpoint address matches the host of baseURL.
+func matchDirectOriginNodeID(baseURL string, records []mesh.PeerDirectoryRecord) string {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" {
+		return ""
+	}
+	hostNoLocal := strings.TrimSuffix(host, ".local")
+	matchedID := ""
+	for _, rec := range records {
+		normID := strings.ToLower(strings.TrimSpace(rec.NodeID))
+		if normID == "" {
+			continue
+		}
+		matched := false
+		if alias := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rec.LocalAlias), ".")); alias != "" {
+			if alias == host || strings.TrimSuffix(alias, ".local") == hostNoLocal {
+				matched = true
+			}
+		}
+		if !matched {
+			if fqdn := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rec.OverlayFQDN), ".")); fqdn != "" && fqdn == host {
+				matched = true
+			}
+		}
+		if !matched {
+			for _, list := range [][]string{rec.LANAddrs, rec.OverlayAddrs} {
+				for _, hp := range list {
+					h := hp
+					if splitH, _, sErr := net.SplitHostPort(hp); sErr == nil {
+						h = splitH
+					}
+					if strings.EqualFold(strings.Trim(strings.TrimSpace(h), "[]"), host) {
+						matched = true
+						break
+					}
+				}
+				if matched {
+					break
+				}
+			}
+		}
+		if matched {
+			if matchedID != "" && matchedID != normID {
+				// Ambiguous match across multiple NodeIDs: refuse TOFU pinning.
+				return ""
+			}
+			matchedID = normID
+		}
+	}
+	return matchedID
 }
 
 func lookupDirectoryTarget(store *mesh.PeerDirectoryStore, target string) (mesh.PeerDirectoryRecord, bool) {

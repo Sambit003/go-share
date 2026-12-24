@@ -1,0 +1,690 @@
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"go-share/internal/cli"
+	"go-share/internal/crypto"
+	"go-share/internal/domain"
+	"go-share/internal/mesh"
+	"go-share/internal/qr"
+	"go-share/internal/service"
+	"go-share/internal/termui"
+)
+
+func TestConsumerStartupCardVerboseAndTruthfulTLS(t *testing.T) {
+	t.Setenv("COLUMNS", "120")
+
+	base := nodeRuntimeDetails{
+		Info: &mesh.NodeInfo{
+			NodeID: "9f15c03fd942b9cb",
+			Name:   "sambit-laptop",
+		},
+		PortalURL:  "https://192.168.0.129:8443",
+		MDNSURL:    "https://goshare-sambit.local:8443",
+		LocalURL:   "https://127.0.0.1:8443",
+		TrustURL:   "http://192.168.0.129:8080/trust",
+		TLSMode:    "auto",
+		PQCProfile: "hybrid",
+		CASHA256:   strings.Repeat("ab", 32),
+		CATrusted:  false,
+		WANMode:    "off",
+		PID:        41208,
+		LogFile:    "/tmp/server.log",
+	}
+
+	// 1. Default consumer card hides technical jargon AND does NOT print misleading [VERIFIED] when CA is untrusted.
+	var defBuf bytes.Buffer
+	if err := renderConnectionCardWithVerbose(&defBuf, "Go-Share Smart Connect", base.TrustURL+"?next=portal", base, qr.TerminalASCII, false, false); err != nil {
+		t.Fatalf("renderConnectionCard default: %v", err)
+	}
+	defStr := defBuf.String()
+	for _, want := range []string{
+		"Go-Share is ready on sambit-laptop",
+		"Step 1",
+		"Step 2",
+		"Scan this QR code with your phone camera",
+		"Private Wi-Fi only",
+		"Encrypted",
+		"go-share guide",
+	} {
+		if !strings.Contains(defStr, want) {
+			t.Fatalf("default consumer card missing %q:\n%s", want, defStr)
+		}
+	}
+	for _, forbid := range []string{"[VERIFIED]", "CA SHA256", "TLS 1.3", "hybrid", "--wan=off", "pid 41208"} {
+		if strings.Contains(defStr, forbid) {
+			t.Fatalf("default consumer card must NOT contain %q:\n%s", forbid, defStr)
+		}
+	}
+
+	// 2. Trusted local CA lights up [VERIFIED].
+	trusted := base
+	trusted.CATrusted = true
+	var trBuf bytes.Buffer
+	if err := renderConnectionCardWithVerbose(&trBuf, "Go-Share Smart Connect", trusted.TrustURL+"?next=portal", trusted, qr.TerminalASCII, false, false); err != nil {
+		t.Fatalf("renderConnectionCard trusted: %v", err)
+	}
+	if !strings.Contains(trBuf.String(), "[VERIFIED]") {
+		t.Fatalf("expected [VERIFIED] when CATrusted=true:\n%s", trBuf.String())
+	}
+
+	// 3. Verbose mode exposes full technical readout.
+	var verbBuf bytes.Buffer
+	if err := renderConnectionCardWithVerbose(&verbBuf, "Go-Share Smart Connect", trusted.TrustURL+"?next=portal", trusted, qr.TerminalASCII, false, true); err != nil {
+		t.Fatalf("renderConnectionCard verbose: %v", err)
+	}
+	verbStr := verbBuf.String()
+	for _, want := range []string{"Technical Details", "TLS 1.3", "hybrid", "CA SHA256", "9f15c03fd942b9cb", "Pure LAN (--wan=off)", "pid 41208"} {
+		if !strings.Contains(verbStr, want) {
+			t.Fatalf("verbose card missing %q:\n%s", want, verbStr)
+		}
+	}
+
+	// 4. Plain HTTP (TLS_MODE=off) must NEVER print "TLS 1.3 · off · hybrid" or "[VERIFIED]".
+	plainHTTP := base
+	plainHTTP.TLSMode = "off"
+	plainHTTP.PortalURL = "http://192.168.0.129:8080"
+	plainHTTP.TrustURL = ""
+	var httpBuf bytes.Buffer
+	if err := renderConnectionCardWithVerbose(&httpBuf, "Go-Share LAN Portal", plainHTTP.PortalURL, plainHTTP, qr.TerminalASCII, false, true); err != nil {
+		t.Fatalf("renderConnectionCard plain HTTP: %v", err)
+	}
+	httpStr := httpBuf.String()
+	if strings.Contains(httpStr, "TLS 1.3") || strings.Contains(httpStr, "[VERIFIED]") {
+		t.Fatalf("plain HTTP card printed contradictory TLS 1.3 or [VERIFIED]:\n%s", httpStr)
+	}
+	if !strings.Contains(httpStr, "[LOCAL HTTP]") || !strings.Contains(httpStr, "Plain HTTP (TLS off)") {
+		t.Fatalf("plain HTTP card missing truthful HTTP labels:\n%s", httpStr)
+	}
+}
+
+func TestGuideCommandHelpQuickStartAndSubcommandHelpExitZero(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/mesh/self" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(mesh.NodeInfo{
+			NodeID: "abc123",
+			Name:   "LivingRoom",
+			URLs:   []string{"https://192.168.1.44:8443"},
+		})
+	}))
+	defer ts.Close()
+
+	// 1. `go-share guide` and `go-share welcome` work cleanly and inject live URL when running.
+	for _, cmd := range []string{"guide", "welcome"} {
+		var out, errOut bytes.Buffer
+		if err := runCLI([]string{cmd, "--url", ts.URL}, strings.NewReader(""), &out, &errOut); err != nil {
+			t.Fatalf("runCLI %s failed: %v", cmd, err)
+		}
+		got := out.String()
+		if strings.Contains(got, "\x1b[") {
+			t.Fatalf("non-TTY %s emitted ANSI escapes:\n%q", cmd, got)
+		}
+		for _, want := range []string{"Quick Guide", "1. Open on this computer", "https://192.168.1.44:8443", "2. Connect your phone", "3. Share with friends", "4. Sync your clipboard"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("%s missing %q:\n%s", cmd, want, got)
+			}
+		}
+	}
+
+	// 2. `--help` has Quick Start block and every line <= 80 columns.
+	var helpOut, helpErr bytes.Buffer
+	if err := runCLI([]string{"--help"}, strings.NewReader(""), &helpOut, &helpErr); err != nil {
+		t.Fatalf("--help failed: %v", err)
+	}
+	if !strings.Contains(helpOut.String(), "Quick Start") || !strings.Contains(helpOut.String(), "go-share guide") {
+		t.Fatalf("--help missing Quick Start or go-share guide:\n%s", helpOut.String())
+	}
+	for _, line := range strings.Split(helpOut.String(), "\n") {
+		if len([]rune(line)) > 80 {
+			t.Fatalf("--help line exceeds 80 cols (%d): %q", len([]rune(line)), line)
+		}
+	}
+
+	// 3. Subcommand `--help` exits cleanly with nil error (exit code 0).
+	for _, sub := range [][]string{
+		{"login", "--help"},
+		{"send", "--help"},
+		{"qr", "--help"},
+		{"status", "--help"},
+		{"guide", "--help"},
+		{"backup", "--help"},
+		{"restore", "--help"},
+		{"doctor", "--help"},
+	} {
+		var o, e bytes.Buffer
+		if err := runCLI(sub, strings.NewReader(""), &o, &e); err != nil {
+			t.Fatalf("runCLI(%v) returned error %v, want nil (exit 0)", sub, err)
+		}
+	}
+}
+
+func TestPrepareServeConfigWithHTTPAddrEnvStillAutoInits(t *testing.T) {
+	for _, k := range []string{"JWT_SECRET", "DB_DRIVER", "TLS_MODE", "STORAGE_MASTER_KEY", "HTTP_ADDR"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "data"))
+	t.Setenv("HTTP_ADDR", ":28443")
+
+	// Overriding only HTTP_ADDR must NOT silently skip auto-init.
+	cfgPath, created, err := prepareServeConfigWithOptions("", "", true, false, false)
+	if err != nil {
+		t.Fatalf("prepareServeConfigWithOptions: %v", err)
+	}
+	if !created || cfgPath == "" {
+		t.Fatalf("expected auto-init to create config when only HTTP_ADDR is set, got path=%q created=%v", cfgPath, created)
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read generated config: %v", err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, "TLS_MODE=auto\n") || !strings.Contains(text, "HTTP_REDIRECT_ADDR=:28080\n") {
+		t.Fatalf("expected auto-init TLS_MODE=auto and adjusted HTTP_REDIRECT_ADDR=:28080:\n%s", text)
+	}
+	if !strings.Contains(text, "CORS_ALLOWED_ORIGINS=\n") {
+		t.Fatalf("expected empty CORS_ALLOWED_ORIGINS=:\n%s", text)
+	}
+
+	// Explicit container env var (e.g. DB_DRIVER) still skips implicit auto-init.
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg2"))
+	t.Setenv("DB_DRIVER", "memory")
+	cfgPath2, created2, err := prepareServeConfigWithOptions("", "", true, false, false)
+	if err != nil || created2 || cfgPath2 != "" {
+		t.Fatalf("expected container env DB_DRIVER to skip implicit auto-init, got path=%q created=%v err=%v", cfgPath2, created2, err)
+	}
+}
+
+func TestRunServePortConflictFailsBeforePrintingQR(t *testing.T) {
+	// Occupy a loopback TCP port.
+	busyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer busyLn.Close()
+
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "data"))
+	t.Setenv("HTTP_ADDR", busyLn.Addr().String())
+	t.Setenv("TLS_MODE", "off")
+	t.Setenv("DB_DRIVER", "memory")
+	t.Setenv("STORAGE_DRIVER", "local")
+	t.Setenv("STORAGE_BASE_PATH", filepath.Join(tmp, "uploads"))
+	t.Setenv("MDNS_ENABLED", "false")
+	t.Setenv("LOG_FILE", "off")
+	t.Setenv("AUDIT_LOG_PATH", filepath.Join(tmp, "audit.jsonl"))
+	t.Setenv("SIGNING_KEY_PATH", filepath.Join(tmp, "signing.key"))
+	t.Setenv("JWT_ALG", "MLDSA87")
+	t.Setenv("STARTUP_QR", "true")
+
+	var out, errOut bytes.Buffer
+	serveErr := runServe([]string{"--auto-init=false", "--no-banner"}, &out, &errOut)
+	if serveErr == nil {
+		t.Fatal("expected runServe to fail when port is already in use")
+	}
+	if !strings.Contains(strings.ToLower(serveErr.Error()), "address already in use") &&
+		!strings.Contains(strings.ToLower(serveErr.Error()), "only one usage") {
+		t.Fatalf("expected address-in-use error, got: %v", serveErr)
+	}
+	// Must NOT have printed any Smart Connect QR banner before failing.
+	if strings.Contains(errOut.String(), "Step 1") || strings.Contains(errOut.String(), "Scan this QR") || strings.Contains(errOut.String(), "##") {
+		t.Fatalf("runServe printed QR before verifying listener bind:\n%s", errOut.String())
+	}
+}
+
+func TestRunSendDefaultsToSavedLoginServer(t *testing.T) {
+	credsPath := filepath.Join(t.TempDir(), "credentials.json")
+	t.Setenv(cli.EnvCredentialsFile, credsPath)
+	t.Setenv("GOSHARE_TOKEN", "")
+	t.Setenv("GOSHARE_EMAIL", "")
+	t.Setenv("GOSHARE_PASSWORD", "")
+
+	var uploadedName string
+	var gotAuth string
+	var buf bytes.Buffer
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/uploads":
+			var req service.CreateUploadRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			uploadedName = req.FileName
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(service.UploadSession{ID: "sess-1"})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/uploads/sess-1":
+			data, _ := io.ReadAll(r.Body)
+			buf.Write(data)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/uploads/sess-1/complete":
+			sum := sha512.Sum384(buf.Bytes())
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(domain.File{
+				ID:     "file-1",
+				Name:   uploadedName,
+				Size:   int64(buf.Len()),
+				SHA384: hex.EncodeToString(sum[:]),
+			})
+		case r.URL.Path == "/api/v1/mesh/directory":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	if err := cli.Set(cli.CredentialEntry{
+		ServerURL:   ts.URL,
+		Email:       "alice@lan.local",
+		AccessToken: "saved-jwt-token",
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("cli.Set: %v", err)
+	}
+
+	sampleFile := filepath.Join(t.TempDir(), "hello.txt")
+	if err := os.WriteFile(sampleFile, []byte("hello saved server"), 0o644); err != nil {
+		t.Fatalf("write sample: %v", err)
+	}
+
+	var out, errOut bytes.Buffer
+	if err := runSend([]string{sampleFile}, &out, &errOut); err != nil {
+		t.Fatalf("runSend without --to failed: %v (stderr=%s)", err, errOut.String())
+	}
+	if uploadedName != "hello.txt" || gotAuth != "Bearer saved-jwt-token" || buf.String() != "hello saved server" {
+		t.Fatalf("unexpected upload state: name=%q auth=%q body=%q", uploadedName, gotAuth, buf.String())
+	}
+}
+
+func TestCLICheckRedirectBlocksDowngradeAndCrossOrigin(t *testing.T) {
+	// 1. HTTPS -> HTTP downgrade must be refused.
+	origHTTPS := httptest.NewRequest(http.MethodPost, "https://node.local:8443/api/v1/auth/login", nil)
+	downgradeReq := httptest.NewRequest(http.MethodPost, "http://node.local:8080/api/v1/auth/login", nil)
+	if err := cliCheckRedirect(downgradeReq, []*http.Request{origHTTPS}); err == nil {
+		t.Fatal("expected cliCheckRedirect to block HTTPS->HTTP downgrade")
+	}
+
+	// 2. Cross-host redirect must be refused.
+	crossReq := httptest.NewRequest(http.MethodPost, "https://evil.example:8443/capture", nil)
+	if err := cliCheckRedirect(crossReq, []*http.Request{origHTTPS}); err == nil {
+		t.Fatal("expected cliCheckRedirect to block cross-host redirect")
+	}
+
+	// 3. Same-host HTTPS -> HTTPS redirect is permitted.
+	sameHostReq := httptest.NewRequest(http.MethodGet, "https://node.local:8443/api/v1/files/", nil)
+	if err := cliCheckRedirect(sameHostReq, []*http.Request{origHTTPS}); err != nil {
+		t.Fatalf("expected same-host HTTPS redirect allowed, got: %v", err)
+	}
+
+	// 4. Both newCLIHTTPClient and httpClientForMeshWithStore wire cliCheckRedirect.
+	c1, err := newCLIHTTPClient(5*time.Second, "", true, "")
+	if err != nil || c1.CheckRedirect == nil {
+		t.Fatalf("expected newCLIHTTPClient to configure CheckRedirect, err=%v", err)
+	}
+	c2 := httpClientForMeshWithStore(5*time.Second, nil)
+	if c2.CheckRedirect == nil {
+		t.Fatal("expected httpClientForMeshWithStore to configure CheckRedirect")
+	}
+}
+
+func buildCustomBackupArchive(t *testing.T, files map[string][]byte, manifest *backupManifest) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "custom-backup.tar.gz")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatalf("create archive: %v", err)
+	}
+	gw := gzip.NewWriter(f)
+	tw := tar.NewWriter(gw)
+	for name, content := range files {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     name,
+			Mode:     0o600,
+			Size:     int64(len(content)),
+			Typeflag: tar.TypeReg,
+		}); err != nil {
+			t.Fatalf("WriteHeader %s: %v", name, err)
+		}
+		if _, err := tw.Write(content); err != nil {
+			t.Fatalf("Write %s: %v", name, err)
+		}
+	}
+	if manifest != nil {
+		raw, _ := json.Marshal(manifest)
+		_ = tw.WriteHeader(&tar.Header{
+			Name:     "MANIFEST.json",
+			Mode:     0o644,
+			Size:     int64(len(raw)),
+			Typeflag: tar.TypeReg,
+		})
+		_, _ = tw.Write(raw)
+	}
+	_ = tw.Close()
+	_ = gw.Close()
+	_ = f.Close()
+	return p
+}
+
+func TestRestoreHardeningBombExtraFilesStagingAndDanglingSymlink(t *testing.T) {
+	data := []byte("legit-state-data")
+	sum := sha256.Sum256(data)
+	validEntry := backupEntry{
+		Path:   "state/snapshot.json",
+		Size:   int64(len(data)),
+		SHA256: hex.EncodeToString(sum[:]),
+	}
+
+	// 1. Decompression bomb exceeding --max-extract-bytes is rejected before touching target dir.
+	big := bytes.Repeat([]byte("A"), 4096)
+	bigSum := sha256.Sum256(big)
+	bombArchive := buildCustomBackupArchive(t, map[string][]byte{
+		"state/snapshot.json": big,
+	}, &backupManifest{
+		FormatVersion: 1,
+		Files: []backupEntry{{
+			Path:   "state/snapshot.json",
+			Size:   int64(len(big)),
+			SHA256: hex.EncodeToString(bigSum[:]),
+		}},
+	})
+	bombTarget := filepath.Join(t.TempDir(), "bomb-target")
+	var out, errOut bytes.Buffer
+	err := runRestore([]string{"--input", bombArchive, "--target-dir", bombTarget, "--max-extract-bytes", "1024"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum decompressed size") {
+		t.Fatalf("expected decompression bomb cap error, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(bombTarget, "state", "snapshot.json")); !os.IsNotExist(statErr) {
+		t.Fatal("oversized archive must not write files into target dir")
+	}
+
+	// 2. Unmanifested extra file in archive is rejected and nothing is written to target dir.
+	extraArchive := buildCustomBackupArchive(t, map[string][]byte{
+		"state/snapshot.json": data,
+		"state/wal.jsonl":     []byte("injected-unmanifested"),
+	}, &backupManifest{
+		FormatVersion: 1,
+		Files:         []backupEntry{validEntry},
+	})
+	extraTarget := filepath.Join(t.TempDir(), "extra-target")
+	err = runRestore([]string{"--input", extraArchive, "--target-dir", extraTarget}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "unexpected unmanifested file") {
+		t.Fatalf("expected unmanifested extra file rejection, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(extraTarget, "state", "wal.jsonl")); !os.IsNotExist(statErr) {
+		t.Fatal("unmanifested extra file leaked into target dir")
+	}
+
+	// 3. Tampered archive with --force MUST NOT destroy existing live file in target dir.
+	tamperedArchive := buildCustomBackupArchive(t, map[string][]byte{
+		"state/snapshot.json": []byte("TAMPERED"),
+	}, &backupManifest{
+		FormatVersion: 1,
+		Files:         []backupEntry{validEntry}, // hash does not match TAMPERED
+	})
+	liveTarget := filepath.Join(t.TempDir(), "live-target")
+	_ = os.MkdirAll(filepath.Join(liveTarget, "state"), 0o750)
+	liveFile := filepath.Join(liveTarget, "state", "snapshot.json")
+	_ = os.WriteFile(liveFile, []byte("PRECIOUS-LIVE-DATA"), 0o600)
+	err = runRestore([]string{"--input", tamperedArchive, "--target-dir", liveTarget, "--force"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+		t.Fatalf("expected sha256 mismatch on tampered archive, got: %v", err)
+	}
+	after, _ := os.ReadFile(liveFile)
+	if string(after) != "PRECIOUS-LIVE-DATA" {
+		t.Fatalf("CRITICAL: live file was clobbered before manifest verification: got %q", string(after))
+	}
+
+	// 4. Dangling symlink in target dir is rejected even WITHOUT --force (and with --force).
+	if runtime.GOOS != "windows" {
+		goodArchive := buildCustomBackupArchive(t, map[string][]byte{
+			"state/snapshot.json": data,
+		}, &backupManifest{
+			FormatVersion: 1,
+			Files:         []backupEntry{validEntry},
+		})
+		symTarget := filepath.Join(t.TempDir(), "sym-target")
+		_ = os.MkdirAll(filepath.Join(symTarget, "state"), 0o750)
+		outsideEscape := filepath.Join(t.TempDir(), "escaped-secret.txt")
+		if err := os.Symlink(outsideEscape, filepath.Join(symTarget, "state", "snapshot.json")); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		for _, flagArgs := range [][]string{
+			{"--input", goodArchive, "--target-dir", symTarget},
+			{"--input", goodArchive, "--target-dir", symTarget, "--force"},
+		} {
+			err := runRestore(flagArgs, &out, &errOut)
+			if err == nil || !strings.Contains(err.Error(), "symbolic link") {
+				t.Fatalf("expected dangling symlink rejection for %v, got: %v", flagArgs, err)
+			}
+			if _, statErr := os.Stat(outsideEscape); !os.IsNotExist(statErr) {
+				t.Fatal("CRITICAL: restore followed dangling symlink outside target directory!")
+			}
+		}
+	}
+}
+
+func TestSendRejectsSymlinkByDefaultAndAllowsWithFlag(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privilege on Windows")
+	}
+	dir := t.TempDir()
+	secret := filepath.Join(dir, "secret.txt")
+	_ = os.WriteFile(secret, []byte("top-secret"), 0o600)
+	link := filepath.Join(dir, "invoice.pdf")
+	if err := os.Symlink(secret, link); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	// Default (followSymlinks=false) must refuse symlink before making any HTTP call.
+	err := sendPathWithUI(context.Background(), nil, "http://127.0.0.1:1", "tok", link, meshCLIOptions{}, termui.NewPlain(io.Discard))
+	if err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("expected symlink refusal, got: %v", err)
+	}
+}
+
+func TestConfirmMeshAdminPasswordStdin(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Password string `json:"password"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		if in.Password != "stdin-secret-pw" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"sudo_token": "sudo-from-stdin"})
+	}))
+	defer ts.Close()
+
+	var errBuf bytes.Buffer
+	sudo, err := confirmMeshAdminPasswordIO(
+		context.Background(),
+		ts.Client(),
+		ts.URL,
+		"jwt-tok",
+		"",
+		true,
+		strings.NewReader("stdin-secret-pw\n"),
+		&errBuf,
+	)
+	if err != nil || sudo != "sudo-from-stdin" {
+		t.Fatalf("confirmMeshAdminPasswordIO stdin: sudo=%q err=%v", sudo, err)
+	}
+}
+
+func TestSelfUpdaterVerifiesMLDSA87ManifestAndRejectsTamperedManifest(t *testing.T) {
+	newBin := []byte("#!/bin/sh\necho signed v0.4.0\n")
+	assetName, archiveBytes := buildTestReleaseArchive(t, "v0.4.0", runtime.GOOS, runtime.GOARCH, newBin)
+	sum := sha512.Sum384(archiveBytes)
+	sumsTxt := []byte(fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), assetName))
+
+	signer, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner: %v", err)
+	}
+	wrongSigner, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner wrong: %v", err)
+	}
+
+	s256 := sha256.Sum256(sumsTxt)
+	s384 := sha512.Sum384(sumsTxt)
+	manifest := crypto.FileManifest{
+		Version:        1,
+		Name:           "SHA384SUMS.txt",
+		Size:           int64(len(sumsTxt)),
+		SHA256:         hex.EncodeToString(s256[:]),
+		SHA384:         hex.EncodeToString(s384[:]),
+		EncryptionMode: "none",
+		SignedAt:       time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := crypto.SignFileManifest(signer, &manifest); err != nil {
+		t.Fatalf("SignFileManifest: %v", err)
+	}
+	manifestBytes, _ := json.Marshal(manifest)
+
+	tmp := t.TempDir()
+	goodKeyPath := filepath.Join(tmp, "good-pub.json")
+	wrongKeyPath := filepath.Join(tmp, "wrong-pub.json")
+	goodKeyJSON, _ := json.Marshal(crypto.PublicKeyRecordFromSigner(signer))
+	wrongKeyJSON, _ := json.Marshal(crypto.PublicKeyRecordFromSigner(wrongSigner))
+	_ = os.WriteFile(goodKeyPath, goodKeyJSON, 0o600)
+	_ = os.WriteFile(wrongKeyPath, wrongKeyJSON, 0o600)
+
+	serveManifest := true
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/Sambit003/go-share/releases/latest":
+			assets := []githubAsset{
+				{Name: assetName, BrowserDownloadURL: srv.URL + "/dl/" + assetName},
+				{Name: "SHA384SUMS.txt", BrowserDownloadURL: srv.URL + "/dl/SHA384SUMS.txt"},
+			}
+			if serveManifest {
+				assets = append(assets, githubAsset{Name: "SHA384SUMS.manifest.json", BrowserDownloadURL: srv.URL + "/dl/SHA384SUMS.manifest.json"})
+			}
+			_ = json.NewEncoder(w).Encode(githubRelease{TagName: "v0.4.0", Assets: assets})
+		case "/dl/" + assetName:
+			_, _ = w.Write(archiveBytes)
+		case "/dl/SHA384SUMS.txt":
+			_, _ = w.Write(sumsTxt)
+		case "/dl/SHA384SUMS.manifest.json":
+			_, _ = w.Write(manifestBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	exePath := filepath.Join(tmp, "go-share-bin")
+	if runtime.GOOS == "windows" {
+		exePath += ".exe"
+	}
+	_ = os.WriteFile(exePath, []byte("original-bin"), 0o755)
+
+	// 1. Wrong verification key MUST fail and leave binary untouched.
+	var out bytes.Buffer
+	err = performSelfUpdate(t.Context(), updateOptions{
+		repo:            defaultUpdateRepo,
+		apiBaseURL:      srv.URL,
+		verifyKeySource: wrongKeyPath,
+		goos:            runtime.GOOS,
+		goarch:          runtime.GOARCH,
+		currentVersion:  "v0.3.0",
+		exePath:         exePath,
+		httpClient:      srv.Client(),
+	}, &out)
+	if err == nil || !strings.Contains(err.Error(), "FAILED") {
+		t.Fatalf("expected ML-DSA-87 verification failure with wrong key, got: %v", err)
+	}
+	got, _ := os.ReadFile(exePath)
+	if string(got) != "original-bin" {
+		t.Fatal("binary modified despite signature failure")
+	}
+
+	// 2. Missing manifest when --verify-key is set MUST fail.
+	serveManifest = false
+	err = performSelfUpdate(t.Context(), updateOptions{
+		repo:            defaultUpdateRepo,
+		apiBaseURL:      srv.URL,
+		verifyKeySource: goodKeyPath,
+		goos:            runtime.GOOS,
+		goarch:          runtime.GOARCH,
+		currentVersion:  "v0.3.0",
+		exePath:         exePath,
+		httpClient:      srv.Client(),
+	}, &out)
+	if err == nil || !strings.Contains(err.Error(), "missing SHA384SUMS.manifest.json") {
+		t.Fatalf("expected missing manifest error, got: %v", err)
+	}
+
+	// 3. Valid ML-DSA-87 manifest + matching key succeeds and replaces binary.
+	serveManifest = true
+	out.Reset()
+	err = performSelfUpdate(t.Context(), updateOptions{
+		repo:            defaultUpdateRepo,
+		apiBaseURL:      srv.URL,
+		verifyKeySource: goodKeyPath,
+		goos:            runtime.GOOS,
+		goarch:          runtime.GOARCH,
+		currentVersion:  "v0.3.0",
+		exePath:         exePath,
+		httpClient:      srv.Client(),
+	}, &out)
+	if err != nil {
+		t.Fatalf("signed self-update failed: %v\nout=%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "ML-DSA-87 release manifest verified") {
+		t.Fatalf("expected ML-DSA-87 verification confirmation, got:\n%s", out.String())
+	}
+	got, _ = os.ReadFile(exePath)
+	if !bytes.Equal(got, newBin) {
+		t.Fatalf("updated binary mismatch: got %q", got)
+	}
+}
+
+func TestDoctorFriendlyLabelsMapping(t *testing.T) {
+	want := map[string]string{
+		"config_file":         "Settings file",
+		"config_permissions":  "Settings privacy",
+		"config_validation":   "Settings check",
+		"jwt_secret":          "Sign-in security",
+		"storage_master_key":  "File encryption",
+		"placeholder_secrets": "Default passwords",
+		"localdb_writability": "App data folder",
+		"storage_writability": "Uploads folder",
+		"ca_trust":            "Browser trust",
+		"mdns_advertise":      "Nearby discovery",
+		"macos_firewall":      "macOS firewall",
+	}
+	for id, label := range want {
+		if got := doctorFriendlyLabel(id); got != label {
+			t.Fatalf("doctorFriendlyLabel(%q) = %q, want %q", id, got, label)
+		}
+	}
+}

@@ -313,3 +313,49 @@ keychain: "/Users/alice/Library/Keychains/login.keychain-db"
 		t.Fatal("expected verifyMacOSCATrust=false when security verify-cert fails")
 	}
 }
+
+func TestInitConfigCORSDefaultEmptyAndAdjustedRedirectPort(t *testing.T) {
+	clearAppEnv(t)
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "custom-port.env")
+	dataDir := filepath.Join(tmp, "data")
+
+	if _, err := InitConfig(InitOptions{
+		ConfigPath:     cfgPath,
+		DataDir:        dataDir,
+		HTTPAddr:       ":18443",
+		NonInteractive: true,
+	}); err != nil {
+		t.Fatalf("InitConfig(:18443): %v", err)
+	}
+
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	text := string(raw)
+	if strings.Contains(text, "CORS_ALLOWED_ORIGINS=*") {
+		t.Fatalf("InitConfig must not emit wildcard CORS_ALLOWED_ORIGINS=*:\n%s", text)
+	}
+	if !strings.Contains(text, "CORS_ALLOWED_ORIGINS=\n") {
+		t.Fatalf("expected empty CORS_ALLOWED_ORIGINS= by default:\n%s", text)
+	}
+	if !strings.Contains(text, "HTTP_REDIRECT_ADDR=:18080\n") {
+		t.Fatalf("expected adjusted HTTP_REDIRECT_ADDR=:18080 for --http-addr :18443:\n%s", text)
+	}
+
+	// Verify deriveInitRedirectAddr edge cases.
+	for in, want := range map[string]string{
+		":8443":           ":8080",
+		":443":            ":80",
+		":8080":           "",
+		":18443":          ":18080",
+		":9443":           ":9080",
+		"127.0.0.1:28443": "127.0.0.1:28080",
+		":9000":           ":8999",
+	} {
+		if got := deriveInitRedirectAddr(in); got != want {
+			t.Fatalf("deriveInitRedirectAddr(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

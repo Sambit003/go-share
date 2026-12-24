@@ -39,6 +39,7 @@ func runStatus(args []string, out, errOut io.Writer) error {
 		wantMDNS   bool
 		styleStr   string
 		noColor    bool
+		verbose    bool
 	)
 	fs.StringVar(&baseURL, "url", "", "Target server base URL (auto-detected from config if omitted)")
 	fs.StringVar(&configPath, "config", "", "Path to configuration file")
@@ -49,6 +50,7 @@ func runStatus(args []string, out, errOut io.Writer) error {
 	fs.BoolVar(&wantMDNS, "mdns", false, "With --qr, encode the .local mDNS URL")
 	fs.StringVar(&styleStr, "style", "", "With --qr, rendering style: compact, large, invert, or ascii (default: compact)")
 	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI colors")
+	fs.BoolVar(&verbose, "verbose", false, "Show technical TLS, PQC, Node ID, PID, and log details")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -118,64 +120,99 @@ func runStatus(args []string, out, errOut io.Writer) error {
 		fmt.Fprintf(out, "Go-Share Status: RUNNING\n")
 	}
 
-	nodeLine := fmt.Sprintf("%s (%s/%s)", info.Name, info.OS, info.Arch)
-	if info.Version != "" {
-		nodeLine += sep + info.Version
-	}
-	rows := []termui.KVRow{
-		{Key: "Node", Value: nodeLine, Bold: true},
-		{Key: "Node ID", Value: info.NodeID},
-	}
+	if ui.Caps.IsTTY && !verbose {
+		deviceLine := info.Name
+		if info.Version != "" {
+			deviceLine = fmt.Sprintf("%s (%s)", info.Name, info.Version)
+		}
+		openURL := details.PortalURL
+		if openURL == "" {
+			openURL = details.TargetURL
+		}
+		rows := []termui.KVRow{
+			{Key: "Device", Value: deviceLine, Bold: true},
+			{Key: "Open", Value: openURL, Bold: true},
+		}
+		if details.MDNSURL != "" && details.MDNSURL != openURL {
+			rows = append(rows, termui.KVRow{Key: "Also via", Value: details.MDNSURL})
+		}
+		if details.TrustURL != "" {
+			rows = append(rows, termui.KVRow{Key: "Phone setup", Value: details.TrustURL})
+		}
+		rows = append(rows, termui.KVRow{
+			Key:           "Privacy",
+			Value:         formatConsumerPrivacySummary(ui, sep, openURL, details),
+			TrustedStyled: true,
+		})
+		ui.KV(rows)
+		fmt.Fprintln(out)
+		ui.Hint("run `go-share open` to open in your browser, or `go-share status --verbose` for technical details.")
+	} else {
+		nodeLine := fmt.Sprintf("%s (%s/%s)", info.Name, info.OS, info.Arch)
+		if info.Version != "" {
+			nodeLine += sep + info.Version
+		}
+		rows := []termui.KVRow{
+			{Key: "Node", Value: nodeLine, Bold: true},
+			{Key: "Node ID", Value: info.NodeID},
+		}
 
-	shownURLs := make(map[string]bool)
-	if details.PortalURL != "" {
-		rows = append(rows, termui.KVRow{Key: "Portal", Value: details.PortalURL, Bold: true})
-		shownURLs[details.PortalURL] = true
-	}
-	if details.MDNSURL != "" && !shownURLs[details.MDNSURL] {
-		rows = append(rows, termui.KVRow{Key: "mDNS", Value: details.MDNSURL})
-		shownURLs[details.MDNSURL] = true
-	}
-	if details.LocalURL != "" && !shownURLs[details.LocalURL] {
-		rows = append(rows, termui.KVRow{Key: "Local", Value: details.LocalURL})
-		shownURLs[details.LocalURL] = true
-	}
-	for _, rawURL := range info.URLs {
-		u := strings.TrimSpace(rawURL)
-		if u != "" && !shownURLs[u] {
-			rows = append(rows, termui.KVRow{Key: "URL", Value: u})
-			shownURLs[u] = true
+		shownURLs := make(map[string]bool)
+		if details.PortalURL != "" {
+			rows = append(rows, termui.KVRow{Key: "Portal", Value: details.PortalURL, Bold: true})
+			shownURLs[details.PortalURL] = true
 		}
-	}
-	if len(shownURLs) == 0 {
-		rows = append(rows, termui.KVRow{Key: "Endpoint", Value: details.TargetURL})
-	}
-	if details.TrustURL != "" {
-		rows = append(rows, termui.KVRow{Key: "Trust / CA", Value: details.TrustURL})
-	}
-	if details.TLSMode != "" || details.PQCProfile != "" {
-		tlsSummary := details.TLSMode
-		if tlsSummary == "" {
-			tlsSummary = "auto"
+		if details.MDNSURL != "" && !shownURLs[details.MDNSURL] {
+			rows = append(rows, termui.KVRow{Key: "mDNS", Value: details.MDNSURL})
+			shownURLs[details.MDNSURL] = true
 		}
-		if details.PQCProfile != "" {
-			tlsSummary = fmt.Sprintf("%s%s%s PQC", tlsSummary, sep, details.PQCProfile)
+		if details.LocalURL != "" && !shownURLs[details.LocalURL] {
+			rows = append(rows, termui.KVRow{Key: "Local", Value: details.LocalURL})
+			shownURLs[details.LocalURL] = true
 		}
-		rows = append(rows, termui.KVRow{Key: "TLS / PQC", Value: tlsSummary})
+		for _, rawURL := range info.URLs {
+			u := strings.TrimSpace(rawURL)
+			if u != "" && !shownURLs[u] {
+				rows = append(rows, termui.KVRow{Key: "URL", Value: u})
+				shownURLs[u] = true
+			}
+		}
+		if len(shownURLs) == 0 {
+			rows = append(rows, termui.KVRow{Key: "Endpoint", Value: details.TargetURL})
+		}
+		if details.TrustURL != "" {
+			rows = append(rows, termui.KVRow{Key: "Trust / CA", Value: details.TrustURL})
+		}
+		if details.TLSMode != "" || details.PQCProfile != "" {
+			tlsMode := strings.ToLower(strings.TrimSpace(details.TLSMode))
+			var tlsSummary string
+			if tlsMode == "off" {
+				tlsSummary = "Plain HTTP (TLS off)"
+			} else {
+				if tlsMode == "" {
+					tlsMode = "auto"
+				}
+				tlsSummary = tlsMode
+				if details.PQCProfile != "" {
+					tlsSummary = fmt.Sprintf("%s%s%s PQC", tlsSummary, sep, details.PQCProfile)
+				}
+			}
+			rows = append(rows, termui.KVRow{Key: "TLS / PQC", Value: tlsSummary})
+		}
+		if details.CASHA256 != "" {
+			rows = append(rows, termui.KVRow{Key: "CA SHA-256", Value: tlsutil.FormatShortFingerprint(details.CASHA256)})
+		}
+		if details.ConfigPath != "" {
+			rows = append(rows, termui.KVRow{Key: "Config", Value: details.ConfigPath})
+		}
+		if details.PID > 0 {
+			rows = append(rows, termui.KVRow{Key: "PID", Value: fmt.Sprintf("%d", details.PID)})
+		}
+		if details.LogFile != "" {
+			rows = append(rows, termui.KVRow{Key: "Log File", Value: details.LogFile})
+		}
+		ui.KV(rows)
 	}
-	if details.CASHA256 != "" {
-		rows = append(rows, termui.KVRow{Key: "CA SHA-256", Value: tlsutil.FormatShortFingerprint(details.CASHA256)})
-	}
-	if details.ConfigPath != "" {
-		rows = append(rows, termui.KVRow{Key: "Config", Value: details.ConfigPath})
-	}
-	if details.PID > 0 {
-		rows = append(rows, termui.KVRow{Key: "PID", Value: fmt.Sprintf("%d", details.PID)})
-	}
-	if details.LogFile != "" {
-		rows = append(rows, termui.KVRow{Key: "Log File", Value: details.LogFile})
-	}
-	ui.KV(rows)
 
 	if showQR {
 		title, qrURL, qrErr := pickQRTargetURL(details, wantTrust, wantMDNS)
@@ -183,7 +220,7 @@ func runStatus(args []string, out, errOut io.Writer) error {
 			return qrErr
 		}
 		useColor := !noColor && shouldUseColor(out) && style != qr.TerminalASCII
-		return renderConnectionCard(out, title, qrURL, details, style, useColor)
+		return renderConnectionCardWithVerbose(out, title, qrURL, details, style, useColor, verbose)
 	}
 	return nil
 }

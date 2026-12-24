@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"go-share/internal/cli"
 	"go-share/internal/mesh"
 	"go-share/internal/qr"
 	"go-share/internal/termui"
@@ -47,7 +48,7 @@ func runMesh(args []string, out, errOut io.Writer) error {
 
 func printMeshUsage(w io.Writer) {
 	ui := termui.New(w)
-	ui.Header("Mesh & Dual-CA PKI", "Manage paired LAN peers, pairing offers, and Root CA rotation")
+	ui.Header("Mesh & Devices", "Connect and manage your other computers and phones")
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "  %s\n", ui.Bold("Commands"))
 	ui.KV([]termui.KVRow{
@@ -60,16 +61,17 @@ func printMeshUsage(w io.Writer) {
 	})
 	fmt.Fprintln(w)
 	ui.Hint("auth flags: [--url URL] [--config PATH] [--token JWT | --email E --password P]")
-	ui.Hint("pair start, unpair, and rotate-root confirm your account password even with --token (--password or GOSHARE_PASSWORD).")
+	ui.Hint("pair start, unpair, and rotate-root confirm your password interactively (or via --password-stdin / GOSHARE_PASSWORD).")
 }
 
 type meshAdminFlags struct {
-	baseURL    string
-	configPath string
-	token      string
-	email      string
-	password   string
-	jsonOut    bool
+	baseURL       string
+	configPath    string
+	token         string
+	email         string
+	password      string
+	passwordStdin bool
+	jsonOut       bool
 }
 
 func bindMeshAdminFlags(fs *flag.FlagSet, f *meshAdminFlags) {
@@ -78,6 +80,7 @@ func bindMeshAdminFlags(fs *flag.FlagSet, f *meshAdminFlags) {
 	fs.StringVar(&f.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN)")
 	fs.StringVar(&f.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token is not set")
 	fs.StringVar(&f.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login; also confirms pair start, unpair, and rotate-root")
+	fs.BoolVar(&f.passwordStdin, "password-stdin", false, "Read account password from stdin instead of command-line flags")
 	fs.BoolVar(&f.jsonOut, "json", false, "Emit raw JSON output")
 }
 
@@ -102,8 +105,27 @@ func resolveMeshAdminClient(ctx context.Context, f meshAdminFlags) (*http.Client
 // confirmMeshAdminPassword exchanges the account password for a short-lived step-up token, which the
 // server requires before it opens pairing, unpairs a node, or rotates the Root CA.
 func confirmMeshAdminPassword(ctx context.Context, client *http.Client, baseURL, token, password string) (string, error) {
+	return confirmMeshAdminPasswordIO(ctx, client, baseURL, token, password, false, os.Stdin, os.Stderr)
+}
+
+func confirmMeshAdminPasswordIO(ctx context.Context, client *http.Client, baseURL, token, password string, passwordStdin bool, in io.Reader, errOut io.Writer) (string, error) {
 	if password == "" {
-		return "", errors.New("this action needs your account password as well: pass --password or set GOSHARE_PASSWORD")
+		if passwordStdin {
+			pw, err := cli.ReadPassword(in, nil, "")
+			if err != nil {
+				return "", fmt.Errorf("read password from stdin: %w", err)
+			}
+			password = pw
+		} else if cli.IsTerminal(in) {
+			pw, err := cli.ReadPassword(in, errOut, "Confirm account password: ")
+			if err != nil {
+				return "", fmt.Errorf("read account password: %w", err)
+			}
+			password = pw
+		}
+	}
+	if password == "" {
+		return "", errors.New("this action needs your account password as well: run interactively, pass --password-stdin, or set GOSHARE_PASSWORD")
 	}
 	var res struct {
 		SudoToken string `json:"sudo_token"`
@@ -358,7 +380,7 @@ func runMeshPair(args []string, out, errOut io.Writer) error {
 		if err != nil {
 			return err
 		}
-		sudo, err := confirmMeshAdminPassword(ctx, client, baseURL, token, f.password)
+		sudo, err := confirmMeshAdminPasswordIO(ctx, client, baseURL, token, f.password, f.passwordStdin, os.Stdin, errOut)
 		if err != nil {
 			return err
 		}

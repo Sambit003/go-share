@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -22,6 +23,11 @@ import (
 	"go-share/internal/config"
 	"go-share/internal/repository/localdb"
 	"go-share/internal/termui"
+)
+
+const (
+	defaultMaxRestoreExtractBytes int64 = 64 << 30 // 64 GiB cumulative decompression cap
+	maxRestoreArchiveEntries            = 100_000
 )
 
 type backupEntry struct {
@@ -95,11 +101,11 @@ func runBackup(args []string, out, errOut io.Writer) error {
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0o750); err != nil && filepath.Dir(outputPath) != "." {
 		return fmt.Errorf("create output directory: %w", err)
 	}
-	tmpOut := outputPath + ".tmp"
-	f, err := os.OpenFile(tmpOut, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(filepath.Dir(outputPath), ".go-share-backup-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create backup archive: %w", err)
 	}
+	tmpOut := f.Name()
 	cleanup := true
 	defer func() {
 		if cleanup {
@@ -107,6 +113,11 @@ func runBackup(args []string, out, errOut io.Writer) error {
 			_ = os.Remove(tmpOut)
 		}
 	}()
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(0o600); err != nil {
+			return fmt.Errorf("chmod backup archive: %w", err)
+		}
+	}
 
 	gz := gzip.NewWriter(f)
 	tw := tar.NewWriter(gz)
@@ -235,6 +246,9 @@ func runBackup(args []string, out, errOut io.Writer) error {
 	if err := gz.Close(); err != nil {
 		return fmt.Errorf("finalize gzip: %w", err)
 	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync backup archive: %w", err)
+	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close backup archive: %w", err)
 	}
@@ -273,26 +287,41 @@ func runRestore(args []string, out, errOut io.Writer) error {
 	fsFlags.SetOutput(errOut)
 
 	var (
-		inputPath string
-		targetDir string
-		force     bool
+		inputPath       string
+		targetDir       string
+		force           bool
+		maxExtractBytes int64
 	)
 	fsFlags.StringVar(&inputPath, "input", "", "Path to backup .tar.gz archive")
 	fsFlags.StringVar(&targetDir, "target-dir", "./restored-go-share", "Destination directory for restored files")
 	fsFlags.BoolVar(&force, "force", false, "Overwrite existing files in target directory")
+	fsFlags.Int64Var(&maxExtractBytes, "max-extract-bytes", defaultMaxRestoreExtractBytes, "Maximum total decompressed bytes allowed during restore")
 	if err := fsFlags.Parse(args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(inputPath) == "" || strings.TrimSpace(targetDir) == "" {
 		return errors.New("usage: go-share restore --input ARCHIVE.tar.gz --target-dir PATH [--force]")
 	}
+	if maxExtractBytes <= 0 {
+		maxExtractBytes = defaultMaxRestoreExtractBytes
+	}
 
 	absTarget, err := filepath.Abs(targetDir)
 	if err != nil {
 		return fmt.Errorf("resolve target directory: %w", err)
 	}
-	if err := os.MkdirAll(absTarget, 0o750); err != nil {
-		return fmt.Errorf("create target directory: %w", err)
+	if st, lErr := os.Lstat(absTarget); lErr == nil {
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to restore into symlink target directory: %s", absTarget)
+		}
+		if !st.IsDir() {
+			return fmt.Errorf("restore target is not a directory: %s", absTarget)
+		}
+	} else if !errors.Is(lErr, os.ErrNotExist) {
+		return fmt.Errorf("inspect target directory: %w", lErr)
+	}
+	if err := os.MkdirAll(filepath.Dir(absTarget), 0o750); err != nil {
+		return fmt.Errorf("create target parent directory: %w", err)
 	}
 
 	ui := termui.New(out)
@@ -310,6 +339,17 @@ func runRestore(args []string, out, errOut io.Writer) error {
 		archiveSize = st.Size()
 	}
 
+	// Stage extraction into a private sibling directory so corrupted, tampered, or
+	// oversized archives NEVER overwrite live files in absTarget before full verification.
+	stageDir, err := os.MkdirTemp(filepath.Dir(absTarget), ".restore-staging-*")
+	if err != nil {
+		return fmt.Errorf("create restore staging directory: %w", err)
+	}
+	defer os.RemoveAll(stageDir)
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(stageDir, 0o700)
+	}
+
 	gz, err := gzip.NewReader(f)
 	if err != nil {
 		return fmt.Errorf("decompress backup archive: %w", err)
@@ -318,7 +358,12 @@ func runRestore(args []string, out, errOut io.Writer) error {
 
 	tr := tar.NewReader(gz)
 	extractedHashes := make(map[string]backupEntry)
-	var manifest *backupManifest
+	extractedOrder := make([]string, 0, 64)
+	var (
+		manifest   *backupManifest
+		totalBytes int64
+		entryCount int
+	)
 
 	for {
 		hdr, err := tr.Next()
@@ -336,6 +381,11 @@ func runRestore(args []string, out, errOut io.Writer) error {
 			}
 			return fmt.Errorf("refusing unsafe archive entry type %q for %q", hdr.Typeflag, hdr.Name)
 		}
+		entryCount++
+		if entryCount > maxRestoreArchiveEntries {
+			return fmt.Errorf("backup archive exceeds maximum entry count (%d)", maxRestoreArchiveEntries)
+		}
+
 		cleanArc := path.Clean("/" + hdr.Name)
 		relArc := strings.TrimPrefix(cleanArc, "/")
 		if relArc == "" || strings.HasPrefix(relArc, "..") || strings.Contains(hdr.Name, `\`) || strings.HasPrefix(hdr.Name, "/") {
@@ -343,9 +393,15 @@ func runRestore(args []string, out, errOut io.Writer) error {
 		}
 
 		if relArc == "MANIFEST.json" {
-			raw, err := io.ReadAll(io.LimitReader(tr, 10<<20))
+			if manifest != nil {
+				return errors.New("backup archive contains duplicate MANIFEST.json")
+			}
+			raw, err := io.ReadAll(io.LimitReader(tr, 10<<20+1))
 			if err != nil {
 				return fmt.Errorf("read MANIFEST.json: %w", err)
+			}
+			if int64(len(raw)) > 10<<20 {
+				return errors.New("MANIFEST.json exceeds 10 MiB size limit")
 			}
 			var m backupManifest
 			if err := json.Unmarshal(raw, &m); err != nil {
@@ -355,31 +411,35 @@ func runRestore(args []string, out, errOut io.Writer) error {
 			continue
 		}
 
-		dstPath := filepath.Join(absTarget, filepath.FromSlash(relArc))
-		relCheck, err := filepath.Rel(absTarget, dstPath)
-		if err != nil || strings.HasPrefix(relCheck, "..") {
-			return fmt.Errorf("archive path escapes target directory: %q", hdr.Name)
-		}
-		if !force {
-			if _, statErr := os.Stat(dstPath); statErr == nil {
-				return fmt.Errorf("destination file already exists: %s (pass --force to overwrite)", dstPath)
-			}
+		if _, dup := extractedHashes[relArc]; dup {
+			return fmt.Errorf("backup archive contains duplicate entry %q", relArc)
 		}
 
-		if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
-			return fmt.Errorf("create directory for %s: %w", relArc, err)
+		stagePath := filepath.Join(stageDir, filepath.FromSlash(relArc))
+		relCheck, err := filepath.Rel(stageDir, stagePath)
+		if err != nil || strings.HasPrefix(relCheck, "..") {
+			return fmt.Errorf("archive path escapes staging directory: %q", hdr.Name)
+		}
+		if err := os.MkdirAll(filepath.Dir(stagePath), 0o700); err != nil {
+			return fmt.Errorf("create staging directory for %s: %w", relArc, err)
 		}
 
 		perm := os.FileMode(0o640)
 		if strings.HasPrefix(relArc, "config/") || strings.HasPrefix(relArc, "certs/") {
 			perm = 0o600
 		}
-		outF, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+		outF, err := os.OpenFile(stagePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
 		if err != nil {
-			return fmt.Errorf("create %s: %w", dstPath, err)
+			return fmt.Errorf("create staged %s: %w", relArc, err)
+		}
+
+		remaining := maxExtractBytes - totalBytes
+		if remaining < 0 {
+			_ = outF.Close()
+			return fmt.Errorf("backup archive exceeds maximum decompressed size (%d bytes)", maxExtractBytes)
 		}
 		h := sha256.New()
-		n, copyErr := io.Copy(io.MultiWriter(outF, h), tr)
+		n, copyErr := io.Copy(io.MultiWriter(outF, h), io.LimitReader(tr, remaining+1))
 		closeErr := outF.Close()
 		if copyErr != nil {
 			return fmt.Errorf("extract %s: %w", relArc, copyErr)
@@ -387,24 +447,69 @@ func runRestore(args []string, out, errOut io.Writer) error {
 		if closeErr != nil {
 			return fmt.Errorf("close %s: %w", relArc, closeErr)
 		}
+		if n > remaining {
+			return fmt.Errorf("backup archive exceeds maximum decompressed size (%d bytes)", maxExtractBytes)
+		}
+		totalBytes += n
 		extractedHashes[relArc] = backupEntry{
 			Path:   relArc,
 			Size:   n,
 			SHA256: hex.EncodeToString(h.Sum(nil)),
 		}
+		extractedOrder = append(extractedOrder, relArc)
 	}
 
 	sp.Update("Verifying SHA-256 integrity manifest…")
 	if manifest == nil {
 		return errors.New("backup archive is missing MANIFEST.json integrity manifest")
 	}
+	manifestSet := make(map[string]struct{}, len(manifest.Files))
 	for _, want := range manifest.Files {
+		if _, dup := manifestSet[want.Path]; dup {
+			return fmt.Errorf("integrity check failed: duplicate manifest entry %q", want.Path)
+		}
+		manifestSet[want.Path] = struct{}{}
 		got, ok := extractedHashes[want.Path]
 		if !ok {
 			return fmt.Errorf("integrity check failed: missing file %q from archive", want.Path)
 		}
 		if got.Size != want.Size || !strings.EqualFold(got.SHA256, want.SHA256) {
 			return fmt.Errorf("integrity check failed for %q: sha256 mismatch", want.Path)
+		}
+	}
+	if len(extractedHashes) != len(manifestSet) {
+		for p := range extractedHashes {
+			if _, ok := manifestSet[p]; !ok {
+				return fmt.Errorf("integrity check failed: unexpected unmanifested file %q in archive", p)
+			}
+		}
+		return errors.New("integrity check failed: archive file count does not match MANIFEST.json")
+	}
+
+	// Pre-flight destination validation BEFORE moving any files into absTarget:
+	// use os.Lstat on every intermediate directory and leaf so dangling symlinks
+	// or symlinked subdirectories are rejected even without --force.
+	if err := os.MkdirAll(absTarget, 0o750); err != nil {
+		return fmt.Errorf("create target directory: %w", err)
+	}
+	for _, relArc := range extractedOrder {
+		if err := validateRestoreDestPath(absTarget, relArc, force); err != nil {
+			return err
+		}
+	}
+
+	// Commit verified staged files into absTarget.
+	for _, relArc := range extractedOrder {
+		stagePath := filepath.Join(stageDir, filepath.FromSlash(relArc))
+		dstPath := filepath.Join(absTarget, filepath.FromSlash(relArc))
+		if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
+			return fmt.Errorf("create directory for %s: %w", relArc, err)
+		}
+		if force {
+			_ = os.Remove(dstPath)
+		}
+		if err := os.Rename(stagePath, dstPath); err != nil {
+			return fmt.Errorf("commit restored %s: %w", relArc, err)
 		}
 	}
 	sp.Stop()
@@ -422,5 +527,45 @@ func runRestore(args []string, out, errOut io.Writer) error {
 		{Key: "Created", Value: manifest.CreatedAt, Tone: termui.TokenZinc},
 		{Key: "App Version", Value: manifest.AppVersion, Tone: termui.TokenZinc},
 	})
+	return nil
+}
+
+// validateRestoreDestPath checks every path component under absTarget using os.Lstat
+// so neither symlinked parent directories nor dangling leaf symlinks can be traversed
+// or overwritten during restore.
+func validateRestoreDestPath(absTarget, relArc string, force bool) error {
+	dstPath := filepath.Join(absTarget, filepath.FromSlash(relArc))
+	relCheck, err := filepath.Rel(absTarget, dstPath)
+	if err != nil || strings.HasPrefix(relCheck, "..") {
+		return fmt.Errorf("archive path escapes target directory: %q", relArc)
+	}
+
+	parts := strings.Split(relArc, "/")
+	cur := absTarget
+	for i, part := range parts {
+		cur = filepath.Join(cur, part)
+		isLeaf := i == len(parts)-1
+		st, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// Remaining deeper components don't exist yet; safe.
+				return nil
+			}
+			return fmt.Errorf("inspect destination %s: %w", cur, err)
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to restore through symbolic link %s", cur)
+		}
+		if isLeaf {
+			if st.IsDir() {
+				return fmt.Errorf("destination path is an existing directory: %s", cur)
+			}
+			if !force {
+				return fmt.Errorf("destination file already exists: %s (pass --force to overwrite)", cur)
+			}
+		} else if !st.IsDir() {
+			return fmt.Errorf("destination parent is not a directory: %s", cur)
+		}
+	}
 	return nil
 }

@@ -32,6 +32,31 @@ func addDoctorPlatformChecks(cfg config.Config, add func(name string, status Doc
 	checkMDNSAdvertise(cfg, add)
 }
 
+// IsLocalCATrusted reports whether the local Root CA at certsDir/ca.crt is
+// currently verified as trusted by the host operating system's trust store.
+func IsLocalCATrusted(certsDir string) bool {
+	if strings.TrimSpace(certsDir) == "" {
+		return false
+	}
+	caPath := filepath.Join(certsDir, "ca.crt")
+	pemBytes, err := os.ReadFile(caPath)
+	if err != nil {
+		return false
+	}
+	block, _ := pem.Decode(pemBytes)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return false
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return false
+	}
+	sum := sha256.Sum256(cert.Raw)
+	fp256 := hex.EncodeToString(sum[:])
+	trusted, _, _ := isLocalCATrustedByOS(caPath, cert, fp256)
+	return trusted
+}
+
 func checkCATrust(cfg config.Config, add func(name string, status DoctorStatus, msg string)) {
 	if cfg.TLSMode != tlsutil.ModeAuto {
 		return
@@ -40,20 +65,20 @@ func checkCATrust(cfg config.Config, add func(name string, status DoctorStatus, 
 	pemBytes, err := os.ReadFile(caPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			add("ca_trust", StatusWarn, fmt.Sprintf("local Root CA not generated yet (%s); start go-share or run `go-share trust-ca`", caPath))
+			add("ca_trust", StatusWarn, fmt.Sprintf("No local trust certificate yet (%s) — start Go-Share once or run `go-share trust-ca`", caPath))
 			return
 		}
-		add("ca_trust", StatusWarn, fmt.Sprintf("could not read local Root CA %s: %v", caPath, err))
+		add("ca_trust", StatusWarn, fmt.Sprintf("Could not read local trust certificate %s: %v", caPath, err))
 		return
 	}
 	block, _ := pem.Decode(pemBytes)
 	if block == nil || block.Type != "CERTIFICATE" {
-		add("ca_trust", StatusWarn, fmt.Sprintf("invalid PEM certificate at %s", caPath))
+		add("ca_trust", StatusWarn, fmt.Sprintf("Invalid certificate file at %s", caPath))
 		return
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
-		add("ca_trust", StatusWarn, fmt.Sprintf("parse local Root CA %s: %v", caPath, err))
+		add("ca_trust", StatusWarn, fmt.Sprintf("Could not parse local trust certificate %s: %v", caPath, err))
 		return
 	}
 	sum := sha256.Sum256(cert.Raw)
@@ -61,15 +86,15 @@ func checkCATrust(cfg config.Config, add func(name string, status DoctorStatus, 
 
 	trusted, detail, remediation := isLocalCATrustedByOS(caPath, cert, fp256)
 	if trusted {
-		add("ca_trust", StatusOK, fmt.Sprintf("local Root CA trusted by OS (%s, sha256:%s)", detail, fp256[:12]))
+		add("ca_trust", StatusOK, fmt.Sprintf("Trusted by this computer — no browser warnings (%s, sha256:%s)", detail, fp256[:12]))
 		return
 	}
 	if remediation == "" {
 		remediation = "run `go-share trust-ca`"
 	}
-	msg := fmt.Sprintf("local Root CA is not trusted in OS store (sha256:%s); %s", fp256[:12], remediation)
-	if detail != "" {
-		msg = fmt.Sprintf("local Root CA is not trusted (%s, sha256:%s); %s", detail, fp256[:12], remediation)
+	msg := fmt.Sprintf("Your browser will show a warning until you trust Go-Share once — %s (sha256:%s)", remediation, fp256[:12])
+	if detail != "" && strings.Contains(detail, "not compiled") {
+		msg = fmt.Sprintf("Certificate saved, just needs activation (%s) — %s (sha256:%s)", detail, remediation, fp256[:12])
 	}
 	add("ca_trust", StatusWarn, msg)
 }
@@ -91,11 +116,11 @@ func isLoopbackHTTPAddr(httpAddr string) bool {
 
 func checkMDNSAdvertise(cfg config.Config, add func(name string, status DoctorStatus, msg string)) {
 	if !cfg.MDNSEnabled {
-		add("mdns_advertise", StatusOK, "mDNS disabled by configuration (MDNS_ENABLED=false)")
+		add("mdns_advertise", StatusOK, "Turned off in settings (devices can still connect by IP)")
 		return
 	}
 	if strings.EqualFold(strings.TrimSpace(cfg.BindMode), "loopback") || isLoopbackHTTPAddr(cfg.HTTPAddr) {
-		add("mdns_advertise", StatusOK, "mDNS skipped because server is bound to loopback")
+		add("mdns_advertise", StatusOK, "This computer only (local-only mode)")
 		return
 	}
 
@@ -103,24 +128,24 @@ func checkMDNSAdvertise(cfg config.Config, add func(name string, status DoctorSt
 	defer cancel()
 	peers, err := mdnsBrowseFn(ctx, mdns.DefaultServiceType, 500*time.Millisecond)
 	if err != nil {
-		hint := "ensure UDP 5353 multicast is permitted on your LAN interface"
+		hint := "check that your Wi-Fi allows local network discovery (UDP 5353)"
 		if runtime.GOOS == "darwin" {
 			hint = "check System Settings -> Privacy & Security -> Local Network and macOS Firewall"
 		}
-		add("mdns_advertise", StatusWarn, fmt.Sprintf("mDNS probe failed (%v); %s", err, hint))
+		add("mdns_advertise", StatusWarn, fmt.Sprintf("Nearby device lookup didn't respond (%v); %s", err, hint))
 		return
 	}
 
 	if matched, ok := findSelfMDNSPeer(peers, cfg.MDNSHostname, cfg.NodeName); ok {
-		add("mdns_advertise", StatusOK, fmt.Sprintf("discovered local _goshare._tcp instance %q (%v)", matched.InstanceName, matched.Addrs))
+		add("mdns_advertise", StatusOK, fmt.Sprintf("Visible to nearby devices on your Wi-Fi as %q (%v)", matched.InstanceName, matched.Addrs))
 		return
 	}
 
-	hint := "start `go-share serve` if not running, or verify UDP 5353 multicast is open on your LAN interface"
+	hint := "start Go-Share with `go-share`, or check that your Wi-Fi allows local network discovery"
 	if runtime.GOOS == "darwin" {
-		hint = "start `go-share serve` if not running; on macOS Sequoia+, check System Settings -> Privacy & Security -> Local Network and Firewall"
+		hint = "start Go-Share with `go-share`; on macOS Sequoia+, check System Settings -> Privacy & Security -> Local Network and Firewall"
 	}
-	add("mdns_advertise", StatusWarn, fmt.Sprintf("local node %q was not discovered via _goshare._tcp within 500ms (%s)", cfg.MDNSHostname, hint))
+	add("mdns_advertise", StatusWarn, fmt.Sprintf("Not spotted on your Wi-Fi yet (%s)", hint))
 }
 
 func findSelfMDNSPeer(peers []mdns.DiscoveredPeer, mdnsHostname, nodeName string) (mdns.DiscoveredPeer, bool) {
@@ -189,18 +214,18 @@ func verifyMacOSCATrust(caPath string, runSecurity func(args ...string) ([]byte,
 // `socketfilterfw --getappblocked <exe>` into a DoctorCheck status and message.
 func evaluateSocketFilterFW(exePath, globalStateOut, appBlockedOut string, globalErr, appErr error) (DoctorStatus, string) {
 	if globalErr != nil {
-		return StatusWarn, fmt.Sprintf("could not query macOS Application Firewall state: %v", globalErr)
+		return StatusWarn, fmt.Sprintf("Could not check macOS Firewall state: %v", globalErr)
 	}
 	lowerGlobal := strings.ToLower(globalStateOut)
 	if strings.Contains(lowerGlobal, "disabled") || strings.Contains(lowerGlobal, "state = 0") {
-		return StatusOK, "macOS Application Firewall is disabled"
+		return StatusOK, "macOS Firewall is off (devices can connect freely)"
 	}
 	if appErr != nil {
-		return StatusWarn, fmt.Sprintf("macOS Application Firewall is enabled (could not inspect app state: %v); ensure allowed with: sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add %q && sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp %q", appErr, exePath, exePath)
+		return StatusWarn, fmt.Sprintf("macOS Firewall is on (could not inspect app rule: %v) — allow it with: sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add %q && sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp %q", appErr, exePath, exePath)
 	}
 	lowerApp := strings.ToLower(appBlockedOut)
 	if strings.Contains(lowerApp, "is permitted") || (strings.Contains(lowerApp, "permitted") && !strings.Contains(lowerApp, "blocked")) {
-		return StatusOK, fmt.Sprintf("macOS Application Firewall permits incoming connections for %s", exePath)
+		return StatusOK, fmt.Sprintf("macOS Firewall allows Go-Share (%s)", exePath)
 	}
-	return StatusWarn, fmt.Sprintf("macOS Application Firewall may block incoming connections for %s; allow with: sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add %q && sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp %q", exePath, exePath, exePath)
+	return StatusWarn, fmt.Sprintf("macOS Firewall may block phones from connecting — allow it with: sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add %q && sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp %q", exePath, exePath)
 }

@@ -528,12 +528,12 @@ func runTrustCA(args []string, out, errOut io.Writer) error {
 	fp384 := hex.EncodeToString(sum384[:])
 
 	ui := termui.New(out)
-	ui.Header("Local Root CA", "")
+	ui.Header("Browser Trust", "Installs Go-Share's private certificate so browsers open without warnings.")
 	fmt.Fprintln(out)
 	ui.KV([]termui.KVRow{
-		{Key: "Subject", Value: cert.Subject.CommonName, Bold: true},
-		{Key: "Expires", Value: cert.NotAfter.UTC().Format(time.RFC3339)},
-		{Key: "Verify (OS)", Value: tlsutil.FormatShortFingerprint(fp256), Bold: true},
+		{Key: "Device", Value: cert.Subject.CommonName, Bold: true},
+		{Key: "Expires", Value: cert.NotAfter.UTC().Format("2006-01-02")},
+		{Key: "Check code", Value: tlsutil.FormatShortFingerprint(fp256), Bold: true},
 		{Key: "SHA-256", Value: fp256},
 		{Key: "SHA-384", Value: fp384, Tone: termui.TokenZinc},
 		{Key: "Cert Path", Value: caPath, Tone: termui.TokenZinc},
@@ -551,12 +551,12 @@ func runTrustCA(args []string, out, errOut io.Writer) error {
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("certutil install failed: %w", err)
 		}
-		fmt.Fprintf(out, "\n  %s Installed Go-Share Root CA into Windows Current User Trusted Root store.\n", ui.SignalBold("✓"))
-		ui.Hint("restart your browser to apply.")
+		fmt.Fprintf(out, "\n  %s Done! Your browser will now trust Go-Share privately.\n", ui.SignalBold("✓"))
+		ui.Hint("restart your browser if it's already open.")
 		return nil
 	case "darwin":
 		if macOSCertAlreadyTrusted(caPath, fp256, cert.Subject.CommonName, systemStore, runMacOSSecurityCmd) {
-			fmt.Fprintf(out, "\n  %s\n", ui.SignalBold("✓ Root CA already trusted"))
+			fmt.Fprintf(out, "\n  %s\n", ui.SignalBold("✓ Root CA already trusted — your browser is all set."))
 			printFirefoxEnterpriseRootsNote(out)
 			return nil
 		}
@@ -571,7 +571,7 @@ func runTrustCA(args []string, out, errOut io.Writer) error {
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("macOS keychain install failed: %w", err)
 		}
-		fmt.Fprintf(out, "\n  %s Installed Go-Share Root CA into %s.\n", ui.SignalBold("✓"), targetDesc)
+		fmt.Fprintf(out, "\n  %s Done! Trusted in %s.\n", ui.SignalBold("✓"), targetDesc)
 		printFirefoxEnterpriseRootsNote(out)
 		return nil
 	default:
@@ -588,7 +588,7 @@ func runTrustCA(args []string, out, errOut io.Writer) error {
 		if err := updCmd.Run(); err != nil {
 			return fmt.Errorf("linux update-ca-certificates failed: %w", err)
 		}
-		fmt.Fprintf(out, "\n  %s Installed Go-Share Root CA into %s and updated system certificates.\n", ui.SignalBold("✓"), dst)
+		fmt.Fprintf(out, "\n  %s Done! Trusted by this computer (%s).\n", ui.SignalBold("✓"), dst)
 		printFirefoxEnterpriseRootsNote(out)
 		return nil
 	}
@@ -710,7 +710,7 @@ func macOSTrustCommand(caPath, homeDir string, systemStore bool) (cmdName string
 }
 
 func printFirefoxEnterpriseRootsNote(w io.Writer) {
-	termui.New(w).Hint("Firefox users: open about:config and set security.enterprise_roots.enabled = true so Firefox trusts your OS Root CA store.")
+	termui.New(w).Hint("Using Firefox? Open about:config and turn on security.enterprise_roots.enabled so Firefox uses your system trust list.")
 }
 
 func fetchRemoteCA(targetURL string) ([]byte, error) {

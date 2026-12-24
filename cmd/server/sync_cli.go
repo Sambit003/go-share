@@ -148,11 +148,34 @@ func saveSyncState(dir string, st *syncStateFile) error {
 		return err
 	}
 	target := filepath.Join(dir, syncStateFileName)
-	tmp := target + ".goshare-tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".goshare-sync-state-*.goshare-tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, target)
+	tmp := tmpFile.Name()
+	keepTmp := false
+	defer func() {
+		if !keepTmp {
+			_ = os.Remove(tmp)
+		}
+	}()
+	_ = tmpFile.Chmod(0o600)
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		return err
+	}
+	keepTmp = true
+	return nil
 }
 
 func runSync(args []string, out, errOut io.Writer) error {

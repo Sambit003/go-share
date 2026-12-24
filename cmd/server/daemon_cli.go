@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -57,15 +58,40 @@ func writeDaemonState(pidFile string, st daemonState) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	tmp := pidFile + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	dir := filepath.Dir(pidFile)
+	tmpFile, err := os.CreateTemp(dir, ".go-share-pid-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := tmpFile.Name()
+	keepTmp := false
+	defer func() {
+		if !keepTmp {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if runtime.GOOS != "windows" {
+		if err := tmpFile.Chmod(0o600); err != nil {
+			_ = tmpFile.Close()
+			return err
+		}
+	}
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
 		return err
 	}
 	_ = os.Remove(pidFile)
 	if err := os.Rename(tmp, pidFile); err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
+	keepTmp = true
 	return nil
 }
 
@@ -333,9 +359,9 @@ func spawnDetachedServe(configPath, dataDir string, autoInit, autoInitExplicit, 
 	ui := termui.New(out)
 	var spin *termui.Spinner
 	if !quiet {
-		spinMsg := "Starting Go-Share daemon…"
+		spinMsg := "Starting Go-Share…"
 		if !ui.Caps.Unicode {
-			spinMsg = "Starting Go-Share daemon..."
+			spinMsg = "Starting Go-Share..."
 		}
 		spin = termui.NewSpinner(ui, spinMsg)
 		spin.Start()
@@ -367,6 +393,7 @@ func spawnDetachedServe(configPath, dataDir string, autoInit, autoInitExplicit, 
 						PQCProfile:   string(cfg.PQCProfile),
 						RedirectAddr: cfg.HTTPRedirectAddr,
 						WANMode:      cfg.EffectiveWANMode(),
+						Detached:     true,
 						PID:          st.PID,
 						LogFile:      st.LogFile,
 					}
@@ -374,9 +401,10 @@ func spawnDetachedServe(configPath, dataDir string, autoInit, autoInitExplicit, 
 						details.TrustURL = deriveTrustURL(st.URL, cfg.HTTPRedirectAddr)
 					}
 				}
+				details.Detached = true
 				if title, qrURL, pErr := pickQRTargetURL(details, false, false); pErr == nil {
 					printBrandBanner(out, noBanner, false)
-					fmt.Fprintf(out, "\n  %s %s %s\n", ui.Signal("✓"), ui.Bold("Go-Share started in background"), ui.Muted(fmt.Sprintf("(pid %d · logs: go-share logs -f · stop: go-share stop)", st.PID)))
+					fmt.Fprintf(out, "\n  %s %s\n", ui.Signal("✓"), ui.Bold("Go-Share is running in the background"))
 					style, _ := resolveQRStyle("", false, out)
 					useColor := shouldUseColor(out) && style != qr.TerminalASCII
 					_ = renderConnectionCard(out, title, qrURL, details, style, useColor)
@@ -386,25 +414,36 @@ func spawnDetachedServe(configPath, dataDir string, autoInit, autoInitExplicit, 
 
 			printBrandBanner(out, noBanner || quiet, false)
 			if ui.Caps.IsTTY {
-				fmt.Fprintf(out, "\n  %s %s\n", ui.Signal("✓"), ui.Bold("Go-Share started in background"))
+				fmt.Fprintf(out, "\n  %s %s\n", ui.Signal("✓"), ui.Bold("Go-Share is running in the background"))
+				rows := []termui.KVRow{}
+				if st.URL != "" {
+					rows = append(rows, termui.KVRow{Key: "Open", Value: st.URL, Bold: true})
+				}
+				rows = append(rows,
+					termui.KVRow{Key: "Show QR", Value: "go-share qr"},
+					termui.KVRow{Key: "Status", Value: "go-share status"},
+					termui.KVRow{Key: "Stop", Value: "go-share stop"},
+					termui.KVRow{Key: "Logs", Value: "go-share logs -f", Tone: termui.TokenZinc},
+				)
+				ui.KV(rows)
 			} else {
 				fmt.Fprintf(out, "Go-Share started in background:\n")
+				rows := []termui.KVRow{
+					{Key: "PID", Value: fmt.Sprintf("%d", st.PID)},
+				}
+				if st.URL != "" {
+					rows = append(rows, termui.KVRow{Key: "Portal", Value: st.URL, Bold: true})
+				}
+				if st.LogFile != "" {
+					rows = append(rows, termui.KVRow{Key: "Log File", Value: st.LogFile})
+				}
+				rows = append(rows,
+					termui.KVRow{Key: "Live Log", Value: "go-share logs -f"},
+					termui.KVRow{Key: "QR Code", Value: "go-share qr"},
+					termui.KVRow{Key: "Stop", Value: "go-share stop"},
+				)
+				ui.KV(rows)
 			}
-			rows := []termui.KVRow{
-				{Key: "PID", Value: fmt.Sprintf("%d", st.PID)},
-			}
-			if st.URL != "" {
-				rows = append(rows, termui.KVRow{Key: "Portal", Value: st.URL, Bold: true})
-			}
-			if st.LogFile != "" {
-				rows = append(rows, termui.KVRow{Key: "Log File", Value: st.LogFile})
-			}
-			rows = append(rows,
-				termui.KVRow{Key: "Live Log", Value: "go-share logs -f"},
-				termui.KVRow{Key: "QR Code", Value: "go-share qr"},
-				termui.KVRow{Key: "Stop", Value: "go-share stop"},
-			)
-			ui.KV(rows)
 			return nil
 		}
 		time.Sleep(150 * time.Millisecond)
@@ -475,7 +514,7 @@ func stopDaemonByPIDFile(pidFile string, timeout time.Duration, force bool, out 
 	st, err := readDaemonState(pidFile)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("no running detached go-share server found (pid file not found: %s)", pidFile)
+			return fmt.Errorf("Go-Share isn't running in the background right now.\nhint: start it with `go-share` or `go-share start`")
 		}
 		return err
 	}

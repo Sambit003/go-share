@@ -106,6 +106,10 @@ func TestRefreshCLIPeerDirectorySkipsTOFUOverPlainHTTPAndPinsOverHTTPS(t *testin
 	if err != nil {
 		t.Fatalf("GenerateMLDSASigner unpinned: %v", err)
 	}
+	thirdPartySigner, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner thirdParty: %v", err)
+	}
 
 	now := time.Now().UTC().Truncate(time.Second)
 	prePinnedRec := mesh.PeerDirectoryRecord{
@@ -119,16 +123,29 @@ func TestRefreshCLIPeerDirectorySkipsTOFUOverPlainHTTPAndPinsOverHTTPS(t *testin
 	if err := mesh.SignPeerDirectoryRecord(prePinnedSigner, &prePinnedRec); err != nil {
 		t.Fatalf("SignPeerDirectoryRecord prePinned: %v", err)
 	}
+	// Direct origin node matches the queried HTTPS server host (127.0.0.1).
 	unpinnedRec := mesh.PeerDirectoryRecord{
 		NodeID:     unpinnedSigner.KeyID(),
 		LocalAlias: "goshare-unpinned.local",
-		LANAddrs:   []string{"192.168.1.99:8443"},
+		LANAddrs:   []string{"127.0.0.1:8443"},
 		CertSHA256: strings.Repeat("22", 32),
 		IssuedAt:   now,
 		ExpiresAt:  now.Add(24 * time.Hour),
 	}
 	if err := mesh.SignPeerDirectoryRecord(unpinnedSigner, &unpinnedRec); err != nil {
 		t.Fatalf("SignPeerDirectoryRecord unpinned: %v", err)
+	}
+	// Third-party node does NOT match the queried server host and must NEVER be transitively TOFU-pinned.
+	thirdPartyRec := mesh.PeerDirectoryRecord{
+		NodeID:     thirdPartySigner.KeyID(),
+		LocalAlias: "goshare-thirdparty.local",
+		LANAddrs:   []string{"192.168.1.99:8443"},
+		CertSHA256: strings.Repeat("33", 32),
+		IssuedAt:   now,
+		ExpiresAt:  now.Add(24 * time.Hour),
+	}
+	if err := mesh.SignPeerDirectoryRecord(thirdPartySigner, &thirdPartyRec); err != nil {
+		t.Fatalf("SignPeerDirectoryRecord thirdParty: %v", err)
 	}
 
 	// Pre-pin ONLY prePinnedSigner in the CLI pinned keys file.
@@ -146,10 +163,11 @@ func TestRefreshCLIPeerDirectorySkipsTOFUOverPlainHTTPAndPinsOverHTTPS(t *testin
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"records": []mesh.PeerDirectoryRecord{prePinnedRec, unpinnedRec},
+			"records": []mesh.PeerDirectoryRecord{prePinnedRec, unpinnedRec, thirdPartyRec},
 			"public_keys": map[string]crypto.PublicKeyRecord{
-				strings.ToLower(prePinnedSigner.KeyID()): crypto.PublicKeyRecordFromSigner(prePinnedSigner),
-				strings.ToLower(unpinnedSigner.KeyID()):  crypto.PublicKeyRecordFromSigner(unpinnedSigner),
+				strings.ToLower(prePinnedSigner.KeyID()):  crypto.PublicKeyRecordFromSigner(prePinnedSigner),
+				strings.ToLower(unpinnedSigner.KeyID()):   crypto.PublicKeyRecordFromSigner(unpinnedSigner),
+				strings.ToLower(thirdPartySigner.KeyID()): crypto.PublicKeyRecordFromSigner(thirdPartySigner),
 			},
 		})
 	})
@@ -173,7 +191,8 @@ func TestRefreshCLIPeerDirectorySkipsTOFUOverPlainHTTPAndPinsOverHTTPS(t *testin
 		t.Fatalf("plain HTTP refreshCLIPeerDirectory should still verify already-pinned peer: ok=%v got=%+v", ok, got)
 	}
 
-	// 2. HTTPS (https://) MAY TOFU-pin unpinnedSigner and persist its verified record.
+	// 2. HTTPS (https://) MAY TOFU-pin the direct origin node (unpinnedSigner),
+	//    but MUST NOT transitively TOFU-pin arbitrary third-party nodes (thirdPartySigner).
 	httpsSrv := httptest.NewTLSServer(dirHandler)
 	t.Cleanup(httpsSrv.Close)
 
@@ -182,11 +201,17 @@ func TestRefreshCLIPeerDirectorySkipsTOFUOverPlainHTTPAndPinsOverHTTPS(t *testin
 	}
 	keysAfterHTTPS := loadCLIPinnedKeys(keysPath)
 	if _, pinned := keysAfterHTTPS[strings.ToLower(unpinnedSigner.KeyID())]; !pinned {
-		t.Fatal("HTTPS refreshCLIPeerDirectory should TOFU-pin verified peer key")
+		t.Fatal("HTTPS refreshCLIPeerDirectory should TOFU-pin verified direct-origin peer key")
+	}
+	if _, leakedThirdParty := keysAfterHTTPS[strings.ToLower(thirdPartySigner.KeyID())]; leakedThirdParty {
+		t.Fatal("HTTPS refreshCLIPeerDirectory must NOT transitively TOFU-pin third-party peer keys")
 	}
 	storeAfterHTTPS := loadCLIPeerDirectoryStore()
 	if got, ok := storeAfterHTTPS.LookupByAlias("goshare-unpinned.local"); !ok || got.NodeID != unpinnedSigner.KeyID() {
-		t.Fatalf("HTTPS refreshCLIPeerDirectory did not store verified peer record: ok=%v got=%+v", ok, got)
+		t.Fatalf("HTTPS refreshCLIPeerDirectory did not store verified direct-origin peer record: ok=%v got=%+v", ok, got)
+	}
+	if _, leakedRec := storeAfterHTTPS.LookupByAlias("goshare-thirdparty.local"); leakedRec {
+		t.Fatal("HTTPS refreshCLIPeerDirectory must NOT persist unpinned third-party peer record")
 	}
 }
 
