@@ -241,7 +241,7 @@ export const FileGridCard = React.memo(function FileGridCard({
         </button>
         {/* 44x44px touch-friendly hit area around checkbox on mobile */}
         <label className="absolute left-0.5 top-0.5 flex h-11 w-11 cursor-pointer items-center justify-center rounded-lg sm:left-1 sm:top-1 sm:h-9 sm:w-9">
-          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-background/85 shadow-sm backdrop-blur-sm">
+          <span className="flex h-6 w-6 items-center justify-center rounded-md border border-border/80 bg-background/90 backdrop-blur-sm">
             <input
               type="checkbox"
               aria-label={`Select ${file.name}`}
@@ -266,9 +266,8 @@ export const FileGridCard = React.memo(function FileGridCard({
           >
             <MiddleTruncate text={file.name} tailLength={10} />
           </button>
-          <p className="mt-0.5 flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground tabular-nums">
-            <span className="truncate">{formatBytes(file.size)}</span>
-            <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", isLocal ? "bg-emerald-500" : "bg-muted-foreground/50")} />
+          <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground tabular-nums">
+            {formatBytes(file.size)}
           </p>
           {folderDisplay?.label && (
             <button
@@ -423,9 +422,13 @@ export const FileTableRow = React.memo(function FileTableRow({
         </span>
       </TableCell>
       <TableCell className="hidden max-w-[140px] whitespace-nowrap sm:table-cell">
-        <span className="inline-flex max-w-full items-center gap-1.5 text-xs text-muted-foreground">
-          <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", isLocal ? "bg-emerald-500" : "bg-muted-foreground/50")} />
-          <span className="truncate">{locationLabel}</span>
+        <span
+          className={cn(
+            "block truncate font-mono text-xs",
+            isLocal ? "text-foreground/80" : "text-muted-foreground"
+          )}
+        >
+          {locationLabel}
         </span>
       </TableCell>
       <TableCell className="hidden whitespace-nowrap text-xs text-muted-foreground tabular-nums lg:table-cell">

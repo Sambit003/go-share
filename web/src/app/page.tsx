@@ -935,9 +935,9 @@ function FilesWorkspace() {
   } else if (totalFiles === 0 && !isFilteredEmpty) {
     headerSubtitle = "Zero cloud. Every transfer encrypted on your own network.";
   } else if (hasMoreFiles) {
-    headerSubtitle = `${totalFiles} items (showing ${files.length}) · ${formatBytes(totalBytes)} loaded · drop anywhere to upload`;
+    headerSubtitle = `${totalFiles} items (showing ${files.length}) · ${formatBytes(totalBytes)} loaded`;
   } else {
-    headerSubtitle = `${totalFiles} ${totalFiles === 1 ? "item" : "items"} · ${formatBytes(totalBytes)} · drop anywhere to upload`;
+    headerSubtitle = `${totalFiles} ${totalFiles === 1 ? "item" : "items"} · ${formatBytes(totalBytes)}`;
   }
 
   const showControlStrip =
@@ -986,7 +986,7 @@ function FilesWorkspace() {
       {/* Full-Viewport Monochrome Drop Overlay (keeps desktop sidebar exposed for direct phone beaming) */}
       {windowDragOver && (
         <div data-state="open" className="glass-chrome gs-overlay fixed inset-0 z-40 flex items-center justify-center p-4 sm:p-6 lg:left-56">
-          <div className="gs-bar-enter flex w-full max-w-md flex-col items-center rounded-2xl border border-dashed border-foreground/35 bg-card/90 p-8 text-center shadow-2xl sm:p-10">
+          <div className="gs-bar-enter flex w-full max-w-md flex-col items-center rounded-xl border border-dashed border-foreground/35 bg-card/90 p-8 text-center shadow-2xl sm:p-10">
             <UploadCloud className="h-10 w-10 text-foreground" />
             <div className="mt-4 flex max-w-full items-center gap-1.5 text-base font-semibold tracking-tight">
               {folder ? (
@@ -1057,7 +1057,7 @@ function FilesWorkspace() {
                       className={cn(
                         "rounded-md py-1.5 text-center font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.97]",
                         encMode === opt.value
-                          ? "bg-background text-foreground shadow-sm"
+                          ? "border border-border/80 bg-background text-foreground"
                           : "text-muted-foreground hover:text-foreground"
                       )}
                     >
@@ -1131,7 +1131,7 @@ function FilesWorkspace() {
               aria-expanded={false}
               className="inline-flex min-h-[36px] items-center gap-1.5 text-xs font-semibold tracking-tight text-foreground transition-transform duration-150 ease-out-quint active:scale-[0.98] sm:min-h-[28px]"
             >
-              <Radio className="h-3.5 w-3.5 text-emerald-500" />
+              <Radio className="h-3.5 w-3.5 text-muted-foreground" />
               <span>Nearby Devices</span>
               <span className="font-mono text-[11px] font-normal text-muted-foreground tabular-nums">
                 ({remoteDeviceCount})
@@ -1162,7 +1162,7 @@ function FilesWorkspace() {
                 onClick={() => setScope("mesh")}
                 className={cn(
                   "min-h-[38px] rounded-md px-3 py-1.5 font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.97] sm:min-h-0 sm:px-2.5 sm:py-1",
-                  scope === "mesh" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                  scope === "mesh" ? "border border-border/80 bg-background text-foreground" : "text-muted-foreground hover:text-foreground"
                 )}
               >
                 All Mesh
@@ -1172,7 +1172,7 @@ function FilesWorkspace() {
                 onClick={() => setScope("local")}
                 className={cn(
                   "min-h-[38px] rounded-md px-3 py-1.5 font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.97] sm:min-h-0 sm:px-2.5 sm:py-1",
-                  scope === "local" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                  scope === "local" ? "border border-border/80 bg-background text-foreground" : "text-muted-foreground hover:text-foreground"
                 )}
               >
                 This Node
@@ -1182,7 +1182,7 @@ function FilesWorkspace() {
                 onClick={() => setScope("trash")}
                 className={cn(
                   "inline-flex min-h-[38px] items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.97] sm:min-h-0 sm:px-2.5 sm:py-1",
-                  scope === "trash" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                  scope === "trash" ? "border border-border/80 bg-background text-foreground" : "text-muted-foreground hover:text-foreground"
                 )}
               >
                 <Trash2 className="h-3 w-3" />
@@ -1343,7 +1343,7 @@ function FilesWorkspace() {
                     aria-label="List view"
                     className={cn(
                       "flex h-9 w-9 items-center justify-center rounded-md transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.95] sm:h-7 sm:w-7",
-                      viewMode === "list" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                      viewMode === "list" ? "border border-border/80 bg-background text-foreground" : "text-muted-foreground hover:text-foreground"
                     )}
                   >
                     <ListIcon className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
@@ -1355,7 +1355,7 @@ function FilesWorkspace() {
                     aria-label="Gallery grid view"
                     className={cn(
                       "flex h-9 w-9 items-center justify-center rounded-md transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.95] sm:h-7 sm:w-7",
-                      viewMode === "grid" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                      viewMode === "grid" ? "border border-border/80 bg-background text-foreground" : "text-muted-foreground hover:text-foreground"
                     )}
                   >
                     <LayoutGrid className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
@@ -1490,6 +1490,154 @@ function FilesWorkspace() {
       )}
 
       {/* Level 3: Primary File Surface */}
+      {!loading && scope !== "trash" && files.length === 0 && !isFilteredEmpty ? (
+        <div className="space-y-4">
+          <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border/90 bg-card px-5 py-9 text-center">
+            <UploadCloud className="h-8 w-8 text-foreground" />
+            <h2 className="mt-3 font-display text-base font-semibold tracking-[-0.025em] text-foreground">
+              Your encrypted vault is ready
+            </h2>
+            <p className="mt-1 max-w-sm text-xs leading-relaxed text-muted-foreground">
+              Drop files or folders anywhere on this window, beam from a connected phone, or mount this vault as a
+              network drive.
+            </p>
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              <Button size="sm" className="h-10 sm:h-8" onClick={() => fileInputRef.current?.click()}>
+                <UploadCloud className="h-3.5 w-3.5" /> Upload Files
+              </Button>
+              <Button size="sm" variant="ghost" className="h-10 text-muted-foreground sm:h-8" onClick={() => folderInputRef.current?.click()}>
+                <FolderUp className="h-3.5 w-3.5" /> or Upload Folder
+              </Button>
+            </div>
+          </div>
+
+          {/* 3 Distinct, Non-Overlapping Quick-Start Cards */}
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <button
+              type="button"
+              onClick={() => {
+                if (typeof window !== "undefined") {
+                  window.dispatchEvent(new Event("goshare:open-connect-phone"));
+                }
+              }}
+              className="flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-card p-4 text-left transition-[border-color,background-color,transform] duration-150 ease-out-quint hover:border-foreground/35 hover:bg-secondary/35 active:scale-[0.99]"
+            >
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
+                <Smartphone className="h-4 w-4" />
+              </span>
+              <div>
+                <p className="text-xs font-semibold text-foreground">Drop from Phone</p>
+                <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
+                  Scan a single-use QR to sign in on iOS or Android and beam files in 1 tap.
+                </p>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPhotoBackupOpen(true)}
+              className="flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-card p-4 text-left transition-[border-color,background-color,transform] duration-150 ease-out-quint hover:border-foreground/35 hover:bg-secondary/35 active:scale-[0.99]"
+            >
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
+                <ImageUp className="h-4 w-4" />
+              </span>
+              <div>
+                <p className="text-xs font-semibold text-foreground">Camera Roll LAN Backup</p>
+                <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
+                  SHA-384 local deduplication skips duplicates and streams only new photos &amp; videos.
+                </p>
+              </div>
+            </button>
+
+            <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-border/80 bg-card p-4 text-left">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
+                    <HardDrive className="h-4 w-4" />
+                  </span>
+                  <div className="inline-flex rounded-md border border-border/80 bg-secondary/40 p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setQuickConnectTab("cli")}
+                      className={cn(
+                        "rounded px-2 py-0.5 font-medium transition-colors",
+                        quickConnectTab === "cli" ? "border border-border/80 bg-background text-foreground" : "text-muted-foreground"
+                      )}
+                    >
+                      CLI
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setQuickConnectTab("webdav")}
+                      className={cn(
+                        "rounded px-2 py-0.5 font-medium transition-colors",
+                        quickConnectTab === "webdav" ? "border border-border/80 bg-background text-foreground" : "text-muted-foreground"
+                      )}
+                    >
+                      WebDAV
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <p className="text-xs font-semibold text-foreground">WebDAV Drive / CLI Login</p>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
+                    {quickConnectTab === "cli" ? (
+                      <>
+                        Pre-filled for{" "}
+                        <span
+                          className={cn("break-all font-mono text-foreground", privacyMode && "select-none blur-[5px]")}
+                          title={privacyMode ? undefined : userEmail}
+                        >
+                          {userEmail}
+                        </span>
+                      </>
+                    ) : (
+                      "Mount in Finder, Windows Explorer, or rclone using your account password."
+                    )}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center justify-between gap-1.5 rounded-lg border border-border/70 bg-background/60 px-2.5 py-1.5">
+                <code
+                  className={cn(
+                    "min-w-0 flex-1 break-all font-mono text-[10px] leading-relaxed text-foreground",
+                    privacyMode && "select-none blur-[5px]"
+                  )}
+                >
+                  {quickConnectTab === "cli" ? cliCommand : webdavURL}
+                </code>
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  className="h-9 w-9 shrink-0 sm:h-7 sm:w-7"
+                  onClick={() => {
+                    const val = quickConnectTab === "cli" ? cliCommand : webdavURL;
+                    void safeCopyText(val).then((ok) => {
+                      if (ok) {
+                        setCopiedQuickCmd(true);
+                        toast.success(
+                          quickConnectTab === "cli" ? "Copied CLI login command" : "Copied WebDAV drive URL"
+                        );
+                        window.setTimeout(() => setCopiedQuickCmd(false), 1600);
+                      } else {
+                        toast.error("Clipboard unavailable on this origin");
+                      }
+                    });
+                  }}
+                  aria-label={quickConnectTab === "cli" ? "Copy CLI login command" : "Copy WebDAV drive URL"}
+                >
+                  {copiedQuickCmd ? (
+                    <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : (
       <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
         {loading ? (
           <div className="space-y-3 p-5">
@@ -1618,153 +1766,6 @@ function FilesWorkspace() {
                   Switch to All Mesh
                 </Button>
               )}
-            </div>
-          </div>
-        ) : files.length === 0 ? (
-          <div className="space-y-5 p-4 sm:p-6">
-            <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border/90 bg-background/40 px-5 py-9 text-center">
-              <UploadCloud className="h-8 w-8 text-foreground" />
-              <p className="mt-3 font-display text-base font-semibold tracking-tight text-foreground">
-                Your encrypted vault is ready
-              </p>
-              <p className="mt-1 max-w-sm text-xs leading-relaxed text-muted-foreground">
-                Drop files or folders anywhere on this window, beam from a connected phone, or mount this vault as a
-                network drive.
-              </p>
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                <Button size="sm" className="h-10 sm:h-8" onClick={() => fileInputRef.current?.click()}>
-                  <UploadCloud className="h-3.5 w-3.5" /> Upload Files
-                </Button>
-                <Button size="sm" variant="ghost" className="h-10 text-muted-foreground sm:h-8" onClick={() => folderInputRef.current?.click()}>
-                  <FolderUp className="h-3.5 w-3.5" /> or Upload Folder
-                </Button>
-              </div>
-            </div>
-
-            {/* 3 Distinct, Non-Overlapping Quick-Start Cards */}
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-              <button
-                type="button"
-                onClick={() => {
-                  if (typeof window !== "undefined") {
-                    window.dispatchEvent(new Event("goshare:open-connect-phone"));
-                  }
-                }}
-                className="flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-background/60 p-4 text-left transition-[border-color,background-color,transform] duration-150 ease-out-quint hover:border-foreground/35 hover:bg-secondary/35 active:scale-[0.99]"
-              >
-                <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
-                  <Smartphone className="h-4 w-4" />
-                </span>
-                <div>
-                  <p className="text-xs font-semibold text-foreground">Drop from Phone</p>
-                  <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-                    Scan a single-use QR to sign in on iOS or Android and beam files in 1 tap.
-                  </p>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setPhotoBackupOpen(true)}
-                className="flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-background/60 p-4 text-left transition-[border-color,background-color,transform] duration-150 ease-out-quint hover:border-foreground/35 hover:bg-secondary/35 active:scale-[0.99]"
-              >
-                <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
-                  <ImageUp className="h-4 w-4" />
-                </span>
-                <div>
-                  <p className="text-xs font-semibold text-foreground">Camera Roll LAN Backup</p>
-                  <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-                    SHA-384 local deduplication skips duplicates and streams only new photos &amp; videos.
-                  </p>
-                </div>
-              </button>
-
-              <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-border/80 bg-background/60 p-4 text-left">
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
-                      <HardDrive className="h-4 w-4" />
-                    </span>
-                    <div className="inline-flex rounded-md border border-border/80 bg-secondary/40 p-0.5 text-[11px]">
-                      <button
-                        type="button"
-                        onClick={() => setQuickConnectTab("cli")}
-                        className={cn(
-                          "rounded px-2 py-0.5 font-medium transition-colors",
-                          quickConnectTab === "cli" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground"
-                        )}
-                      >
-                        CLI
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setQuickConnectTab("webdav")}
-                        className={cn(
-                          "rounded px-2 py-0.5 font-medium transition-colors",
-                          quickConnectTab === "webdav" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground"
-                        )}
-                      >
-                        WebDAV
-                      </button>
-                    </div>
-                  </div>
-                  <div>
-                    <p className="text-xs font-semibold text-foreground">WebDAV Drive / CLI Login</p>
-                    <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-                      {quickConnectTab === "cli" ? (
-                        <>
-                          Pre-filled for{" "}
-                          <span
-                            className={cn("break-all font-mono text-foreground", privacyMode && "select-none blur-[5px]")}
-                            title={privacyMode ? undefined : userEmail}
-                          >
-                            {userEmail}
-                          </span>
-                        </>
-                      ) : (
-                        "Mount in Finder, Windows Explorer, or rclone using your account password."
-                      )}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-center justify-between gap-1.5 rounded-lg border border-border/70 bg-card px-2.5 py-1.5">
-                  <code
-                    className={cn(
-                      "min-w-0 flex-1 break-all font-mono text-[10px] leading-relaxed text-foreground",
-                      privacyMode && "select-none blur-[5px]"
-                    )}
-                  >
-                    {quickConnectTab === "cli" ? cliCommand : webdavURL}
-                  </code>
-                  <Button
-                    type="button"
-                    size="icon"
-                    variant="ghost"
-                    className="h-9 w-9 shrink-0 sm:h-7 sm:w-7"
-                    onClick={() => {
-                      const val = quickConnectTab === "cli" ? cliCommand : webdavURL;
-                      void safeCopyText(val).then((ok) => {
-                        if (ok) {
-                          setCopiedQuickCmd(true);
-                          toast.success(
-                            quickConnectTab === "cli" ? "Copied CLI login command" : "Copied WebDAV drive URL"
-                          );
-                          window.setTimeout(() => setCopiedQuickCmd(false), 1600);
-                        } else {
-                          toast.error("Clipboard unavailable on this origin");
-                        }
-                      });
-                    }}
-                    aria-label={quickConnectTab === "cli" ? "Copy CLI login command" : "Copy WebDAV drive URL"}
-                  >
-                    {copiedQuickCmd ? (
-                      <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" />
-                    )}
-                  </Button>
-                </div>
-              </div>
             </div>
           </div>
         ) : viewMode === "grid" ? (
@@ -1938,6 +1939,7 @@ function FilesWorkspace() {
           </div>
         )}
       </div>
+      )}
 
       {quickLookIndex >= 0 && (
         <QuickLookDialog

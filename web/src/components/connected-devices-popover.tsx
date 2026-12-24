@@ -140,12 +140,12 @@ export function ConnectedDevicesPopover({
           <button
             type="button"
             className={cn(
-              "inline-flex h-9 min-w-0 max-w-[108px] items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 text-xs font-medium text-emerald-700 transition-[background-color,transform] duration-150 ease-out-quint hover:bg-emerald-500/15 active:scale-[0.97] dark:text-emerald-400 sm:h-8 sm:max-w-[190px]",
+              "inline-flex h-9 min-w-0 max-w-[116px] items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-[background-color,border-color,transform] duration-150 ease-out-quint hover:bg-secondary/60 active:scale-[0.97] sm:h-8 sm:max-w-[196px]",
               className
             )}
             title={privacyMode ? undefined : desktopLabel}
           >
-            <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
+            <Smartphone className="h-3.5 w-3.5 shrink-0 text-signal-ink" />
             <span className="truncate sm:hidden">{mobileLabel}</span>
             <span className="hidden truncate sm:inline">{desktopLabel}</span>
           </button>
@@ -160,7 +160,7 @@ export function ConnectedDevicesPopover({
               <p className="text-xs font-semibold text-foreground">Connected Devices</p>
               <p className="text-[11px] text-muted-foreground">Live SSE sessions signed into your vault</p>
             </div>
-            <span className="shrink-0 font-mono text-[11px] text-emerald-600 tabular-nums dark:text-emerald-400">
+            <span className="shrink-0 font-mono text-[11px] text-signal-ink tabular-nums">
               {mobileCount} live
             </span>
           </div>
@@ -180,11 +180,10 @@ export function ConnectedDevicesPopover({
                       </span>
                       <div className="min-w-0">
                         <p
-                          className="flex items-center gap-1.5 truncate text-xs font-medium text-foreground"
+                          className={cn("truncate text-xs font-medium text-foreground", privacyMode && "select-none blur-[4px]")}
                           title={privacyMode ? undefined : deviceName}
                         >
-                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
-                          <span className={cn("truncate", privacyMode && "select-none blur-[4px]")}>{deviceName}</span>
+                          {deviceName}
                         </p>
                         <p
                           className={cn(

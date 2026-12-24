@@ -59,7 +59,7 @@ export function DiscoveryStatusPill({
 }) {
   if (!discovery) {
     return (
-      <span className="inline-flex max-w-full items-center gap-1.5 whitespace-nowrap rounded-full border border-border/80 bg-secondary/40 px-2.5 py-0.5 text-[11px] text-muted-foreground">
+      <span className="inline-flex max-w-full items-center gap-1.5 whitespace-nowrap rounded-md border border-border/80 bg-secondary/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
         <Wifi className="h-3 w-3 shrink-0" />
         <span className="truncate">Checking LAN…</span>
       </span>
@@ -70,10 +70,10 @@ export function DiscoveryStatusPill({
     const fullLabel = parts.length > 0 ? `Visible on LAN (${parts.join(" · ")})` : "Visible on LAN";
     return (
       <span
-        className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400"
+        className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/80 bg-secondary/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground"
         title={discovery.hostname ? `Advertising ${discovery.hostname} · ${fullLabel}` : fullLabel}
       >
-        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
+        <Wifi className="h-3 w-3 shrink-0 text-muted-foreground" />
         <span className="truncate">
           Visible on LAN
           {!compact && parts.length > 0 ? (
@@ -85,10 +85,10 @@ export function DiscoveryStatusPill({
   }
   return (
     <span
-      className="inline-flex max-w-full items-center gap-1.5 whitespace-nowrap rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400"
+      className="inline-flex max-w-full items-center gap-1.5 whitespace-nowrap rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400"
       title={discovery.last_error || "LAN mDNS advertisement is inactive"}
     >
-      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+      <AlertTriangle className="h-3 w-3 shrink-0" />
       <span className="truncate">Not Discoverable</span>
     </span>
   );
@@ -118,7 +118,7 @@ function CircularProgressRing({ pct }: { pct: number }) {
           fill="none"
           stroke="currentColor"
           strokeWidth="2.5"
-          className="text-emerald-500/20"
+          className="text-signal/20"
         />
         <circle
           cx="26"
@@ -130,11 +130,11 @@ function CircularProgressRing({ pct }: { pct: number }) {
           strokeLinecap="round"
           strokeDasharray={circ}
           strokeDashoffset={offset}
-          className="text-emerald-500 transition-[stroke-dashoffset] duration-150"
+          className="text-signal transition-[stroke-dashoffset] duration-150"
         />
       </svg>
       {completed && (
-        <span className="gs-check-pop absolute inset-1 flex items-center justify-center rounded-full bg-emerald-500/95 text-white shadow-sm">
+        <span className="gs-check-pop absolute inset-1 flex items-center justify-center rounded-full bg-signal text-signal-foreground">
           <Check className="h-5 w-5 stroke-[2.5]" />
         </span>
       )}
@@ -215,6 +215,23 @@ function DeviceTile({
         : null
       : null;
 
+  const conciseStatus =
+    device.kind === "mesh_node" && device.paired && device.online
+      ? transportKind === "overlay"
+        ? "Paired · Overlay"
+        : transportKind === "lan"
+        ? "Paired · LAN"
+        : "Paired"
+      : statusText;
+
+  const tileSubtitle = dragTarget
+    ? "Drop to send"
+    : progressPct !== null
+    ? progressPct >= 100
+      ? "Sent"
+      : `Sending ${Math.round(progressPct)}%`
+    : conciseStatus;
+
   React.useEffect(() => {
     if (!open) {
       setVaultPickerOpen(false);
@@ -292,56 +309,31 @@ function DeviceTile({
             onDragLeave={canDrop ? onDragLeaveTile : undefined}
             onDrop={canDrop ? (e) => onDropFiles(e, device) : undefined}
             className={cn(
-              "group flex h-[128px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border px-2.5 py-3 text-center transition-[border-color,background-color,transform,box-shadow] duration-150 ease-out-quint active:scale-[0.97]",
+              "group flex h-[116px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border px-2.5 py-3 text-center transition-[border-color,background-color,transform,opacity] duration-150 ease-out-quint active:scale-[0.97]",
               dragTarget
-                ? "scale-[1.03] border-emerald-500 bg-emerald-500/10 shadow-md ring-2 ring-emerald-500/25"
-                : "border-border/80 bg-card hover:border-foreground/30 hover:bg-secondary/35"
+                ? "scale-[1.03] border-signal bg-signal/10 ring-1 ring-signal/40"
+                : device.online
+                ? "border-border/80 bg-card hover:border-foreground/30 hover:bg-secondary/35"
+                : "border-border/60 bg-card/60 opacity-60 hover:border-foreground/25 hover:opacity-85"
             )}
           >
             <div className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-border/80 bg-secondary/70 text-foreground">
               {progressPct !== null && <CircularProgressRing pct={progressPct} />}
               {isPhone ? <Smartphone className="h-5 w-5" /> : <Laptop className="h-5 w-5" />}
-              <span
-                className={cn(
-                  "absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-card",
-                  device.online ? "bg-emerald-500" : "bg-muted-foreground/40"
-                )}
-              />
             </div>
 
             <div className="flex w-full min-w-0 flex-col items-center gap-0.5">
               <p className="w-full truncate text-xs font-medium text-foreground" title={device.name}>
                 {device.name}
               </p>
-              <div className="flex min-h-[30px] w-full flex-col items-center justify-start gap-0.5">
-                {dragTarget || progressPct !== null || device.kind !== "localsend_device" ? (
-                  <p className="w-full truncate text-[10px] leading-tight text-muted-foreground">
-                    {dragTarget
-                      ? "Drop to send"
-                      : progressPct !== null
-                      ? progressPct >= 100
-                        ? "Sent"
-                        : `Sending ${Math.round(progressPct)}%`
-                      : statusText}
-                  </p>
-                ) : (
-                  <span className="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0 font-mono text-[9px] font-medium text-emerald-700 dark:text-emerald-400">
-                    LocalSend
-                  </span>
+              <p
+                className={cn(
+                  "w-full truncate font-mono text-[10px] leading-tight",
+                  dragTarget || progressPct !== null ? "font-medium text-signal-ink" : "text-muted-foreground"
                 )}
-                {transportKind === "lan" && (
-                  <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0 font-mono text-[9px] font-medium text-emerald-700 dark:text-emerald-400">
-                    <span className="h-1 w-1 shrink-0 rounded-full bg-emerald-500" />
-                    LAN Direct
-                  </span>
-                )}
-                {transportKind === "overlay" && (
-                  <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-sky-500/35 bg-sky-500/10 px-1.5 py-0 font-mono text-[9px] font-medium text-sky-700 dark:text-sky-400">
-                    <Globe className="h-2.5 w-2.5 shrink-0" />
-                    WAN Overlay
-                  </span>
-                )}
-              </div>
+              >
+                {tileSubtitle}
+              </p>
             </div>
           </button>
         </PopoverTrigger>
@@ -361,29 +353,16 @@ function DeviceTile({
                 {device.ip ? ` · ${device.ip}` : ""}
               </p>
             </div>
-            <div className="flex shrink-0 flex-col items-end gap-1">
-              <Badge variant={device.online ? "success" : "secondary"}>
-                {statusText}
-              </Badge>
-              {transportKind === "lan" && (
-                <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
-                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
-                  LAN Direct
-                </span>
-              )}
-              {transportKind === "overlay" && (
-                <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-700 dark:text-sky-400">
-                  <Globe className="h-2.5 w-2.5 shrink-0" />
-                  WAN Overlay
-                </span>
-              )}
-            </div>
+            <Badge variant={device.online ? "default" : "secondary"} className="shrink-0 font-mono text-[10px]">
+              {transportKind === "overlay" && <Globe className="h-2.5 w-2.5 shrink-0" />}
+              {conciseStatus}
+            </Badge>
           </div>
 
           {device.kind === "mesh_node" && device.overlay_fqdn && (
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-sky-500/25 bg-sky-500/5 px-2.5 py-1.5">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-secondary/40 px-2.5 py-1.5">
               <div className="min-w-0">
-                <p className="text-[10px] font-medium uppercase tracking-wider text-sky-700/80 dark:text-sky-400/80">
+                <p className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
                   Overlay FQDN
                 </p>
                 <p
@@ -412,7 +391,7 @@ function DeviceTile({
                 }}
               >
                 {copiedFqdn ? (
-                  <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500 sm:h-3 sm:w-3" />
+                  <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink sm:h-3 sm:w-3" />
                 ) : (
                   <Copy className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
                 )}
@@ -997,7 +976,7 @@ export function NearbyDevicesStrip({
               onClick={() => setCollapsed((c) => !c)}
               className="inline-flex shrink-0 items-center gap-1.5 text-xs font-semibold tracking-tight text-foreground"
             >
-              <Radio className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+              <Radio className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
               <span>Nearby Devices</span>
               <span className="font-mono text-[11px] font-normal text-muted-foreground tabular-nums">
                 ({visibleDevices.length})
@@ -1011,7 +990,7 @@ export function NearbyDevicesStrip({
             </button>
           ) : (
             <div className="inline-flex shrink-0 items-center gap-1.5 text-xs font-semibold tracking-tight text-foreground">
-              <Radio className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+              <Radio className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
               <span>Nearby Devices</span>
               <span className="font-mono text-[11px] font-normal text-muted-foreground tabular-nums">
                 ({visibleDevices.length})
@@ -1074,20 +1053,18 @@ export function NearbyDevicesStrip({
                 />
               ))}
 
-              {/* + Connect Phone chip (matched 128px height & slot alignment) */}
+              {/* + Connect Phone chip (matched 116px height & slot alignment) */}
               <button
                 type="button"
                 onClick={handleConnectClick}
-                className="flex h-[128px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border border-dashed border-border/90 bg-background/40 px-2.5 py-3 text-center transition-[border-color,background-color,transform] duration-150 ease-out-quint hover:border-foreground/40 hover:bg-secondary/40 active:scale-[0.97]"
+                className="flex h-[116px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border border-dashed border-border/90 bg-background/40 px-2.5 py-3 text-center transition-[border-color,background-color,transform] duration-150 ease-out-quint hover:border-foreground/40 hover:bg-secondary/40 active:scale-[0.97]"
               >
                 <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-dashed border-border text-muted-foreground">
                   <Plus className="h-5 w-5" />
                 </span>
                 <div className="flex w-full flex-col items-center gap-0.5">
                   <span className="w-full truncate text-xs font-medium text-foreground">Connect Phone</span>
-                  <div className="flex min-h-[30px] items-start justify-center">
-                    <span className="text-[10px] leading-tight text-muted-foreground">1-scan QR</span>
-                  </div>
+                  <span className="font-mono text-[10px] leading-tight text-muted-foreground">1-scan QR</span>
                 </div>
               </button>
             </div>
@@ -1120,7 +1097,7 @@ export function NearbyDevicesStrip({
                 className="h-8 shrink-0 gap-1.5 px-2.5 text-[11px] sm:h-7"
                 onClick={() => void handleCopyLAN()}
               >
-                {copiedLAN ? <Check className="gs-check-pop h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                {copiedLAN ? <Check className="gs-check-pop h-3 w-3 text-signal-ink" /> : <Copy className="h-3 w-3" />}
                 Copy Direct LAN URL
               </Button>
             </div>
@@ -1158,7 +1135,7 @@ export function NearbyDevicesStrip({
                     onClick={() => void handleCopyLAN()}
                   >
                     {copiedLAN ? (
-                      <Check className="gs-check-pop h-3 w-3 text-emerald-500" />
+                      <Check className="gs-check-pop h-3 w-3 text-signal-ink" />
                     ) : (
                       <Copy className="h-3 w-3" />
                     )}
@@ -1182,7 +1159,7 @@ export function NearbyDevicesStrip({
         <DialogContent className="max-w-sm">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-base">
-              <KeyRound className="h-4 w-4 text-emerald-500" /> LocalSend PIN Required
+              <KeyRound className="h-4 w-4 text-muted-foreground" /> LocalSend PIN Required
             </DialogTitle>
             <DialogDescription className="text-xs">
               {pinPrompt.message}

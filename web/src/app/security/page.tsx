@@ -214,7 +214,7 @@ function SecurityAuditWorkspace() {
         title={`Copy ${label}`}
       >
         {copiedKey === key ? (
-          <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+          <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
         ) : (
           <Copy className="h-3.5 w-3.5" />
         )}
@@ -318,7 +318,7 @@ function SecurityAuditWorkspace() {
           <div className="min-w-0 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <Lock className="h-4 w-4 shrink-0 text-muted-foreground" />
-              <h2 className="text-sm font-semibold tracking-tight">Session, Privacy &amp; Vault Lock</h2>
+              <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Session, Privacy &amp; Vault Lock</h2>
               <Badge variant="success">HttpOnly Cookie</Badge>
               {sudoActive && <Badge variant="outline">Password Verified (3m)</Badge>}
             </div>
@@ -387,8 +387,8 @@ function SecurityAuditWorkspace() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
-                <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-500" />
-                <h2 className="text-sm font-semibold tracking-tight">Mesh PKI &amp; Dual-CA Status</h2>
+                <ShieldCheck className="h-4 w-4 shrink-0 text-muted-foreground" />
+                <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Mesh PKI &amp; Dual-CA Status</h2>
                 <Badge variant={pkiStatus.role === "founder" ? "default" : pkiStatus.role === "standby" ? "success" : "secondary"}>
                   {pkiRoleLabel}
                 </Badge>
@@ -439,7 +439,7 @@ function SecurityAuditWorkspace() {
                     title="Copy full Root CA SHA-256"
                   >
                     {copiedKey === "ca-fp-full" ? (
-                      <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                      <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
                     ) : (
                       <Copy className="h-3.5 w-3.5" />
                     )}
@@ -498,7 +498,7 @@ function SecurityAuditWorkspace() {
       <section className="space-y-4 border-b border-border/60 pb-8">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
-            <h2 className="text-sm font-semibold tracking-tight">Local HTTPS Root CA &amp; Verification Keys</h2>
+            <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Local HTTPS Root CA &amp; Verification Keys</h2>
             <p className="mt-0.5 text-xs text-muted-foreground">
               {isTLSAuto
                 ? "Install the local Root CA once on each device for padlock-trusted Hybrid PQC TLS 1.3 across your LAN."
@@ -517,7 +517,7 @@ function SecurityAuditWorkspace() {
                   onClick={() => copyCommand("trust-url", trustURL, "Copied phone HTTPS onboarding URL (/trust)")}
                 >
                   {copiedKey === "trust-url" ? (
-                    <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                    <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
                   ) : (
                     <Copy className="h-3.5 w-3.5" />
                   )}{" "}
@@ -588,7 +588,7 @@ function SecurityAuditWorkspace() {
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <HardDrive className="h-4 w-4 shrink-0 text-muted-foreground" />
-              <h2 className="text-sm font-semibold tracking-tight">Mount as Native Network Drive (WebDAV)</h2>
+              <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Mount as Native Network Drive (WebDAV)</h2>
               <Badge variant="outline">RFC 4918</Badge>
             </div>
             <p className="mt-0.5 text-xs text-muted-foreground">
@@ -601,7 +601,7 @@ function SecurityAuditWorkspace() {
             onClick={() => copyCommand("dav-url", davURL, "Copied WebDAV mount URL")}
           >
             {copiedKey === "dav-url" ? (
-              <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+              <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
             ) : (
               <Copy className="h-3.5 w-3.5" />
             )}{" "}
@@ -641,7 +641,7 @@ function SecurityAuditWorkspace() {
         <section className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
-              <h2 className="text-sm font-semibold tracking-tight">
+              <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">
                 Signed Audit Log{" "}
                 <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">
                   {auditTotal}
@@ -657,7 +657,7 @@ function SecurityAuditWorkspace() {
               onClick={() => copyCommand("verify-cmd", verifyCmd, "Copied go-share audit-verify command")}
             >
               {copiedKey === "verify-cmd" ? (
-                <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
               ) : (
                 <Copy className="h-3.5 w-3.5" />
               )}

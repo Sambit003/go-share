@@ -281,7 +281,7 @@ export function SidebarPhoneSection({
           onClick={onConnectPhone}
           className="flex w-full items-center gap-2.5 rounded-lg border border-border/80 bg-card px-2.5 py-2 text-[13px] font-medium text-foreground transition-[background-color,border-color,transform] duration-150 ease-out-quint hover:bg-secondary/60 active:scale-[0.98]"
         >
-          <Smartphone className="h-4 w-4 text-emerald-500" />
+          <Smartphone className="h-4 w-4 text-muted-foreground" />
           <span>Connect Phone</span>
         </button>
       </div>
@@ -310,9 +310,8 @@ export function SidebarPhoneSection({
         <span className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
           {otherDevices.length === 1 ? "Connected Device" : "Connected Devices"}
         </span>
-        <span className="inline-flex items-center gap-1 font-mono text-[10px] font-medium text-emerald-600 tabular-nums dark:text-emerald-400">
-          <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-          {otherDevices.length} live
+        <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+          {otherDevices.length}
         </span>
       </div>
 
@@ -353,20 +352,16 @@ export function SidebarPhoneSection({
               }}
               onDrop={(e) => void handleDropOnCard(e, dev)}
               className={cn(
-                "gs-bar-enter relative overflow-hidden rounded-xl border bg-card p-2.5 shadow-sm transition-[border-color,background-color,box-shadow] duration-150 ease-out",
+                "gs-bar-enter relative overflow-hidden rounded-xl border bg-card p-2.5 transition-[border-color,background-color] duration-150 ease-out",
                 isDragOver
-                  ? "border-emerald-500/80 bg-emerald-500/[0.08] ring-1 ring-emerald-500/40"
+                  ? "border-signal bg-signal/10 ring-1 ring-signal/40"
                   : "border-border/80 hover:border-border"
               )}
             >
-              {/* Identity Row: Icon + Signal emerald dot + Name + Status */}
+              {/* Identity Row: Icon + Name + Quiet Mono Status */}
               <div className="flex items-center gap-2.5">
-                <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-secondary/70 text-foreground">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-secondary/70 text-foreground">
                   <DeviceGlyph device={dev} className="h-4 w-4" />
-                  <span
-                    aria-hidden="true"
-                    className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-card bg-emerald-500"
-                  />
                 </div>
                 <div className="min-w-0 flex-1">
                   <p
@@ -379,7 +374,7 @@ export function SidebarPhoneSection({
                     {deviceName}
                   </p>
                   <p className="mt-0.5 flex items-center gap-1 truncate font-mono text-[10px] leading-tight text-muted-foreground">
-                    <span className="shrink-0 text-emerald-600 dark:text-emerald-400">Connected</span>
+                    <span className="shrink-0 text-foreground/80">Connected</span>
                     <span aria-hidden="true">·</span>
                     {dev.ip ? (
                       <span
@@ -403,14 +398,14 @@ export function SidebarPhoneSection({
                       className={cn(
                         "flex min-w-0 items-center gap-1 truncate font-medium",
                         transfer.done
-                          ? "text-emerald-600 dark:text-emerald-400"
+                          ? "text-signal-ink"
                           : "text-muted-foreground"
                       )}
                     >
                       {transfer.done ? (
-                        <Check className="gs-check-pop h-3 w-3 shrink-0 text-emerald-500" />
+                        <Check className="gs-check-pop h-3 w-3 shrink-0 text-signal-ink" />
                       ) : (
-                        <Loader2 className="h-3 w-3 shrink-0 animate-spin text-emerald-500 motion-reduce:animate-none" />
+                        <Loader2 className="h-3 w-3 shrink-0 animate-spin text-signal-ink motion-reduce:animate-none" />
                       )}
                       <span className={cn("truncate", privacyMode && !transfer.done && "blur-[4px]")}>
                         {transfer.label}
@@ -422,7 +417,7 @@ export function SidebarPhoneSection({
                   </div>
                   <div className="h-1 w-full overflow-hidden rounded-full bg-secondary">
                     <div
-                      className="h-full w-full origin-left rounded-full bg-emerald-500 transition-transform duration-150 ease-out"
+                      className="h-full w-full origin-left rounded-full bg-signal transition-transform duration-150 ease-out"
                       style={{
                         transform: `scaleX(${Math.max(0.04, Math.min(1, transfer.percent / 100))})`,
                       }}
@@ -439,7 +434,7 @@ export function SidebarPhoneSection({
                   onClick={() => handlePickFiles(dev)}
                   className="inline-flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md bg-secondary/80 px-2 text-[11px] font-medium text-foreground transition-[background-color,transform] duration-150 ease-out-quint hover:bg-secondary active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50"
                 >
-                  <Send className="h-3 w-3 shrink-0 text-emerald-500" />
+                  <Send className="h-3 w-3 shrink-0 text-muted-foreground" />
                   <span className="truncate">
                     {transfer && !transfer.done ? "Sending…" : "Send File"}
                   </span>
@@ -483,8 +478,8 @@ export function SidebarPhoneSection({
               {/* Direct Drag-and-Drop Overlay (pointer-events-none prevents child-hover flicker) */}
               {isDragOver && (
                 <div className="gs-bar-enter pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-1 rounded-xl bg-card/95 px-3 text-center backdrop-blur-[2px]">
-                  <UploadCloud className="h-4 w-4 text-emerald-500" />
-                  <p className="max-w-full truncate text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+                  <UploadCloud className="h-4 w-4 text-signal-ink" />
+                  <p className="max-w-full truncate text-[11px] font-semibold text-signal-ink">
                     Drop to send to {privacyMode ? "device" : deviceName}
                   </p>
                 </div>
@@ -499,7 +494,7 @@ export function SidebarPhoneSection({
         onClick={onConnectPhone}
         className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-border/80 bg-transparent px-2.5 py-1.5 text-[11px] font-medium text-muted-foreground transition-[background-color,border-color,color,transform] duration-150 ease-out-quint hover:border-foreground/30 hover:bg-secondary/50 hover:text-foreground active:scale-[0.98]"
       >
-        <Plus className="h-3.5 w-3.5 text-emerald-500" />
+        <Plus className="h-3.5 w-3.5" />
         <span>Connect another phone</span>
       </button>
     </div>

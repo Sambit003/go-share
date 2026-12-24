@@ -151,7 +151,7 @@ export function ConnectPhonePanel({
   if (connectedInfo) {
     return (
       <div className="gs-bar-enter flex flex-col items-center space-y-4 py-4 text-center">
-        <div className="flex h-12 w-12 items-center justify-center rounded-full border border-emerald-500/30 bg-emerald-500/15 text-emerald-500">
+        <div className="flex h-12 w-12 items-center justify-center rounded-full border border-signal/30 bg-signal/10 text-signal-ink">
           <CheckCircle2 className="gs-check-pop h-6 w-6" />
         </div>
         <div className="max-w-full space-y-1">
@@ -199,7 +199,7 @@ export function ConnectPhonePanel({
             onClick={() => setFirstTimePhone(true)}
             className={cn(
               "min-h-[38px] rounded-md px-2.5 py-1.5 text-center font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98] sm:min-h-[30px]",
-              firstTimePhone ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+              firstTimePhone ? "border border-border/80 bg-background text-foreground" : "text-muted-foreground hover:text-foreground"
             )}
           >
             First-time phone
@@ -209,7 +209,7 @@ export function ConnectPhonePanel({
             onClick={() => setFirstTimePhone(false)}
             className={cn(
               "min-h-[38px] rounded-md px-2.5 py-1.5 text-center font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98] sm:min-h-[30px]",
-              !firstTimePhone ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+              !firstTimePhone ? "border border-border/80 bg-background text-foreground" : "text-muted-foreground hover:text-foreground"
             )}
           >
             Already trusted
@@ -248,7 +248,7 @@ export function ConnectPhonePanel({
               alt="Connect Phone QR code"
               className={cn(
                 compact ? "h-40 w-40" : "h-48 w-48",
-                "rounded-xl border border-border bg-white p-2.5 shadow-sm transition-[filter,opacity] duration-150",
+                "rounded-xl border border-border bg-white p-2.5 transition-[filter,opacity] duration-150",
                 (!qrRevealed || privacyMode) && "select-none blur-md",
                 loading && "opacity-45"
               )}
@@ -274,8 +274,8 @@ export function ConnectPhonePanel({
 
         {!error && !expired && handoff && (
           <div className="space-y-2">
-            <div className="flex items-center justify-center gap-2 text-xs text-muted-foreground">
-              <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-500 motion-reduce:animate-none" />
+            <div className="flex items-center justify-center gap-1.5 font-mono text-xs text-muted-foreground">
+              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-muted-foreground motion-reduce:animate-none" />
               <span>{loading ? "Refreshing QR…" : "Waiting for phone to scan…"}</span>
             </div>
             <p className="font-mono text-[11px] text-muted-foreground tabular-nums">
@@ -289,7 +289,7 @@ export function ConnectPhonePanel({
                 disabled={loading}
                 onClick={() => void handleCopyLink()}
               >
-                {copied ? <Check className="gs-check-pop h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                {copied ? <Check className="gs-check-pop h-3 w-3 text-signal-ink" /> : <Copy className="h-3 w-3" />}
                 Copy Link
               </Button>
               {!privacyMode && (
@@ -319,7 +319,7 @@ export function ConnectPhonePanel({
       </div>
 
       <p className="flex items-start gap-2 text-[11px] leading-relaxed text-muted-foreground">
-        <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+        <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
         <span>
           {firstTimePhone && tlsAuto
             ? "Scan with your phone's camera. On iOS, open in Safari to install the local Root CA once, then you'll be signed in automatically."
@@ -342,7 +342,7 @@ export function ConnectPhoneDialog({
       <DialogContent className="sm:max-w-md">
         <DialogHeader className="min-w-0 pr-6">
           <DialogTitle className="flex items-center gap-2">
-            <Smartphone className="h-4 w-4 text-emerald-500" /> Connect Phone
+            <Smartphone className="h-4 w-4 text-muted-foreground" /> Connect Phone
           </DialogTitle>
           <DialogDescription>
             Scan once with your phone camera to sign in with zero typing and stay live on this Wi-Fi.

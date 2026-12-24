@@ -384,7 +384,7 @@ export function AdminDrawer({
     <div className="flex items-center justify-between gap-2 pr-8">
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
-          <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-500" />
+          <ShieldCheck className="h-4 w-4 shrink-0 text-foreground" />
           <h2 className="truncate font-display text-base font-semibold tracking-tight text-foreground">
             {isAdmin ? "Admin & Security" : "Settings & Device Trust"}
           </h2>
@@ -435,7 +435,7 @@ export function AdminDrawer({
 
             <section className="space-y-3 rounded-xl border border-border/80 bg-card p-4">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold text-foreground">Privacy &amp; Vault Lock</h3>
+                <h3 className="font-display text-xs font-semibold text-foreground">Privacy &amp; Vault Lock</h3>
                 <Button size="sm" variant="outline" className="h-8 text-xs sm:h-7" onClick={lockVault}>
                   <Lock className="h-3 w-3" /> Lock Vault
                 </Button>
@@ -465,7 +465,7 @@ export function AdminDrawer({
 
             <section className="space-y-3 rounded-xl border border-border/80 bg-card p-4">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold text-foreground">Device Trust &amp; WebDAV</h3>
+                <h3 className="font-display text-xs font-semibold text-foreground">Device Trust &amp; WebDAV</h3>
                 <Button
                   type="button"
                   size="sm"
@@ -474,7 +474,7 @@ export function AdminDrawer({
                   onClick={() => copyItem("dav-url-member", davURL, "Copied WebDAV /dav/ URL")}
                 >
                   {copiedKey === "dav-url-member" ? (
-                    <Check className="gs-check-pop h-3 w-3 text-emerald-500" />
+                    <Check className="gs-check-pop h-3 w-3 text-signal-ink" />
                   ) : (
                     <Copy className="h-3 w-3" />
                   )}
@@ -511,7 +511,7 @@ export function AdminDrawer({
                     onClick={() => copyItem("dav-member", winMountCmd, "Copied WebDAV mount command")}
                   >
                     {copiedKey === "dav-member" ? (
-                      <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                      <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
                     ) : (
                       <Copy className="h-3.5 w-3.5" />
                     )}
@@ -581,8 +581,8 @@ export function AdminDrawer({
                 <div className="space-y-3 rounded-xl border border-border/80 bg-card p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <ShieldCheck className="h-4 w-4 text-emerald-500" />
-                      <span className="text-xs font-semibold text-foreground">Dual-CA &amp; PQC Posture</span>
+                      <ShieldCheck className="h-4 w-4 text-muted-foreground" />
+                      <span className="font-display text-xs font-semibold text-foreground">Dual-CA &amp; PQC Posture</span>
                     </div>
                     <div className="flex items-center gap-1.5">
                       {sudoActive && <Badge variant="success">Sudo Active</Badge>}
@@ -643,7 +643,7 @@ export function AdminDrawer({
                       className="h-7 gap-1 px-2 text-xs"
                       onClick={() => copyItem("dav-url", davURL, "Copied WebDAV URL")}
                     >
-                      {copiedKey === "dav-url" ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                      {copiedKey === "dav-url" ? <Check className="h-3 w-3 text-signal-ink" /> : <Copy className="h-3 w-3" />}
                       Copy URL
                     </Button>
                   </div>
@@ -665,7 +665,7 @@ export function AdminDrawer({
                       aria-label="Copy Windows WebDAV mount command"
                       onClick={() => copyItem("dav-win", winMountCmd, "Copied Windows WebDAV command")}
                     >
-                      {copiedKey === "dav-win" ? <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500 sm:h-3 sm:w-3" /> : <Copy className="h-3.5 w-3.5 sm:h-3 sm:w-3" />}
+                      {copiedKey === "dav-win" ? <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink sm:h-3 sm:w-3" /> : <Copy className="h-3.5 w-3.5 sm:h-3 sm:w-3" />}
                     </Button>
                   </div>
                 </div>
@@ -906,7 +906,7 @@ export function AdminDrawer({
                             }
                           >
                             {copiedKey === "funnel-url" ? (
-                              <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500 sm:h-3 sm:w-3" />
+                              <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink sm:h-3 sm:w-3" />
                             ) : (
                               <Copy className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
                             )}
@@ -1004,8 +1004,8 @@ export function AdminDrawer({
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                          <Radio className="h-3.5 w-3.5 text-emerald-500" /> LocalSend Bridge
+                        <span className="flex items-center gap-1.5 font-display text-xs font-semibold text-foreground">
+                          <Radio className="h-3.5 w-3.5 text-muted-foreground" /> LocalSend Bridge
                         </span>
                         {lsStatus?.running ? (
                           <Badge variant="success">Running · :{lsStatus.port || 53317}</Badge>
@@ -1075,7 +1075,7 @@ export function AdminDrawer({
                                 }
                               >
                                 {copiedKey === "ls-fp" ? (
-                                  <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500 sm:h-3 sm:w-3" />
+                                  <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink sm:h-3 sm:w-3" />
                                 ) : (
                                   <Copy className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
                                 )}
@@ -1103,7 +1103,7 @@ export function AdminDrawer({
                             className={cn(
                               "min-h-[36px] rounded-md px-2 py-1.5 text-[11px] font-medium leading-tight transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
                               !lsStatus.auto_accept
-                                ? "bg-background text-foreground shadow-sm"
+                                ? "border border-border/80 bg-background text-foreground"
                                 : "text-muted-foreground hover:text-foreground"
                             )}
                           >
@@ -1118,7 +1118,7 @@ export function AdminDrawer({
                             className={cn(
                               "min-h-[36px] rounded-md px-2 py-1.5 text-[11px] font-medium leading-tight transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
                               lsStatus.auto_accept
-                                ? "bg-background text-foreground shadow-sm"
+                                ? "border border-border/80 bg-background text-foreground"
                                 : "text-muted-foreground hover:text-foreground"
                             )}
                           >

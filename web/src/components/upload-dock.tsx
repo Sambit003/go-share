@@ -117,14 +117,14 @@ const UploadRow = React.memo(function UploadRow({
               onClick={() => onCopyLink(item.clientId, item.result!.id, item.fileName, item.encryptionMode)}
             >
               {copied ? (
-                <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
               ) : (
                 <Link2 className="h-3.5 w-3.5" />
               )}
             </Button>
           )}
           {item.status === "completed" && (
-            <CheckCircle2 className="gs-check-pop mx-1 h-3.5 w-3.5 text-emerald-500" aria-label="Upload completed" />
+            <CheckCircle2 className="gs-check-pop mx-1 h-3.5 w-3.5 text-signal-ink" aria-label="Upload completed" />
           )}
           {item.status === "error" && (
             <>
@@ -132,7 +132,7 @@ const UploadRow = React.memo(function UploadRow({
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-9 w-9 text-foreground hover:text-emerald-500 sm:h-7 sm:w-7"
+                  className="h-9 w-9 text-foreground hover:text-signal-ink sm:h-7 sm:w-7"
                   onClick={() => onRetry(item.clientId)}
                   title="Retry upload"
                   aria-label={`Retry ${item.fileName}`}
@@ -306,9 +306,9 @@ export function UploadDock() {
           {errorCount > 0 && activeCount === 0 ? (
             <AlertCircle className="h-3.5 w-3.5 shrink-0 text-destructive" />
           ) : activeCount === 0 && pausedCount === 0 ? (
-            <CheckCircle2 className="gs-check-pop h-3.5 w-3.5 shrink-0 text-emerald-500" />
+            <CheckCircle2 className="gs-check-pop h-3.5 w-3.5 shrink-0 text-signal-ink" />
           ) : (
-            <UploadCloud className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+            <UploadCloud className="h-3.5 w-3.5 shrink-0 text-signal-ink" />
           )}
           <span className="truncate tabular-nums">{headerText}</span>
         </button>
@@ -341,7 +341,7 @@ export function UploadDock() {
       {collapsed && (activeCount > 0 || pausedCount > 0) && (
         <div className="h-0.5 w-full overflow-hidden bg-secondary/80" aria-hidden="true">
           <div
-            className="h-full w-full origin-left bg-emerald-500 transition-transform duration-150"
+            className="h-full w-full origin-left bg-signal transition-transform duration-150"
             style={{ transform: `scaleX(${Math.max(0.02, aggPct / 100)})` }}
           />
         </div>

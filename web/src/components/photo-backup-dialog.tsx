@@ -417,7 +417,7 @@ export function PhotoBackupDialog({
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-muted-foreground">Already in vault (skipped)</span>
-                <span className="inline-flex items-center gap-1 font-mono text-emerald-600 tabular-nums dark:text-emerald-400">
+                <span className="inline-flex items-center gap-1 font-mono text-signal-ink tabular-nums">
                   <CheckCircle2 className="h-3.5 w-3.5" /> {skippedCount}
                 </span>
               </div>

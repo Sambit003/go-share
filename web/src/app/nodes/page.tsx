@@ -425,7 +425,7 @@ function MeshNodesWorkspace() {
               onClick={() => copyValue("self-url", selfLANURL, "Direct LAN URL")}
             >
               {copiedKey === "self-url" ? (
-                <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
               ) : (
                 <Copy className="h-3.5 w-3.5" />
               )}
@@ -464,7 +464,7 @@ function MeshNodesWorkspace() {
               onClick={() => copyValue("self-fp", selfNode?.signing_key_fp || "", "Fingerprint")}
             >
               {copiedKey === "self-fp" ? (
-                <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
               ) : (
                 <Copy className="h-3.5 w-3.5" />
               )}
@@ -477,7 +477,7 @@ function MeshNodesWorkspace() {
       {/* Peers Section */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="text-sm font-semibold tracking-tight text-foreground">
+          <h2 className="font-display text-sm font-semibold tracking-[-0.025em] text-foreground">
             Peers <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">{peers.length}</span>
           </h2>
           <p className="text-xs text-muted-foreground">Shared accounts, catalogs &amp; encrypted pushes</p>
@@ -518,7 +518,7 @@ function MeshNodesWorkspace() {
                   onClick={() => copyValue("self-url-empty", selfLANURL, "Direct LAN URL")}
                 >
                   {copiedKey === "self-url-empty" ? (
-                    <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                    <Check className="gs-check-pop h-3.5 w-3.5 text-signal-ink" />
                   ) : (
                     <Copy className="h-3.5 w-3.5" />
                   )}
@@ -542,39 +542,35 @@ function MeshNodesWorkspace() {
                   >
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <div className="flex min-w-0 max-w-full items-center gap-2">
-                          <span
-                            className={cn(
-                              "h-2 w-2 shrink-0 rounded-full",
-                              p.online ? "bg-emerald-500" : "bg-muted-foreground/35"
-                            )}
-                          />
-                          <span
-                            className="min-w-0 truncate text-sm font-medium text-foreground"
-                            title={peerLabel}
-                          >
-                            {peerLabel}
-                          </span>
-                        </div>
+                        <span
+                          className="min-w-0 max-w-full truncate text-sm font-medium text-foreground"
+                          title={peerLabel}
+                        >
+                          {peerLabel}
+                        </span>
                         {p.paired && <Badge variant="default">Paired</Badge>}
-                        <span className="shrink-0 text-xs text-muted-foreground">
+                        <span
+                          className={cn(
+                            "shrink-0 font-mono text-xs",
+                            p.online ? "text-foreground/80" : "text-muted-foreground"
+                          )}
+                        >
                           {p.online ? "Online" : "Offline"}
                         </span>
                         {transportKind === "lan" && (
-                          <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
-                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
+                          <Badge variant="outline" className="font-mono text-[10px]">
                             LAN Direct
-                          </span>
+                          </Badge>
                         )}
                         {transportKind === "overlay" && (
-                          <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-sky-700 dark:text-sky-400">
+                          <Badge variant="outline" className="font-mono text-[10px]">
                             <Globe className="h-2.5 w-2.5 shrink-0" />
                             WAN Overlay
-                          </span>
+                          </Badge>
                         )}
                       </div>
 
-                      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 pl-4 font-mono text-xs text-muted-foreground">
+                      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-xs text-muted-foreground">
                         {lanURL ? (
                           <a
                             href={lanURL}
@@ -652,7 +648,7 @@ function MeshNodesWorkspace() {
       <section className="grid grid-cols-1 gap-8 border-t border-border/60 pt-8 lg:grid-cols-2 lg:gap-12">
         <div className="min-w-0 space-y-4">
           <div>
-            <h2 className="text-sm font-semibold tracking-tight">Host a Pairing Code</h2>
+            <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Host a Pairing Code</h2>
             <p className="mt-1 text-xs text-muted-foreground">
               Open a 5-minute one-time pairing window on this machine.
             </p>
@@ -688,7 +684,7 @@ function MeshNodesWorkspace() {
               )}
               <div className="w-full space-y-2">
                 <div className="flex items-center justify-center gap-2">
-                  <p className="font-mono text-3xl font-semibold tracking-[0.25em] text-foreground tabular-nums">
+                  <p className="font-pixel text-3xl font-semibold tracking-[0.14em] text-foreground tabular-nums">
                     {offerRevealed && !privacyMode
                       ? `${offer.code.slice(0, 3)} ${offer.code.slice(3)}`
                       : "••• •••"}
@@ -718,7 +714,7 @@ function MeshNodesWorkspace() {
                     title="Copy pairing code (without revealing)"
                   >
                     {copiedKey === "offer-code" ? (
-                      <Check className="gs-check-pop h-4 w-4 text-emerald-500" />
+                      <Check className="gs-check-pop h-4 w-4 text-signal-ink" />
                     ) : (
                       <Copy className="h-4 w-4 text-muted-foreground" />
                     )}
@@ -756,7 +752,7 @@ function MeshNodesWorkspace() {
         <div className="min-w-0 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="min-w-0 flex-1">
-              <h2 className="text-sm font-semibold tracking-tight">Pair With Another Node</h2>
+              <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">Pair With Another Node</h2>
               <p className="mt-1 text-xs text-muted-foreground">
                 Scan the other node&apos;s QR code or enter its LAN URL and 6-digit code.
               </p>
@@ -793,7 +789,7 @@ function MeshNodesWorkspace() {
               </Button>
             </div>
             {(expectedRootCAFP || expectedFP) && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-[11px] text-emerald-700 dark:text-emerald-300">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-signal/30 bg-signal/10 px-3 py-1.5 text-[11px] text-signal-ink">
                 <span className="truncate font-mono">
                   Pinned{expectedRootCAFP ? ` CA:${expectedRootCAFP.slice(0, 8)}…` : ""}
                   {expectedFP ? ` PQC:${expectedFP.slice(0, 8)}…` : ""}
@@ -825,7 +821,7 @@ function MeshNodesWorkspace() {
       {/* Transfer Queue */}
       <section className="space-y-3 border-t border-border/60 pt-8">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="text-sm font-semibold tracking-tight">
+          <h2 className="font-display text-sm font-semibold tracking-[-0.025em]">
             Transfer Queue{" "}
             <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">
               {transfers.length}
