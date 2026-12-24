@@ -232,32 +232,29 @@ func (s *DropService) Close(ctx context.Context, ownerID, sessionID string) erro
 	return nil
 }
 
-// UploadByPIN validates a 6-digit PIN with constant-time salted hash comparison, enforces
-// brute-force lockout, expiry, file-count, and byte limits, and uploads straight into the
-// session owner's encrypted storage.
-func (s *DropService) UploadByPIN(
-	ctx context.Context,
-	clientIP string,
-	pin string,
-	fileName string,
-	contentType string,
-	content io.Reader,
-) (*domain.File, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	pin = strings.TrimSpace(pin)
-
+// AuthorizePIN performs a pre-flight validation of a 6-digit quick-drop PIN,
+// brute-force lockout state, session expiry, file-count limit, and remaining byte budget
+// before reading an incoming upload request body.
+// When the session has an explicit byte limit, remainingBytes > 0 is returned;
+// when the session is unlimited (MaxBytes == 0), remainingBytes == 0 is returned.
+func (s *DropService) AuthorizePIN(clientIP, pin string) (int64, error) {
 	s.mu.Lock()
-	now := s.now().UTC()
+	defer s.mu.Unlock()
+
+	_, remainingBytes, _, err := s.authorizePINLocked(s.now().UTC(), clientIP, strings.TrimSpace(pin))
+	if err != nil {
+		return 0, err
+	}
+	return remainingBytes, nil
+}
+
+func (s *DropService) authorizePINLocked(now time.Time, clientIP, pin string) (matched *storedDropSession, remainingBytes int64, enforceLimit bool, err error) {
 	s.pruneExpiredLocked(now)
 
 	if stIP, ok := s.ipFailures[clientIP]; ok && now.Before(stIP.lockedUntil) {
-		s.mu.Unlock()
-		return nil, ErrDropLockedOut
+		return nil, 0, false, ErrDropLockedOut
 	}
 
-	var matched *storedDropSession
 	if isSixDigits(pin) {
 		for _, cand := range s.sessions {
 			if cand.locked {
@@ -291,28 +288,49 @@ func (s *DropService) UploadByPIN(
 				lockedNow = true
 			}
 		}
-		s.mu.Unlock()
 		if lockedNow {
-			return nil, ErrDropLockedOut
+			return nil, 0, false, ErrDropLockedOut
 		}
-		return nil, domain.ErrInvalidPassphrase
+		return nil, 0, false, domain.ErrInvalidPassphrase
 	}
 
 	// Reset IP failure counter on valid PIN
 	delete(s.ipFailures, clientIP)
 
 	if matched.meta.Uploaded >= matched.meta.MaxFiles {
-		s.mu.Unlock()
-		return nil, domain.ErrDownloadLimitReached
+		return nil, 0, false, domain.ErrDownloadLimitReached
 	}
-	var remainingBytes int64
-	enforceLimit := matched.meta.MaxBytes > 0
+	enforceLimit = matched.meta.MaxBytes > 0
 	if enforceLimit {
 		remainingBytes = matched.meta.MaxBytes - matched.meta.UsedBytes
 		if remainingBytes <= 0 {
-			s.mu.Unlock()
-			return nil, domain.ErrTooLarge
+			return nil, 0, false, domain.ErrTooLarge
 		}
+	}
+	return matched, remainingBytes, enforceLimit, nil
+}
+
+// UploadByPIN validates a 6-digit PIN with constant-time salted hash comparison, enforces
+// brute-force lockout, expiry, file-count, and byte limits, and uploads straight into the
+// session owner's encrypted storage.
+func (s *DropService) UploadByPIN(
+	ctx context.Context,
+	clientIP string,
+	pin string,
+	fileName string,
+	contentType string,
+	content io.Reader,
+) (*domain.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	pin = strings.TrimSpace(pin)
+
+	s.mu.Lock()
+	matched, remainingBytes, enforceLimit, err := s.authorizePINLocked(s.now().UTC(), clientIP, pin)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
 	}
 
 	ownerID := matched.meta.OwnerID

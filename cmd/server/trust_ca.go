@@ -52,6 +52,12 @@ func newDynamicHTTPRedirectHandler(httpsPort, nodeName string, getCA func() ([]b
 			}
 			tlsutil.WriteCACertResponse(w, caPEM)
 			return
+		case "/ca.der":
+			if onExported != nil && len(caPEM) > 0 {
+				onExported()
+			}
+			tlsutil.WriteCADERResponse(w, caPEM)
+			return
 		case "/ca.mobileconfig":
 			if onExported != nil && len(caPEM) > 0 {
 				onExported()
@@ -279,37 +285,108 @@ func runTrustCA(args []string, out, errOut io.Writer) error {
 		if err != nil {
 			return err
 		}
-		f, fErr := os.CreateTemp("", "go-share-ca-*.crt")
-		if fErr != nil {
-			return fErr
-		}
-		tempFile = f.Name()
-		defer os.Remove(tempFile)
-		if _, err := f.Write(certPEM); err != nil {
-			_ = f.Close()
+		tempFile, err = writeTempCAFile(certPEM)
+		if err != nil {
 			return err
 		}
-		_ = f.Close()
+		defer os.Remove(tempFile)
 		caPath = tempFile
 	default:
 		resolvedCfg := resolveExistingConfigPath(configPath)
 		certsDir := "./data/certs"
+		usedLocalProbe := false
+
 		if resolvedCfg != "" {
-			if cfg, lErr := config.Load(resolvedCfg); lErr == nil && cfg.TLSCertsDir != "" {
+			cfg, lErr := config.Load(resolvedCfg)
+			if lErr != nil {
+				if isPermissionError(lErr) {
+					if probed, pErr := fetchRemoteCA(localCAProbeURL); pErr == nil {
+						tempFile, err = writeTempCAFile(probed)
+						if err != nil {
+							return err
+						}
+						defer os.Remove(tempFile)
+						certPEM = probed
+						caPath = tempFile
+						usedLocalProbe = true
+					} else {
+						return fmt.Errorf("cannot read configuration %s (%w); start go-share or pass --url %s / --ca PATH", resolvedCfg, lErr, localCAProbeURL)
+					}
+				} else {
+					return fmt.Errorf("load configuration %s: %w", resolvedCfg, lErr)
+				}
+			} else if cfg.TLSCertsDir != "" {
 				certsDir = cfg.TLSCertsDir
 			}
-		}
-		caPath = filepath.Join(certsDir, "ca.crt")
-		if _, statErr := os.Stat(caPath); errors.Is(statErr, os.ErrNotExist) {
-			if _, mErr := tlsutil.NewManager(tlsutil.ManagerOptions{CertsDir: certsDir}); mErr != nil {
-				return fmt.Errorf("generate local Root CA in %s: %w", certsDir, mErr)
+		} else if strings.TrimSpace(configPath) == "" {
+			if unreadableSys := findUnreadableSystemServiceConfig(runtime.GOOS); unreadableSys != "" {
+				if probed, pErr := fetchRemoteCA(localCAProbeURL); pErr == nil {
+					tempFile, err = writeTempCAFile(probed)
+					if err != nil {
+						return err
+					}
+					defer os.Remove(tempFile)
+					certPEM = probed
+					caPath = tempFile
+					usedLocalProbe = true
+				} else {
+					return fmt.Errorf("system service configuration %s exists but is unreadable (permission denied) and probing %s failed (%w); run with sudo or pass --url / --ca", unreadableSys, localCAProbeURL, pErr)
+				}
 			}
 		}
-		certPEM, err = os.ReadFile(caPath)
-		if err != nil {
-			return fmt.Errorf("read local Root CA %s: %w", caPath, err)
+
+		if !usedLocalProbe {
+			caPath = filepath.Join(certsDir, "ca.crt")
+			if _, statErr := os.Stat(caPath); statErr != nil {
+				if isPermissionError(statErr) {
+					if probed, pErr := fetchRemoteCA(localCAProbeURL); pErr == nil {
+						tempFile, err = writeTempCAFile(probed)
+						if err != nil {
+							return err
+						}
+						defer os.Remove(tempFile)
+						certPEM = probed
+						caPath = tempFile
+						usedLocalProbe = true
+					} else {
+						return fmt.Errorf("cannot access local Root CA %s (%w); pass --url %s or run with sufficient permissions", caPath, statErr, localCAProbeURL)
+					}
+				} else if errors.Is(statErr, os.ErrNotExist) {
+					if _, mErr := tlsutil.NewManager(tlsutil.ManagerOptions{CertsDir: certsDir}); mErr != nil {
+						return fmt.Errorf("generate local Root CA in %s: %w", certsDir, mErr)
+					}
+				}
+			}
+			if !usedLocalProbe {
+				certPEM, err = os.ReadFile(caPath)
+				if err != nil {
+					if isPermissionError(err) {
+						if probed, pErr := fetchRemoteCA(localCAProbeURL); pErr == nil {
+							tempFile, err = writeTempCAFile(probed)
+							if err != nil {
+								return err
+							}
+							defer os.Remove(tempFile)
+							certPEM = probed
+							caPath = tempFile
+						} else {
+							return fmt.Errorf("read local Root CA %s (%w); pass --url %s or run with sufficient permissions", caPath, err, localCAProbeURL)
+						}
+					} else {
+						return fmt.Errorf("read local Root CA %s: %w", caPath, err)
+					}
+				}
+			}
 		}
 	}
+
+	// Normalize caPath to an absolute path before invoking external trust-store binaries
+	// (`security`, `certutil`, `cp`) so relative or leading-dash paths cannot be parsed as flags.
+	absCAPath, err := filepath.Abs(caPath)
+	if err != nil {
+		return fmt.Errorf("resolve CA certificate path %s: %w", caPath, err)
+	}
+	caPath = absCAPath
 
 	block, _ := pem.Decode(certPEM)
 	if block == nil || block.Type != "CERTIFICATE" {
@@ -347,7 +424,7 @@ func runTrustCA(args []string, out, errOut io.Writer) error {
 		fmt.Fprintln(out, "\nInstalled Go-Share Root CA into Windows Current User Trusted Root store (restart browser to apply).")
 		return nil
 	case "darwin":
-		if macOSCertAlreadyTrusted(fp256, systemStore, runMacOSSecurityCmd) {
+		if macOSCertAlreadyTrusted(caPath, fp256, cert.Subject.CommonName, systemStore, runMacOSSecurityCmd) {
 			fmt.Fprintln(out, "\n✓ Root CA already trusted")
 			printFirefoxEnterpriseRootsNote(out)
 			return nil
@@ -386,29 +463,71 @@ func runTrustCA(args []string, out, errOut io.Writer) error {
 	}
 }
 
+var localCAProbeURL = "http://127.0.0.1:8080/ca.crt"
+
+func writeTempCAFile(certPEM []byte) (string, error) {
+	f, err := os.CreateTemp("", "go-share-ca-*.crt")
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	if _, err := f.Write(certPEM); err != nil {
+		_ = f.Close()
+		_ = os.Remove(name)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	return name, nil
+}
+
+func isPermissionError(err error) bool {
+	return err != nil && (errors.Is(err, os.ErrPermission) || os.IsPermission(err))
+}
+
 func runMacOSSecurityCmd(args ...string) ([]byte, error) {
 	return exec.Command("security", args...).CombinedOutput()
 }
 
-func macOSCertAlreadyTrusted(fp256 string, systemStore bool, runSecurity func(args ...string) ([]byte, error)) bool {
+func macOSCertAlreadyTrusted(caPath, fp256, certCN string, systemStore bool, runSecurity func(args ...string) ([]byte, error)) bool {
 	want := strings.ToUpper(strings.TrimSpace(fp256))
-	if want == "" || runSecurity == nil {
+	if strings.TrimSpace(caPath) == "" || want == "" || runSecurity == nil {
 		return false
 	}
-	args := []string{"find-certificate", "-a", "-Z"}
-	if systemStore {
-		args = append(args, "/Library/Keychains/System.keychain")
-	}
-	out, err := runSecurity(args...)
+	absPath, err := filepath.Abs(caPath)
 	if err != nil {
 		return false
 	}
-	for _, line := range strings.Split(string(out), "\n") {
+	// Verify actual trust evaluation (not mere keychain presence, which false-positives
+	// on imported-but-untrusted or revoked certificates).
+	if _, err := runSecurity("verify-cert", "-c", absPath); err != nil {
+		return false
+	}
+	if !systemStore {
+		return true
+	}
+	// For --system, also verify the cert is present in System.keychain AND trusted in
+	// the macOS admin trust domain (`security dump-trust-settings -d`).
+	sysOut, err := runSecurity("find-certificate", "-a", "-Z", "/Library/Keychains/System.keychain")
+	if err != nil || !macOSKeychainOutputHasHash(string(sysOut), want) {
+		return false
+	}
+	adminOut, err := runSecurity("dump-trust-settings", "-d")
+	if err != nil {
+		return false
+	}
+	return macOSAdminTrustSettingsAllows(string(adminOut), certCN)
+}
+
+func macOSKeychainOutputHasHash(out, wantUpperFP256 string) bool {
+	for _, line := range strings.Split(out, "\n") {
 		trimmed := strings.TrimSpace(line)
 		const prefix = "SHA-256 hash:"
 		if strings.HasPrefix(trimmed, prefix) {
 			got := strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(trimmed, prefix)))
-			if got == want {
+			if got == wantUpperFP256 {
 				return true
 			}
 		}
@@ -416,7 +535,38 @@ func macOSCertAlreadyTrusted(fp256 string, systemStore bool, runSecurity func(ar
 	return false
 }
 
+func macOSAdminTrustSettingsAllows(out, certCN string) bool {
+	lines := strings.Split(out, "\n")
+	wantCN := strings.TrimSpace(certCN)
+	inTarget := false
+	foundTarget := false
+	for _, raw := range lines {
+		trimmed := strings.TrimSpace(raw)
+		if strings.HasPrefix(trimmed, "Cert ") && strings.Contains(trimmed, ":") {
+			parts := strings.SplitN(trimmed, ":", 2)
+			name := strings.TrimSpace(parts[1])
+			if wantCN == "" || strings.EqualFold(name, wantCN) {
+				inTarget = true
+				foundTarget = true
+			} else {
+				inTarget = false
+			}
+			continue
+		}
+		if inTarget {
+			lower := strings.ToLower(trimmed)
+			if strings.Contains(lower, "deny") || strings.Contains(lower, "never trust") {
+				return false
+			}
+		}
+	}
+	return foundTarget
+}
+
 func macOSTrustCommand(caPath, homeDir string, systemStore bool) (cmdName string, cmdArgs []string, targetDesc string) {
+	if abs, err := filepath.Abs(caPath); err == nil {
+		caPath = abs
+	}
 	if systemStore {
 		return "sudo",
 			[]string{"security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", "/Library/Keychains/System.keychain", caPath},

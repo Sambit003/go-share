@@ -85,8 +85,8 @@ func (h *uploadHandler) appendChunk(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(time.Time{})
 	_ = rc.SetWriteDeadline(time.Time{})
+	r.Body = wrapUploadBodyWithIdleDeadline(w, r.Body, uploadIdleReadTimeout)
 	sess, err := h.svc.AppendChunk(r.Context(), UserIDFromContext(r.Context()), id, offset, r.Body)
 	if err != nil {
 		var mismatch *service.OffsetMismatchError

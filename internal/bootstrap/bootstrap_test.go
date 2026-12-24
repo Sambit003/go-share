@@ -297,4 +297,19 @@ keychain: "/Users/alice/Library/Keychains/login.keychain-db"
 	if matched, ok := findSelfMDNSPeer([]mdns.DiscoveredPeer{lanPeer}, "goshare-mac", "Mac"); !ok || matched.InstanceName != "Go-Share (Mac)" {
 		t.Fatalf("expected LAN mDNS peer match, got ok=%v matched=%+v", ok, matched)
 	}
+
+	// 4. macOS verifyMacOSCATrust requires actual `security verify-cert -c <absPath>` success.
+	var gotSecArgs []string
+	ok, _ := verifyMacOSCATrust("relative/ca.crt", func(args ...string) ([]byte, error) {
+		gotSecArgs = append([]string(nil), args...)
+		return []byte("verified"), nil
+	})
+	if !ok || len(gotSecArgs) != 3 || gotSecArgs[0] != "verify-cert" || gotSecArgs[1] != "-c" || !filepath.IsAbs(gotSecArgs[2]) {
+		t.Fatalf("expected verifyMacOSCATrust to invoke verify-cert -c <absPath>, ok=%v args=%v", ok, gotSecArgs)
+	}
+	if ok, _ := verifyMacOSCATrust("/tmp/ca.crt", func(args ...string) ([]byte, error) {
+		return []byte("untrusted"), errors.New("exit status 1")
+	}); ok {
+		t.Fatal("expected verifyMacOSCATrust=false when security verify-cert fails")
+	}
 }

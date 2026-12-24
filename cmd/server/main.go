@@ -819,14 +819,20 @@ func runServe(args []string, out, errOut io.Writer) error {
 	storeLiveEndpoints(endpoints)
 
 	// Start mDNS / DNS-SD LAN advertisement (degrades gracefully if UDP 5353 is blocked).
-	// Skip mDNS entirely when BIND_MODE=loopback so loopback-only nodes never advertise LAN IPs.
+	// Skip mDNS entirely when bound to loopback (BIND_MODE=loopback or loopback HTTP_ADDR)
+	// so loopback-only nodes never advertise LAN IPs.
 	var (
-		mdnsAdv mdns.Advertiser
-		mdnsURL string
+		mdnsAdv      mdns.Advertiser
+		mdnsURL      string
+		mdnsStartErr string
 	)
-	bindLoopback := strings.EqualFold(strings.TrimSpace(cfg.BindMode), "loopback")
+	mdnsHostFQDN := strings.TrimSuffix(strings.TrimSpace(cfg.MDNSHostname), ".")
+	if mdnsHostFQDN != "" && !strings.HasSuffix(strings.ToLower(mdnsHostFQDN), ".local") {
+		mdnsHostFQDN += ".local"
+	}
+	bindLoopback := isLoopbackBind(cfg.BindMode, listenAddr)
 	if cfg.MDNSEnabled && bindLoopback {
-		logger.Info("skipping mDNS advertisement in loopback bind mode", "bind_mode", cfg.BindMode)
+		logger.Info("skipping mDNS advertisement in loopback bind mode", "bind_mode", cfg.BindMode, "listen_addr", listenAddr)
 	}
 	if cfg.MDNSEnabled && !bindLoopback {
 		if port, ok := parsePortUint16(listenAddr); ok {
@@ -842,11 +848,11 @@ func runServe(args []string, out, errOut io.Writer) error {
 				Port:         port,
 				IPs:          lanIPs,
 				TXT: map[string]string{
-					"version":   buildinfo.Version,
-					"tls":       strconv.FormatBool(tlsConfig != nil),
-					"api":       "/api/v1",
-					"node_id":   localNode.NodeID,
-					"node_name": localNode.Name,
+					"version":    buildinfo.Version,
+					"tls":        strconv.FormatBool(tlsConfig != nil),
+					"api":        "/api/v1",
+					"node_id":    localNode.NodeID,
+					"node_name":  localNode.Name,
 					"os":         localNode.OS,
 					"arch":       localNode.Arch,
 					"pqc_fp":     pqcFPShort,
@@ -855,8 +861,10 @@ func runServe(args []string, out, errOut io.Writer) error {
 				Logger: logger,
 			})
 			if err != nil {
+				mdnsStartErr = err.Error()
 				logger.Warn("mDNS advertiser configuration skipped", "error", err)
 			} else if err := adv.Start(ctx); err != nil {
+				mdnsStartErr = err.Error()
 				logger.Warn("mDNS multicast unavailable; continuing without .local advertisement", "error", err)
 				if runtime.GOOS == "darwin" && isLocalNetworkPermissionError(err) {
 					logger.Warn("macOS Local Network permission may be denied. Enable Go-Share / your terminal under System Settings -> Privacy & Security -> Local Network.")
@@ -1107,6 +1115,17 @@ func runServe(args []string, out, errOut io.Writer) error {
 			}
 			return nil
 		},
+		DiscoveryStatusProvider: func() mdns.DiscoveryStatus {
+			if mdnsAdv != nil {
+				return mdnsAdv.Status()
+			}
+			return mdns.DiscoveryStatus{
+				MDNSActive: false,
+				Backend:    "off",
+				Hostname:   mdnsHostFQDN,
+				LastError:  mdnsStartErr,
+			}
+		},
 		CryptoPosture:      posture,
 		TLSMode:            cfg.TLSMode,
 		TLSManager:         tlsMgr,
@@ -1285,6 +1304,37 @@ func fileExistsNonDir(path string) bool {
 	return err == nil && !fi.IsDir()
 }
 
+func fileReadableNonDir(path string) bool {
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return true
+}
+
+func isLoopbackBind(bindMode, listenAddr string) bool {
+	if strings.EqualFold(strings.TrimSpace(bindMode), "loopback") {
+		return true
+	}
+	host := strings.TrimSpace(listenAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.Trim(strings.TrimSpace(host), "[]"), "."))
+	if host == "localhost" {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().IsLoopback()
+	}
+	return false
+}
+
 var goShareSpecificEnvKeys = map[string]struct{}{
 	"STORAGE_MASTER_KEY": {},
 	"DB_LOCAL_DIR":       {},
@@ -1351,7 +1401,9 @@ func looksLikeGoShareEnvFile(path string) bool {
 	return false
 }
 
-func resolveExistingConfigPath(explicit string) string {
+var systemServiceConfigCandidatesFn = systemServiceConfigCandidates
+
+func resolveUserConfigPath(explicit string) string {
 	if strings.TrimSpace(explicit) != "" {
 		return strings.TrimSpace(explicit)
 	}
@@ -1379,10 +1431,27 @@ func resolveExistingConfigPath(explicit string) string {
 	if looksLikeGoShareEnvFile(".env") {
 		return ".env"
 	}
+	return ""
+}
+
+func resolveExistingConfigPath(explicit string) string {
+	if userPath := resolveUserConfigPath(explicit); userPath != "" {
+		return userPath
+	}
 	// 5. OS service system-wide config fallback so CLI subcommands (status/qr/trust-ca/doctor)
-	// find systemd/Windows service installations without requiring --config.
-	for _, sysPath := range systemServiceConfigCandidates(runtime.GOOS) {
-		if fileExistsNonDir(sysPath) {
+	// find systemd/Windows service installations without requiring --config, requiring actual
+	// read permission so an unreadable 0600 service config never hijacks non-root users.
+	for _, sysPath := range systemServiceConfigCandidatesFn(runtime.GOOS) {
+		if fileReadableNonDir(sysPath) {
+			return sysPath
+		}
+	}
+	return ""
+}
+
+func findUnreadableSystemServiceConfig(goos string) string {
+	for _, sysPath := range systemServiceConfigCandidatesFn(goos) {
+		if fileExistsNonDir(sysPath) && !fileReadableNonDir(sysPath) {
 			return sysPath
 		}
 	}
@@ -1454,7 +1523,9 @@ func prepareServeConfigWithOptions(explicit, dataDir string, autoInit, autoInitE
 		return cfgFile, false, nil
 	}
 
-	if existing := resolveExistingConfigPath(""); existing != "" {
+	// Exclude systemServiceConfigCandidates from serve/start/tray config auto-discovery
+	// so non-root users never get hijacked by /var/lib/go-share/go-share.env.
+	if existing := resolveUserConfigPath(""); existing != "" {
 		return existing, false, nil
 	}
 

@@ -14,6 +14,7 @@ import (
 	"go-share/internal/clipbridge"
 	"go-share/internal/clipboard"
 	"go-share/internal/crypto"
+	"go-share/internal/discovery/mdns"
 	"go-share/internal/events"
 	"go-share/internal/lan"
 	"go-share/internal/logging"
@@ -50,11 +51,12 @@ type Dependencies struct {
 	PublicBaseURL         string
 	LANOnly               bool
 	BindMode              string
-	LANEndpoints          []lan.Endpoint
-	LANEndpointsProvider  func() []lan.Endpoint
-	ReachableURLs         []string
-	ReachableURLsProvider func() []string
-	CryptoPosture         crypto.CryptoPosture
+	LANEndpoints            []lan.Endpoint
+	LANEndpointsProvider    func() []lan.Endpoint
+	ReachableURLs           []string
+	ReachableURLsProvider   func() []string
+	DiscoveryStatusProvider func() mdns.DiscoveryStatus
+	CryptoPosture           crypto.CryptoPosture
 	TLSMode            tlsutil.Mode
 	TLSManager         *tlsutil.Manager
 	OnCAExported       func()
@@ -107,8 +109,8 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case http.MethodGet:
 			_ = rc.SetWriteDeadline(time.Time{})
 		case http.MethodPut:
-			_ = rc.SetReadDeadline(time.Time{})
 			_ = rc.SetWriteDeadline(time.Time{})
+			r.Body = wrapUploadBodyWithIdleDeadline(w, r.Body, uploadIdleReadTimeout)
 		}
 		rt.davHandler.ServeHTTP(w, r)
 		return
@@ -204,9 +206,10 @@ func NewHandler(deps Dependencies) http.Handler {
 		logger:        deps.Logger,
 		lanOnly:       deps.LANOnly,
 		bindMode:      deps.BindMode,
-		lanEndpoints:  endpointsProvider,
-		reachableURLs: urlProvider,
-		cryptoPosture: deps.CryptoPosture,
+		lanEndpoints:    endpointsProvider,
+		reachableURLs:   urlProvider,
+		discoveryStatus: deps.DiscoveryStatusProvider,
+		cryptoPosture:   deps.CryptoPosture,
 		tlsMode:       deps.TLSMode,
 		tlsManager:    deps.TLSManager,
 		onCAExported:  deps.OnCAExported,
@@ -369,6 +372,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/readyz", http.HandlerFunc(healthH.readiness))
 	rt.handle(http.MethodGet, "/openapi.yaml", http.HandlerFunc(healthH.openAPI))
 	rt.handle(http.MethodGet, "/ca.crt", limitMW(http.HandlerFunc(healthH.caCert)))
+	rt.handle(http.MethodGet, "/ca.der", limitMW(http.HandlerFunc(healthH.caCertDER)))
 	rt.handle(http.MethodGet, "/ca.mobileconfig", limitMW(http.HandlerFunc(healthH.caMobileConfig)))
 	rt.handle(http.MethodGet, "/trust", limitMW(http.HandlerFunc(healthH.trustPage)))
 	rt.handle(http.MethodGet, "/.well-known/pqc-keys.json", http.HandlerFunc(manifestH.pqcKeys))

@@ -225,6 +225,25 @@ func WriteCACertResponse(w http.ResponseWriter, caCertPEM []byte) {
 	_, _ = w.Write(caCertPEM)
 }
 
+// WriteCADERResponse serves the DER-encoded Root CA certificate download for Android/Windows onboarding.
+func WriteCADERResponse(w http.ResponseWriter, caCertPEM []byte) {
+	if len(caCertPEM) == 0 {
+		http.Error(w, "Local Root CA is only available in TLS_MODE=auto", http.StatusNotFound)
+		return
+	}
+	block, _ := pem.Decode(caCertPEM)
+	if block == nil || block.Type != "CERTIFICATE" || len(block.Bytes) == 0 {
+		http.Error(w, "Local Root CA certificate is invalid", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/pkix-cert")
+	w.Header().Set("Content-Disposition", `attachment; filename="go-share-ca.cer"`)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(block.Bytes)
+}
+
 // WriteMobileConfigResponse serves the iOS/iPadOS .mobileconfig profile for the Root CA.
 func WriteMobileConfigResponse(w http.ResponseWriter, nodeName string, caCertPEM []byte, info *CertInfo) {
 	payload, err := BuildMobileConfig(nodeName, caCertPEM, info)

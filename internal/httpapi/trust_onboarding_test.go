@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -58,12 +59,28 @@ func TestHTTPSRouterServesTrustAndMobileConfig(t *testing.T) {
 		t.Fatal("expected Apple root CA payload in /ca.mobileconfig")
 	}
 
-	// 3. When TLS CA is not configured, /trust and /ca.mobileconfig return 404
+	// 2b. GET /ca.der serves DER-encoded Root CA on HTTPS router (Android/Windows)
+	reqDER := httptest.NewRequest(http.MethodGet, "https://192.168.0.129:8443/ca.der", nil)
+	recDER := httptest.NewRecorder()
+	h.ServeHTTP(recDER, reqDER)
+	if recDER.Code != http.StatusOK || recDER.Header().Get("Content-Type") != "application/pkix-cert" {
+		t.Fatalf("unexpected /ca.der response: status=%d ct=%q", recDER.Code, recDER.Header().Get("Content-Type"))
+	}
+	if cd := recDER.Header().Get("Content-Disposition"); cd != `attachment; filename="go-share-ca.cer"` {
+		t.Fatalf("unexpected Content-Disposition on /ca.der: %q", cd)
+	}
+	if cert, err := x509.ParseCertificate(recDER.Body.Bytes()); err != nil || !cert.IsCA {
+		t.Fatalf("expected valid DER CA cert on HTTPS /ca.der, err=%v", err)
+	}
+
+	// 3. When TLS CA is not configured, /trust, /ca.der, and /ca.mobileconfig return 404
 	hNoTLS := NewHandler(Dependencies{TLSMode: tlsutil.ModeOff})
-	rec404 := httptest.NewRecorder()
-	hNoTLS.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "http://localhost/trust", nil))
-	if rec404.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 when CA disabled, got %d", rec404.Code)
+	for _, p := range []string{"/trust", "/ca.der", "/ca.mobileconfig"} {
+		rec404 := httptest.NewRecorder()
+		hNoTLS.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "http://localhost"+p, nil))
+		if rec404.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 on %s when CA disabled, got %d", p, rec404.Code)
+		}
 	}
 }
 

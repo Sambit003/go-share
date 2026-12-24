@@ -373,8 +373,8 @@ func (h *roomHandler) postFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(time.Time{})
 	_ = rc.SetWriteDeadline(time.Time{})
+	r.Body = wrapUploadBodyWithIdleDeadline(w, r.Body, uploadIdleReadTimeout)
 	r.Body = http.MaxBytesReader(w, r.Body, rooms.MaxRoomFileBytes+(2<<20))
 	mr, err := r.MultipartReader()
 	if err != nil {

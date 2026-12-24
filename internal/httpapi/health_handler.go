@@ -8,6 +8,7 @@ import (
 	"go-share/api"
 	"go-share/internal/audit"
 	"go-share/internal/crypto"
+	"go-share/internal/discovery/mdns"
 	"go-share/internal/lan"
 	"go-share/internal/repository"
 	"go-share/internal/storage"
@@ -21,9 +22,10 @@ type healthHandler struct {
 	logger        *slog.Logger
 	lanOnly       bool
 	bindMode      string
-	lanEndpoints  func() []lan.Endpoint
-	reachableURLs func() []string
-	cryptoPosture crypto.CryptoPosture
+	lanEndpoints    func() []lan.Endpoint
+	reachableURLs   func() []string
+	discoveryStatus func() mdns.DiscoveryStatus
+	cryptoPosture   crypto.CryptoPosture
 	tlsMode       tlsutil.Mode
 	tlsManager    *tlsutil.Manager
 	onCAExported  func()
@@ -88,11 +90,22 @@ func (h *healthHandler) networkInfo(w http.ResponseWriter, r *http.Request) {
 	if urls == nil {
 		urls = []string{}
 	}
+	discovery := mdns.DiscoveryStatus{
+		MDNSActive: false,
+		Backend:    "off",
+	}
+	if h.discoveryStatus != nil {
+		discovery = h.discoveryStatus()
+		if discovery.Backend == "" {
+			discovery.Backend = "off"
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"lan_only":       h.lanOnly,
 		"bind_mode":      h.bindMode,
 		"reachable_urls": urls,
 		"endpoints":      endpoints,
+		"discovery":      discovery,
 	})
 }
 
@@ -166,6 +179,18 @@ func (h *healthHandler) caCert(w http.ResponseWriter, r *http.Request) {
 		h.onCAExported()
 	}
 	tlsutil.WriteCACertResponse(w, caPEM)
+}
+
+func (h *healthHandler) caCertDER(w http.ResponseWriter, r *http.Request) {
+	caPEM, _ := h.activeTLSCA()
+	if len(caPEM) == 0 {
+		writeError(w, r, http.StatusNotFound, "not_found", "local Root CA certificate is not enabled", "")
+		return
+	}
+	if h.onCAExported != nil {
+		h.onCAExported()
+	}
+	tlsutil.WriteCADERResponse(w, caPEM)
 }
 
 func (h *healthHandler) caMobileConfig(w http.ResponseWriter, r *http.Request) {

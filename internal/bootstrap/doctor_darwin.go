@@ -11,15 +11,11 @@ import (
 
 const macOSSocketFilterFW = "/usr/libexec/ApplicationFirewall/socketfilterfw"
 
-func isLocalCATrustedByOS(_ *x509.Certificate, fp256 string) (bool, string) {
-	out, err := exec.Command("security", "find-certificate", "-a", "-Z").CombinedOutput()
-	if err != nil {
-		return false, "keychain query failed"
-	}
-	if parseMacOSSecurityHashes(string(out), fp256) {
-		return true, "macOS Keychain"
-	}
-	return false, "not found in macOS Keychain"
+func isLocalCATrustedByOS(caPath string, _ *x509.Certificate, _ string) (bool, string, string) {
+	trusted, detail := verifyMacOSCATrust(caPath, func(args ...string) ([]byte, error) {
+		return exec.Command("security", args...).CombinedOutput()
+	})
+	return trusted, detail, ""
 }
 
 func checkPlatformFirewall(add func(name string, status DoctorStatus, msg string)) {

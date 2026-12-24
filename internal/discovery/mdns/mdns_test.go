@@ -97,6 +97,8 @@ func TestAdvertiserQueryBrowseUpdateAndGoodbye(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newResponder: %v", err)
 	}
+	// This test exercises browseWithConn over 127.0.0.1 loopback sockets.
+	resp.allowUnicastSource = func(net.Addr) bool { return true }
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -300,6 +302,33 @@ func TestSanitizeInstanceLabelUTF8Safe(t *testing.T) {
 	}
 	if got := sanitizeInstanceLabel(strings.Repeat("日", 30)); len(got) != 63 {
 		t.Fatalf("expected 21 3-byte runes (63 bytes), got %d bytes", len(got))
+	}
+
+	// Control chars (< 0x20, 0x7f) and leading '-' MUST be stripped from instance labels and Bonjour args.
+	if got := sanitizeInstanceLabel("\x00--evil\r\nname\x7f"); got != "evilname" {
+		t.Fatalf("expected control chars and leading '-' stripped, got %q", got)
+	}
+	if got := sanitizeInstanceLabel("---..."); got != "Go-Share" {
+		t.Fatalf("expected all-dash/dot fallback Go-Share, got %q", got)
+	}
+	bArgs := buildBonjourArgs(ServiceConfig{
+		InstanceName: "--bad\ninst\x1b",
+		ServiceType:  "--_goshare._tcp\x00",
+		Port:         8443,
+		TXT: map[string]string{
+			"--flag": "val\r\n\x7f",
+			"ok":     "1\x012",
+		},
+	})
+	for i, arg := range bArgs {
+		if i > 0 && strings.HasPrefix(arg, "-") {
+			t.Fatalf("buildBonjourArgs arg[%d] must not start with '-': %q (all=%v)", i, arg, bArgs)
+		}
+		for _, r := range arg {
+			if r < 0x20 || r == 0x7f {
+				t.Fatalf("buildBonjourArgs arg[%d] contains control char %U: %q", i, r, arg)
+			}
+		}
 	}
 }
 
@@ -529,7 +558,7 @@ func TestBonjourArgsAndBackendFallback(t *testing.T) {
 		t.Fatalf("buildBonjourArgs() = %v, want %v", args, want)
 	}
 
-	t.Run("bonjour active and fallback on unexpected exit", func(t *testing.T) {
+	t.Run("bonjour active with companion multicast and fallback on unexpected exit", func(t *testing.T) {
 		sinkConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 		if err != nil {
 			t.Fatalf("listen sink: %v", err)
@@ -546,6 +575,7 @@ func TestBonjourArgsAndBackendFallback(t *testing.T) {
 			t.Fatalf("newResponder: %v", err)
 		}
 		resp.startupAnnounceDelays = nil
+		resp.fallbackMulticastDial = nil
 		var (
 			exitFn   func(error)
 			handle   = &fakeBonjourHandle{}
@@ -571,25 +601,52 @@ func TestBonjourArgsAndBackendFallback(t *testing.T) {
 		}
 		defer resp.Close()
 
+		// Companion multicast socket runs alongside Bonjour while Backend stays "bonjour".
 		st := resp.Status()
 		if !st.MDNSActive || st.Backend != "bonjour" {
-			t.Fatalf("expected bonjour active status, got %+v", st)
+			t.Fatalf("expected bonjour active status alongside companion multicast, got %+v", st)
 		}
-		if sockOpen.Load() != 0 {
-			t.Fatalf("expected 0 multicast sockets opened while bonjour is active, got %d", sockOpen.Load())
-		}
-
-		// UpdateIPs under Bonjour should not open multicast sockets.
-		resp.UpdateIPs([]netip.Addr{netip.MustParseAddr("192.168.1.26")})
-		if sockOpen.Load() != 0 {
-			t.Fatalf("expected UpdateIPs under bonjour not to open multicast sockets, got %d", sockOpen.Load())
+		if sockOpen.Load() != 1 {
+			t.Fatalf("expected 1 companion multicast socket opened alongside bonjour, got %d", sockOpen.Load())
 		}
 
-		// Simulate unexpected dns-sd exit -> automatic fallback to pure-Go multicast.
+		// Simulate unexpected dns-sd exit -> seamlessly switches backend to multicast reusing live socket.
 		exitFn(errors.New("dns-sd terminated unexpectedly"))
 		st = resp.Status()
-		if !st.MDNSActive || st.Backend != "multicast" || sockOpen.Load() != 1 {
-			t.Fatalf("expected fallback to multicast after bonjour exit, status=%+v sockOpen=%d", st, sockOpen.Load())
+		if !st.MDNSActive || st.Backend != "multicast" {
+			t.Fatalf("expected fallback to multicast after bonjour exit, status=%+v", st)
+		}
+	})
+
+	t.Run("bonjour stays active when companion multicast sockets fail or block", func(t *testing.T) {
+		resp, err := newResponder(ServiceConfig{
+			InstanceName: "MacBlockedUDP",
+			Hostname:     "goshare-mac-blocked",
+			Port:         8443,
+			IPs:          []netip.Addr{netip.MustParseAddr("192.168.1.27")},
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("newResponder: %v", err)
+		}
+		resp.startupAnnounceDelays = nil
+		resp.bonjourStarter = func(ctx context.Context, cfg ServiceConfig, onExit func(error)) (bonjourHandle, error) {
+			return &fakeBonjourHandle{}, nil
+		}
+		resp.socketOpener = func([]netip.Addr) []boundSocket { return nil }
+		resp.fallbackMulticastDial = func() (*net.UDPConn, error) {
+			return nil, errors.New("operation not permitted")
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if err := resp.Start(ctx); err != nil {
+			t.Fatalf("Start must succeed via Bonjour even if multicast fails: %v", err)
+		}
+		defer resp.Close()
+
+		st := resp.Status()
+		if !st.MDNSActive || st.Backend != "bonjour" {
+			t.Fatalf("expected MDNSActive=true Backend=bonjour despite multicast bind error, got %+v", st)
 		}
 	})
 
@@ -753,5 +810,185 @@ func TestBrowseFollowUpSRVTXTAAndMulticastReceive(t *testing.T) {
 	}
 	if len(p.Addrs) != 1 || p.Addrs[0] != netip.MustParseAddr("192.168.1.77") {
 		t.Fatalf("expected resolved peer IP 192.168.1.77, got %v", p.Addrs)
+	}
+}
+
+type mockInboundPkt struct {
+	data []byte
+	src  net.Addr
+}
+
+type mockMDNSPacketConn struct {
+	in     chan mockInboundPkt
+	closed chan struct{}
+	once   sync.Once
+	mu     sync.Mutex
+	sent   []net.Addr
+}
+
+func newMockMDNSPacketConn() *mockMDNSPacketConn {
+	return &mockMDNSPacketConn{
+		in:     make(chan mockInboundPkt, 32),
+		closed: make(chan struct{}),
+	}
+}
+
+func (m *mockMDNSPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	select {
+	case pkt := <-m.in:
+		n := copy(p, pkt.data)
+		return n, pkt.src, nil
+	case <-m.closed:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+func (m *mockMDNSPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	m.mu.Lock()
+	m.sent = append(m.sent, addr)
+	m.mu.Unlock()
+	return len(p), nil
+}
+
+func (m *mockMDNSPacketConn) Close() error {
+	m.once.Do(func() { close(m.closed) })
+	return nil
+}
+
+func (m *mockMDNSPacketConn) LocalAddr() net.Addr                { return &net.UDPAddr{IP: net.IPv4(192, 168, 1, 10), Port: 5353} }
+func (m *mockMDNSPacketConn) SetDeadline(time.Time) error        { return nil }
+func (m *mockMDNSPacketConn) SetReadDeadline(time.Time) error    { return nil }
+func (m *mockMDNSPacketConn) SetWriteDeadline(time.Time) error   { return nil }
+
+func (m *mockMDNSPacketConn) sentAddrs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(m.sent))
+	for _, a := range m.sent {
+		out = append(out, a.String())
+	}
+	return out
+}
+
+func TestMDNSQUUnicastSourceValidationAndMulticastRateLimit(t *testing.T) {
+	// 1. Unit tests for isAllowedMDNSUnicastSource.
+	cases := []struct {
+		addr *net.UDPAddr
+		want bool
+	}{
+		{&net.UDPAddr{IP: net.IPv4(192, 168, 1, 20), Port: 5353}, true},
+		{&net.UDPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 54321}, true},
+		{&net.UDPAddr{IP: net.IPv4(169, 254, 1, 2), Port: 5353}, true},
+		{&net.UDPAddr{IP: net.ParseIP("fe80::1"), Port: 5353}, true},
+		{&net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 5353}, false},      // public IP
+		{&net.UDPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 54321}, false},     // public IP
+		{&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5353}, false},    // loopback
+		{&net.UDPAddr{IP: net.IPv6loopback, Port: 5353}, false},          // IPv6 loopback
+		{&net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}, false},  // multicast
+		{&net.UDPAddr{IP: net.IPv4(192, 168, 1, 20), Port: 53}, false},   // privileged port < 1024
+		{&net.UDPAddr{IP: net.IPv4(192, 168, 1, 20), Port: 80}, false},   // privileged port < 1024
+	}
+	for _, tc := range cases {
+		if got := isAllowedMDNSUnicastSource(tc.addr); got != tc.want {
+			t.Fatalf("isAllowedMDNSUnicastSource(%s) = %v, want %v", tc.addr.String(), got, tc.want)
+		}
+	}
+
+	// 2. serveLoop integration: reject off-link/privileged QU=1 unicast, accept LAN QU=1,
+	//    and throttle multicast replies to at most 1 Hz per socket.
+	mockConn := newMockMDNSPacketConn()
+	target := &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	resp, err := newResponder(ServiceConfig{
+		InstanceName: "RateLimitBox",
+		Hostname:     "goshare-rl",
+		Port:         8443,
+		IPs:          []netip.Addr{netip.MustParseAddr("192.168.1.10")},
+	}, mockConn, target)
+	if err != nil {
+		t.Fatalf("newResponder: %v", err)
+	}
+	resp.startupAnnounceDelays = nil
+	resp.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := resp.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer resp.Close()
+
+	// Clear the initial startup announcement so we only count query replies.
+	mockConn.mu.Lock()
+	mockConn.sent = nil
+	mockConn.mu.Unlock()
+
+	quQuery, err := encodeDNSMessage(dnsMessage{
+		Questions: []dnsQuestion{{
+			Name:        "_goshare._tcp.local",
+			Type:        typePTR,
+			Class:       classIN,
+			UnicastResp: true,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("encode query: %v", err)
+	}
+
+	// Send 3 rapid QU=1 queries at t=0: off-link public IP, privileged LAN port, valid LAN peer.
+	mockConn.in <- mockInboundPkt{data: quQuery, src: &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 5353}}
+	mockConn.in <- mockInboundPkt{data: quQuery, src: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 50), Port: 53}}
+	mockConn.in <- mockInboundPkt{data: quQuery, src: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 50), Port: 54321}}
+
+	deadline := time.Now().Add(time.Second)
+	for len(mockConn.sentAddrs()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	addrs := mockConn.sentAddrs()
+	mcastCount := 0
+	lanUnicastCount := 0
+	for _, a := range addrs {
+		switch a {
+		case target.String():
+			mcastCount++
+		case "192.168.1.50:54321":
+			lanUnicastCount++
+		case "8.8.8.8:5353", "192.168.1.50:53":
+			t.Fatalf("forbidden QU=1 unicast reply sent to %s (all=%v)", a, addrs)
+		}
+	}
+	if mcastCount != 1 {
+		t.Fatalf("expected 1 Hz throttle to emit exactly 1 multicast reply for 3 rapid queries, got %d (all=%v)", mcastCount, addrs)
+	}
+	if lanUnicastCount != 1 {
+		t.Fatalf("expected 1 valid LAN unicast reply, got %d (all=%v)", lanUnicastCount, addrs)
+	}
+
+	// Advance mock clock by 1.1s -> next query emits a 2nd multicast reply.
+	clockMu.Lock()
+	curTime = curTime.Add(1100 * time.Millisecond)
+	clockMu.Unlock()
+	mockConn.in <- mockInboundPkt{data: quQuery, src: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 51), Port: 5353}}
+
+	deadline = time.Now().Add(time.Second)
+	for len(mockConn.sentAddrs()) < 4 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	mcastCount = 0
+	for _, a := range mockConn.sentAddrs() {
+		if a == target.String() {
+			mcastCount++
+		}
+	}
+	if mcastCount != 2 {
+		t.Fatalf("expected 2nd multicast reply after 1s throttle window elapsed, got %d (all=%v)", mcastCount, mockConn.sentAddrs())
 	}
 }

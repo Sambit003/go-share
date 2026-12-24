@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -564,6 +565,75 @@ func TestSystemServiceConfigCandidatesAndLoopbackMDNSGuard(t *testing.T) {
 	if ips := selectMDNSIPs(eps, "[::1]:8443", lan.AdvertiseOptions{}); len(ips) != 0 {
 		t.Fatalf("expected nil mDNS IPs for ::1 bind, got %v", ips)
 	}
+
+	// Loopback HTTP_ADDR hosts (127.0.0.1, ::1, localhost) are treated as bindLoopback even when BIND_MODE=lan.
+	for _, tc := range []struct {
+		bindMode string
+		addr     string
+		want     bool
+	}{
+		{"loopback", ":8443", true},
+		{"lan", "127.0.0.1:8443", true},
+		{"lan", "[::1]:8443", true},
+		{"lan", "localhost:8443", true},
+		{"lan", ":8443", false},
+		{"lan", "192.168.1.50:8443", false},
+	} {
+		if got := isLoopbackBind(tc.bindMode, tc.addr); got != tc.want {
+			t.Fatalf("isLoopbackBind(%q, %q) = %v, want %v", tc.bindMode, tc.addr, got, tc.want)
+		}
+	}
+
+	// System service config candidates are excluded from prepareServeConfigWithOptions (serve/start/tray)
+	// and require actual read permission in resolveExistingConfigPath.
+	t.Run("system service config isolation and read check", func(t *testing.T) {
+		tmp := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "xdg-cfg"))
+		t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "xdg-data"))
+		t.Setenv("HOME", filepath.Join(tmp, "home"))
+		for _, k := range []string{"JWT_SECRET", "DB_DRIVER", "TLS_MODE", "STORAGE_MASTER_KEY", "HTTP_ADDR"} {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+		workDir := filepath.Join(tmp, "wd")
+		_ = os.MkdirAll(workDir, 0o755)
+		origWD, _ := os.Getwd()
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+		_ = os.Chdir(workDir)
+
+		sysCfg := filepath.Join(tmp, "var-lib-go-share.env")
+		if err := os.WriteFile(sysCfg, []byte("TLS_MODE=auto\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origSysFn := systemServiceConfigCandidatesFn
+		t.Cleanup(func() { systemServiceConfigCandidatesFn = origSysFn })
+		systemServiceConfigCandidatesFn = func(string) []string { return []string{sysCfg} }
+
+		// Readable system config is discovered by CLI tools (doctor/status/trust-ca).
+		if got := resolveExistingConfigPath(""); got != sysCfg {
+			t.Fatalf("expected readable system config %q from resolveExistingConfigPath, got %q", sysCfg, got)
+		}
+		// prepareServeConfigWithOptions (serve/start/tray) MUST exclude system service configs and auto-init user config.
+		gotPath, created, err := prepareServeConfigWithOptions("", "", true, false, false)
+		if err != nil || !created || gotPath == sysCfg {
+			t.Fatalf("expected prepareServeConfigWithOptions to ignore system config and create user config, got path=%q created=%v err=%v", gotPath, created, err)
+		}
+		_ = os.Remove(gotPath)
+
+		// Unreadable 0000 system config must NOT be returned by resolveExistingConfigPath.
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			if err := os.Chmod(sysCfg, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(sysCfg, 0o600) })
+			if got := resolveExistingConfigPath(""); got != "" {
+				t.Fatalf("expected unreadable system config to be skipped, got %q", got)
+			}
+			if got := findUnreadableSystemServiceConfig(runtime.GOOS); got != sysCfg {
+				t.Fatalf("expected findUnreadableSystemServiceConfig to report %q, got %q", sysCfg, got)
+			}
+		}
+	})
 
 	// Local Network permission error matcher
 	if !isLocalNetworkPermissionError(fmt.Errorf("udp send: %w", syscall.EPERM)) {

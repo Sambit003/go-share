@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -58,16 +59,34 @@ func checkCATrust(cfg config.Config, add func(name string, status DoctorStatus, 
 	sum := sha256.Sum256(cert.Raw)
 	fp256 := hex.EncodeToString(sum[:])
 
-	trusted, detail := isLocalCATrustedByOS(cert, fp256)
+	trusted, detail, remediation := isLocalCATrustedByOS(caPath, cert, fp256)
 	if trusted {
 		add("ca_trust", StatusOK, fmt.Sprintf("local Root CA trusted by OS (%s, sha256:%s)", detail, fp256[:12]))
 		return
 	}
-	msg := fmt.Sprintf("local Root CA is not trusted in OS store (sha256:%s); run `go-share trust-ca`", fp256[:12])
+	if remediation == "" {
+		remediation = "run `go-share trust-ca`"
+	}
+	msg := fmt.Sprintf("local Root CA is not trusted in OS store (sha256:%s); %s", fp256[:12], remediation)
 	if detail != "" {
-		msg = fmt.Sprintf("local Root CA is not trusted (%s, sha256:%s); run `go-share trust-ca`", detail, fp256[:12])
+		msg = fmt.Sprintf("local Root CA is not trusted (%s, sha256:%s); %s", detail, fp256[:12], remediation)
 	}
 	add("ca_trust", StatusWarn, msg)
+}
+
+func isLoopbackHTTPAddr(httpAddr string) bool {
+	host := strings.TrimSpace(httpAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.Trim(strings.TrimSpace(host), "[]"), "."))
+	if host == "localhost" {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().IsLoopback()
+	}
+	return false
 }
 
 func checkMDNSAdvertise(cfg config.Config, add func(name string, status DoctorStatus, msg string)) {
@@ -75,8 +94,8 @@ func checkMDNSAdvertise(cfg config.Config, add func(name string, status DoctorSt
 		add("mdns_advertise", StatusOK, "mDNS disabled by configuration (MDNS_ENABLED=false)")
 		return
 	}
-	if strings.EqualFold(strings.TrimSpace(cfg.BindMode), "loopback") {
-		add("mdns_advertise", StatusOK, "mDNS skipped because BIND_MODE=loopback")
+	if strings.EqualFold(strings.TrimSpace(cfg.BindMode), "loopback") || isLoopbackHTTPAddr(cfg.HTTPAddr) {
+		add("mdns_advertise", StatusOK, "mDNS skipped because server is bound to loopback")
 		return
 	}
 
@@ -148,6 +167,22 @@ func parseMacOSSecurityHashes(output, fp256 string) bool {
 		}
 	}
 	return false
+}
+
+// verifyMacOSCATrust checks actual macOS trust evaluation via `security verify-cert -c <absPath>`
+// rather than mere presence in a keychain (which false-positives on untrusted/revoked certs).
+func verifyMacOSCATrust(caPath string, runSecurity func(args ...string) ([]byte, error)) (bool, string) {
+	if strings.TrimSpace(caPath) == "" || runSecurity == nil {
+		return false, "not verified in macOS Keychain"
+	}
+	absPath, err := filepath.Abs(caPath)
+	if err != nil {
+		return false, "could not resolve CA certificate path"
+	}
+	if _, err := runSecurity("verify-cert", "-c", absPath); err != nil {
+		return false, "not trusted in macOS Keychain"
+	}
+	return true, "macOS Keychain (verified)"
 }
 
 // evaluateSocketFilterFW parses output from `socketfilterfw --getglobalstate` and

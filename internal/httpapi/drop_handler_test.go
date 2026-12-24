@@ -18,6 +18,7 @@ import (
 
 	"go-share/internal/auth"
 	"go-share/internal/crypto"
+	"go-share/internal/discovery/mdns"
 	"go-share/internal/domain"
 	"go-share/internal/lan"
 	"go-share/internal/repository/memory"
@@ -157,6 +158,37 @@ func TestPreferredShareBaseURLProxyPublicBaseURLAndHTTPSHardening(t *testing.T) 
 			t.Fatal("expected isRequestHTTPS=true for direct TLS connection")
 		}
 	})
+
+	t.Run("spoofed RFC1918 Host cannot override PUBLIC_BASE_URL while own reachable LAN IP can", func(t *testing.T) {
+		ownReachable := []string{"https://192.168.0.129:8443"}
+
+		// Spoofed RFC1918 IP not owned by this server -> must return PUBLIC_BASE_URL.
+		reqSpoof := httptest.NewRequest(http.MethodGet, "https://10.99.99.99:8443/api/v1/s/tok/qr", nil)
+		reqSpoof.TLS = &tls.ConnectionState{}
+		reqSpoof.Host = "10.99.99.99:8443"
+		reqSpoof.RemoteAddr = "192.168.0.50:55555"
+		if got := preferredShareBaseURL(reqSpoof, ownReachable, "https://files.example.com", nil); got != "https://files.example.com" {
+			t.Fatalf("spoofed RFC1918 Host overrode PUBLIC_BASE_URL: got %q, want https://files.example.com", got)
+		}
+
+		// Spoofed port on server's IP -> must return PUBLIC_BASE_URL.
+		reqSpoofPort := httptest.NewRequest(http.MethodGet, "https://192.168.0.129:9999/api/v1/s/tok/qr", nil)
+		reqSpoofPort.TLS = &tls.ConnectionState{}
+		reqSpoofPort.Host = "192.168.0.129:9999"
+		reqSpoofPort.RemoteAddr = "192.168.0.50:55555"
+		if got := preferredShareBaseURL(reqSpoofPort, ownReachable, "https://files.example.com", nil); got != "https://files.example.com" {
+			t.Fatalf("spoofed port Host overrode PUBLIC_BASE_URL: got %q, want https://files.example.com", got)
+		}
+
+		// Server's own live reachable LAN host -> allowed to emit direct LAN URL for LAN peers.
+		reqOwn := httptest.NewRequest(http.MethodGet, "https://192.168.0.129:8443/api/v1/s/tok/qr", nil)
+		reqOwn.TLS = &tls.ConnectionState{}
+		reqOwn.Host = "192.168.0.129:8443"
+		reqOwn.RemoteAddr = "192.168.0.50:55555"
+		if got := preferredShareBaseURL(reqOwn, ownReachable, "https://files.example.com", nil); got != "https://192.168.0.129:8443" {
+			t.Fatalf("expected own reachable LAN host to be preserved, got %q", got)
+		}
+	})
 }
 
 func TestCORSMiddlewareCredentialsAndVaryOrigin(t *testing.T) {
@@ -243,6 +275,15 @@ func TestLiveURLProviderUpdatesAllHandlersAndRoomTxtMounted(t *testing.T) {
 		MaxUploadBytes:        10 << 20,
 		AllowedCIDRs:          lan.DefaultPrivateCIDRs(),
 		ReachableURLsProvider: func() []string { return *liveURLs.Load() },
+		DiscoveryStatusProvider: func() mdns.DiscoveryStatus {
+			return mdns.DiscoveryStatus{
+				MDNSActive: true,
+				Backend:    "bonjour",
+				Hostname:   "goshare-mac.local",
+				Interface:  "en0",
+				IP:         "192.168.1.99",
+			}
+		},
 	})
 
 	// Simulate DHCP lease change without server restart.
@@ -269,6 +310,10 @@ func TestLiveURLProviderUpdatesAllHandlersAndRoomTxtMounted(t *testing.T) {
 	gotNetURLs, _ := netResp["reachable_urls"].([]any)
 	if len(gotNetURLs) != 1 || gotNetURLs[0] != "https://192.168.1.99:8443" {
 		t.Fatalf("expected live updated /system/network URL, got %+v", netResp["reachable_urls"])
+	}
+	disc, _ := netResp["discovery"].(map[string]any)
+	if disc == nil || disc["mdns_active"] != true || disc["backend"] != "bonjour" || disc["hostname"] != "goshare-mac.local" || disc["interface"] != "en0" || disc["ip"] != "192.168.1.99" {
+		t.Fatalf("expected wired discovery status on /api/v1/system/network, got %+v", netResp["discovery"])
 	}
 
 	shareResp := doAuthReq(http.MethodPost, "/api/v1/files/"+file.ID+"/links")
@@ -416,6 +461,215 @@ func TestStreamingDownloadAndUploadClearServerDeadlines(t *testing.T) {
 	_ = upResp.Body.Close()
 	if upResp.StatusCode != http.StatusCreated {
 		t.Fatalf("expected 201 Created for slow upload, got %d", upResp.StatusCode)
+	}
+}
+
+type trackingBodyReader struct {
+	r         io.Reader
+	bytesRead atomic.Int64
+}
+
+func (tr *trackingBodyReader) Read(p []byte) (int, error) {
+	n, err := tr.r.Read(p)
+	tr.bytesRead.Add(int64(n))
+	return n, err
+}
+
+func (tr *trackingBodyReader) Close() error { return nil }
+
+func TestDropUploadPreFlightPINRejectsBeforeBodyReadAndStreamsWithinCap(t *testing.T) {
+	store, _ := storage.NewLocalStorage(t.TempDir())
+	mem := memory.NewStore()
+	hasher := crypto.NewPasswordHasher(1000)
+	envCipher, _ := crypto.NewEnvelopeCipher(bytes.Repeat([]byte{0x44}, 32), 1000)
+	tokens, _ := auth.NewTokenManager([]byte("test-drop-preflight-secret-32-bytes!!!!!"), "go-share", time.Hour, 24*time.Hour)
+	authSvc := service.NewAuthService(mem.Users(), hasher, tokens)
+	fileSvc := service.NewFileService(mem.Files(), mem.Shares(), store, envCipher)
+	dropSvc := service.NewDropService(fileSvc, 10<<20)
+
+	reg, err := authSvc.Register(t.Context(), service.RegisterInput{
+		Email:    "drop@lan.local",
+		Name:     "Drop",
+		Password: "Password123!",
+	})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	sess, err := dropSvc.Create(t.Context(), reg.User.ID, service.CreateDropSessionInput{
+		MaxFiles: 5,
+		MaxBytes: 32,
+	})
+	if err != nil {
+		t.Fatalf("Create drop session: %v", err)
+	}
+
+	h := NewHandler(Dependencies{
+		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Tokens:             tokens,
+		AuthService:        authSvc,
+		FileService:        fileSvc,
+		DropService:        dropSvc,
+		DBHealth:           mem,
+		Storage:            store,
+		MaxUploadBytes:     10 << 20,
+		DropRateLimitRPS:   100,
+		DropRateLimitBurst: 100,
+		AllowedCIDRs:       lan.DefaultPrivateCIDRs(),
+	})
+
+	// 1. Invalid PIN MUST be rejected BEFORE reading a single byte from r.Body.
+	var bodyBuf bytes.Buffer
+	mw := multipart.NewWriter(&bodyBuf)
+	fw, _ := mw.CreateFormFile("file", "huge.bin")
+	_, _ = fw.Write(bytes.Repeat([]byte("X"), 4096))
+	_ = mw.Close()
+
+	tracked := &trackingBodyReader{r: bytes.NewReader(bodyBuf.Bytes())}
+	reqBad := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8443/api/v1/drop/999999", tracked)
+	reqBad.RemoteAddr = "192.168.1.55:44444"
+	reqBad.Header.Set("Content-Type", mw.FormDataContentType())
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for invalid drop PIN, got %d body=%s", recBad.Code, recBad.Body.String())
+	}
+	if tracked.bytesRead.Load() != 0 {
+		t.Fatalf("expected 0 bytes read from r.Body on invalid PIN pre-flight, read %d bytes", tracked.bytesRead.Load())
+	}
+
+	// 2. Valid PIN streams small upload cleanly via MultipartReader.
+	var okBuf bytes.Buffer
+	mwOK := multipart.NewWriter(&okBuf)
+	fwOK, _ := mwOK.CreateFormFile("file", "note.txt")
+	_, _ = fwOK.Write([]byte("hello-drop"))
+	_ = mwOK.Close()
+
+	reqOK := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8443/api/v1/drop/"+sess.PIN, &okBuf)
+	reqOK.RemoteAddr = "192.168.1.56:44444"
+	reqOK.Header.Set("Content-Type", mwOK.FormDataContentType())
+	recOK := httptest.NewRecorder()
+	h.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for valid drop upload, got %d body=%s", recOK.Code, recOK.Body.String())
+	}
+
+	// 3. Valid PIN exceeding session remainingBytes (32 - 10 = 22 bytes left) is rejected with 413.
+	var overBuf bytes.Buffer
+	mwOver := multipart.NewWriter(&overBuf)
+	fwOver, _ := mwOver.CreateFormFile("file", "over.bin")
+	_, _ = fwOver.Write(bytes.Repeat([]byte("Z"), 64))
+	_ = mwOver.Close()
+
+	reqOver := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8443/api/v1/drop/"+sess.PIN, &overBuf)
+	reqOver.RemoteAddr = "192.168.1.56:44445"
+	reqOver.Header.Set("Content-Type", mwOver.FormDataContentType())
+	recOver := httptest.NewRecorder()
+	h.ServeHTTP(recOver, reqOver)
+	if recOver.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for drop exceeding remainingBytes, got %d body=%s", recOver.Code, recOver.Body.String())
+	}
+}
+
+type stalledBodyReader struct {
+	prefix  []byte
+	sent    bool
+	unblock chan struct{}
+}
+
+func (s *stalledBodyReader) Read(p []byte) (int, error) {
+	if !s.sent {
+		n := copy(p, s.prefix)
+		s.sent = true
+		return n, nil
+	}
+	<-s.unblock
+	return 0, io.EOF
+}
+
+func TestRollingIdleReadDeadlineAllowsActiveAndTimesOutStalledUpload(t *testing.T) {
+	origTimeout := uploadIdleReadTimeout
+	uploadIdleReadTimeout = 140 * time.Millisecond
+	t.Cleanup(func() { uploadIdleReadTimeout = origTimeout })
+
+	store, _ := storage.NewLocalStorage(t.TempDir())
+	mem := memory.NewStore()
+	hasher := crypto.NewPasswordHasher(1000)
+	envCipher, _ := crypto.NewEnvelopeCipher(bytes.Repeat([]byte{0x55}, 32), 1000)
+	tokens, _ := auth.NewTokenManager([]byte("test-idle-deadline-secret-32-bytes!!!!!"), "go-share", time.Hour, 24*time.Hour)
+	authSvc := service.NewAuthService(mem.Users(), hasher, tokens)
+	fileSvc := service.NewFileService(mem.Files(), mem.Shares(), store, envCipher)
+	reg, _ := authSvc.Register(t.Context(), service.RegisterInput{
+		Email:    "idle@lan.local",
+		Name:     "Idle",
+		Password: "Password123!",
+	})
+
+	apiHandler := NewHandler(Dependencies{
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Tokens:         tokens,
+		AuthService:    authSvc,
+		FileService:    fileSvc,
+		DBHealth:       mem,
+		Storage:        store,
+		MaxUploadBytes: 10 << 20,
+		AllowedCIDRs:   lan.DefaultPrivateCIDRs(),
+	})
+	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       90 * time.Millisecond,
+		WriteTimeout:      90 * time.Millisecond,
+		Handler:           apiHandler,
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	// 1. Active slow upload: total duration (~300ms) > ReadTimeout (90ms) AND > idleTimeout (140ms),
+	//    but each chunk arrives every 50ms -> rolls deadline forward and succeeds!
+	var bodyBuf bytes.Buffer
+	mw := multipart.NewWriter(&bodyBuf)
+	fw, _ := mw.CreateFormFile("file", "rolling.bin")
+	_, _ = fw.Write(bytes.Repeat([]byte("R"), 3000))
+	_ = mw.Close()
+
+	reqActive, _ := http.NewRequest(http.MethodPost, "http://"+ln.Addr().String()+"/api/v1/files",
+		&slowReader{data: bodyBuf.Bytes(), chunk: 500, delay: 45 * time.Millisecond})
+	reqActive.Header.Set("Content-Type", mw.FormDataContentType())
+	reqActive.Header.Set("Authorization", "Bearer "+reg.Tokens.AccessToken)
+	respActive, err := (&http.Client{Timeout: 5 * time.Second}).Do(reqActive)
+	if err != nil {
+		t.Fatalf("active rolling upload failed: %v", err)
+	}
+	_ = respActive.Body.Close()
+	if respActive.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for active rolling upload, got %d", respActive.StatusCode)
+	}
+
+	// 2. Stalled upload: sends partial multipart then stalls -> server times out promptly (~140ms).
+	unblock := make(chan struct{})
+	defer close(unblock)
+	stalled := &stalledBodyReader{
+		prefix:  bodyBuf.Bytes()[:len(bodyBuf.Bytes())/2],
+		unblock: unblock,
+	}
+	reqStall, _ := http.NewRequest(http.MethodPost, "http://"+ln.Addr().String()+"/api/v1/files", stalled)
+	reqStall.Header.Set("Content-Type", mw.FormDataContentType())
+	reqStall.Header.Set("Authorization", "Bearer "+reg.Tokens.AccessToken)
+	start := time.Now()
+	respStall, err := (&http.Client{Timeout: 3 * time.Second}).Do(reqStall)
+	elapsed := time.Since(start)
+	if err == nil {
+		_ = respStall.Body.Close()
+		if respStall.StatusCode == http.StatusCreated {
+			t.Fatal("stalled upload must NOT succeed")
+		}
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("stalled upload should have timed out near 140ms idle deadline, took %v", elapsed)
 	}
 }
 

@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"errors"
+	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -101,13 +103,53 @@ func (h *dropHandler) uploadByPIN(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotImplemented, "quick_drop_unavailable", "quick-drop service is not configured", "")
 		return
 	}
-	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(time.Time{})
-	_ = rc.SetWriteDeadline(time.Time{})
-	if h.maxUploadBytes > 0 {
-		r.Body = http.MaxBytesReader(w, r.Body, h.maxUploadBytes)
+
+	// Pre-flight PIN, lockout, expiry, file-count, and remaining byte budget validation
+	// BEFORE touching r.Body so unauthenticated callers without a valid PIN cannot spill
+	// gigabytes to disk or hold connections open.
+	pin := PathParam(r, "pin")
+	clientIP := lan.ClientIPString(r, h.trustedProxies)
+	remainingBytes, err := h.dropSvc.AuthorizePIN(clientIP, pin)
+	if err != nil {
+		if errors.Is(err, service.ErrDropLockedOut) {
+			w.Header().Set("Retry-After", "60")
+			writeError(w, r, http.StatusTooManyRequests, "pin_locked_out", err.Error(), "pin")
+			return
+		}
+		writeDomainError(w, r, h.logger, err)
+		return
 	}
-	if err := r.ParseMultipartForm(16 << 20); err != nil {
+
+	// Apply rolling idle read deadline and cap request body to the session's remaining
+	// byte budget (plus small multipart framing overhead) before streaming via MultipartReader.
+	const multipartFrameOverhead int64 = 64 << 10
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+	r.Body = wrapUploadBodyWithIdleDeadline(w, r.Body, uploadIdleReadTimeout)
+
+	var bodyCap int64
+	if remainingBytes > 0 {
+		if remainingBytes > math.MaxInt64-multipartFrameOverhead {
+			bodyCap = math.MaxInt64
+		} else {
+			bodyCap = remainingBytes + multipartFrameOverhead
+		}
+	}
+	if h.maxUploadBytes > 0 {
+		maxCap := h.maxUploadBytes
+		if maxCap <= math.MaxInt64-multipartFrameOverhead {
+			maxCap += multipartFrameOverhead
+		}
+		if bodyCap == 0 || maxCap < bodyCap {
+			bodyCap = maxCap
+		}
+	}
+	if bodyCap > 0 {
+		r.Body = http.MaxBytesReader(w, r.Body, bodyCap)
+	}
+
+	mr, err := r.MultipartReader()
+	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeDomainError(w, r, h.logger, err)
@@ -116,29 +158,53 @@ func (h *dropHandler) uploadByPIN(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_multipart", "failed to parse multipart/form-data upload", "file")
 		return
 	}
-	defer func() {
-		if r.MultipartForm != nil {
-			_ = r.MultipartForm.RemoveAll()
-		}
-	}()
 
-	src, header, err := r.FormFile("file")
-	if err != nil {
+	var (
+		file         *domain.File
+		foundFile    bool
+		uploadErr    error
+		skippedParts int
+	)
+	const maxSkippedMultipartParts = 32
+	for {
+		part, pErr := mr.NextPart()
+		if errors.Is(pErr, io.EOF) {
+			break
+		}
+		if pErr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(pErr, &maxErr) {
+				writeDomainError(w, r, h.logger, pErr)
+				return
+			}
+			writeError(w, r, http.StatusBadRequest, "invalid_multipart", "failed to parse multipart/form-data upload", "file")
+			return
+		}
+		if part.FormName() == "file" {
+			foundFile = true
+			file, uploadErr = h.dropSvc.UploadByPIN(r.Context(), clientIP, pin, part.FileName(), part.Header.Get("Content-Type"), part)
+			_ = part.Close()
+			break
+		}
+		_ = part.Close()
+		skippedParts++
+		if skippedParts > maxSkippedMultipartParts {
+			writeError(w, r, http.StatusBadRequest, "invalid_multipart", "too many non-file multipart parts", "file")
+			return
+		}
+	}
+
+	if !foundFile {
 		writeError(w, r, http.StatusBadRequest, "validation_error", "missing file field in multipart form", "file")
 		return
 	}
-	defer src.Close()
-
-	pin := PathParam(r, "pin")
-	clientIP := lan.ClientIPString(r, h.trustedProxies)
-	file, err := h.dropSvc.UploadByPIN(r.Context(), clientIP, pin, header.Filename, header.Header.Get("Content-Type"), src)
-	if err != nil {
-		if errors.Is(err, service.ErrDropLockedOut) {
+	if uploadErr != nil {
+		if errors.Is(uploadErr, service.ErrDropLockedOut) {
 			w.Header().Set("Retry-After", "60")
-			writeError(w, r, http.StatusTooManyRequests, "pin_locked_out", err.Error(), "pin")
+			writeError(w, r, http.StatusTooManyRequests, "pin_locked_out", uploadErr.Error(), "pin")
 			return
 		}
-		writeDomainError(w, r, h.logger, err)
+		writeDomainError(w, r, h.logger, uploadErr)
 		return
 	}
 	if h.auditLog != nil && file != nil {
@@ -207,7 +273,7 @@ func preferredShareBaseURL(r *http.Request, reachableURLs []string, publicBaseUR
 			reqHost == "" ||
 			isMobileUnresolvableHost(reqHost) ||
 			strings.EqualFold(extractHostOnly(reqHost), pubHost) ||
-			!isDirectPrivateIPHost(reqHost) {
+			!isOwnReachablePrivateIPHost(reqHost, reachableURLs) {
 			return pubURL
 		}
 	}
@@ -267,6 +333,55 @@ func isDirectPrivateIPHost(hostport string) bool {
 	}
 	addr = addr.Unmap()
 	return addr.IsPrivate() || addr.IsLinkLocalUnicast()
+}
+
+// isOwnReachablePrivateIPHost reports whether hostport is a direct private/link-local IP
+// that matches one of the server's own live reachableURLs hosts (preventing spoofed RFC 1918
+// Host headers from overriding a configured PUBLIC_BASE_URL).
+func isOwnReachablePrivateIPHost(hostport string, reachableURLs []string) bool {
+	if !isDirectPrivateIPHost(hostport) {
+		return false
+	}
+	reqHost := extractHostOnly(hostport)
+	_, reqPort, reqHasPort := splitHostPortSafe(hostport)
+	for _, raw := range reachableURLs {
+		u := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u == "" {
+			continue
+		}
+		parsed, err := url.Parse(u)
+		if err != nil || parsed.Host == "" {
+			continue
+		}
+		if !strings.EqualFold(extractHostOnly(parsed.Host), reqHost) {
+			continue
+		}
+		_, candPort, candHasPort := splitHostPortSafe(parsed.Host)
+		if !candHasPort {
+			if strings.EqualFold(parsed.Scheme, "https") {
+				candPort = "443"
+			} else if strings.EqualFold(parsed.Scheme, "http") {
+				candPort = "80"
+			}
+		}
+		if !reqHasPort {
+			if candPort == "80" || candPort == "443" || candPort == "" {
+				return true
+			}
+			continue
+		}
+		if reqPort == candPort {
+			return true
+		}
+	}
+	return false
+}
+
+func splitHostPortSafe(hostport string) (host, port string, hasPort bool) {
+	if h, p, err := net.SplitHostPort(hostport); err == nil {
+		return strings.Trim(strings.TrimSpace(h), "[]"), p, p != ""
+	}
+	return strings.Trim(strings.TrimSpace(hostport), "[]"), "", false
 }
 
 // isSafeRequestHost rejects malformed Host headers containing URL delimiters, userinfo, paths, or control characters.

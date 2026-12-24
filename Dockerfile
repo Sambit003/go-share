@@ -54,4 +54,4 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
   CMD ["/usr/local/bin/go-share", "doctor", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/go-share"]
-CMD ["serve", "--auto-init"]
+CMD ["serve", "--auto-init", "--config=/var/lib/go-share/go-share.env", "--data-dir=/var/lib/go-share"]

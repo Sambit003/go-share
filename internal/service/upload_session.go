@@ -82,6 +82,7 @@ type UploadSessionManager struct {
 	ttl            time.Duration
 	now            func() time.Time
 	sessions       map[string]*UploadSession
+	inFlight       map[string]bool
 }
 
 // NewUploadSessionManager creates a disk-backed resumable upload manager under stagingDir
@@ -107,6 +108,7 @@ func NewUploadSessionManager(stagingDir string, fileSvc *FileService, maxUploadB
 		ttl:            ttl,
 		now:            time.Now,
 		sessions:       make(map[string]*UploadSession),
+		inFlight:       make(map[string]bool),
 	}
 	m.recoverFromDisk()
 	return m, nil
@@ -298,6 +300,8 @@ func (m *UploadSessionManager) Status(ctx context.Context, ownerID, sessionID st
 
 // AppendChunk appends bytes at expectedOffset to the staging file, returning OffsetMismatchError (409)
 // if expectedOffset disagrees with the server's current staged offset.
+// Only one chunk write may be in flight per session at a time; m.mu is released during disk/network I/O
+// so slow or stalled clients never block other sessions or users.
 func (m *UploadSessionManager) AppendChunk(ctx context.Context, ownerID, sessionID string, expectedOffset int64, r io.Reader) (*UploadSession, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -307,49 +311,99 @@ func (m *UploadSessionManager) AppendChunk(ctx context.Context, ownerID, session
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	sess, err := m.getAuthorizedLocked(ownerID, sessionID)
 	if err != nil {
+		m.mu.Unlock()
 		return nil, err
 	}
+	if m.inFlight[sessionID] {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w: upload session already has a write in progress", domain.ErrConflict)
+	}
 	if expectedOffset != sess.Offset {
-		return nil, &OffsetMismatchError{Expected: sess.Offset, Got: expectedOffset}
+		expected := sess.Offset
+		m.mu.Unlock()
+		return nil, &OffsetMismatchError{Expected: expected, Got: expectedOffset}
 	}
+	startOffset := sess.Offset
+	remaining := sess.TotalSize - startOffset
+	partFile := m.partPath(sessionID)
+	m.inFlight[sessionID] = true
+	m.mu.Unlock()
 
-	remaining := sess.TotalSize - sess.Offset
-	f, err := os.OpenFile(m.partPath(sessionID), os.O_WRONLY, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("open staging file: %w", err)
+	var (
+		written     int64
+		copyErr     error
+		overflowed  bool
+		flushedSize int64 = -1
+		ioErr       error
+	)
+	func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				m.mu.Lock()
+				delete(m.inFlight, sessionID)
+				m.mu.Unlock()
+				panic(rec)
+			}
+		}()
+		f, openErr := os.OpenFile(partFile, os.O_WRONLY, 0o600)
+		if openErr != nil {
+			ioErr = fmt.Errorf("open staging file: %w", openErr)
+			return
+		}
+		defer f.Close()
+
+		if _, seekErr := f.Seek(startOffset, io.SeekStart); seekErr != nil {
+			ioErr = fmt.Errorf("seek staging file: %w", seekErr)
+			return
+		}
+
+		// Read at most remaining+1 bytes to detect overflow cleanly without exceeding TotalSize.
+		limited := io.LimitReader(r, remaining+1)
+		written, copyErr = io.Copy(f, limited)
+		if written > remaining {
+			// Truncate back to previous offset so session stays clean and resumable.
+			_ = f.Truncate(startOffset)
+			overflowed = true
+			return
+		}
+		if copyErr != nil {
+			// Keep whatever contiguous bytes were actually flushed to disk so client can resume via HEAD.
+			if fi, statErr := f.Stat(); statErr == nil {
+				flushedSize = fi.Size()
+			}
+		}
+	}()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.inFlight, sessionID)
+
+	if ioErr != nil {
+		return nil, ioErr
 	}
-	defer f.Close()
-
-	if _, err := f.Seek(sess.Offset, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("seek staging file: %w", err)
-	}
-
-	// Read at most remaining+1 bytes to detect overflow cleanly without exceeding TotalSize.
-	limited := io.LimitReader(r, remaining+1)
-	written, copyErr := io.Copy(f, limited)
-	if written > remaining {
-		// Truncate back to previous offset so session stays clean and resumable.
-		_ = f.Truncate(sess.Offset)
+	if overflowed {
 		return nil, domain.ErrTooLarge
 	}
+
+	cur, ok := m.sessions[sessionID]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
 	if copyErr != nil {
-		// Keep whatever contiguous bytes were actually flushed to disk so client can resume via HEAD!
-		if fi, statErr := f.Stat(); statErr == nil {
-			sess.Offset = fi.Size()
-			_ = m.saveMetaLocked(sess)
+		if flushedSize >= startOffset && flushedSize <= cur.TotalSize {
+			cur.Offset = flushedSize
+			_ = m.saveMetaLocked(cur)
 		}
 		return nil, fmt.Errorf("write upload chunk: %w", copyErr)
 	}
 
-	sess.Offset += written
-	if err := m.saveMetaLocked(sess); err != nil {
+	cur.Offset = startOffset + written
+	if err := m.saveMetaLocked(cur); err != nil {
 		return nil, fmt.Errorf("update upload session metadata: %w", err)
 	}
-	return cloneSession(sess), nil
+	return cloneSession(cur), nil
 }
 
 // Complete verifies all expected bytes have arrived, encrypts and commits the staged file
@@ -365,6 +419,10 @@ func (m *UploadSessionManager) Complete(ctx context.Context, ownerID, sessionID,
 		m.mu.Unlock()
 		return nil, err
 	}
+	if m.inFlight[sessionID] {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w: upload session has an operation in progress", domain.ErrConflict)
+	}
 	if sess.Offset != sess.TotalSize {
 		got := sess.Offset
 		want := sess.TotalSize
@@ -373,7 +431,14 @@ func (m *UploadSessionManager) Complete(ctx context.Context, ownerID, sessionID,
 	}
 	snap := cloneSession(sess)
 	partFile := m.partPath(sessionID)
+	m.inFlight[sessionID] = true
 	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		delete(m.inFlight, sessionID)
+		m.mu.Unlock()
+	}()
 
 	f, err := os.Open(partFile)
 	if err != nil {
@@ -413,6 +478,9 @@ func (m *UploadSessionManager) Abort(ctx context.Context, ownerID, sessionID str
 	if _, err := m.getAuthorizedLocked(ownerID, sessionID); err != nil {
 		return err
 	}
+	if m.inFlight[sessionID] {
+		return fmt.Errorf("%w: upload session has an operation in progress", domain.ErrConflict)
+	}
 	delete(m.sessions, sessionID)
 	m.removeFiles(sessionID)
 	return nil
@@ -432,6 +500,9 @@ func (m *UploadSessionManager) SweepExpired(ctx context.Context) (int, error) {
 func (m *UploadSessionManager) sweepExpiredLocked(now time.Time) int {
 	swept := 0
 	for id, sess := range m.sessions {
+		if m.inFlight[id] {
+			continue
+		}
 		if !now.Before(sess.ExpiresAt) {
 			delete(m.sessions, id)
 			m.removeFiles(id)

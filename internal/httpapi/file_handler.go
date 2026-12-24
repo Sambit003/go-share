@@ -34,8 +34,8 @@ type fileHandler struct {
 
 func (h *fileHandler) upload(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(time.Time{})
 	_ = rc.SetWriteDeadline(time.Time{})
+	r.Body = wrapUploadBodyWithIdleDeadline(w, r.Body, uploadIdleReadTimeout)
 	if h.maxUploadBytes > 0 {
 		r.Body = http.MaxBytesReader(w, r.Body, h.maxUploadBytes)
 	}

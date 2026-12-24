@@ -25,7 +25,8 @@ const (
 	DefaultTTL         = uint32(120)
 	dnsSDMetaService   = "_services._dns-sd._udp.local"
 
-	sendWarnMinInterval = 30 * time.Second
+	sendWarnMinInterval       = 30 * time.Second
+	defaultMulticastReplyRate = 1 * time.Second
 )
 
 var (
@@ -118,10 +119,14 @@ type responder struct {
 	lastError  string
 	lastWarnAt time.Time
 
-	bonjour               bonjourHandle
-	bonjourStarter        func(ctx context.Context, cfg ServiceConfig, onExit func(error)) (bonjourHandle, error)
-	socketOpener          func(preferredIPs []netip.Addr) []boundSocket
-	startupAnnounceDelays []time.Duration
+	bonjour                bonjourHandle
+	bonjourStarter         func(ctx context.Context, cfg ServiceConfig, onExit func(error)) (bonjourHandle, error)
+	socketOpener           func(preferredIPs []netip.Addr) []boundSocket
+	fallbackMulticastDial  func() (*net.UDPConn, error)
+	allowUnicastSource     func(src net.Addr) bool
+	multicastReplyInterval time.Duration
+	now                    func() time.Time
+	startupAnnounceDelays  []time.Duration
 
 	parentCtx      context.Context
 	cancel         context.CancelFunc
@@ -186,17 +191,40 @@ func newResponder(cfg ServiceConfig, conn net.PacketConn, target net.Addr) (*res
 		backend:               "off",
 		ifaceName:             ifaceName,
 		primaryIP:             primaryIP,
-		bonjourStarter:        startPlatformBonjour,
-		socketOpener:          openMulticastSockets,
-		startupAnnounceDelays: []time.Duration{1 * time.Second, 2 * time.Second},
+		bonjourStarter:         startPlatformBonjour,
+		socketOpener:           openMulticastSockets,
+		fallbackMulticastDial:  defaultListenMulticastUDP,
+		allowUnicastSource:     isAllowedMDNSUnicastSource,
+		multicastReplyInterval: defaultMulticastReplyRate,
+		now:                    time.Now,
+		startupAnnounceDelays:  []time.Duration{1 * time.Second, 2 * time.Second},
 	}, nil
 }
 
+func defaultListenMulticastUDP() (*net.UDPConn, error) {
+	return net.ListenMulticastUDP("udp4", nil, mdnsIPv4Addr)
+}
+
+func stripASCIIControls(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func sanitizeInstanceLabel(s string) string {
+	s = stripASCIIControls(s)
 	s = strings.TrimSpace(s)
 	s = strings.ReplaceAll(s, ".", "-")
+	s = strings.TrimLeft(s, "-")
 	s = truncateUTF8(s, 63)
 	s = strings.TrimSpace(s)
+	s = strings.TrimLeft(s, "-")
 	if s == "" {
 		return "Go-Share"
 	}
@@ -230,7 +258,7 @@ func truncateUTF8(s string, maxBytes int) string {
 
 func buildBonjourArgs(cfg ServiceConfig) []string {
 	inst := sanitizeInstanceLabel(cfg.InstanceName)
-	svc := strings.TrimSpace(cfg.ServiceType)
+	svc := strings.TrimLeft(strings.TrimSpace(stripASCIIControls(cfg.ServiceType)), "-")
 	if svc == "" {
 		svc = DefaultServiceType
 	}
@@ -246,7 +274,12 @@ func buildBonjourArgs(cfg ServiceConfig) []string {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			entry := k + "=" + cfg.TXT[k]
+			cleanKey := strings.TrimLeft(strings.TrimSpace(stripASCIIControls(k)), "-")
+			if cleanKey == "" {
+				continue
+			}
+			cleanVal := stripASCIIControls(cfg.TXT[k])
+			entry := cleanKey + "=" + cleanVal
 			if len(entry) > 255 {
 				entry = truncateUTF8(entry, 255)
 			}
@@ -404,6 +437,12 @@ func (r *responder) Start(ctx context.Context) error {
 			}
 			logger := r.cfg.Logger
 			r.mu.Unlock()
+			// Also run pure-Go multicast best-effort alongside Bonjour so goshare-<host>.local
+			// A/AAAA queries are answered whenever UDP :5353 is permitted, while keeping
+			// Backend="bonjour" and MDNSActive=true even if multicast sockets fail/block.
+			if mErr := r.startMulticastLocked(runCtx); mErr != nil && logger != nil {
+				logger.Debug("companion mDNS multicast responder unavailable alongside Bonjour", "error", mErr)
+			}
 			if logger != nil {
 				logger.Info("advertising go-share via native macOS Bonjour (dns-sd)", "service", r.serviceFQDN, "port", r.cfg.Port)
 			}
@@ -432,6 +471,7 @@ func (r *responder) startMulticastLocked(runCtx context.Context) error {
 	injectedConn := r.conn
 	ips := append([]netip.Addr(nil), r.ips...)
 	opener := r.socketOpener
+	fallbackDial := r.fallbackMulticastDial
 	r.mu.RUnlock()
 
 	var bound []boundSocket
@@ -442,14 +482,17 @@ func (r *responder) startMulticastLocked(runCtx context.Context) error {
 		if opener != nil {
 			bound = opener(ips)
 		}
-		if len(bound) == 0 {
-			c, err := net.ListenMulticastUDP("udp4", nil, mdnsIPv4Addr)
+		if len(bound) == 0 && fallbackDial != nil {
+			c, err := fallbackDial()
 			if err != nil {
 				return fmt.Errorf("bind mDNS multicast %s: %w", mdnsIPv4Addr, err)
 			}
 			primaryV4 := firstIPv4(ips)
 			configureMulticastSocket(c, primaryV4)
 			bound = []boundSocket{{conn: c, ifaceName: lookupInterfaceForIP(primaryV4), ip: primaryV4}}
+		}
+		if len(bound) == 0 {
+			return fmt.Errorf("bind mDNS multicast %s: no multicast sockets available", mdnsIPv4Addr)
 		}
 	}
 
@@ -483,7 +526,9 @@ func (r *responder) startMulticastLocked(runCtx context.Context) error {
 	r.conns = conns
 	r.loopCancel = loopCancel
 	r.announceCancel = announceCancel
-	r.backend = "multicast"
+	if r.bonjour == nil {
+		r.backend = "multicast"
+	}
 	r.mdnsActive = true
 	r.lastError = ""
 	if chosenIface != "" {
@@ -541,10 +586,21 @@ func (r *responder) handleBonjourExit(exitErr error) {
 	parentCtx := r.parentCtx
 	logger := r.cfg.Logger
 	r.bonjour = nil
+	alreadyHasMulticast := len(r.conns) > 0
+	if alreadyHasMulticast {
+		r.backend = "multicast"
+		r.mdnsActive = true
+	}
+	ttl := r.cfg.TTL
 	r.mu.Unlock()
 
 	if logger != nil {
 		logger.Warn("native Bonjour dns-sd exited unexpectedly; falling back to pure-Go mDNS multicast", "error", exitErr)
+	}
+	if alreadyHasMulticast {
+		sentOK, err := r.announceWithStats(ttl)
+		r.recordSendResult(sentOK, err, "bonjour_exit_announce")
+		return
 	}
 	if err := r.startMulticastLocked(parentCtx); err != nil {
 		r.mu.Lock()
@@ -588,8 +644,9 @@ func (r *responder) UpdateIPs(ips []netip.Addr) {
 	if !started {
 		return
 	}
-	// Native macOS Bonjour (mDNSResponder) tracks interface/IP changes automatically.
-	if backend == "bonjour" {
+	// Native macOS Bonjour (mDNSResponder) tracks interface/IP changes automatically;
+	// if companion multicast sockets are not active, there is nothing to rebind.
+	if backend == "bonjour" && !hasConns {
 		return
 	}
 	// Injected test socket or unchanged IP set with live sockets: skip close/re-bind churn.
@@ -607,6 +664,7 @@ func (r *responder) UpdateIPs(ips []netip.Addr) {
 	r.conns = nil
 	r.loopCancel = nil
 	opener := r.socketOpener
+	fallbackDial := r.fallbackMulticastDial
 	r.mu.Unlock()
 
 	if oldLoopCancel != nil {
@@ -620,8 +678,8 @@ func (r *responder) UpdateIPs(ips []netip.Addr) {
 	if opener != nil {
 		bound = opener(cleanIPs)
 	}
-	if len(bound) == 0 {
-		if c, err := net.ListenMulticastUDP("udp4", nil, mdnsIPv4Addr); err == nil {
+	if len(bound) == 0 && fallbackDial != nil {
+		if c, err := fallbackDial(); err == nil {
 			primaryV4 := firstIPv4(cleanIPs)
 			configureMulticastSocket(c, primaryV4)
 			bound = []boundSocket{{conn: c, ifaceName: lookupInterfaceForIP(primaryV4), ip: primaryV4}}
@@ -629,8 +687,10 @@ func (r *responder) UpdateIPs(ips []netip.Addr) {
 	}
 	if len(bound) == 0 {
 		r.mu.Lock()
-		r.mdnsActive = false
-		r.lastError = "no multicast sockets available after IP update"
+		if r.bonjour == nil {
+			r.mdnsActive = false
+			r.lastError = "no multicast sockets available after IP update"
+		}
 		r.mu.Unlock()
 		return
 	}
@@ -753,10 +813,13 @@ func (r *responder) recordSendResult(sentOK int, err error, op string) {
 	now := time.Now()
 	r.mu.Lock()
 	logger = r.cfg.Logger
+	bonjourActive := r.bonjour != nil && r.started && !r.closed
 	if err != nil {
-		r.lastError = err.Error()
-		if sentOK == 0 {
-			r.mdnsActive = false
+		if !bonjourActive {
+			r.lastError = err.Error()
+			if sentOK == 0 {
+				r.mdnsActive = false
+			}
 		}
 		if r.lastWarnAt.IsZero() || now.Sub(r.lastWarnAt) >= sendWarnMinInterval {
 			r.lastWarnAt = now
@@ -779,8 +842,28 @@ func (r *responder) recordSendResult(sentOK int, err error, op string) {
 	}
 }
 
+func isAllowedMDNSUnicastSource(src net.Addr) bool {
+	udpAddr, ok := src.(*net.UDPAddr)
+	if !ok || udpAddr == nil || udpAddr.IP == nil {
+		return false
+	}
+	if udpAddr.Port != 5353 && udpAddr.Port < 1024 {
+		return false
+	}
+	srcIP, ok := netip.AddrFromSlice(udpAddr.IP)
+	if !ok {
+		return false
+	}
+	srcIP = srcIP.Unmap()
+	if !srcIP.IsValid() || srcIP.IsLoopback() || srcIP.IsMulticast() || srcIP.IsUnspecified() {
+		return false
+	}
+	return lan.ContainsAddr(lan.DefaultPrivateCIDRs(), srcIP)
+}
+
 func (r *responder) serveLoop(ctx context.Context, conn net.PacketConn) {
 	buf := make([]byte, 4096)
+	var lastMulticastReply time.Time
 
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
@@ -816,20 +899,38 @@ func (r *responder) serveLoop(ctx context.Context, conn net.PacketConn) {
 			continue
 		}
 
-		// Always send to multicast 224.0.0.251:5353 so stateful host firewalls do not
-		// drop replies, and also reply unicast to src when QU=1 is requested.
+		r.mu.RLock()
+		target := r.target
+		allowUnicast := r.allowUnicastSource
+		mcastInterval := r.multicastReplyInterval
+		nowFn := r.now
+		r.mu.RUnlock()
+		if allowUnicast == nil {
+			allowUnicast = isAllowedMDNSUnicastSource
+		}
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+
+		// Throttle multicast query replies to at most 1 Hz per socket (RFC 6762 §6),
+		// and validate unicast QU=1 destinations to private/link-local LAN peers only
+		// (blocking off-link UDP reflection/amplification per RFC 6762 §5.4 / §6.7).
 		var (
 			sentOK   int
 			firstErr error
 		)
-		if r.target != nil {
-			if _, wErr := conn.WriteTo(wire, r.target); wErr != nil {
-				firstErr = wErr
-			} else {
-				sentOK++
+		if target != nil {
+			now := nowFn()
+			if mcastInterval <= 0 || lastMulticastReply.IsZero() || now.Sub(lastMulticastReply) >= mcastInterval {
+				lastMulticastReply = now
+				if _, wErr := conn.WriteTo(wire, target); wErr != nil {
+					firstErr = wErr
+				} else {
+					sentOK++
+				}
 			}
 		}
-		if unicast && src != nil && (r.target == nil || src.String() != r.target.String()) {
+		if unicast && src != nil && (target == nil || src.String() != target.String()) && allowUnicast(src) {
 			if _, wErr := conn.WriteTo(wire, src); wErr != nil {
 				if firstErr == nil {
 					firstErr = wErr
