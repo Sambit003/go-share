@@ -48,9 +48,9 @@ func runSend(args []string, out, errOut io.Writer) error {
 	var opts meshCLIOptions
 	flags.StringVar(&opts.target, "to", "", "Target peer URL (http(s)://...) or mDNS node name/ID (defaults to local node when --all is set)")
 	flags.BoolVar(&opts.broadcastAll, "all", false, "Broadcast each uploaded file to every paired node (queuing offline peers automatically)")
-	flags.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN)")
-	flags.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token is not set")
-	flags.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token is not set")
+	flags.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN; omit to use saved `go-share login` credentials)")
+	flags.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token and saved credentials are not used")
+	flags.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token and saved credentials are not used")
 	flags.StringVar(&opts.folderPrefix, "folder", "", "Optional remote destination folder prefix")
 	flags.StringVar(&opts.encryptionMode, "encryption", "managed", "Encryption mode (managed or none)")
 	flags.DurationVar(&opts.discoverTimeout, "discover-timeout", 2*time.Second, "mDNS browse timeout when --to is a node name")
@@ -95,9 +95,9 @@ func runWatch(args []string, out, errOut io.Writer) error {
 	var once bool
 	flags.StringVar(&opts.target, "to", "", "Target peer URL (http(s)://...) or mDNS node name/ID (defaults to local node when --all is set)")
 	flags.BoolVar(&opts.broadcastAll, "all", false, "Broadcast each synced file to every paired node (queuing offline peers automatically)")
-	flags.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN)")
-	flags.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token is not set")
-	flags.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token is not set")
+	flags.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN; omit to use saved `go-share login` credentials)")
+	flags.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token and saved credentials are not used")
+	flags.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token and saved credentials are not used")
 	flags.StringVar(&opts.folderPrefix, "folder", "", "Optional remote destination folder prefix")
 	flags.StringVar(&opts.encryptionMode, "encryption", "managed", "Encryption mode (managed or none)")
 	flags.DurationVar(&opts.discoverTimeout, "discover-timeout", 2*time.Second, "mDNS browse timeout when --to is a node name")
@@ -475,37 +475,7 @@ func resolveAuthToken(ctx context.Context, client *http.Client, baseURL string, 
 }
 
 func resolveAuthTokenPair(ctx context.Context, client *http.Client, baseURL string, opts meshCLIOptions) (string, string, error) {
-	if strings.TrimSpace(opts.token) != "" {
-		return strings.TrimSpace(opts.token), "", nil
-	}
-	if strings.TrimSpace(opts.email) == "" || opts.password == "" {
-		return "", "", errors.New("authentication required: provide --token (GOSHARE_TOKEN) or --email and --password")
-	}
-	body, err := json.Marshal(service.LoginInput{
-		Email:    strings.TrimSpace(opts.email),
-		Password: opts.password,
-	})
-	if err != nil {
-		return "", "", err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/api/v1/auth/login", bytes.NewReader(body))
-	if err != nil {
-		return "", "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", "", fmt.Errorf("login to %s: %w", baseURL, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", "", fmt.Errorf("login failed with HTTP %d", resp.StatusCode)
-	}
-	var out service.AuthResult
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", "", fmt.Errorf("decode login response: %w", err)
-	}
-	return out.Tokens.AccessToken, out.Tokens.RefreshToken, nil
+	return resolveCLITokenPair(ctx, client, baseURL, opts.token, opts.email, opts.password)
 }
 
 func joinRemoteFolder(parts ...string) string {
