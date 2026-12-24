@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -545,32 +547,48 @@ func (h *authHandler) logout(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if h.tokens != nil {
 		var candidates []string
+		seen := make(map[string]struct{}, 4)
+		addCandidate := func(tok string) {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				return
+			}
+			if _, ok := seen[tok]; ok {
+				return
+			}
+			seen[tok] = struct{}{}
+			candidates = append(candidates, tok)
+		}
+
 		if hdr := strings.TrimSpace(r.Header.Get("Authorization")); hdr != "" {
 			parts := strings.SplitN(hdr, " ", 2)
 			if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
-				if tok := strings.TrimSpace(parts[1]); tok != "" {
-					candidates = append(candidates, tok)
-				}
+				addCandidate(parts[1])
 			}
 		}
 		if cookieTok, ok := readRefreshCookie(r); ok {
-			candidates = append(candidates, cookieTok)
+			addCandidate(cookieTok)
 		}
 		if accCookieTok, ok := readAccessCookie(r); ok {
-			candidates = append(candidates, accCookieTok)
+			addCandidate(accCookieTok)
 		}
 		if r.ContentLength != 0 && r.Body != nil {
 			var body struct {
 				RefreshToken string `json:"refresh_token"`
+				AccessToken  string `json:"access_token"`
 			}
-			if err := decodeJSON(r, &body, 32<<10); err == nil && strings.TrimSpace(body.RefreshToken) != "" {
-				candidates = append(candidates, strings.TrimSpace(body.RefreshToken))
+			if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err == nil {
+				addCandidate(body.RefreshToken)
+				addCandidate(body.AccessToken)
 			}
 		}
 		for _, rawTok := range candidates {
-			if claims, err := h.tokens.Verify(rawTok, ""); err == nil && claims != nil {
+			if claims, err := h.tokens.VerifyForRevocation(rawTok); err == nil && claims != nil {
 				if claims.TokenID != "" {
 					h.tokens.RevokeTokenID(claims.TokenID, time.Unix(claims.ExpiresAt, 0))
+				}
+				if claims.SessionID != "" {
+					h.tokens.RevokeSession(claims.SessionID)
 				}
 				if claims.DeviceID != "" {
 					h.tokens.RevokeUserDevice(claims.Subject, claims.DeviceID)

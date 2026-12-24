@@ -401,12 +401,22 @@ func (s *PairingService) AcceptPairing(ctx context.Context, in AcceptPairingInpu
 		return nil, domain.NewValidationError("code", "must be a 6-digit pairing code")
 	}
 
+	expectedRootCAFP := strings.TrimSpace(in.ExpectedRootCAFP)
+	if expectedRootCAFP != "" {
+		if !strings.HasPrefix(strings.ToLower(peerURL), "https://") {
+			return nil, domain.NewValidationError("peer_url", "must use https:// when expected_root_ca_fp is provided")
+		}
+		if len(normalizeFingerprintInput(expectedRootCAFP)) < 16 {
+			return nil, domain.NewValidationError("expected_root_ca_fp", "must be at least 16 hex characters")
+		}
+	}
+
 	if len(bytes.TrimSpace(in.PeerCACertPEM)) > 0 && !isValidCertPEM(in.PeerCACertPEM) {
 		return nil, domain.NewValidationError("peer_ca_cert_pem", "must be a valid X.509 CA certificate PEM")
 	}
 	// If PeerCACertPEM and ExpectedRootCAFP are both supplied, verify pin before dialing!
-	if len(bytes.TrimSpace(in.PeerCACertPEM)) > 0 && strings.TrimSpace(in.ExpectedRootCAFP) != "" {
-		if err := VerifyExpectedRootCAFP(in.PeerCACertPEM, in.ExpectedRootCAFP); err != nil {
+	if len(bytes.TrimSpace(in.PeerCACertPEM)) > 0 && expectedRootCAFP != "" {
+		if err := VerifyExpectedRootCAFP(in.PeerCACertPEM, expectedRootCAFP); err != nil {
 			return nil, err
 		}
 	}
@@ -434,30 +444,61 @@ func (s *PairingService) AcceptPairing(ctx context.Context, in AcceptPairingInpu
 	}
 
 	var (
-		bootstrappedCA []byte
+		bootstrappedCA  []byte
 		bootstrappedAtt *CAAttestation
+		resp            *http.Response
 	)
-	resp, err := doPairRequest(in.PeerCACertPEM)
-	if err != nil && len(bytes.TrimSpace(in.PeerCACertPEM)) == 0 && isUnknownAuthorityError(err) {
+	if expectedRootCAFP != "" && len(bytes.TrimSpace(in.PeerCACertPEM)) == 0 {
+		// M1: When ExpectedRootCAFP is supplied without PeerCACertPEM, bootstrap and pin-verify
+		// the peer's Root CA BEFORE dialing /api/v1/mesh/pair/complete, and NEVER call
+		// doPairRequest(nil) (which would trust OS system CAs and leak the 6-digit code to a MITM).
 		s.mu.Lock()
 		bootstrapPort := s.caBootstrapPort
 		s.mu.Unlock()
 		caPEM, att, sigFP, caErr := fetchBootstrapCAWithAttestation(ctx, peerURL, bootstrapPort, 5*time.Second, allowLoop)
-		if caErr == nil {
-			// Pin checks BEFORE sending the 6-digit pairing code over TLS: defeats 2-legged hostel Wi-Fi MITM!
-			if strings.TrimSpace(in.ExpectedRootCAFP) != "" {
-				if pinErr := VerifyExpectedRootCAFP(caPEM, in.ExpectedRootCAFP); pinErr != nil {
-					return nil, pinErr
-				}
+		if caErr != nil {
+			if errors.Is(caErr, context.Canceled) || errors.Is(caErr, context.DeadlineExceeded) {
+				return nil, domain.NewValidationError("peer_url", fmt.Sprintf("timed out contacting peer %s", peerURL))
 			}
-			if strings.TrimSpace(in.ExpectedFingerprint) != "" && sigFP != "" {
-				if fpErr := VerifyExpectedPQCFP(sigFP, in.ExpectedFingerprint); fpErr != nil {
-					return nil, fpErr
-				}
+			return nil, domain.NewValidationError("peer_url", fmt.Sprintf("could not bootstrap Root CA from peer %s: %v", peerURL, caErr))
+		}
+		if !isValidCertPEM(caPEM) {
+			return nil, domain.NewValidationError("expected_root_ca_fp", "peer did not present a valid Root CA certificate to verify against pin")
+		}
+		if pinErr := VerifyExpectedRootCAFP(caPEM, expectedRootCAFP); pinErr != nil {
+			return nil, pinErr
+		}
+		if strings.TrimSpace(in.ExpectedFingerprint) != "" && sigFP != "" {
+			if fpErr := VerifyExpectedPQCFP(sigFP, in.ExpectedFingerprint); fpErr != nil {
+				return nil, fpErr
 			}
-			bootstrappedCA = caPEM
-			bootstrappedAtt = att
-			resp, err = doPairRequest(bootstrappedCA)
+		}
+		bootstrappedCA = caPEM
+		bootstrappedAtt = att
+		resp, err = doPairRequest(bootstrappedCA)
+	} else {
+		resp, err = doPairRequest(in.PeerCACertPEM)
+		if err != nil && len(bytes.TrimSpace(in.PeerCACertPEM)) == 0 && isUnknownAuthorityError(err) {
+			s.mu.Lock()
+			bootstrapPort := s.caBootstrapPort
+			s.mu.Unlock()
+			caPEM, att, sigFP, caErr := fetchBootstrapCAWithAttestation(ctx, peerURL, bootstrapPort, 5*time.Second, allowLoop)
+			if caErr == nil {
+				// Pin checks BEFORE sending the 6-digit pairing code over TLS: defeats 2-legged hostel Wi-Fi MITM!
+				if expectedRootCAFP != "" {
+					if pinErr := VerifyExpectedRootCAFP(caPEM, expectedRootCAFP); pinErr != nil {
+						return nil, pinErr
+					}
+				}
+				if strings.TrimSpace(in.ExpectedFingerprint) != "" && sigFP != "" {
+					if fpErr := VerifyExpectedPQCFP(sigFP, in.ExpectedFingerprint); fpErr != nil {
+						return nil, fpErr
+					}
+				}
+				bootstrappedCA = caPEM
+				bootstrappedAtt = att
+				resp, err = doPairRequest(bootstrappedCA)
+			}
 		}
 	}
 	if err != nil {

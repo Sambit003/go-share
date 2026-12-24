@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,13 @@ const (
 	DefaultLoginSudoGraceTTL = 5 * time.Minute
 	MaxLoginPasswordBytes    = 1024
 )
+
+// firstAdminCreator is an optional atomic multi-replica bootstrap extension implemented by
+// SQL-backed UserRepository implementations (e.g., PostgreSQL via pg_advisory_xact_lock) so
+// concurrent replicas racing on an empty database can never both create RoleAdmin accounts.
+type firstAdminCreator interface {
+	CreateFirstAdmin(ctx context.Context, user *domain.User) error
+}
 
 // RegisterInput carries account registration fields.
 type RegisterInput struct {
@@ -220,9 +228,30 @@ func (s *AuthService) Register(ctx context.Context, in RegisterInput) (*AuthResu
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
-	if err := s.users.CreateUserWithRole(ctx, user, role); err != nil {
+	var createErr error
+	if count == 0 {
+		if fac, ok := s.users.(firstAdminCreator); ok {
+			createErr = fac.CreateFirstAdmin(ctx, user)
+			if errors.Is(createErr, domain.ErrConflict) {
+				if s.registrationMode != RegistrationModeOpen {
+					s.regMu.Unlock()
+					return nil, fmt.Errorf("%w: %w: %w", domain.ErrRegistrationClosed, domain.ErrForbidden, domain.ErrConflict)
+				}
+				// Under open registration, another replica just claimed the sole initial admin slot;
+				// downgrade cleanly to RoleMember so public signup never mints two RoleAdmin users.
+				role = domain.RoleMember
+				user.Role = domain.RoleMember
+				createErr = s.users.CreateUserWithRole(ctx, user, role)
+			}
+		} else {
+			createErr = s.users.CreateUserWithRole(ctx, user, role)
+		}
+	} else {
+		createErr = s.users.CreateUserWithRole(ctx, user, role)
+	}
+	if createErr != nil {
 		s.regMu.Unlock()
-		return nil, err
+		return nil, createErr
 	}
 	cb := s.onUserRegistered
 	graceTTL := s.loginSudoGraceTTL
@@ -291,7 +320,15 @@ func (s *AuthService) BootstrapAdmin(ctx context.Context, email, password string
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
-	if err := s.users.CreateUserWithRole(ctx, user, domain.RoleAdmin); err != nil {
+	if fac, ok := s.users.(firstAdminCreator); ok {
+		if err := fac.CreateFirstAdmin(ctx, user); err != nil {
+			s.regMu.Unlock()
+			if errors.Is(err, domain.ErrConflict) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+	} else if err := s.users.CreateUserWithRole(ctx, user, domain.RoleAdmin); err != nil {
 		s.regMu.Unlock()
 		return nil, false, err
 	}
@@ -454,7 +491,7 @@ func (s *AuthService) Refresh(ctx context.Context, refreshToken string) (*auth.T
 		return nil, domain.ErrInvalidToken
 	}
 	role := domain.NormalizeRole(user.Role)
-	pair, err := s.tokens.IssuePairForDevice(user.ID, user.Email, role, claims.DeviceID)
+	pair, err := s.tokens.IssuePairForSession(user.ID, user.Email, role, claims.DeviceID, claims.SessionID)
 	if err != nil {
 		return nil, err
 	}

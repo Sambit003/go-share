@@ -293,3 +293,221 @@ func TestAuthServiceRefreshTokenSingleUseRotationAndMaxPasswordLength(t *testing
 		t.Fatalf("expected ErrValidation for >1024-byte VerifyPassword password, got %v", err)
 	}
 }
+
+type advisoryLockedUserRepo struct {
+	*memory.Store
+	advisoryMu  sync.Mutex
+	beforeLock  func()
+}
+
+func (r *advisoryLockedUserRepo) CreateFirstAdmin(ctx context.Context, user *domain.User) error {
+	if r.beforeLock != nil {
+		r.beforeLock()
+	}
+	r.advisoryMu.Lock()
+	defer r.advisoryMu.Unlock()
+	cnt, err := r.Store.Users().CountUsers(ctx)
+	if err != nil {
+		return err
+	}
+	if cnt > 0 {
+		return domain.ErrConflict
+	}
+	return r.Store.Users().CreateUserWithRole(ctx, user, domain.RoleAdmin)
+}
+
+func TestL1_MultiReplicaPostgresFirstAdminLockAcrossAuthServiceInstances(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 19, 0, 0, 0, time.UTC)
+	hasher := crypto.NewPasswordHasher(1000)
+
+	newReplicas := func(mode string, n int) ([]*AuthService, *advisoryLockedUserRepo) {
+		sharedRepo := &advisoryLockedUserRepo{Store: memory.NewStore()}
+		replicas := make([]*AuthService, n)
+		for i := 0; i < n; i++ {
+			tm, err := auth.NewTokenManager(bytes.Repeat([]byte("m"), 32), "go-share-multi", 15*time.Minute, 7*24*time.Hour)
+			if err != nil {
+				t.Fatalf("NewTokenManager: %v", err)
+			}
+			tm.SetClock(func() time.Time { return now })
+			svc := NewAuthService(sharedRepo, hasher, tm)
+			svc.SetClock(func() time.Time { return now })
+			svc.SetRegistrationMode(mode)
+			replicas[i] = svc
+		}
+		return replicas, sharedRepo
+	}
+
+	// 1a. Synchronized barrier race: force all 4 independent AuthService replicas past CountUsers == 0
+	// into CreateFirstAdmin simultaneously so the DB-level advisory lock alone decides the winner.
+	barrierReplicas, barrierRepo := newReplicas(RegistrationModeFirstUser, 4)
+	var entered atomic.Int32
+	allAtCreate := make(chan struct{})
+	barrierRepo.beforeLock = func() {
+		if entered.Add(1) == int32(len(barrierReplicas)) {
+			close(allAtCreate)
+		}
+		<-allAtCreate
+	}
+	var (
+		bWins   atomic.Int32
+		bLosers atomic.Int32
+		bWG     sync.WaitGroup
+	)
+	for i := 0; i < len(barrierReplicas); i++ {
+		bWG.Add(1)
+		go func(idx int) {
+			defer bWG.Done()
+			res, err := barrierReplicas[idx].Register(ctx, RegisterInput{
+				Email:    fmt.Sprintf("barrier-%d@lan.local", idx),
+				Name:     fmt.Sprintf("Barrier %d", idx),
+				Password: "StrongPassword123!",
+			})
+			if err == nil {
+				if res.User.Role != domain.RoleAdmin {
+					t.Errorf("barrier winner got role %q, want admin", res.User.Role)
+				}
+				bWins.Add(1)
+				return
+			}
+			if errors.Is(err, domain.ErrRegistrationClosed) && errors.Is(err, domain.ErrForbidden) && errors.Is(err, domain.ErrConflict) {
+				bLosers.Add(1)
+				return
+			}
+			t.Errorf("unexpected barrier Register error: %v", err)
+		}(i)
+	}
+	bWG.Wait()
+	if bWins.Load() != 1 || bLosers.Load() != int32(len(barrierReplicas)-1) {
+		t.Fatalf("SECURITY FAILURE (L1 barrier): expected 1 admin winner and %d losers, got wins=%d losers=%d",
+			len(barrierReplicas)-1, bWins.Load(), bLosers.Load())
+	}
+
+	// 1b. Multi-replica race under RegistrationModeFirstUser: 12 concurrent requests across 4 independent AuthService replicas!
+	replicas, sharedRepo := newReplicas(RegistrationModeFirstUser, 4)
+	const workers = 12
+	var (
+		wins   atomic.Int32
+		losers atomic.Int32
+		wg     sync.WaitGroup
+	)
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			svc := replicas[idx%len(replicas)]
+			res, err := svc.Register(ctx, RegisterInput{
+				Email:    fmt.Sprintf("pod-user-%d@lan.local", idx),
+				Name:     fmt.Sprintf("Pod User %d", idx),
+				Password: "StrongPassword123!",
+			})
+			if err == nil {
+				if res.User.Role != domain.RoleAdmin {
+					t.Errorf("winner got role %q, want admin", res.User.Role)
+				}
+				wins.Add(1)
+				return
+			}
+			if errors.Is(err, domain.ErrRegistrationClosed) {
+				losers.Add(1)
+				return
+			}
+			t.Errorf("unexpected multi-replica Register error: %v", err)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if wins.Load() != 1 || losers.Load() != workers-1 {
+		t.Fatalf("SECURITY FAILURE (L1 first-user): expected 1 admin winner and %d losers, got wins=%d losers=%d",
+			workers-1, wins.Load(), losers.Load())
+	}
+	if cnt, _ := sharedRepo.CountUsers(ctx); cnt != 1 {
+		t.Fatalf("expected CountUsers == 1, got %d", cnt)
+	}
+
+	// 2. Multi-replica race under RegistrationModeOpen: 8 concurrent requests across 4 replicas -> 1 admin + 7 members (NEVER 2 admins!).
+	openReplicas, openRepo := newReplicas(RegistrationModeOpen, 4)
+	const openWorkers = 8
+	var (
+		adminCount  atomic.Int32
+		memberCount atomic.Int32
+		wgOpen      sync.WaitGroup
+	)
+	startOpen := make(chan struct{})
+	for i := 0; i < openWorkers; i++ {
+		wgOpen.Add(1)
+		go func(idx int) {
+			defer wgOpen.Done()
+			<-startOpen
+			svc := openReplicas[idx%len(openReplicas)]
+			res, err := svc.Register(ctx, RegisterInput{
+				Email:    fmt.Sprintf("open-user-%d@lan.local", idx),
+				Name:     fmt.Sprintf("Open User %d", idx),
+				Password: "StrongPassword123!",
+			})
+			if err != nil {
+				t.Errorf("unexpected Register error in open mode: %v", err)
+				return
+			}
+			switch res.User.Role {
+			case domain.RoleAdmin:
+				adminCount.Add(1)
+			case domain.RoleMember:
+				memberCount.Add(1)
+			default:
+				t.Errorf("unexpected role %q", res.User.Role)
+			}
+		}(i)
+	}
+	close(startOpen)
+	wgOpen.Wait()
+
+	if adminCount.Load() != 1 || memberCount.Load() != openWorkers-1 {
+		t.Fatalf("SECURITY FAILURE (L1 open mode): expected 1 admin and %d members, got admins=%d members=%d",
+			openWorkers-1, adminCount.Load(), memberCount.Load())
+	}
+	allOpen, _ := openRepo.ListUsers(ctx)
+	if len(allOpen) != openWorkers {
+		t.Fatalf("expected %d total users, got %d", openWorkers, len(allOpen))
+	}
+
+	// 3. Multi-replica BootstrapAdmin race across 4 replicas on an empty DB -> 1 created, 3 idempotent no-ops.
+	bootReplicas, bootRepo := newReplicas(RegistrationModeFirstUser, 4)
+	var (
+		bootCreated atomic.Int32
+		bootNoop    atomic.Int32
+		wgBoot      sync.WaitGroup
+	)
+	startBoot := make(chan struct{})
+	for i := 0; i < len(bootReplicas); i++ {
+		wgBoot.Add(1)
+		go func(idx int) {
+			defer wgBoot.Done()
+			<-startBoot
+			u, created, err := bootReplicas[idx].BootstrapAdmin(ctx, "bootstrap@lan.local", "StrongPassword123!")
+			if err != nil {
+				t.Errorf("BootstrapAdmin error: %v", err)
+				return
+			}
+			if created && u != nil && u.Role == domain.RoleAdmin {
+				bootCreated.Add(1)
+			} else if !created && u == nil {
+				bootNoop.Add(1)
+			} else {
+				t.Errorf("unexpected BootstrapAdmin result: u=%+v created=%v", u, created)
+			}
+		}(i)
+	}
+	close(startBoot)
+	wgBoot.Wait()
+	if bootCreated.Load() != 1 || bootNoop.Load() != int32(len(bootReplicas)-1) {
+		t.Fatalf("expected 1 BootstrapAdmin winner and %d no-ops, got created=%d noop=%d",
+			len(bootReplicas)-1, bootCreated.Load(), bootNoop.Load())
+	}
+	if cnt, _ := bootRepo.CountUsers(ctx); cnt != 1 {
+		t.Fatalf("expected 1 bootstrapped admin user, got %d", cnt)
+	}
+}

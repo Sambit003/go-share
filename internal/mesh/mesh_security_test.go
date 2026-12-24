@@ -978,3 +978,226 @@ func TestP0PairingUX_FreshHTTPSNodesPairOnCustomPortWithoutPort8080AndEnforcePin
 		t.Fatal("expected Node A's Root CA PEM to be pinned on Node B")
 	}
 }
+
+func TestM1_AcceptPairingEnforcesExpectedRootCAFPPreHandshake(t *testing.T) {
+	defer SetAllowLoopbackPeersForTest(true)()
+	ctx := context.Background()
+
+	signerA, _ := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	signerB, _ := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	signerMITM, _ := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+
+	mgrA, err := tlsutil.NewManager(tlsutil.ManagerOptions{
+		CertsDir:   t.TempDir(),
+		NodeID:     signerA.KeyID(),
+		Hostnames:  []string{"node-a.local"},
+		IPs:        []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		PQCProfile: crypto.ProfileHybrid,
+	})
+	if err != nil {
+		t.Fatalf("tlsutil.NewManager A: %v", err)
+	}
+	mgrMITM, err := tlsutil.NewManager(tlsutil.ManagerOptions{
+		CertsDir:   t.TempDir(),
+		NodeID:     signerMITM.KeyID(),
+		Hostnames:  []string{"mitm.local"},
+		IPs:        []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		PQCProfile: crypto.ProfileHybrid,
+	})
+	if err != nil {
+		t.Fatalf("tlsutil.NewManager MITM: %v", err)
+	}
+
+	storeA := memory.NewStore()
+	storeB := memory.NewStore()
+
+	var pairA *PairingService
+	var httpsURLA string
+	muxA := http.NewServeMux()
+	muxA.HandleFunc("/api/v1/mesh/self", func(w http.ResponseWriter, r *http.Request) {
+		info := pairA.registry.Self()
+		att, err := SignCAAttestation(signerA, info.NodeID, mgrA.CACertPEM(), pairA.Now())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		info.CAAttestation = att
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(info)
+	})
+	muxA.HandleFunc("/api/v1/mesh/pair/complete", func(w http.ResponseWriter, r *http.Request) {
+		var req PairingCompleteRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		resp, err := pairA.CompletePairing(r.Context(), req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+	httpsURLA = startHTTPSNodeTestServer(t, mgrA, muxA)
+
+	regA := NewPeerRegistry(BuildLocalNodeInfo(signerA, "Node-A", "node-a", []string{httpsURLA}, true), nil)
+	pairA, err = NewPairingService(ctx, regA, storeA.TrustedPeers(), signerA, mgrA.CACertPEM())
+	if err != nil {
+		t.Fatalf("NewPairingService A: %v", err)
+	}
+	offer, err := pairA.StartPairing(ctx, 300)
+	if err != nil {
+		t.Fatalf("StartPairing A: %v", err)
+	}
+	if offer.RootCAFingerprint256 == "" {
+		t.Fatal("expected non-empty RootCAFingerprint256 on TLS node offer")
+	}
+
+	regB := NewPeerRegistry(BuildLocalNodeInfo(signerB, "Node-B", "node-b", []string{"https://127.0.0.1:19444"}, true), nil)
+	pairB, err := NewPairingService(ctx, regB, storeB.TrustedPeers(), signerB, nil)
+	if err != nil {
+		t.Fatalf("NewPairingService B: %v", err)
+	}
+	pairB.SetCABootstrapPort("1")
+
+	// (a) Cleartext http:// peerURL MUST be rejected upfront with *domain.ValidationError and 0 requests sent!
+	var cleartextHits atomic.Int32
+	cleartextSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cleartextHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer cleartextSrv.Close()
+
+	for _, rawHTTP := range []string{cleartextSrv.URL, strings.Replace(cleartextSrv.URL, "http://", "HTTP://", 1)} {
+		_, httpErr := pairB.AcceptPairing(ctx, AcceptPairingInput{
+			PeerURL:          rawHTTP,
+			Code:             offer.Code,
+			ExpectedRootCAFP: offer.RootCAFingerprint256,
+		})
+		var valErr *domain.ValidationError
+		if !errors.As(httpErr, &valErr) || !errors.Is(httpErr, domain.ErrValidation) {
+			t.Fatalf("expected *domain.ValidationError for cleartext URL %q with ExpectedRootCAFP, got %T (%v)", rawHTTP, httpErr, httpErr)
+		}
+	}
+	if hits := cleartextHits.Load(); hits != 0 {
+		t.Fatalf("SECURITY FAILURE (M1a): cleartext HTTP server received %d request(s) when ExpectedRootCAFP was set!", hits)
+	}
+
+	// Short/degenerate ExpectedRootCAFP (e.g. ":::") must also fail upfront with *domain.ValidationError and 0 requests.
+	for _, badFP := range []string{":::", "deadbeef"} {
+		_, badErr := pairB.AcceptPairing(ctx, AcceptPairingInput{
+			PeerURL:          httpsURLA,
+			Code:             offer.Code,
+			ExpectedRootCAFP: badFP,
+		})
+		var valErr *domain.ValidationError
+		if !errors.As(badErr, &valErr) {
+			t.Fatalf("expected *domain.ValidationError for malformed ExpectedRootCAFP %q, got %v", badFP, badErr)
+		}
+	}
+
+	// (b) Mismatched-CA HTTPS MITM server MUST NEVER receive /api/v1/mesh/pair/complete or the 6-digit code!
+	var (
+		mitmPairCompleteHits atomic.Int32
+		mitmCodeLeaked       atomic.Bool
+		mitmServeMode        atomic.Int32 // 0 = serve MITM CA, 1 = 404 bootstrap endpoints
+	)
+	muxMITM := http.NewServeMux()
+	inspectForCode := func(r *http.Request) {
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if strings.Contains(string(body), offer.Code) || strings.Contains(r.URL.RawQuery, offer.Code) {
+			mitmCodeLeaked.Store(true)
+		}
+	}
+	muxMITM.HandleFunc("/api/v1/mesh/self", func(w http.ResponseWriter, r *http.Request) {
+		inspectForCode(r)
+		if mitmServeMode.Load() == 1 {
+			http.NotFound(w, r)
+			return
+		}
+		att, _ := SignCAAttestation(signerMITM, signerMITM.KeyID(), mgrMITM.CACertPEM(), time.Now().UTC())
+		info := BuildLocalNodeInfo(signerMITM, "MITM-Node", "mitm", nil, true)
+		info.CAAttestation = att
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(info)
+	})
+	muxMITM.HandleFunc("/ca.crt", func(w http.ResponseWriter, r *http.Request) {
+		inspectForCode(r)
+		if mitmServeMode.Load() == 1 {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-pem-file")
+		_, _ = w.Write(mgrMITM.CACertPEM())
+	})
+	muxMITM.HandleFunc("/api/v1/mesh/pair/complete", func(w http.ResponseWriter, r *http.Request) {
+		mitmPairCompleteHits.Add(1)
+		inspectForCode(r)
+		http.Error(w, "captured", http.StatusUnauthorized)
+	})
+	httpsURLMITM := startHTTPSNodeTestServer(t, mgrMITM, muxMITM)
+
+	// Subcase b1: MITM serves its own mismatched Root CA.
+	mitmServeMode.Store(0)
+	_, mitmErr1 := pairB.AcceptPairing(ctx, AcceptPairingInput{
+		PeerURL:          httpsURLMITM,
+		Code:             offer.Code,
+		ExpectedRootCAFP: offer.RootCAFingerprint256,
+	})
+	var valErr1 *domain.ValidationError
+	if !errors.As(mitmErr1, &valErr1) {
+		t.Fatalf("expected *domain.ValidationError on mismatched MITM Root CA, got %v", mitmErr1)
+	}
+	if mitmPairCompleteHits.Load() != 0 || mitmCodeLeaked.Load() {
+		t.Fatalf("SECURITY FAILURE (M1b-1): MITM server received pairing code! pairHits=%d codeLeaked=%v",
+			mitmPairCompleteHits.Load(), mitmCodeLeaked.Load())
+	}
+
+	// Subcase b2: MITM 404s all CA bootstrap endpoints hoping client falls back to doPairRequest(nil).
+	mitmServeMode.Store(1)
+	_, mitmErr2 := pairB.AcceptPairing(ctx, AcceptPairingInput{
+		PeerURL:          httpsURLMITM,
+		Code:             offer.Code,
+		ExpectedRootCAFP: offer.RootCAFingerprint256,
+	})
+	var valErr2 *domain.ValidationError
+	if !errors.As(mitmErr2, &valErr2) {
+		t.Fatalf("expected *domain.ValidationError when CA bootstrap fails with ExpectedRootCAFP set, got %v", mitmErr2)
+	}
+	if mitmPairCompleteHits.Load() != 0 || mitmCodeLeaked.Load() {
+		t.Fatalf("SECURITY FAILURE (M1b-2): MITM server received pairing code when bootstrap failed! pairHits=%d codeLeaked=%v",
+			mitmPairCompleteHits.Load(), mitmCodeLeaked.Load())
+	}
+
+	// Subcase b3: 2-legged relay MITM replays Node A's REAL ca.crt on plain HTTP bootstrap while terminating TLS with mgrMITM.
+	_, relayBootstrapPort := startHTTPRedirectBootstrapServer(t, httpsURLMITM, mgrA.CACertPEM())
+	pairB.SetCABootstrapPort(relayBootstrapPort)
+	_, mitmErr3 := pairB.AcceptPairing(ctx, AcceptPairingInput{
+		PeerURL:          httpsURLMITM,
+		Code:             offer.Code,
+		ExpectedRootCAFP: offer.RootCAFingerprint256,
+	})
+	var valErr3 *domain.ValidationError
+	if !errors.As(mitmErr3, &valErr3) {
+		t.Fatalf("expected *domain.ValidationError on 2-legged relay MITM TLS mismatch, got %v", mitmErr3)
+	}
+	if mitmPairCompleteHits.Load() != 0 || mitmCodeLeaked.Load() {
+		t.Fatalf("SECURITY FAILURE (M1b-3): 2-legged relay MITM received pairing code! pairHits=%d codeLeaked=%v",
+			mitmPairCompleteHits.Load(), mitmCodeLeaked.Load())
+	}
+
+	// Finally, Node A's offer.Code is completely unconsumed and pairs cleanly against the real Node A HTTPS endpoint!
+	pairB.SetCABootstrapPort("1")
+	paired, err := pairB.AcceptPairing(ctx, AcceptPairingInput{
+		PeerURL:          httpsURLA,
+		Code:             offer.Code,
+		ExpectedRootCAFP: offer.RootCAFingerprint256,
+	})
+	if err != nil {
+		t.Fatalf("legitimate AcceptPairing with matching ExpectedRootCAFP failed: %v", err)
+	}
+	if paired.NodeID != signerA.KeyID() {
+		t.Fatalf("paired.NodeID = %q, want %q", paired.NodeID, signerA.KeyID())
+	}
+}

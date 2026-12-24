@@ -812,3 +812,291 @@ func TestF10_And_F11_SensitiveNoStoreHeadersAndHostSpoofingRejection(t *testing.
 		t.Fatalf("SECURITY FAILURE (F-11): Guest Funnel X-Share-URL=%q, want https://vault.tail9999.ts.net/s/%s", gotURL, link2.Token)
 	}
 }
+
+func TestM2_LogoutRevokesBearerAccessRefreshCookiePairedSessionAndDevice(t *testing.T) {
+	for _, alg := range []string{auth.AlgHS256, auth.AlgMLDSA87} {
+		t.Run(alg, func(t *testing.T) {
+			env := newTestEnvWithJWTAlg(t, 0, 0, alg)
+			client := env.server.Client()
+
+			// 1. Register web user and log in via X-GoShare-Client: web -> receives Bearer access_token + HttpOnly goshare_refresh & goshare_access cookies.
+			userID, _, _ := env.registerUser(t, "m2-logout@lan.local", "LogoutUser", "StrongPassword123!")
+
+			loginBody, _ := json.Marshal(map[string]string{
+				"email":    "m2-logout@lan.local",
+				"password": "StrongPassword123!",
+			})
+			loginReq, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/auth/login", bytes.NewReader(loginBody))
+			loginReq.Header.Set("Content-Type", "application/json")
+			loginReq.Header.Set("X-GoShare-Client", "web")
+			loginResp, err := client.Do(loginReq)
+			if err != nil {
+				t.Fatalf("login: %v", err)
+			}
+			var loginOut struct {
+				Tokens struct {
+					AccessToken string `json:"access_token"`
+				} `json:"tokens"`
+			}
+			if err := json.NewDecoder(loginResp.Body).Decode(&loginOut); err != nil {
+				t.Fatalf("decode login: %v", err)
+			}
+			var refreshCookies, accessCookies []*http.Cookie
+			var rawRefreshBuilder strings.Builder
+			for _, c := range loginResp.Cookies() {
+				if (c.Name == "goshare_refresh" || strings.HasPrefix(c.Name, "goshare_refresh.")) && c.MaxAge > 0 {
+					refreshCookies = append(refreshCookies, c)
+					rawRefreshBuilder.WriteString(c.Value)
+				}
+				if (c.Name == "goshare_access" || strings.HasPrefix(c.Name, "goshare_access.")) && c.MaxAge > 0 {
+					accessCookies = append(accessCookies, c)
+				}
+			}
+			loginResp.Body.Close()
+
+			accessTok := loginOut.Tokens.AccessToken
+			refreshTok := rawRefreshBuilder.String()
+			if accessTok == "" || len(refreshCookies) == 0 || refreshTok == "" {
+				t.Fatalf("expected non-empty access_token and goshare_refresh cookie(s), got access=%d refreshCookies=%d", len(accessTok), len(refreshCookies))
+			}
+
+			// Call POST /api/v1/auth/logout with Authorization: Bearer <access> + Cookie: goshare_refresh=<refresh>
+			// (note: browsers do NOT send goshare_access here because its Path is /api/v1/events).
+			logoutReq, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/auth/logout", nil)
+			logoutReq.Header.Set("Authorization", "Bearer "+accessTok)
+			for _, c := range refreshCookies {
+				logoutReq.AddCookie(c)
+			}
+			logoutResp, err := client.Do(logoutReq)
+			if err != nil {
+				t.Fatalf("POST /auth/logout: %v", err)
+			}
+			logoutResp.Body.Close()
+			if logoutResp.StatusCode != http.StatusNoContent {
+				t.Fatalf("logout status = %d, want 204", logoutResp.StatusCode)
+			}
+
+			// Subsequent request using the Bearer access_token MUST fail immediately with 401!
+			meResp := env.doJSON(t, http.MethodGet, "/api/v1/auth/me", accessTok, nil, nil)
+			meResp.Body.Close()
+			if meResp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("SECURITY FAILURE (M2): logged-out Bearer access_token accepted on /auth/me (status=%d)", meResp.StatusCode)
+			}
+
+			// Subsequent SSE request using old goshare_access cookies MUST fail immediately with 401!
+			sseReq, _ := http.NewRequest(http.MethodGet, env.server.URL+"/api/v1/events", nil)
+			for _, c := range accessCookies {
+				sseReq.AddCookie(c)
+			}
+			sseResp, err := client.Do(sseReq)
+			if err != nil {
+				t.Fatalf("GET /events: %v", err)
+			}
+			sseResp.Body.Close()
+			if sseResp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("SECURITY FAILURE (M2): logged-out goshare_access cookie accepted on /events (status=%d)", sseResp.StatusCode)
+			}
+
+			// Subsequent refresh using EITHER Cookie: goshare_refresh OR JSON body MUST fail immediately with 401!
+			cookieRefReq, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/auth/refresh", nil)
+			for _, c := range refreshCookies {
+				cookieRefReq.AddCookie(c)
+			}
+			cookieRefResp, err := client.Do(cookieRefReq)
+			if err != nil {
+				t.Fatalf("POST /auth/refresh (cookie): %v", err)
+			}
+			cookieRefResp.Body.Close()
+			if cookieRefResp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("SECURITY FAILURE (M2): logged-out goshare_refresh cookie accepted on /auth/refresh (status=%d)", cookieRefResp.StatusCode)
+			}
+
+			bodyRefResp := env.doJSON(t, http.MethodPost, "/api/v1/auth/refresh", "", map[string]string{
+				"refresh_token": refreshTok,
+			}, nil)
+			bodyRefResp.Body.Close()
+			if bodyRefResp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("SECURITY FAILURE (M2): logged-out refresh_token JSON accepted on /auth/refresh (status=%d)", bodyRefResp.StatusCode)
+			}
+
+			// 2. Defense-in-depth: reload-then-logout WITHOUT Authorization: Bearer header (Cookie: goshare_refresh ONLY)
+			// must ALSO immediately revoke the active 15m access_token minted in that session (even across refresh rotations)!
+			loginReq2, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/auth/login", bytes.NewReader(loginBody))
+			loginReq2.Header.Set("Content-Type", "application/json")
+			loginReq2.Header.Set("X-GoShare-Client", "web")
+			loginResp2, err := client.Do(loginReq2)
+			if err != nil {
+				t.Fatalf("login2: %v", err)
+			}
+			var refCookies2 []*http.Cookie
+			for _, c := range loginResp2.Cookies() {
+				if (c.Name == "goshare_refresh" || strings.HasPrefix(c.Name, "goshare_refresh.")) && c.MaxAge > 0 {
+					refCookies2 = append(refCookies2, c)
+				}
+			}
+			loginResp2.Body.Close()
+
+			// Rotate once via /auth/refresh to verify SessionID continuity.
+			rotReq, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/auth/refresh", nil)
+			rotReq.Header.Set("X-GoShare-Client", "web")
+			for _, c := range refCookies2 {
+				rotReq.AddCookie(c)
+			}
+			rotResp, err := client.Do(rotReq)
+			if err != nil {
+				t.Fatalf("refresh2: %v", err)
+			}
+			var rotOut struct {
+				Tokens struct {
+					AccessToken string `json:"access_token"`
+				} `json:"tokens"`
+			}
+			_ = json.NewDecoder(rotResp.Body).Decode(&rotOut)
+			var rotRefCookies []*http.Cookie
+			for _, c := range rotResp.Cookies() {
+				if (c.Name == "goshare_refresh" || strings.HasPrefix(c.Name, "goshare_refresh.")) && c.MaxAge > 0 {
+					rotRefCookies = append(rotRefCookies, c)
+				}
+			}
+			rotResp.Body.Close()
+
+			// Logout with ONLY Cookie: goshare_refresh (zero Authorization header).
+			cookieOnlyLogout, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/auth/logout", nil)
+			for _, c := range rotRefCookies {
+				cookieOnlyLogout.AddCookie(c)
+			}
+			cookieOnlyResp, err := client.Do(cookieOnlyLogout)
+			if err != nil {
+				t.Fatalf("cookie-only logout: %v", err)
+			}
+			cookieOnlyResp.Body.Close()
+
+			meAfterCookieOnly := env.doJSON(t, http.MethodGet, "/api/v1/auth/me", rotOut.Tokens.AccessToken, nil, nil)
+			meAfterCookieOnly.Body.Close()
+			if meAfterCookieOnly.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("SECURITY FAILURE (M2 defense-in-depth): access_token survived cookie-only logout (status=%d)", meAfterCookieOnly.StatusCode)
+			}
+
+			// 3. Device-bound mobile QR session logout revokes access token, refresh cookie, AND device session!
+			_ = userID
+			freshLogin := env.doJSON(t, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+				"email":    "m2-logout@lan.local",
+				"password": "StrongPassword123!",
+			}, nil)
+			var freshOut struct {
+				Tokens struct {
+					AccessToken string `json:"access_token"`
+				} `json:"tokens"`
+			}
+			_ = json.NewDecoder(freshLogin.Body).Decode(&freshOut)
+			freshLogin.Body.Close()
+
+			qrResp := env.doJSON(t, http.MethodPost, "/api/v1/auth/mobile-qr", freshOut.Tokens.AccessToken, map[string]any{}, nil)
+			var qrOut struct {
+				ClaimURL string `json:"claim_url"`
+			}
+			_ = json.NewDecoder(qrResp.Body).Decode(&qrOut)
+			qrResp.Body.Close()
+			handoffTok := strings.SplitN(qrOut.ClaimURL, "#t=", 2)[1]
+
+			claimResp := env.doJSON(t, http.MethodPost, "/api/v1/auth/mobile-claim", "", map[string]string{
+				"token":       handoffTok,
+				"device_id":   "m2-ipad-device",
+				"device_name": "iPad Pro",
+				"platform":    "ios",
+			}, nil)
+			var claimOut struct {
+				AccessToken string `json:"access_token"`
+			}
+			_ = json.NewDecoder(claimResp.Body).Decode(&claimOut)
+			var devRefreshCookies []*http.Cookie
+			var devRefreshRaw strings.Builder
+			for _, c := range claimResp.Cookies() {
+				if (c.Name == "goshare_refresh" || strings.HasPrefix(c.Name, "goshare_refresh.")) && c.MaxAge > 0 {
+					devRefreshCookies = append(devRefreshCookies, c)
+					devRefreshRaw.WriteString(c.Value)
+				}
+			}
+			claimResp.Body.Close()
+
+			devLogoutReq, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/auth/logout", nil)
+			devLogoutReq.Header.Set("Authorization", "Bearer "+claimOut.AccessToken)
+			for _, c := range devRefreshCookies {
+				devLogoutReq.AddCookie(c)
+			}
+			devLogoutResp, err := client.Do(devLogoutReq)
+			if err != nil {
+				t.Fatalf("device logout: %v", err)
+			}
+			devLogoutResp.Body.Close()
+
+			devMe := env.doJSON(t, http.MethodGet, "/api/v1/auth/me", claimOut.AccessToken, nil, nil)
+			devMe.Body.Close()
+			if devMe.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("expected 401 for revoked device access token, got %d", devMe.StatusCode)
+			}
+			devRef := env.doJSON(t, http.MethodPost, "/api/v1/auth/refresh", "", map[string]string{
+				"refresh_token": devRefreshRaw.String(),
+			}, nil)
+			devRef.Body.Close()
+			if devRef.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("expected 401 for revoked device refresh token, got %d", devRef.StatusCode)
+			}
+		})
+	}
+
+	// 4. Direct white-box TokenManager assertion verifying BOTH access & refresh JTIs + SessionID + UserDevice are explicitly recorded!
+	mem := memory.NewStore()
+	localStore, _ := storage.NewLocalStorage(t.TempDir())
+	tokens, err := auth.NewTokenManager(bytes.Repeat([]byte("m"), 32), "go-share-m2-jti", 15*time.Minute, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	hasher := crypto.NewPasswordHasher(1000)
+	authSvc := service.NewAuthService(mem.Users(), hasher, tokens)
+	envCipher, _ := crypto.NewEnvelopeCipher(bytes.Repeat([]byte{0x22}, 32), 1000)
+	fileSvc := service.NewFileService(mem.Files(), mem.Shares(), localStore, envCipher)
+	handler := httpapi.NewHandler(httpapi.Dependencies{
+		Tokens:       tokens,
+		AuthService:  authSvc,
+		FileService:  fileSvc,
+		DBHealth:     mem,
+		Storage:      localStore,
+		AllowedCIDRs: lan.DefaultPrivateCIDRs(),
+	})
+
+	reg, err := authSvc.Register(t.Context(), service.RegisterInput{
+		Email: "whitebox@lan.local", Name: "Whitebox", Password: "StrongPassword123!",
+	})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	devRes, err := authSvc.IssueTokensForUser(t.Context(), reg.User.ID, "phone-dev-99")
+	if err != nil {
+		t.Fatalf("IssueTokensForUser: %v", err)
+	}
+	accC, _ := tokens.Verify(devRes.Tokens.AccessToken, auth.TokenTypeAccess)
+	refC, _ := tokens.Verify(devRes.Tokens.RefreshToken, auth.TokenTypeRefresh)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	req.RemoteAddr = "192.168.1.40:50000"
+	req.Header.Set("Authorization", "Bearer "+devRes.Tokens.AccessToken)
+	req.AddCookie(&http.Cookie{Name: "goshare_refresh", Value: devRes.Tokens.RefreshToken})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("logout code = %d, want 204", rec.Code)
+	}
+	if !tokens.IsTokenRevoked(accC.TokenID) {
+		t.Fatal("SECURITY FAILURE (M2): access_token jti was not explicitly revoked in TokenManager")
+	}
+	if !tokens.IsTokenRevoked(refC.TokenID) {
+		t.Fatal("SECURITY FAILURE (M2): goshare_refresh cookie jti was not explicitly revoked in TokenManager")
+	}
+	if !tokens.IsSessionRevoked(accC.SessionID) {
+		t.Fatal("SECURITY FAILURE (M2): session sid was not revoked in TokenManager")
+	}
+	if !tokens.IsUserDeviceRevoked(reg.User.ID, "phone-dev-99") {
+		t.Fatal("SECURITY FAILURE (M2): (userID, deviceID) was not revoked in TokenManager")
+	}
+}
