@@ -37,6 +37,7 @@ import {
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { BrandWordmark } from "@/components/brand-logo";
+import { FolderKindIcon } from "@/components/folder-icon";
 import { NearbyDevicesStrip } from "@/components/nearby-devices-strip";
 import { useAuth, useSecurityUX, useSSE } from "@/components/providers";
 import { Badge } from "@/components/ui/badge";
@@ -54,6 +55,7 @@ import {
   DropSession,
   LocalSendStatus,
 } from "@/lib/api";
+import { formatFolderDisplay } from "@/lib/folder-labels";
 import { downloadBlobSafely, safeCopyText } from "@/lib/preview";
 import { extractDroppedFiles } from "@/lib/uploader";
 import { cn, formatBytes, formatDateTime } from "@/lib/utils";
@@ -1272,18 +1274,29 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
               <div className="max-h-72 divide-y divide-border/60 overflow-y-auto overscroll-contain rounded-xl border border-border/80 bg-card">
                 {queue.map((item) => {
                   const pct = item.total > 0 ? Math.min(100, Math.round((item.loaded / item.total) * 100)) : 100;
-                  const fullPath = item.folderPath ? `${item.folderPath}/${item.file.name}` : item.file.name;
+                  const folderDisplay = item.folderPath ? formatFolderDisplay(item.folderPath) : null;
                   const speedText = item.speedBps > 0 ? ` · ${formatBytes(Math.round(item.speedBps))}/s` : "";
                   const etaText = item.etaSeconds ? ` · ${formatEta(item.etaSeconds)}` : "";
                   return (
                     <div key={item.id} className="gs-bar-enter space-y-1.5 px-3.5 py-2.5 text-xs">
                       <div className="flex items-center justify-between gap-2">
-                        <span
-                          className="min-w-0 truncate font-medium text-foreground"
-                          title={fullPath}
-                        >
-                          {truncateFilenameMiddle(fullPath, 38)}
-                        </span>
+                        <div className="min-w-0 flex-1">
+                          <span
+                            className="block min-w-0 truncate font-medium text-foreground"
+                            title={item.file.name}
+                          >
+                            {truncateFilenameMiddle(item.file.name, 38)}
+                          </span>
+                          {folderDisplay?.label && (
+                            <span
+                              className="mt-0.5 inline-flex max-w-full items-center gap-1 text-[11px] text-muted-foreground"
+                              title={folderDisplay.label}
+                            >
+                              <FolderKindIcon kind={folderDisplay.kind} className="opacity-75" />
+                              <span className="truncate">{folderDisplay.label}</span>
+                            </span>
+                          )}
+                        </div>
                         <div className="flex shrink-0 items-center gap-1">
                           {item.status === "done" && <CheckCircle2 className="h-4 w-4 text-emerald-500" />}
                           {(item.status === "error" || item.status === "cancelled") && (
@@ -1491,7 +1504,11 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
         >
           <SlidersHorizontal className="h-3.5 w-3.5" />
           <span className="truncate">
-            Options ({maxFiles || "50"} files · {inboxLabel.trim() || "/Quick Drop"})
+            Options ({maxFiles || "50"} files ·{" "}
+            {inboxLabel.trim()
+              ? formatFolderDisplay(`Quick Drop/${inboxLabel.trim()}`).label
+              : "Quick Drop"}
+            )
           </span>
           <ChevronDown
             className={cn("h-3.5 w-3.5 transition-transform duration-150", showHostOptions && "rotate-180")}
@@ -1599,14 +1616,22 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                 )}
               </div>
 
-              {createdSession.folder_path && (
-                <p
-                  className="w-full min-w-0 max-w-full truncate text-left font-mono text-[11px] text-muted-foreground"
-                  title={`/${createdSession.folder_path}`}
-                >
-                  /{createdSession.folder_path}
-                </p>
-              )}
+              {createdSession.folder_path && (() => {
+                const fd = formatFolderDisplay(createdSession.folder_path);
+                if (!fd.label) return null;
+                return (
+                  <p
+                    className={cn(
+                      "flex w-full min-w-0 max-w-full items-center gap-1.5 text-left text-[11px] text-muted-foreground",
+                      privacyMode && "select-none blur-[4px]"
+                    )}
+                    title={privacyMode ? undefined : fd.label}
+                  >
+                    <FolderKindIcon kind={fd.kind} className="opacity-75" />
+                    <span className="truncate">{fd.label}</span>
+                  </p>
+                );
+              })()}
 
               {createdScope.kind === "public" && (
                 <p className="w-full text-left text-[11px] leading-relaxed text-muted-foreground">
@@ -1847,13 +1872,29 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                             {s.uploaded}/{s.max_files} files
                           </span>
                         </div>
-                        <p
-                          className="min-w-0 max-w-full truncate text-[11px] text-muted-foreground tabular-nums"
-                          title={s.folder_path ? `/${s.folder_path}` : undefined}
-                        >
-                          {s.folder_path ? `/${s.folder_path} · ` : ""}
-                          Expires {formatDateTime(s.expires_at)}
-                        </p>
+                        {(() => {
+                          const fd = s.folder_path ? formatFolderDisplay(s.folder_path) : null;
+                          return (
+                            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
+                              {fd?.label && (
+                                <>
+                                  <span
+                                    className={cn(
+                                      "inline-flex max-w-[200px] items-center gap-1",
+                                      privacyMode && "select-none blur-[4px]"
+                                    )}
+                                    title={privacyMode ? undefined : fd.label}
+                                  >
+                                    <FolderKindIcon kind={fd.kind} className="opacity-75" />
+                                    <span className="truncate">{fd.label}</span>
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                </>
+                              )}
+                              <span className="truncate">Expires {formatDateTime(s.expires_at)}</span>
+                            </div>
+                          );
+                        })()}
                       </div>
                       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                         {sessionPin && (

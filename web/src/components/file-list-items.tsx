@@ -21,6 +21,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { FileThumbnail } from "@/components/file-thumbnail";
+import { FolderKindIcon } from "@/components/folder-icon";
 import { MiddleTruncate } from "@/components/middle-truncate";
 import { Button } from "@/components/ui/button";
 import {
@@ -33,6 +34,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { TableCell, TableRow } from "@/components/ui/table";
 import type { FileRecord, NodeInfo } from "@/lib/api";
+import { formatFolderDisplay } from "@/lib/folder-labels";
 import { detectPreviewKind } from "@/lib/preview";
 import { cn, formatBytes, formatDateTime } from "@/lib/utils";
 
@@ -194,6 +196,7 @@ export const FileGridCard = React.memo(function FileGridCard({
   onVersionsOpen,
   onEvictLocal,
   onMoveToTrash,
+  onSelectFolder,
 }: FileItemProps) {
   const reps = file.replicas && file.replicas.length > 0 ? file.replicas : file.origin_node_id ? [file.origin_node_id] : [];
   const isLocal = !selfId || reps.includes(selfId);
@@ -206,6 +209,7 @@ export const FileGridCard = React.memo(function FileGridCard({
   const kind = detectPreviewKind(file);
   const canStream =
     (kind === "video" || kind === "audio") && (file.encryption_mode === "managed" || file.encryption_mode === "none");
+  const folderDisplay = file.folder_path ? formatFolderDisplay(file.folder_path) : null;
 
   return (
     <div
@@ -266,6 +270,20 @@ export const FileGridCard = React.memo(function FileGridCard({
             <span className="truncate">{formatBytes(file.size)}</span>
             <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", isLocal ? "bg-emerald-500" : "bg-muted-foreground/50")} />
           </p>
+          {folderDisplay?.label && (
+            <button
+              type="button"
+              onClick={() => onSelectFolder(file.folder_path || "")}
+              title={privacyMode ? undefined : folderDisplay.label}
+              className={cn(
+                "mt-1 inline-flex max-w-full items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground",
+                privacyMode && "select-none blur-[4px]"
+              )}
+            >
+              <FolderKindIcon kind={folderDisplay.kind} className="opacity-75" />
+              <span className="truncate">{folderDisplay.label}</span>
+            </button>
+          )}
         </div>
         <FileRowMenu
           file={file}
@@ -323,6 +341,7 @@ export const FileTableRow = React.memo(function FileTableRow({
   const kind = detectPreviewKind(file);
   const canStream =
     (kind === "video" || kind === "audio") && (file.encryption_mode === "managed" || file.encryption_mode === "none");
+  const folderDisplay = file.folder_path ? formatFolderDisplay(file.folder_path) : null;
   const locationLabel =
     isLocal && reps.length > 1
       ? `This Node +${reps.length - 1}`
@@ -374,14 +393,18 @@ export const FileTableRow = React.memo(function FileTableRow({
               )}
             </button>
             <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
-              {file.folder_path && (
+              {folderDisplay?.label && (
                 <button
                   type="button"
                   onClick={() => onSelectFolder(file.folder_path || "")}
-                  className={cn("max-w-[140px] truncate hover:text-foreground hover:underline", privacyMode && "select-none blur-[4px]")}
-                  title={privacyMode ? undefined : `/${file.folder_path}`}
+                  className={cn(
+                    "inline-flex max-w-[200px] items-center gap-1 transition-colors hover:text-foreground hover:underline sm:max-w-[280px]",
+                    privacyMode && "select-none blur-[4px]"
+                  )}
+                  title={privacyMode ? undefined : folderDisplay.label}
                 >
-                  /{file.folder_path}
+                  <FolderKindIcon kind={folderDisplay.kind} className="opacity-75" />
+                  <span className="truncate">{folderDisplay.label}</span>
                 </button>
               )}
               <span className="shrink-0 font-mono tabular-nums sm:hidden">{formatBytes(file.size)}</span>

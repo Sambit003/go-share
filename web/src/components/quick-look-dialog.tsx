@@ -15,7 +15,9 @@ import {
   Share2,
 } from "lucide-react";
 import { toast } from "sonner";
+import { FolderKindIcon } from "@/components/folder-icon";
 import { MiddleTruncate } from "@/components/middle-truncate";
+import { useSecurityUX } from "@/components/providers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -27,8 +29,9 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { api, apiFetch, FileRecord } from "@/lib/api";
+import { formatFolderDisplay } from "@/lib/folder-labels";
 import { detectPreviewKind, isSafeHTTPURL, isSafeRelativePath, safeCopyText } from "@/lib/preview";
-import { formatBytes, formatDateTime } from "@/lib/utils";
+import { cn, formatBytes, formatDateTime } from "@/lib/utils";
 
 export { detectPreviewKind } from "@/lib/preview";
 
@@ -51,6 +54,7 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
   onDownload,
   onShare,
 }: QuickLookDialogProps) {
+  const { privacyMode } = useSecurityUX();
   const file = index >= 0 && index < files.length ? files[index] : null;
   const [passphrase, setPassphrase] = React.useState("");
   const [blobURL, setBlobURL] = React.useState("");
@@ -241,22 +245,41 @@ export const QuickLookDialog = React.memo(function QuickLookDialog({
 
   if (!file) return null;
 
+  const folderDisplay = file.folder_path ? formatFolderDisplay(file.folder_path) : null;
+
   return (
     <Dialog open={isOpen} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="fixed inset-0 left-0 top-0 flex h-[100dvh] max-h-[100dvh] w-full max-w-none translate-x-0 translate-y-0 flex-col gap-3 rounded-none border-0 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] pt-[calc(0.75rem+env(safe-area-inset-top,0px))] sm:inset-auto sm:left-1/2 sm:top-1/2 sm:h-auto sm:max-h-[90dvh] sm:w-[calc(100%-2rem)] sm:max-w-4xl sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-xl sm:border sm:p-5">
         <DialogHeader className="min-w-0 shrink-0 pr-10">
           <div className="flex min-w-0 items-center gap-2">
-            <DialogTitle className="min-w-0 flex-1 py-0.5 text-base sm:text-lg" title={file.name}>
-              <MiddleTruncate text={file.name} tailLength={14} />
+            <DialogTitle className="min-w-0 flex-1 py-0.5 text-base sm:text-lg" title={privacyMode ? undefined : file.name}>
+              <MiddleTruncate text={file.name} tailLength={14} className={cn(privacyMode && "select-none blur-[5px]")} />
             </DialogTitle>
             <Badge variant={file.encryption_mode === "none" ? "secondary" : "default"} className="shrink-0">
               {file.encryption_mode !== "none" && <Lock className="h-3 w-3" />}
               {file.encryption_mode}
             </Badge>
           </div>
-          <DialogDescription className="break-words text-xs tabular-nums sm:text-sm">
-            {formatBytes(file.size)} · {file.content_type || "application/octet-stream"} · Modified{" "}
-            {formatDateTime(file.updated_at)}
+          <DialogDescription className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 break-words text-xs tabular-nums sm:text-sm">
+            {folderDisplay?.label && (
+              <>
+                <span
+                  className={cn(
+                    "inline-flex max-w-[220px] items-center gap-1 text-foreground/80",
+                    privacyMode && "select-none blur-[4px]"
+                  )}
+                  title={privacyMode ? undefined : folderDisplay.label}
+                >
+                  <FolderKindIcon kind={folderDisplay.kind} className="opacity-75" />
+                  <span className="truncate">{folderDisplay.label}</span>
+                </span>
+                <span aria-hidden="true">·</span>
+              </>
+            )}
+            <span>
+              {formatBytes(file.size)} · {file.content_type || "application/octet-stream"} · Modified{" "}
+              {formatDateTime(file.updated_at)}
+            </span>
           </DialogDescription>
         </DialogHeader>
 

@@ -14,11 +14,13 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
+import { FolderKindIcon } from "@/components/folder-icon";
 import { MiddleTruncate } from "@/components/middle-truncate";
 import { useAuth, useSecurityUX, useUploads } from "@/components/providers";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
+import { formatFolderDisplay } from "@/lib/folder-labels";
 import { safeCopyText } from "@/lib/preview";
 import type { QueuedUploadItem } from "@/lib/uploader";
 import { cn, formatBytes } from "@/lib/utils";
@@ -54,7 +56,7 @@ const UploadRow = React.memo(function UploadRow({
       ? Math.min(100, Math.round((item.offset / item.totalSize) * 1000) / 10)
       : 100;
   const displayPct = Math.round(pct);
-  const fullDisplayName = item.folderPath ? `${item.folderPath}/${item.fileName}` : item.fileName;
+  const folderDisplay = item.folderPath ? formatFolderDisplay(item.folderPath) : null;
 
   const linkTooltip =
     item.encryptionMode === "passphrase"
@@ -67,25 +69,42 @@ const UploadRow = React.memo(function UploadRow({
         <div className="min-w-0 flex-1">
           <div className="text-xs font-medium text-foreground">
             <MiddleTruncate
-              text={fullDisplayName}
+              text={item.fileName}
               tailLength={14}
               className={cn(privacyMode && "select-none blur-[4px]")}
-              title={privacyMode ? undefined : fullDisplayName}
+              title={privacyMode ? undefined : item.fileName}
             />
           </div>
-          <p className="truncate text-[11px] text-muted-foreground tabular-nums">
-            {item.status === "completed" && `Encrypted · ${formatBytes(item.totalSize)}`}
-            {item.status === "uploading" &&
-              (item.speedBps > 0
-                ? `${displayPct}% · ${formatBytes(item.offset)} / ${formatBytes(item.totalSize)} · ${formatBytes(item.speedBps)}/s`
-                : `${displayPct}% · ${formatBytes(item.offset)} / ${formatBytes(item.totalSize)} · Starting…`)}
-            {item.status === "queued" && `Queued · ${formatBytes(item.totalSize)}`}
-            {item.status === "paused" && `Paused at ${displayPct}%`}
-            {item.status === "cancelled" && "Cancelled"}
-            {item.status === "error" && (
-              <span className="text-destructive">{item.error || "Upload failed"}</span>
+          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
+            {folderDisplay?.label && (
+              <>
+                <span
+                  className={cn(
+                    "inline-flex max-w-[130px] shrink-0 items-center gap-1",
+                    privacyMode && "select-none blur-[4px]"
+                  )}
+                  title={privacyMode ? undefined : folderDisplay.label}
+                >
+                  <FolderKindIcon kind={folderDisplay.kind} className="opacity-75" />
+                  <span className="truncate">{folderDisplay.label}</span>
+                </span>
+                <span aria-hidden="true" className="shrink-0">·</span>
+              </>
             )}
-          </p>
+            <span className="min-w-0 truncate">
+              {item.status === "completed" && `Encrypted · ${formatBytes(item.totalSize)}`}
+              {item.status === "uploading" &&
+                (item.speedBps > 0
+                  ? `${displayPct}% · ${formatBytes(item.offset)} / ${formatBytes(item.totalSize)} · ${formatBytes(item.speedBps)}/s`
+                  : `${displayPct}% · ${formatBytes(item.offset)} / ${formatBytes(item.totalSize)} · Starting…`)}
+              {item.status === "queued" && `Queued · ${formatBytes(item.totalSize)}`}
+              {item.status === "paused" && `Paused at ${displayPct}%`}
+              {item.status === "cancelled" && "Cancelled"}
+              {item.status === "error" && (
+                <span className="text-destructive">{item.error || "Upload failed"}</span>
+              )}
+            </span>
+          </div>
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
           {item.status === "completed" && item.result?.id && (

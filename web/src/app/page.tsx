@@ -35,6 +35,7 @@ import {
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { FileGridCard, FileTableRow, FileTypeIcon } from "@/components/file-list-items";
+import { FolderKindIcon } from "@/components/folder-icon";
 import { MiddleTruncate } from "@/components/middle-truncate";
 import { DiscoveryStatusPill, NearbyDevicesStrip } from "@/components/nearby-devices-strip";
 import { useAuth, useDevices, useMesh, useSecurityUX, useSSE, useUploadActions } from "@/components/providers";
@@ -65,6 +66,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api, apiFetch, EncryptionMode, FileRecord, SyncPolicy } from "@/lib/api";
+import { formatFolderDisplay, formatFolderName } from "@/lib/folder-labels";
 import { downloadBlobSafely, safeCopyText } from "@/lib/preview";
 import { extractDroppedFiles } from "@/lib/uploader";
 import { cn, formatBytes, formatDateTime } from "@/lib/utils";
@@ -864,6 +866,7 @@ function FilesWorkspace() {
     if (folderSegments.length <= 3) {
       return folderSegments.map((seg, idx) => ({
         seg,
+        idx,
         target: folderSegments.slice(0, idx + 1).join("/"),
         last: idx === folderSegments.length - 1,
       }));
@@ -873,6 +876,7 @@ function FilesWorkspace() {
       const idx = startIdx + offset;
       return {
         seg,
+        idx,
         target: folderSegments.slice(0, idx + 1).join("/"),
         last: idx === folderSegments.length - 1,
       };
@@ -885,7 +889,9 @@ function FilesWorkspace() {
     return trashFiles.filter(
       (f) =>
         f.name.toLowerCase().includes(q) ||
-        (f.folder_path && f.folder_path.toLowerCase().includes(q))
+        (f.folder_path &&
+          (f.folder_path.toLowerCase().includes(q) ||
+            formatFolderDisplay(f.folder_path).label.toLowerCase().includes(q)))
     );
   }, [trashFiles, debouncedQuery]);
 
@@ -982,9 +988,15 @@ function FilesWorkspace() {
         <div data-state="open" className="glass-chrome gs-overlay fixed inset-0 z-40 flex items-center justify-center p-4 sm:p-6 lg:left-56">
           <div className="gs-bar-enter flex w-full max-w-md flex-col items-center rounded-2xl border border-dashed border-foreground/35 bg-card/90 p-8 text-center shadow-2xl sm:p-10">
             <UploadCloud className="h-10 w-10 text-foreground" />
-            <div className="mt-4 flex max-w-full items-center gap-1 text-base font-semibold tracking-tight">
-              <span className="shrink-0">Drop to upload into /</span>
-              <MiddleTruncate text={folder || "root"} tailLength={14} />
+            <div className="mt-4 flex max-w-full items-center gap-1.5 text-base font-semibold tracking-tight">
+              {folder ? (
+                <>
+                  <span className="shrink-0">Drop to upload into</span>
+                  <MiddleTruncate text={formatFolderDisplay(folder).label} tailLength={16} />
+                </>
+              ) : (
+                <span>Drop to upload to Vault</span>
+              )}
             </div>
             <p className="mt-1.5 inline-flex items-center gap-1.5 text-xs text-muted-foreground">
               <Lock className="h-3 w-3 shrink-0" />
@@ -1211,11 +1223,13 @@ function FilesWorkspace() {
                         <DropdownMenuLabel>Parent Folders</DropdownMenuLabel>
                         {collapsedAncestors.map((seg, idx) => {
                           const target = folderSegments.slice(0, idx + 1).join("/");
+                          const displayName = idx === 0 ? formatFolderName(seg) : seg;
+                          const segKind = idx === 0 ? formatFolderDisplay(seg).kind : "folder";
                           return (
                             <DropdownMenuItem key={target} onClick={() => setFolder(target)}>
-                              <Folder className="h-3.5 w-3.5 text-muted-foreground" />
+                              <FolderKindIcon kind={segKind} className="h-3.5 w-3.5 text-muted-foreground" />
                               <span className={cn("max-w-[200px] truncate", privacyMode && "select-none blur-[4px]")}>
-                                {seg}
+                                {displayName}
                               </span>
                             </DropdownMenuItem>
                           );
@@ -1225,23 +1239,30 @@ function FilesWorkspace() {
                   </>
                 )}
 
-                {visibleTrailSegments.map(({ seg, target, last }) => (
-                  <React.Fragment key={target}>
-                    <ChevronRight className="h-3 w-3 shrink-0 opacity-50" />
-                    <button
-                      type="button"
-                      onClick={() => setFolder(target)}
-                      className={cn(
-                        "min-h-[36px] max-w-[120px] truncate rounded px-1.5 py-1 transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary active:scale-[0.97] sm:min-h-0 sm:max-w-[160px]",
-                        last ? "font-medium text-foreground" : "hover:text-foreground",
-                        privacyMode && "select-none blur-[4px]"
-                      )}
-                      title={privacyMode ? undefined : seg}
-                    >
-                      {seg}
-                    </button>
-                  </React.Fragment>
-                ))}
+                {visibleTrailSegments.map(({ seg, idx, target, last }) => {
+                  const displayName = idx === 0 ? formatFolderName(seg) : seg;
+                  const segKind = idx === 0 ? formatFolderDisplay(seg).kind : "folder";
+                  return (
+                    <React.Fragment key={target}>
+                      <ChevronRight className="h-3 w-3 shrink-0 opacity-50" />
+                      <button
+                        type="button"
+                        onClick={() => setFolder(target)}
+                        className={cn(
+                          "inline-flex min-h-[36px] max-w-[150px] items-center gap-1 rounded px-1.5 py-1 transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary active:scale-[0.97] sm:min-h-0 sm:max-w-[200px]",
+                          last ? "font-medium text-foreground" : "hover:text-foreground",
+                          privacyMode && "select-none blur-[4px]"
+                        )}
+                        title={privacyMode ? undefined : displayName}
+                      >
+                        {idx === 0 && segKind !== "folder" && (
+                          <FolderKindIcon kind={segKind} className="opacity-75" />
+                        )}
+                        <span className="truncate">{displayName}</span>
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
               </nav>
             )}
           </div>
@@ -1515,35 +1536,52 @@ function FilesWorkspace() {
                 </HoldButton>
               </div>
               <div className="divide-y divide-border/50">
-                {filteredTrashFiles.map((f) => (
-                  <div key={f.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-                    <div className="flex min-w-0 flex-1 items-center gap-3">
-                      <FileTypeIcon file={f} />
-                      <div className="min-w-0 flex-1">
-                        <div className={cn("text-sm font-medium text-foreground", privacyMode && "select-none blur-[5px]")}>
-                          <MiddleTruncate text={f.name} tailLength={14} title={privacyMode ? undefined : f.name} />
+                {filteredTrashFiles.map((f) => {
+                  const folderDisplay = f.folder_path ? formatFolderDisplay(f.folder_path) : null;
+                  return (
+                    <div key={f.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
+                        <FileTypeIcon file={f} />
+                        <div className="min-w-0 flex-1">
+                          <div className={cn("text-sm font-medium text-foreground", privacyMode && "select-none blur-[5px]")}>
+                            <MiddleTruncate text={f.name} tailLength={14} title={privacyMode ? undefined : f.name} />
+                          </div>
+                          <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+                            {folderDisplay?.label && (
+                              <span
+                                className={cn(
+                                  "inline-flex max-w-[180px] items-center gap-1",
+                                  privacyMode && "select-none blur-[4px]"
+                                )}
+                                title={privacyMode ? undefined : folderDisplay.label}
+                              >
+                                <FolderKindIcon kind={folderDisplay.kind} className="opacity-75" />
+                                <span className="truncate">{folderDisplay.label}</span>
+                              </span>
+                            )}
+                            <span className="truncate font-mono tabular-nums">
+                              {formatBytes(f.size)}
+                              {f.deleted_at ? ` · Trashed ${formatDateTime(f.deleted_at)}` : ""}
+                            </span>
+                          </div>
                         </div>
-                        <p className="truncate font-mono text-[11px] text-muted-foreground tabular-nums">
-                          {formatBytes(f.size)}
-                          {f.deleted_at ? ` · Trashed ${formatDateTime(f.deleted_at)}` : ""}
-                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button variant="outline" size="sm" className="h-9 sm:h-8" onClick={() => handleRestoreFromTrash(f)}>
+                          <RotateCcw className="h-3.5 w-3.5" /> Restore
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-9 text-destructive hover:text-destructive sm:h-8"
+                          onClick={() => setDeleteTarget(f)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" /> Delete Forever
+                        </Button>
                       </div>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button variant="outline" size="sm" className="h-9 sm:h-8" onClick={() => handleRestoreFromTrash(f)}>
-                        <RotateCcw className="h-3.5 w-3.5" /> Restore
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="h-9 text-destructive hover:text-destructive sm:h-8"
-                        onClick={() => setDeleteTarget(f)}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" /> Delete Forever
-                      </Button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )

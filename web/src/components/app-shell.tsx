@@ -49,6 +49,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, FileRecord, StorageSummary } from "@/lib/api";
+import { formatFolderDisplay } from "@/lib/folder-labels";
 import { isSafeHTTPURL } from "@/lib/preview";
 import { cn, formatBytes } from "@/lib/utils";
 
@@ -522,13 +523,14 @@ const CommandPalette = React.memo(function CommandPalette({
 
     if (!privacyMode) {
       for (const f of recentFiles) {
-        const full = f.folder_path ? `${f.folder_path}/${f.name}` : f.name;
-        if (!q || full.toLowerCase().includes(q)) {
+        const folderLabel = f.folder_path ? formatFolderDisplay(f.folder_path).label : "";
+        const searchable = f.folder_path ? `${f.folder_path}/${f.name} ${folderLabel}` : f.name;
+        if (!q || searchable.toLowerCase().includes(q)) {
           items.push({
             id: `file:${f.id}`,
             group: "Files",
             label: f.name,
-            meta: `${f.folder_path ? `${f.folder_path} · ` : ""}${formatBytes(f.size)}`,
+            meta: `${folderLabel ? `${folderLabel} · ` : ""}${formatBytes(f.size)}`,
             icon: <FileText className="h-4 w-4 text-muted-foreground" />,
             run: () => router.push(f.folder_path ? `/?folder=${encodeURIComponent(f.folder_path)}` : "/"),
           });

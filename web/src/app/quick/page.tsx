@@ -510,7 +510,7 @@ export default function QuickDropStandalonePage() {
                 <UploadCloud className="h-7 w-7 text-foreground" />
                 <p className="mt-2.5 text-sm font-medium text-foreground">Select Photos or Files</p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Drop multiple files here — saved encrypted into host&apos;s /Quick Drop
+                  Drop multiple files here — saved encrypted into host&apos;s Quick Drop
                 </p>
               </div>
 
@@ -681,7 +681,7 @@ export default function QuickDropStandalonePage() {
 
               <div className="flex items-center justify-center gap-1.5 text-[11px] text-muted-foreground">
                 <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
-                <span>Strictly scoped to /Quick Drop · zero access to private vault</span>
+                <span>Strictly scoped to Quick Drop · zero access to private vault</span>
               </div>
             </div>
           )}

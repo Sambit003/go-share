@@ -757,7 +757,7 @@ export function NearbyDevicesStrip({
               fileName: file.name,
               folderPath:
                 dev.kind === "client_device"
-                  ? "Beamed"
+                  ? "Sent to Devices"
                   : dev.kind === "localsend_device"
                   ? "LocalSend Outbox"
                   : "",

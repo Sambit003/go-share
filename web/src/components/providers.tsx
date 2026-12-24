@@ -24,6 +24,7 @@ import {
   User,
 } from "@/lib/api";
 import { filterAndSortOtherDevices, parseDeviceEventPayload } from "@/lib/devices";
+import { formatFolderDisplay } from "@/lib/folder-labels";
 import { downloadBlobSafely, isSafeHTTPURL, isSafeRelativePath, safeCopyText } from "@/lib/preview";
 import { SSEMessage, SSEStatus, useEventStream } from "@/lib/sse";
 import { QueuedUploadItem, runResumableUpload } from "@/lib/uploader";
@@ -849,14 +850,19 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
             typeof msg.data?.sender_alias === "string" && msg.data.sender_alias
               ? msg.data.sender_alias
               : "LocalSend device";
-          const folder =
+          const rawFolder =
             typeof msg.data?.folder_path === "string" && msg.data.folder_path
               ? msg.data.folder_path
               : "LocalSend Inbox";
+          const folderDisplay = formatFolderDisplay(rawFolder);
+          const isDefaultLocalSend =
+            rawFolder.trim().replace(/^\/+|\/+$/g, "").toLowerCase() === "localsend inbox";
           toast.success(
             privacyModeRef.current
               ? `Received ${count} LocalSend file${count === 1 ? "" : "s"} (hidden)`
-              : `Received ${count} file${count === 1 ? "" : "s"} from ${sender} → ${folder}`
+              : isDefaultLocalSend
+              ? `Received ${count} file${count === 1 ? "" : "s"} from ${sender} via LocalSend`
+              : `Received ${count} file${count === 1 ? "" : "s"} from ${sender} → ${folderDisplay.label}`
           );
         }
         return;

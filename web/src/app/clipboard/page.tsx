@@ -1114,7 +1114,7 @@ function ClipboardWorkspace() {
           description: "Saved from LAN Clipboard",
           syncPolicy: "local",
         });
-        toast.success(`Saving "${file.name}" to Vault (/clipboard)`);
+        toast.success(`Saving "${file.name}" to Vault (Clipboard)`);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "Could not save to Vault");
       }

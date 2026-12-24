@@ -11,6 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { api, EncryptionMode, SyncPolicy } from "@/lib/api";
+import { formatFolderDisplay } from "@/lib/folder-labels";
 import { formatBytes } from "@/lib/utils";
 
 interface PhotoBackupDialogProps {
@@ -245,7 +246,7 @@ export function PhotoBackupDialog({
       }
     );
     toast.success(
-      `Backing up ${newFiles.length} new item${newFiles.length === 1 ? "" : "s"} to "${cleanFolder}" (${skippedCount} already backed up)`
+      `Backing up ${newFiles.length} new item${newFiles.length === 1 ? "" : "s"} to "${formatFolderDisplay(cleanFolder).label}" (${skippedCount} already backed up)`
     );
     setNewFiles([]);
     setSkippedCount(0);
