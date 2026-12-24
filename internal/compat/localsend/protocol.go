@@ -65,6 +65,21 @@ const (
 
 	// maxDiscoveredPeers bounds the in-memory peer table against LAN flood DoS.
 	maxDiscoveredPeers = 256
+
+	// MaxActiveSessions caps the total concurrent pending + accepted LocalSend sessions globally.
+	MaxActiveSessions = 32
+
+	// MaxPendingSessionsPerIP caps concurrent ask-first pending approval waits per sender IP.
+	MaxPendingSessionsPerIP = 2
+
+	// MaxActiveSessionsPerIP caps total concurrent pending + accepted sessions per sender IP.
+	MaxActiveSessionsPerIP = 8
+
+	// prepareUploadRateLimitPerMin caps prepare-upload session creations per sender IP per minute.
+	prepareUploadRateLimitPerMin = 20
+
+	// prepareUploadRateWindow is the rolling window for per-IP prepare-upload rate limiting.
+	prepareUploadRateWindow = time.Minute
 )
 
 var (
@@ -129,17 +144,13 @@ type DiscoveredPeer struct {
 	LastSeenAt  time.Time `json:"last_seen_at"`
 }
 
-// URL returns the peer's base HTTP(S) URL.
+// URL returns the peer's base HTTPS URL.
 func (p DiscoveredPeer) URL() string {
-	proto := strings.ToLower(strings.TrimSpace(p.Protocol))
-	if proto != "http" {
-		proto = "https"
-	}
 	port := p.Port
 	if port <= 0 {
 		port = DefaultPort
 	}
-	return fmt.Sprintf("%s://%s", proto, net.JoinHostPort(p.IP, strconv.Itoa(port)))
+	return fmt.Sprintf("https://%s", net.JoinHostPort(p.IP, strconv.Itoa(port)))
 }
 
 // Status is the admin-facing runtime status snapshot for GET/PATCH /api/v1/system/compat/localsend.
@@ -202,6 +213,20 @@ func NormalizeFingerprint(fp string) string {
 	s = strings.ReplaceAll(s, ":", "")
 	s = strings.ReplaceAll(s, " ", "")
 	return s
+}
+
+// isValidSHA256Hex reports whether s is a canonical 64-character lowercase hex SHA-256 digest.
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 // IsPureLANAddr reports whether addr belongs strictly to pure-LAN private prefixes

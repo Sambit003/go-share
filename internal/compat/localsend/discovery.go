@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/netip"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +25,7 @@ type Discovery struct {
 	logger         *slog.Logger
 	peerTTL        time.Duration
 	disableUDP     bool
+	allowLoopback  bool
 
 	now func() time.Time
 
@@ -49,6 +49,7 @@ type discoveryOptions struct {
 	MulticastAddr  string
 	Port           int
 	DisableUDP     bool
+	AllowLoopback  bool
 	PeerTTL        time.Duration
 	SelfProvider   func(announce bool) Announcement
 	OnPeersChanged func(count int)
@@ -81,6 +82,7 @@ func newDiscovery(opts discoveryOptions) (*Discovery, error) {
 		logger:         opts.Logger,
 		peerTTL:        ttl,
 		disableUDP:     opts.DisableUDP,
+		allowLoopback:  opts.AllowLoopback,
 		now:            time.Now,
 		injectedConn:   opts.InjectedConn,
 		injectedTarget: opts.InjectedTarget,
@@ -224,6 +226,9 @@ func (d *Discovery) RecordPeer(ip string, ann Announcement) bool {
 	if !ok || !IsPureLANAddr(addr) {
 		return false
 	}
+	if addr.IsLoopback() && !d.allowLoopback {
+		return false
+	}
 	alias := strings.TrimSpace(ann.Alias)
 	if alias == "" {
 		return false
@@ -233,6 +238,9 @@ func (d *Discovery) RecordPeer(ip string, ann Announcement) bool {
 	}
 
 	normFP := NormalizeFingerprint(ann.Fingerprint)
+	if !isValidSHA256Hex(normFP) {
+		return false
+	}
 	if d.selfProvider != nil {
 		selfFP := NormalizeFingerprint(d.selfProvider(false).Fingerprint)
 		if selfFP != "" && normFP == selfFP {
@@ -248,8 +256,11 @@ func (d *Discovery) RecordPeer(ip string, ann Announcement) bool {
 		return false
 	}
 	proto := strings.ToLower(strings.TrimSpace(ann.Protocol))
-	if proto != "http" {
+	if proto == "" {
 		proto = "https"
+	}
+	if proto != "https" {
+		return false
 	}
 	version := strings.TrimSpace(ann.Version)
 	if version == "" {
@@ -257,9 +268,8 @@ func (d *Discovery) RecordPeer(ip string, ann Announcement) bool {
 	}
 
 	peerID := normFP
-	if peerID == "" {
-		peerID = net.JoinHostPort(addr.String(), strconv.Itoa(port))
-	}
+	now := d.now().UTC()
+	cutoff := now.Add(-d.peerTTL)
 
 	peer := DiscoveredPeer{
 		ID:          peerID,
@@ -272,7 +282,7 @@ func (d *Discovery) RecordPeer(ip string, ann Announcement) bool {
 		Port:        port,
 		Protocol:    proto,
 		Download:    ann.Download,
-		LastSeenAt:  d.now().UTC(),
+		LastSeenAt:  now,
 	}
 
 	changed := false
@@ -296,8 +306,14 @@ func (d *Discovery) RecordPeer(ip string, ann Announcement) bool {
 			}
 		}
 		changed = true
+	} else if !existing.LastSeenAt.After(cutoff) {
+		changed = true
+	} else if existing.IP != peer.IP {
+		// Prevent an unverified multicast/register packet from a different IP from
+		// hijacking an active peer's fingerprint entry.
+		d.peersMu.Unlock()
+		return false
 	} else if existing.Alias != peer.Alias ||
-		existing.IP != peer.IP ||
 		existing.Port != peer.Port ||
 		existing.Protocol != peer.Protocol ||
 		existing.DeviceModel != peer.DeviceModel ||
@@ -470,7 +486,7 @@ func (d *Discovery) readLoop(ctx context.Context, conn net.PacketConn) {
 
 func (d *Discovery) handlePacket(data []byte, src net.Addr) {
 	srcAddr, ok := parseDirectPeerAddr(src.String())
-	if !ok || !IsPureLANAddr(srcAddr) {
+	if !ok || !IsPureLANAddr(srcAddr) || (srcAddr.IsLoopback() && !d.allowLoopback) {
 		return
 	}
 	var ann Announcement

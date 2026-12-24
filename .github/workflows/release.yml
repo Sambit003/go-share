@@ -377,19 +377,16 @@ jobs:
             exit 0
           fi
           chmod 0755 staging/linux_amd64/go-share
-          printf '%s' "${RELEASE_SIGNING_KEY_JSON}" > /tmp/release-mldsa87.key
-          chmod 600 /tmp/release-mldsa87.key
-          staging/linux_amd64/go-share sign-file --file dist/SHA384SUMS.txt --key /tmp/release-mldsa87.key --out dist/SHA384SUMS.manifest.json
-          rm -f /tmp/release-mldsa87.key
+          KEY_FILE="${RUNNER_TEMP}/release-mldsa87.key"
+          trap 'rm -f "${KEY_FILE}"' EXIT
+          (umask 077 && printf '%s' "${RELEASE_SIGNING_KEY_JSON}" > "${KEY_FILE}")
+          staging/linux_amd64/go-share sign-file --file dist/SHA384SUMS.txt --key "${KEY_FILE}" --out dist/SHA384SUMS.manifest.json
 
       - name: Generate SLSA Build Provenance Attestations
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            dist/*.tar.gz
-            dist/*.zip
-            dist/SHA256SUMS.txt
-            dist/SHA384SUMS.txt
+            dist/*
 
       - name: Upload checksums artifact for package managers
         uses: actions/upload-artifact@v4

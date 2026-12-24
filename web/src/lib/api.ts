@@ -886,8 +886,7 @@ export const api = {
     let resp = await doSend();
     let data = await resp.json().catch(() => ({}));
     // Only refresh-and-retry on Go-Share JWT auth failure, never on remote LocalSend 401 PIN required.
-    const errText = `${String(data.code || "")} ${String(data.error || "")}`.toLowerCase();
-    if (resp.status === 401 && !errText.includes("pin")) {
+    if (resp.status === 401 && data?.code !== "pin_required") {
       const ok = await tryRefreshTokens();
       if (ok) {
         resp = await doSend();

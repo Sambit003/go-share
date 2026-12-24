@@ -325,10 +325,10 @@ main() {
   tar -xzf "${ARCHIVE_PATH}" -C "${EXTRACT_DIR}"
 
   BIN_SRC="${EXTRACT_DIR}/go-share_${VERSION}_${OS}_${ARCH}/go-share"
-  if [ ! -f "${BIN_SRC}" ]; then
+  if [ ! -f "${BIN_SRC}" ] || [ -L "${BIN_SRC}" ]; then
     BIN_SRC="$(find "${EXTRACT_DIR}" -maxdepth 3 -type f -name "go-share" | head -n 1 || true)"
   fi
-  if [ -z "${BIN_SRC}" ] || [ ! -f "${BIN_SRC}" ]; then
+  if [ -z "${BIN_SRC}" ] || [ ! -f "${BIN_SRC}" ] || [ -L "${BIN_SRC}" ]; then
     die "extracted archive ${ARCHIVE_NAME} did not contain a go-share binary"
   fi
 

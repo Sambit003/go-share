@@ -1,17 +1,19 @@
 # syntax=docker/dockerfile:1
 
-FROM node:22-alpine AS web-builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run typecheck && npm run build
 
-FROM golang:1.27-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
 WORKDIR /src
 
 RUN apk add --no-cache ca-certificates git
 
+ARG TARGETOS=linux
+ARG TARGETARCH
 ARG VERSION=dev
 ARG COMMIT=none
 ARG BUILD_DATE=unknown
@@ -27,11 +29,11 @@ RUN set -eu; \
         *" postgres "*) \
           go get "github.com/jackc/pgx/v5/stdlib@${PGX_VERSION}" ;; \
       esac; \
-      CGO_ENABLED=0 GOOS=linux go build -tags "${BUILD_TAGS}" -trimpath \
+      CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -tags "${BUILD_TAGS}" -trimpath \
         -ldflags="-s -w -X go-share/internal/buildinfo.Version=${VERSION} -X go-share/internal/buildinfo.Commit=${COMMIT} -X go-share/internal/buildinfo.Date=${BUILD_DATE}" \
         -o /out/go-share ./cmd/server; \
     else \
-      CGO_ENABLED=0 GOOS=linux go build -trimpath \
+      CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath \
         -ldflags="-s -w -X go-share/internal/buildinfo.Version=${VERSION} -X go-share/internal/buildinfo.Commit=${COMMIT} -X go-share/internal/buildinfo.Date=${BUILD_DATE}" \
         -o /out/go-share ./cmd/server; \
     fi

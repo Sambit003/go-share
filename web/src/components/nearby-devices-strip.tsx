@@ -547,7 +547,7 @@ export function NearbyDevicesStrip({
           await api.sendToLocalSendPeer(dev.id, fileId, currentPin);
           return { sent: true, pinUsed: currentPin };
         } catch (err) {
-          const isPinRequired = err instanceof APIError && err.status === 401;
+          const isPinRequired = err instanceof APIError && err.code === "pin_required";
           if (!isPinRequired) throw err;
           const entered = await requestLocalSendPin(
             dev.name,

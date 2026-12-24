@@ -20,9 +20,9 @@ import (
 	"go-share/internal/domain"
 )
 
-// SendFile streams a single file to a discovered pure-LAN LocalSend v2.x peer using
-// prepare-upload -> upload. When peer.Fingerprint is non-empty over HTTPS, the peer's
-// leaf TLS certificate SHA-256 fingerprint is verified strictly (safe pinning).
+// SendFile streams a single file to a discovered pure-LAN LocalSend v2.x peer over HTTPS
+// using prepare-upload -> upload. The peer's leaf TLS certificate SHA-256 fingerprint is
+// strictly required and verified (safe pinning).
 func SendFile(ctx context.Context, peer DiscoveredPeer, fileMeta FileMetadata, reader io.Reader, pin string) error {
 	self := Announcement{
 		Alias:       "Go-Share",
@@ -56,8 +56,13 @@ func SendFileWithInfo(ctx context.Context, selfInfo Announcement, peer Discovere
 	if proto == "" {
 		proto = "https"
 	}
-	if proto != "https" && proto != "http" {
-		return fmt.Errorf("unsupported LocalSend peer protocol %q", peer.Protocol)
+	if proto != "https" {
+		return fmt.Errorf("unsupported LocalSend peer protocol %q (only https is permitted)", peer.Protocol)
+	}
+
+	expectedFP := NormalizeFingerprint(peer.Fingerprint)
+	if !isValidSHA256Hex(expectedFP) {
+		return fmt.Errorf("%w: peer fingerprint must be a valid 64-char SHA-256 hex digest", ErrFingerprintMismatch)
 	}
 
 	cleanName := SanitizeFileName(fileMeta.FileName)
@@ -80,8 +85,8 @@ func SendFileWithInfo(ctx context.Context, selfInfo Announcement, peer Discovere
 	fileMeta.FileName = cleanName
 	fileMeta.FileType = fileType
 
-	baseURL := fmt.Sprintf("%s://%s", proto, net.JoinHostPort(peerAddr.String(), fmt.Sprintf("%d", peer.Port)))
-	client := newPeerHTTPClient(proto, peer.Fingerprint)
+	baseURL := fmt.Sprintf("https://%s", net.JoinHostPort(peerAddr.String(), fmt.Sprintf("%d", peer.Port)))
+	client := newPeerHTTPClient(proto, expectedFP)
 	defer client.CloseIdleConnections()
 
 	// Step 1: POST /api/localsend/v2/prepare-upload
@@ -185,18 +190,16 @@ func newPeerHTTPClient(protocol, expectedFingerprint string) *http.Client {
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 65 * time.Second, // Accommodates 60s peer approval prompt on prepare-upload.
 		ExpectContinueTimeout: 1 * time.Second,
-	}
-	if protocol == "https" {
-		tr.TLSClientConfig = &tls.Config{
+		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
-			// LocalSend peers use self-signed certificates verified by SHA-256 fingerprint pinning below.
+			// LocalSend peers use self-signed certificates verified strictly by SHA-256 fingerprint pinning below.
 			InsecureSkipVerify: true, //nolint:gosec
 			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 				if len(rawCerts) == 0 {
 					return errors.New("localsend peer presented no TLS certificate")
 				}
-				if expectedNorm == "" {
-					return nil
+				if !isValidSHA256Hex(expectedNorm) {
+					return fmt.Errorf("%w: invalid or missing expected TLS certificate fingerprint", ErrFingerprintMismatch)
 				}
 				sum := sha256.Sum256(rawCerts[0])
 				got := hex.EncodeToString(sum[:])
@@ -205,7 +208,7 @@ func newPeerHTTPClient(protocol, expectedFingerprint string) *http.Client {
 				}
 				return nil
 			},
-		}
+		},
 	}
 	return &http.Client{
 		Transport: tr,

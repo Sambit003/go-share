@@ -2,6 +2,7 @@ package localsend
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
@@ -989,5 +990,392 @@ func TestUDPMulticastDiscoveryAnnounceRespondExpiryAndLANFilter(t *testing.T) {
 	}
 	if disc.Count() != 0 {
 		t.Fatalf("expected 0 peers after expiry sweep, got %d", disc.Count())
+	}
+}
+
+func TestH1OutboundTLSPinningHTTPSOnlyAntiOverwriteAndLoopbackSSRF(t *testing.T) {
+	fx := newTestFixture(t)
+	receiver := newTestBridge(t, fx, BridgeConfig{
+		Alias:      "Pinned Receiver",
+		AutoAccept: true,
+	})
+	validFP := receiver.Fingerprint()
+
+	// 1. Outbound SendFile & newPeerHTTPClient MUST reject empty/invalid fingerprint with ErrFingerprintMismatch
+	//    and MUST reject cleartext http downgrade.
+	content := []byte("confidential vault bytes")
+	meta := FileMetadata{ID: "f1", FileName: "secret.txt", Size: int64(len(content)), FileType: "text/plain"}
+	basePeer := DiscoveredPeer{
+		ID:          validFP,
+		Alias:       "Pinned Receiver",
+		Version:     ProtocolVersion,
+		Fingerprint: validFP,
+		IP:          "127.0.0.1",
+		Port:        receiver.BoundPort(),
+		Protocol:    "https",
+	}
+
+	for _, badFP := range []string{"", "   ", "deadbeef", strings.Repeat("g", 64), strings.Repeat("a", 63)} {
+		p := basePeer
+		p.Fingerprint = badFP
+		err := SendFile(t.Context(), p, meta, bytes.NewReader(content), "")
+		if !errors.Is(err, ErrFingerprintMismatch) {
+			t.Fatalf("SendFile with bad fingerprint %q: expected ErrFingerprintMismatch, got %v", badFP, err)
+		}
+	}
+
+	// Verify newPeerHTTPClient VerifyPeerCertificate itself refuses empty/invalid expectedNorm!
+	unpinnedClient := newPeerHTTPClient("https", "")
+	defer unpinnedClient.CloseIdleConnections()
+	if _, err := unpinnedClient.Get("https://" + receiver.ListenAddrs()[0] + "/api/localsend/v2/info"); !errors.Is(err, ErrFingerprintMismatch) {
+		t.Fatalf("newPeerHTTPClient with empty fingerprint: expected ErrFingerprintMismatch, got %v", err)
+	}
+	shortFPClient := newPeerHTTPClient("https", "abcd")
+	defer shortFPClient.CloseIdleConnections()
+	if _, err := shortFPClient.Get("https://" + receiver.ListenAddrs()[0] + "/api/localsend/v2/info"); !errors.Is(err, ErrFingerprintMismatch) {
+		t.Fatalf("newPeerHTTPClient with short fingerprint: expected ErrFingerprintMismatch, got %v", err)
+	}
+
+	// HTTP downgrade MUST be rejected by SendFile.
+	httpPeer := basePeer
+	httpPeer.Protocol = "http"
+	if err := SendFile(t.Context(), httpPeer, meta, bytes.NewReader(content), ""); err == nil {
+		t.Fatal("expected SendFile to reject protocol=http downgrade")
+	}
+
+	// 2. Discovery.RecordPeer (with default AllowLoopback=false, matching production BindAddr == "")
+	//    MUST reject: empty/invalid fingerprint, http protocol, loopback IPs, and cross-IP overwrite of active peer.
+	curTime := time.Now().UTC()
+	disc, err := newDiscovery(discoveryOptions{
+		MulticastAddr: DefaultMulticastAddr,
+		Port:          DefaultPort,
+		DisableUDP:    true,
+		AllowLoopback: false,
+		PeerTTL:       60 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("newDiscovery: %v", err)
+	}
+	disc.now = func() time.Time { return curTime }
+
+	victimFP := strings.Repeat("a", 64)
+	validAnn := Announcement{
+		Alias:       "Victim Phone",
+		Version:     ProtocolVersion,
+		Fingerprint: victimFP,
+		Port:        53317,
+		Protocol:    "https",
+	}
+
+	// Empty / invalid fingerprints rejected.
+	for _, badFP := range []string{"", "short", strings.Repeat("z", 64)} {
+		ann := validAnn
+		ann.Fingerprint = badFP
+		if disc.RecordPeer("192.168.1.50", ann) {
+			t.Fatalf("RecordPeer must reject invalid fingerprint %q", badFP)
+		}
+	}
+	// HTTP protocol rejected.
+	httpAnn := validAnn
+	httpAnn.Protocol = "http"
+	if disc.RecordPeer("192.168.1.50", httpAnn) {
+		t.Fatal("RecordPeer must reject protocol=http")
+	}
+	// Loopback addresses rejected when AllowLoopback == false (BindAddr == "").
+	if disc.RecordPeer("127.0.0.1", validAnn) {
+		t.Fatal("RecordPeer must reject 127.0.0.1 when AllowLoopback is false")
+	}
+	if disc.RecordPeer("::1", validAnn) {
+		t.Fatal("RecordPeer must reject ::1 when AllowLoopback is false")
+	}
+
+	// Legitimate LAN peer is recorded.
+	if !disc.RecordPeer("192.168.1.50", validAnn) {
+		t.Fatal("expected legitimate LAN peer to be recorded")
+	}
+	got, ok := disc.GetPeer(victimFP)
+	if !ok || got.IP != "192.168.1.50" || got.Port != 53317 || got.Protocol != "https" {
+		t.Fatalf("unexpected recorded peer: %+v ok=%v", got, ok)
+	}
+
+	// Unverified multicast/register packet from a DIFFERENT IP claiming the victim's fingerprint
+	// MUST NOT overwrite IP or Port while the existing entry is unexpired!
+	attackerAnn := validAnn
+	attackerAnn.Alias = "Attacker Spoof"
+	attackerAnn.Port = 54444
+	if disc.RecordPeer("192.168.1.99", attackerAnn) {
+		t.Fatal("RecordPeer must refuse to overwrite active peer IP from another IP")
+	}
+	got, ok = disc.GetPeer(victimFP)
+	if !ok || got.IP != "192.168.1.50" || got.Port != 53317 || got.Alias != "Victim Phone" {
+		t.Fatalf("active peer was modified by cross-IP overwrite attempt: %+v", got)
+	}
+
+	// After PeerTTL expires, the same fingerprint can legitimately register from a new IP.
+	curTime = curTime.Add(61 * time.Second)
+	if !disc.RecordPeer("192.168.1.99", attackerAnn) {
+		t.Fatal("expected expired peer entry to accept new IP registration")
+	}
+	got, ok = disc.GetPeer(victimFP)
+	if !ok || got.IP != "192.168.1.99" || got.Port != 54444 {
+		t.Fatalf("expected updated peer after TTL expiry, got %+v ok=%v", got, ok)
+	}
+}
+
+func TestH2SessionCapsAndPrepareUploadRateLimit(t *testing.T) {
+	makePrepareBody := func(alias string) []byte {
+		raw, _ := json.Marshal(PrepareUploadRequest{
+			Info: Announcement{Alias: alias, Version: ProtocolVersion},
+			Files: map[string]FileMetadata{
+				"f1": {ID: "f1", FileName: "note.txt", Size: 5, FileType: "text/plain"},
+			},
+		})
+		return raw
+	}
+
+	// 1. Per-IP pending cap (MaxPendingSessionsPerIP = 2) with auto_accept = false.
+	t.Run("PerIPPendingCap", func(t *testing.T) {
+		fx := newTestFixture(t)
+		b := NewBridge(t.Context(), BridgeConfig{
+			AutoAccept:      false,
+			ApprovalTimeout: 5 * time.Second,
+			DisableUDP:      true,
+		}, BridgeDeps{
+			FileService: fx.fileSvc,
+			UserRepo:    fx.mem.Users(),
+			EventBroker: fx.broker,
+		})
+		runCtx, runCancel := context.WithCancel(t.Context())
+		defer runCancel()
+		b.runCtx = runCtx
+		b.runCancel = runCancel
+
+		sseCh, cancelSSE := fx.broker.Subscribe(fx.adminUser.ID)
+		defer cancelSSE()
+
+		var wg sync.WaitGroup
+		for i := 0; i < MaxPendingSessionsPerIP; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				req := httptest.NewRequest(http.MethodPost, "/api/localsend/v2/prepare-upload", bytes.NewReader(makePrepareBody("Phone")))
+				req.RemoteAddr = "192.168.1.20:50000"
+				rec := httptest.NewRecorder()
+				b.handlePrepareUpload(rec, req)
+			}()
+		}
+
+		// Wait until both pending sessions emit localsend.incoming SSE events.
+		for i := 0; i < MaxPendingSessionsPerIP; i++ {
+			waitForEvent(t, sseCh, events.TypeLocalSendIncoming)
+		}
+
+		// 3rd concurrent pending prepare-upload from same IP MUST return 429 with Retry-After: 60
+		// and MUST NOT publish an SSE event or allocate a 3rd session!
+		req3 := httptest.NewRequest(http.MethodPost, "/api/localsend/v2/prepare-upload", bytes.NewReader(makePrepareBody("Phone")))
+		req3.RemoteAddr = "192.168.1.20:50001"
+		rec3 := httptest.NewRecorder()
+		b.handlePrepareUpload(rec3, req3)
+		if rec3.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 on 3rd pending session from same IP, got %d: %s", rec3.Code, rec3.Body.String())
+		}
+		if rec3.Header().Get("Retry-After") != "60" {
+			t.Fatalf("expected Retry-After: 60, got %q", rec3.Header().Get("Retry-After"))
+		}
+		select {
+		case ev := <-sseCh:
+			t.Fatalf("unexpected SSE event published for rejected 429 request: %+v", ev)
+		default:
+		}
+		b.sessionsMu.Lock()
+		gotSessions := len(b.sessions)
+		b.sessionsMu.Unlock()
+		if gotSessions != MaxPendingSessionsPerIP {
+			t.Fatalf("expected exactly %d sessions allocated, got %d", MaxPendingSessionsPerIP, gotSessions)
+		}
+
+		// Clean up waiting goroutines.
+		b.cancelAllSessions()
+		wg.Wait()
+	})
+
+	// 2. Per-IP active cap (MaxActiveSessionsPerIP = 8) & Global active cap (MaxActiveSessions = 32)
+	//    with expired-session sweeping under b.sessionsMu.
+	t.Run("PerIPActiveAndGlobalCap", func(t *testing.T) {
+		fx := newTestFixture(t)
+		curTime := time.Now().UTC()
+		b := NewBridge(t.Context(), BridgeConfig{
+			AutoAccept: true,
+			DisableUDP: true,
+		}, BridgeDeps{
+			FileService: fx.fileSvc,
+			UserRepo:    fx.mem.Users(),
+		})
+		runCtx, runCancel := context.WithCancel(t.Context())
+		defer runCancel()
+		b.runCtx = runCtx
+		b.runCancel = runCancel
+		b.now = func() time.Time { return curTime }
+
+		ips := []string{"192.168.1.31", "192.168.1.32", "192.168.1.33", "192.168.1.34"}
+		for idx, ip := range ips {
+			for i := 0; i < MaxActiveSessionsPerIP; i++ {
+				req := httptest.NewRequest(http.MethodPost, "/api/localsend/v2/prepare-upload", bytes.NewReader(makePrepareBody("Host")))
+				req.RemoteAddr = ip + ":51000"
+				rec := httptest.NewRecorder()
+				b.handlePrepareUpload(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("ip=%s session %d: expected 200, got %d (%s)", ip, i, rec.Code, rec.Body.String())
+				}
+			}
+			// 9th active session from the same IP MUST return 429 with Retry-After: 60.
+			if idx == 0 {
+				req9 := httptest.NewRequest(http.MethodPost, "/api/localsend/v2/prepare-upload", bytes.NewReader(makePrepareBody("Host")))
+				req9.RemoteAddr = ip + ":51001"
+				rec9 := httptest.NewRecorder()
+				b.handlePrepareUpload(rec9, req9)
+				if rec9.Code != http.StatusTooManyRequests || rec9.Header().Get("Retry-After") != "60" {
+					t.Fatalf("expected 429 Retry-After:60 on 9th active session for %s, got %d (%q)", ip, rec9.Code, rec9.Header().Get("Retry-After"))
+				}
+			}
+		}
+
+		// Now 4 * 8 = 32 global active sessions exist -> a 5th distinct IP MUST hit MaxActiveSessions (32) -> 429!
+		reqGlobal := httptest.NewRequest(http.MethodPost, "/api/localsend/v2/prepare-upload", bytes.NewReader(makePrepareBody("Fifth")))
+		reqGlobal.RemoteAddr = "192.168.1.35:51000"
+		recGlobal := httptest.NewRecorder()
+		b.handlePrepareUpload(recGlobal, reqGlobal)
+		if recGlobal.Code != http.StatusTooManyRequests || recGlobal.Header().Get("Retry-After") != "60" {
+			t.Fatalf("expected 429 Retry-After:60 on 33rd global session, got %d (%q)", recGlobal.Code, recGlobal.Header().Get("Retry-After"))
+		}
+
+		// Advance clock past SessionTTL -> expired sessions are swept under b.sessionsMu and 5th IP succeeds!
+		curTime = curTime.Add(SessionTTL + time.Second)
+		reqAfterSweep := httptest.NewRequest(http.MethodPost, "/api/localsend/v2/prepare-upload", bytes.NewReader(makePrepareBody("Fifth")))
+		reqAfterSweep.RemoteAddr = "192.168.1.35:51002"
+		recAfterSweep := httptest.NewRecorder()
+		b.handlePrepareUpload(recAfterSweep, reqAfterSweep)
+		if recAfterSweep.Code != http.StatusOK {
+			t.Fatalf("expected 200 after expired sessions swept, got %d (%s)", recAfterSweep.Code, recAfterSweep.Body.String())
+		}
+		b.cancelAllSessions()
+	})
+
+	// 3. Per-IP prepare-upload creation rate limit (20/min/IP).
+	t.Run("PerIPCreationRateLimit", func(t *testing.T) {
+		fx := newTestFixture(t)
+		curTime := time.Now().UTC()
+		b := NewBridge(t.Context(), BridgeConfig{
+			AutoAccept: true,
+			DisableUDP: true,
+		}, BridgeDeps{
+			FileService: fx.fileSvc,
+			UserRepo:    fx.mem.Users(),
+		})
+		runCtx, runCancel := context.WithCancel(t.Context())
+		defer runCancel()
+		b.runCtx = runCtx
+		b.runCancel = runCancel
+		b.now = func() time.Time { return curTime }
+
+		for i := 0; i < prepareUploadRateLimitPerMin; i++ {
+			req := httptest.NewRequest(http.MethodPost, "/api/localsend/v2/prepare-upload", bytes.NewReader(makePrepareBody("Burst")))
+			req.RemoteAddr = "192.168.1.40:52000"
+			rec := httptest.NewRecorder()
+			b.handlePrepareUpload(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("request %d: expected 200, got %d (%s)", i+1, rec.Code, rec.Body.String())
+			}
+			var prep PrepareUploadResponse
+			_ = json.NewDecoder(rec.Body).Decode(&prep)
+			// Cancel immediately so we stay below MaxActiveSessionsPerIP (8) and test the 20/min creation limit.
+			cancelReq := httptest.NewRequest(http.MethodPost, "/api/localsend/v2/cancel?sessionId="+prep.SessionID, nil)
+			cancelReq.RemoteAddr = "192.168.1.40:52000"
+			cancelRec := httptest.NewRecorder()
+			b.handleCancel(cancelRec, cancelReq)
+			if cancelRec.Code != http.StatusOK {
+				t.Fatalf("cancel %d: expected 200, got %d", i+1, cancelRec.Code)
+			}
+		}
+
+		// 21st prepare-upload within 1 minute MUST return 429 with Retry-After: 60.
+		req21 := httptest.NewRequest(http.MethodPost, "/api/localsend/v2/prepare-upload", bytes.NewReader(makePrepareBody("Burst")))
+		req21.RemoteAddr = "192.168.1.40:52000"
+		rec21 := httptest.NewRecorder()
+		b.handlePrepareUpload(rec21, req21)
+		if rec21.Code != http.StatusTooManyRequests || rec21.Header().Get("Retry-After") != "60" {
+			t.Fatalf("expected 429 Retry-After:60 on 21st prepare-upload/min, got %d (%q)", rec21.Code, rec21.Header().Get("Retry-After"))
+		}
+
+		// Advancing clock by 61s clears the window -> next request succeeds.
+		curTime = curTime.Add(61 * time.Second)
+		reqAfter := httptest.NewRequest(http.MethodPost, "/api/localsend/v2/prepare-upload", bytes.NewReader(makePrepareBody("Burst")))
+		reqAfter.RemoteAddr = "192.168.1.40:52000"
+		recAfter := httptest.NewRecorder()
+		b.handlePrepareUpload(recAfter, reqAfter)
+		if recAfter.Code != http.StatusOK {
+			t.Fatalf("expected 200 after 61s window reset, got %d (%s)", recAfter.Code, recAfter.Body.String())
+		}
+		b.cancelAllSessions()
+	})
+}
+
+func TestL1CancelVerifiesSenderIP(t *testing.T) {
+	fx := newTestFixture(t)
+	b := NewBridge(t.Context(), BridgeConfig{
+		AutoAccept: true,
+		DisableUDP: true,
+	}, BridgeDeps{
+		FileService: fx.fileSvc,
+		UserRepo:    fx.mem.Users(),
+	})
+	runCtx, runCancel := context.WithCancel(t.Context())
+	defer runCancel()
+	b.runCtx = runCtx
+	b.runCancel = runCancel
+
+	prepRaw, _ := json.Marshal(PrepareUploadRequest{
+		Info:  Announcement{Alias: "Legit Sender", Version: ProtocolVersion},
+		Files: map[string]FileMetadata{"f1": {ID: "f1", FileName: "doc.txt", Size: 5, FileType: "text/plain"}},
+	})
+	prepReq := httptest.NewRequest(http.MethodPost, "/api/localsend/v2/prepare-upload", bytes.NewReader(prepRaw))
+	prepReq.RemoteAddr = "192.168.1.60:53000"
+	prepRec := httptest.NewRecorder()
+	b.handlePrepareUpload(prepRec, prepReq)
+	if prepRec.Code != http.StatusOK {
+		t.Fatalf("prepare-upload failed: %d %s", prepRec.Code, prepRec.Body.String())
+	}
+	var prep PrepareUploadResponse
+	_ = json.NewDecoder(prepRec.Body).Decode(&prep)
+
+	// Cross-IP cancel attempt MUST return 403 and leave session intact.
+	evilCancel := httptest.NewRequest(http.MethodPost, "/api/localsend/v2/cancel?sessionId="+prep.SessionID, nil)
+	evilCancel.RemoteAddr = "192.168.1.99:53001"
+	evilRec := httptest.NewRecorder()
+	b.handleCancel(evilRec, evilCancel)
+	if evilRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-IP /cancel, got %d: %s", evilRec.Code, evilRec.Body.String())
+	}
+
+	b.sessionsMu.Lock()
+	_, stillActive := b.sessions[prep.SessionID]
+	b.sessionsMu.Unlock()
+	if !stillActive {
+		t.Fatal("session was unexpectedly removed after rejected cross-IP /cancel")
+	}
+
+	// Original sender IP CAN cancel the session -> 200 OK.
+	ownCancel := httptest.NewRequest(http.MethodPost, "/api/localsend/v2/cancel?sessionId="+prep.SessionID, nil)
+	ownCancel.RemoteAddr = "192.168.1.60:53002"
+	ownRec := httptest.NewRecorder()
+	b.handleCancel(ownRec, ownCancel)
+	if ownRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on same-IP /cancel, got %d: %s", ownRec.Code, ownRec.Body.String())
+	}
+	b.sessionsMu.Lock()
+	_, existsAfter := b.sessions[prep.SessionID]
+	b.sessionsMu.Unlock()
+	if existsAfter {
+		t.Fatal("session still present after authorized /cancel")
 	}
 }

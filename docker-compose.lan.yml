@@ -4,9 +4,9 @@
 
 services:
   go-share:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ghcr.io/sambit003/go-share:latest
+    # Uncomment to build locally instead of pulling from GHCR:
+    # build: .
     container_name: go-share-lan
     restart: unless-stopped
     network_mode: host

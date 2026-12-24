@@ -144,6 +144,21 @@ func (b *Bridge) handlePrepareUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Per-IP prepare-upload creation rate limit (20/min/IP), evaluated after PIN validation
+	// so invalid PINs continue to enforce the 10-attempt 401 -> 11th 429 contract.
+	if !b.allowPrepareUpload(remoteIP) {
+		w.Header().Set("Retry-After", "60")
+		writeLocalSendJSON(w, http.StatusTooManyRequests, map[string]string{"message": "too many transfer requests"})
+		return
+	}
+
+	// Fast-path session cap check before decoding payload or generating upload tokens.
+	if b.isAtSessionCapacity(remoteIP, autoAccept) {
+		w.Header().Set("Retry-After", "60")
+		writeLocalSendJSON(w, http.StatusTooManyRequests, map[string]string{"message": "too many concurrent transfer sessions"})
+		return
+	}
+
 	var req PrepareUploadRequest
 	if err := decodeLocalSendJSON(r, &req, 1<<20); err != nil {
 		writeLocalSendJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid prepare-upload payload"})
@@ -256,6 +271,18 @@ func (b *Bridge) handlePrepareUpload(w http.ResponseWriter, r *http.Request) {
 		senderAlias = remoteIP
 	}
 	now := b.now().UTC()
+
+	// Enforce explicit global and per-IP session caps atomically under b.sessionsMu
+	// before allocating session state or publishing localsend.incoming SSE events.
+	b.sessionsMu.Lock()
+	b.sweepExpiredSessionsLocked(now)
+	if b.exceedsSessionCapsLocked(remoteIP, autoAccept) {
+		b.sessionsMu.Unlock()
+		w.Header().Set("Retry-After", "60")
+		writeLocalSendJSON(w, http.StatusTooManyRequests, map[string]string{"message": "too many concurrent transfer sessions"})
+		return
+	}
+
 	sessCtx, sessCancel := context.WithCancel(runCtx)
 
 	initialState := sessionPending
@@ -281,7 +308,6 @@ func (b *Bridge) handlePrepareUpload(w http.ResponseWriter, r *http.Request) {
 		cancel:       sessCancel,
 	}
 
-	b.sessionsMu.Lock()
 	b.sessions[sessionID] = sess
 	b.sessionsMu.Unlock()
 
@@ -562,8 +588,88 @@ func (b *Bridge) handleCancel(w http.ResponseWriter, r *http.Request) {
 		writeLocalSendJSON(w, http.StatusBadRequest, map[string]string{"message": "sessionId is required"})
 		return
 	}
-	b.finalizeSession(sessionID, sessionCancelled)
+	peerAddr, ok := parseDirectPeerAddr(r.RemoteAddr)
+	if !ok {
+		writeLocalSendJSON(w, http.StatusForbidden, map[string]string{"message": "invalid peer address"})
+		return
+	}
+	if !b.cancelSessionForIP(sessionID, peerAddr.String()) {
+		writeLocalSendJSON(w, http.StatusForbidden, map[string]string{"message": "cannot cancel transfer session owned by another peer"})
+		return
+	}
 	writeLocalSendJSON(w, http.StatusOK, map[string]any{"status": "cancelled"})
+}
+
+func (b *Bridge) cancelSessionForIP(sessionID, callerIP string) bool {
+	b.sessionsMu.Lock()
+	sess, ok := b.sessions[sessionID]
+	if !ok {
+		b.sessionsMu.Unlock()
+		return true
+	}
+	if sess.senderIP != callerIP {
+		b.sessionsMu.Unlock()
+		return false
+	}
+	wasPending := sess.state == sessionPending
+	sess.state = sessionCancelled
+	sess.cancel()
+	delete(b.sessions, sessionID)
+	b.recordResolvedLocked(sessionID)
+	ch := sess.decisionCh
+	b.sessionsMu.Unlock()
+	if wasPending {
+		select {
+		case ch <- false:
+		default:
+		}
+	}
+	return true
+}
+
+func (b *Bridge) isAtSessionCapacity(remoteIP string, autoAccept bool) bool {
+	now := b.now().UTC()
+	b.sessionsMu.Lock()
+	defer b.sessionsMu.Unlock()
+	b.sweepExpiredSessionsLocked(now)
+	return b.exceedsSessionCapsLocked(remoteIP, autoAccept)
+}
+
+func (b *Bridge) exceedsSessionCapsLocked(remoteIP string, autoAccept bool) bool {
+	if len(b.sessions) >= MaxActiveSessions {
+		return true
+	}
+	var ipActive, ipPending int
+	for _, existing := range b.sessions {
+		if existing.senderIP == remoteIP {
+			ipActive++
+			if existing.state == sessionPending {
+				ipPending++
+			}
+		}
+	}
+	if !autoAccept && ipPending >= MaxPendingSessionsPerIP {
+		return true
+	}
+	return ipActive >= MaxActiveSessionsPerIP
+}
+
+func (b *Bridge) sweepExpiredSessionsLocked(now time.Time) {
+	for id, s := range b.sessions {
+		if now.After(s.expiresAt) {
+			wasPending := s.state == sessionPending
+			s.state = sessionCancelled
+			s.cancel()
+			delete(b.sessions, id)
+			b.recordResolvedLocked(id)
+			if wasPending {
+				select {
+				case s.decisionCh <- false:
+				default:
+				}
+			}
+		}
+	}
 }
 
 func (b *Bridge) finalizeSession(sessionID string, finalState sessionState) {
@@ -630,14 +736,7 @@ func (b *Bridge) sessionSweepLoop(ctx context.Context) {
 		case <-ticker.C:
 			now := b.now().UTC()
 			b.sessionsMu.Lock()
-			for id, s := range b.sessions {
-				if now.After(s.expiresAt) {
-					s.state = sessionCancelled
-					s.cancel()
-					delete(b.sessions, id)
-					b.recordResolvedLocked(id)
-				}
-			}
+			b.sweepExpiredSessionsLocked(now)
 			cutoff := now.Add(-15 * time.Minute)
 			for id, ts := range b.resolved {
 				if ts.Before(cutoff) {
@@ -711,6 +810,32 @@ func (b *Bridge) recordPINFailure(ip string) {
 	}
 	attempts := pruneTimestamps(b.pinFailures[ip], cutoff)
 	b.pinFailures[ip] = append(attempts, now)
+}
+
+func (b *Bridge) allowPrepareUpload(ip string) bool {
+	now := b.now()
+	cutoff := now.Add(-prepareUploadRateWindow)
+
+	b.prepareLimitMu.Lock()
+	defer b.prepareLimitMu.Unlock()
+
+	if len(b.prepareTimes) > 1024 {
+		for k, v := range b.prepareTimes {
+			pruned := pruneTimestamps(v, cutoff)
+			if len(pruned) == 0 {
+				delete(b.prepareTimes, k)
+			} else {
+				b.prepareTimes[k] = pruned
+			}
+		}
+	}
+	attempts := pruneTimestamps(b.prepareTimes[ip], cutoff)
+	if len(attempts) >= prepareUploadRateLimitPerMin {
+		b.prepareTimes[ip] = attempts
+		return false
+	}
+	b.prepareTimes[ip] = append(attempts, now)
+	return true
 }
 
 func pruneTimestamps(in []time.Time, cutoff time.Time) []time.Time {

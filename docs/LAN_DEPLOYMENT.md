@@ -106,7 +106,7 @@ powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-service.ps1 -U
 > **Linux-only:** `docker-compose.lan.yml` uses `network_mode: host` so the container shares your host's network stack for UDP multicast (`224.0.0.251:5353`, auto-generating a collision-free `goshare-<hostname>.local` mDNS name) and real LAN IPv4 discovery. `network_mode: host` does **not** bridge mDNS multicast on macOS or Windows Docker Desktop — use `docker-compose.desktop.yml` below instead.
 
 ```bash
-docker compose -f docker-compose.lan.yml up --build -d
+docker compose -f docker-compose.lan.yml up -d
 docker logs -f go-share-lan
 ```
 

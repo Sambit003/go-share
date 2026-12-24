@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"time"
 
 	"go-share/internal/audit"
 	"go-share/internal/compat/localsend"
@@ -186,6 +187,9 @@ func (h *compatHandler) sendToLocalSendPeer(w http.ResponseWriter, r *http.Reque
 		FileType: file.ContentType,
 		SHA256:   file.SHA256,
 	}
+	// Clear the main http.Server WriteTimeout so waiting up to 60s for remote approval
+	// plus streaming a large decrypted Vault file over Wi-Fi is not aborted mid-transfer.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	if err := h.localSend.SendFile(r.Context(), peer, meta, res.Reader, in.PIN); err != nil {
 		switch {
 		case errors.Is(err, localsend.ErrPINRequired):

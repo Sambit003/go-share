@@ -69,6 +69,9 @@ type Bridge struct {
 	pinLimitMu  sync.Mutex
 	pinFailures map[string][]time.Time
 
+	prepareLimitMu sync.Mutex
+	prepareTimes   map[string][]time.Time
+
 	now func() time.Time
 }
 
@@ -128,6 +131,7 @@ func NewBridge(parentCtx context.Context, cfg BridgeConfig, deps BridgeDeps) *Br
 		sessions:        make(map[string]*uploadSession),
 		resolved:        make(map[string]time.Time),
 		pinFailures:     make(map[string][]time.Time),
+		prepareTimes:    make(map[string][]time.Time),
 		now:             time.Now,
 	}
 }
@@ -185,6 +189,7 @@ func (b *Bridge) startLocked() error {
 		MulticastAddr: mcastAddr,
 		Port:          boundPort,
 		DisableUDP:    disableUDP,
+		AllowLoopback: bindAddr != "",
 		PeerTTL:       PeerTTL,
 		SelfProvider:  b.selfAnnouncement,
 		OnPeersChanged: func(count int) {
@@ -695,7 +700,9 @@ func selectPureLANBindIPs() []netip.Addr {
 			}
 		}
 	}
-	// Always bind loopback so local clients and tests can reach the bridge on 127.0.0.1.
-	add(netip.MustParseAddr("127.0.0.1"))
+	if len(out) == 0 {
+		// Fallback to loopback only when no pure-LAN interface is available.
+		add(netip.MustParseAddr("127.0.0.1"))
+	}
 	return out
 }
