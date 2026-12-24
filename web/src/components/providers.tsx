@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { usePathname } from "next/navigation";
 import { ThemeProvider, useTheme } from "next-themes";
 import { Toaster, toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -29,7 +30,39 @@ const MAX_FINISHED_UPLOADS = 20;
 const PRIVACY_MODE_KEY = "goshare_privacy_mode";
 const VAULT_LOCKED_KEY = "goshare_vault_locked";
 const IDLE_LOCK_MIN_KEY = "goshare_idle_lock_min";
+const AUTH_HINT_KEY = "goshare_has_session";
 const VALID_IDLE_OPTIONS = [0, 5, 15, 30] as const;
+
+function isQuickPathname(pathname: string | null | undefined): boolean {
+  if (!pathname) return false;
+  return pathname === "/quick" || pathname.startsWith("/quick/") || pathname === "/quick.html";
+}
+
+function isGuestPinDropLocation(): boolean {
+  if (typeof window === "undefined") return false;
+  const p = window.location.pathname;
+  if (p !== "/drop" && p !== "/drop/" && p !== "/drop.html") return false;
+  return new URLSearchParams(window.location.search).has("pin");
+}
+
+function hasAuthHint(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return Boolean(localStorage.getItem(AUTH_HINT_KEY) || localStorage.getItem("goshare_refresh_token"));
+  } catch {
+    return false;
+  }
+}
+
+function setAuthHint(active: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (active) localStorage.setItem(AUTH_HINT_KEY, "1");
+    else localStorage.removeItem(AUTH_HINT_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export interface SecurityUXContextValue {
   privacyMode: boolean;
@@ -175,6 +208,10 @@ function capFinishedUploads(list: QueuedUploadItem[]): QueuedUploadItem[] {
 }
 
 function AppStateProvider({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
+  const isQuickRoute = isQuickPathname(pathname);
+  const authHydratedRef = React.useRef(false);
+
   const [token, setToken] = React.useState<string>("");
   const [user, setUser] = React.useState<User | null>(null);
   const [authLoading, setAuthLoading] = React.useState(true);
@@ -377,12 +414,12 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     return () => window.clearTimeout(timer);
   }, [sudoExpiresAt, clearSudo]);
 
-  // Register air-gapped Service Worker
+  // Register air-gapped Service Worker (skip on standalone plain-HTTP /quick)
   React.useEffect(() => {
-    if (typeof window !== "undefined" && "serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js").catch(() => {});
-    }
-  }, []);
+    if (typeof window === "undefined" || !("serviceWorker" in navigator)) return;
+    if (isQuickRoute || isQuickPathname(window.location.pathname)) return;
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }, [isQuickRoute]);
 
   const refreshSetupStatus = React.useCallback(async (): Promise<SetupStatus | null> => {
     const st = await api.getSetupStatus();
@@ -400,16 +437,18 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Fetch public self node identity & setup status immediately
+  // Fetch public self node identity immediately (skip on standalone plain-HTTP /quick)
   React.useEffect(() => {
+    if (isQuickRoute || (typeof window !== "undefined" && isQuickPathname(window.location.pathname))) {
+      return;
+    }
     api
       .getSelfNode()
       .then((n) => {
         if (n) setSelfNode(n);
       })
       .catch(() => {});
-    void refreshSetupStatus();
-  }, [refreshSetupStatus]);
+  }, [isQuickRoute]);
 
   const refreshPeers = React.useCallback(async () => {
     if (!getAccessToken()) return;
@@ -422,9 +461,16 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Hydrate auth on mount: handle 1-scan Mobile QR handoff (?mobile_login=1#t=<token>) first,
-  // then fall back to HttpOnly refresh cookie (no tokens stored in localStorage).
+  // Hydrate auth on mount: skip on standalone plain-HTTP /quick, handle 1-scan Mobile QR handoff
+  // (?mobile_login=1#t=<token>) first, check setup-status before attempting HttpOnly cookie refresh
+  // (skip when needs_setup === true), and skip unsolicited refresh on guest /drop?pin=... without an auth hint.
   React.useEffect(() => {
+    if (isQuickRoute || (typeof window !== "undefined" && isQuickPathname(window.location.pathname))) {
+      setAuthLoading(false);
+      return;
+    }
+    if (authHydratedRef.current) return;
+
     let active = true;
     (async () => {
       if (typeof window !== "undefined") {
@@ -451,6 +497,8 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
             });
             if (!active) return;
             saveTokens(res.tokens);
+            setAuthHint(true);
+            authHydratedRef.current = true;
             setToken(res.tokens.access_token);
             setUser(res.user);
             setMobileClaimError("");
@@ -482,12 +530,28 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
+      const status = await refreshSetupStatus();
+      if (!active) return;
+
       let current = getAccessToken();
       if (!current) {
+        if (status?.needs_setup) {
+          setAuthHint(false);
+          authHydratedRef.current = true;
+          setAuthLoading(false);
+          return;
+        }
+        if (isGuestPinDropLocation() && !hasAuthHint()) {
+          // Keep authHydratedRef false so navigating to Sign In (/) still hydrates if needed.
+          setAuthLoading(false);
+          return;
+        }
         current = await refreshAccessToken();
       }
       if (!active) return;
+      authHydratedRef.current = true;
       if (!current) {
+        setAuthHint(false);
         setAuthLoading(false);
         return;
       }
@@ -495,12 +559,14 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
       try {
         const u = await api.me();
         if (!active) return;
+        setAuthHint(true);
         setUser(u);
         setToken(getAccessToken());
         void refreshPeers();
         void refreshConnectedDevices();
       } catch {
         if (!active) return;
+        setAuthHint(false);
         clearTokens(false);
         setToken("");
         setUser(null);
@@ -511,7 +577,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, [refreshPeers, refreshConnectedDevices, refreshSetupStatus]);
+  }, [isQuickRoute, pathname, refreshPeers, refreshConnectedDevices, refreshSetupStatus]);
 
   // Keep in-memory token React state aligned whenever silent cookie refresh rotates tokens
   React.useEffect(() => {
@@ -519,6 +585,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     const onUpdated = () => setToken(getAccessToken());
     const onStorage = (e: StorageEvent) => {
       if (e.key === "goshare_logout_at") {
+        setAuthHint(false);
         clearTokens(false);
         clearSudo();
         setVaultLockedState(false);
@@ -702,6 +769,8 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   const loginWithTokens = React.useCallback(
     (u: User, tokens: TokenPair, sudoToken?: string) => {
       saveTokens(tokens);
+      setAuthHint(true);
+      authHydratedRef.current = true;
       setToken(tokens.access_token);
       setUser(u);
       setMobileClaimError("");
@@ -745,6 +814,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
       // ignore
     }
     void api.logout();
+    setAuthHint(false);
     clearTokens(true);
     setToken("");
     setUser(null);

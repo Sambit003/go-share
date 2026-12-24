@@ -424,6 +424,7 @@ func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="icon" href="data:,">
 <title>Trust %s — Go-Share HTTPS</title>
 <style>
   :root{color-scheme:light dark;--bg:#fcfcfc;--fg:#09090b;--card:#fff;--muted:#6b7280;--bd:#e4e4e7;--btn-bg:#09090b;--btn-fg:#fafafa;--soft:#f4f4f5;--amber-bg:#fffbeb;--amber-bd:#f59e0b;--amber-fg:#92400e;--ok-bg:#ecfdf5;--ok-bd:#10b981;--ok-fg:#065f46;--err-bg:#fef2f2;--err-bd:#ef4444;--err-fg:#991b1b}

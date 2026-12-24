@@ -85,6 +85,11 @@ func TestBuildMobileConfigAndTrustOnboarding(t *testing.T) {
 	if !strings.Contains(body, `href="/ca.crt"`) || !strings.Contains(body, `href="/ca.der"`) || !strings.Contains(body, `href="/ca.mobileconfig"`) {
 		t.Fatal("expected /ca.crt, /ca.der, and /ca.mobileconfig links in trust HTML")
 	}
+	headStart := strings.Index(body, "<head>")
+	headEnd := strings.Index(body, "</head>")
+	if headStart < 0 || headEnd <= headStart || !strings.Contains(body[headStart:headEnd], `<link rel="icon" href="data:,">`) {
+		t.Fatal("expected inline data: favicon link inside <head> to prevent /favicon.ico 308 CSP errors")
+	}
 
 	// Verify exact SHA-256 hash of the embedded <script> block matches TrustPageCSP!
 	startIdx := strings.Index(body, "<script>")
