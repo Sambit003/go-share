@@ -420,7 +420,7 @@ func openMulticastSockets(preferredIPs []netip.Addr) []net.PacketConn {
 				continue
 			}
 			cls := lan.ClassifyInterface(iface.Name, addr)
-			if _, inPref := prefSet[addr]; inPref || cls == lan.ClassLAN || cls == lan.ClassVPN {
+			if _, inPref := prefSet[addr]; inPref || cls == lan.ClassLAN {
 				chosenIP = addr
 				break
 			}

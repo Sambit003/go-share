@@ -1505,6 +1505,9 @@ func sanMatches(leaf *x509.Certificate, wantHosts []string, wantIPs []netip.Addr
 		}
 		gotHosts[lower] = struct{}{}
 	}
+	if len(gotHosts) != len(wantHosts) {
+		return false
+	}
 	for _, h := range wantHosts {
 		if _, ok := gotHosts[h]; !ok {
 			return false
@@ -1515,6 +1518,9 @@ func sanMatches(leaf *x509.Certificate, wantHosts []string, wantIPs []netip.Addr
 		if a, ok := netip.AddrFromSlice(ip); ok {
 			gotIPs[a.Unmap()] = struct{}{}
 		}
+	}
+	if len(gotIPs) != len(wantIPs) {
+		return false
 	}
 	for _, a := range wantIPs {
 		if _, ok := gotIPs[a]; !ok {

@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -143,10 +144,10 @@ Usage:
   go-share stop     [--config PATH] [--timeout 10s] [--force]
   go-share restart  [--config PATH] [--foreground] [--no-qr] [--no-banner] [--force]
   go-share logs     [-f|--follow] [-n 100] [--level info] [--grep TEXT] [--since 15m] [--json] [--url URL]
-  go-share qr       [--trust] [--mdns] [--style compact|large|invert|ascii] [--no-banner] [--url URL] [--config PATH]
+  go-share qr       [--trust] [--mdns] [--interface NAME] [--style compact|large|invert|ascii] [--no-banner] [--url URL] [--config PATH]
   go-share init     [--config PATH] [--data-dir PATH] [--http-addr ADDR] [--insecure-http] [--non-interactive] [--force]
   go-share doctor   [--config PATH]
-  go-share status   [--qr] [--trust] [--style compact|large|invert|ascii] [--url URL] [--config PATH]
+  go-share status   [--qr] [--trust] [--mdns] [--interface NAME] [--style compact|large|invert|ascii] [--url URL] [--config PATH]
   go-share open     [--url URL] [--config PATH]
   go-share tls      <enable|rotate-root> [--config PATH] [--https-addr :8443] [--redirect-addr :8080]
   go-share trust-ca [--config PATH] [--ca PATH] [--url URL] [--print-only]
@@ -559,6 +560,16 @@ func runServe(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		logger.Warn("failed to enumerate network interfaces", "error", err)
 	}
+	advOpts := lan.AdvertiseOptions{
+		IncludeVPN:         cfg.TLSAllowCGNAT,
+		PreferredInterface: cfg.PreferredInterface,
+	}
+	if cfg.PreferredInterface != "" && !lan.HasInterface(endpoints, cfg.PreferredInterface) {
+		logger.Warn("PREFERRED_INTERFACE not found among active endpoints; falling back to automatic ranking",
+			"preferred_interface", cfg.PreferredInterface,
+		)
+	}
+	endpoints = lan.PrioritizeEndpoints(endpoints, cfg.PreferredInterface)
 	listenAddr, err := lan.ResolveBindAddr(cfg.HTTPAddr, cfg.BindMode, endpoints)
 	if err != nil {
 		return fmt.Errorf("resolve listen address: %w", err)
@@ -576,10 +587,16 @@ func runServe(args []string, out, errOut io.Writer) error {
 	)
 	switch cfg.TLSMode {
 	case tlsutil.ModeAuto:
-		lanIPs := make([]netip.Addr, 0, len(endpoints))
-		for _, ep := range endpoints {
-			if ep.Class == lan.ClassLAN || ep.Class == lan.ClassVPN || ep.Class == lan.ClassLoopback {
-				lanIPs = append(lanIPs, ep.Addr)
+		lanIPs := selectTLSIPs(endpoints, listenAddr, cfg.PublicBaseURL, advOpts)
+		if cfg.PreferredInterface != "" && !cfg.TLSAllowCGNAT {
+			for _, ep := range endpoints {
+				if strings.EqualFold(ep.InterfaceName, cfg.PreferredInterface) && ep.Class == lan.ClassVPN && !tlsutil.IsPermittedLANIP(ep.Addr, false) {
+					logger.Warn("PREFERRED_INTERFACE uses a CGNAT/tailnet IP while TLS_ALLOW_CGNAT=false; set TLS_ALLOW_CGNAT=true and rotate Sub-CA/Root CA to include it in TLS certificate SANs",
+						"preferred_interface", cfg.PreferredInterface,
+						"ip", ep.Addr.String(),
+					)
+					break
+				}
 			}
 		}
 		hostnames := []string{"localhost", strings.TrimSuffix(cfg.MDNSHostname, ".local") + ".local"}
@@ -627,7 +644,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		logger.Info("initialized custom hybrid PQC TLS", "cert_file", cfg.TLSCertFile)
 	}
 
-	reachableURLs := lan.ReachableURLs(scheme, listenAddr, endpoints, cfg.PublicBaseURL)
+	reachableURLs := lan.ReachableURLsWithOptions(scheme, listenAddr, endpoints, cfg.PublicBaseURL, advOpts)
 	localNode := mesh.BuildLocalNodeInfo(pqcSigner, cfg.NodeName, cfg.MDNSHostname, reachableURLs, tlsConfig != nil)
 
 	// Start mDNS / DNS-SD LAN advertisement (degrades gracefully if UDP 5353 is blocked)
@@ -637,12 +654,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 	)
 	if cfg.MDNSEnabled {
 		if port, ok := parsePortUint16(listenAddr); ok {
-			lanIPs := make([]netip.Addr, 0, len(endpoints))
-			for _, ep := range endpoints {
-				if ep.Class == lan.ClassLAN || ep.Class == lan.ClassVPN {
-					lanIPs = append(lanIPs, ep.Addr)
-				}
-			}
+			lanIPs := selectMDNSIPs(endpoints, listenAddr, advOpts)
 			pqcFPShort := localNode.SigningKeyFP
 			if len(pqcFPShort) > 32 {
 				pqcFPShort = pqcFPShort[:32]
@@ -817,27 +829,17 @@ func runServe(args []string, out, errOut io.Writer) error {
 				if dErr != nil {
 					continue
 				}
+				eps = lan.PrioritizeEndpoints(eps, cfg.PreferredInterface)
 				if tlsMgr != nil {
-					var tlsIPs []netip.Addr
-					for _, ep := range eps {
-						if ep.Class == lan.ClassLAN || ep.Class == lan.ClassVPN || ep.Class == lan.ClassLoopback {
-							tlsIPs = append(tlsIPs, ep.Addr)
-						}
-					}
+					tlsIPs := selectTLSIPs(eps, listenAddr, cfg.PublicBaseURL, advOpts)
 					if rotated, rErr := tlsMgr.RefreshSANs(tlsHostnames, tlsIPs); rErr == nil && rotated {
 						logger.Info("hot-reloaded LAN TLS leaf certificate after IP/SAN change", "san_ips", tlsMgr.Info().SANIPs)
 					}
 				}
 				if mdnsAdv != nil {
-					var mdnsIPs []netip.Addr
-					for _, ep := range eps {
-						if ep.Class == lan.ClassLAN || ep.Class == lan.ClassVPN {
-							mdnsIPs = append(mdnsIPs, ep.Addr)
-						}
-					}
-					mdnsAdv.UpdateIPs(mdnsIPs)
+					mdnsAdv.UpdateIPs(selectMDNSIPs(eps, listenAddr, advOpts))
 				}
-				updatedURLs := lan.ReachableURLs(scheme, listenAddr, eps, cfg.PublicBaseURL)
+				updatedURLs := lan.ReachableURLsWithOptions(scheme, listenAddr, eps, cfg.PublicBaseURL, advOpts)
 				if mdnsURL != "" {
 					updatedURLs = insertMDNSReachableURL(updatedURLs, mdnsURL)
 				}
@@ -1007,14 +1009,15 @@ func runServe(args []string, out, errOut io.Writer) error {
 	errCh := make(chan error, 1)
 	if cfg.StartupQR && !noQR && !detached && !quiet && len(reachableURLs) > 0 {
 		details := nodeRuntimeDetails{
-			Info:         &localNode,
-			TargetURL:    reachableURLs[0],
-			ConfigPath:   cfgFile,
-			TLSMode:      string(cfg.TLSMode),
-			PQCProfile:   string(posture.Profile),
-			RedirectAddr: cfg.HTTPRedirectAddr,
-			PID:          os.Getpid(),
-			LogFile:      effectiveLogFile,
+			Info:          &localNode,
+			TargetURL:     reachableURLs[0],
+			PublicBaseURL: strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/"),
+			ConfigPath:    cfgFile,
+			TLSMode:       string(cfg.TLSMode),
+			PQCProfile:    string(posture.Profile),
+			RedirectAddr:  cfg.HTTPRedirectAddr,
+			PID:           os.Getpid(),
+			LogFile:       effectiveLogFile,
 		}
 		if tlsCertInfo != nil {
 			details.CASHA256 = tlsCertInfo.CAFingerprintSHA256
@@ -1097,8 +1100,9 @@ var goShareSpecificEnvKeys = map[string]struct{}{
 	"MDNS_ENABLED":       {},
 	"MDNS_HOSTNAME":      {},
 	"MDNS_INSTANCE_NAME": {},
-	"LAN_ONLY":           {},
-	"LAN_ALLOWED_CIDRS":  {},
+	"LAN_ONLY":            {},
+	"LAN_ALLOWED_CIDRS":   {},
+	"PREFERRED_INTERFACE": {},
 	"STARTUP_QR":         {},
 	"CLIPBOARD_SYNC":     {},
 	"STORAGE_BASE_PATH":  {},
@@ -1253,6 +1257,71 @@ func insertMDNSReachableURL(urls []string, mdnsURL string) []string {
 	out = append(out, urls[:insertIdx]...)
 	out = append(out, mdnsURL)
 	out = append(out, urls[insertIdx:]...)
+	return out
+}
+
+// selectTLSIPs picks the IP SANs for automatic LAN TLS certificates:
+// physical LAN endpoints, loopback addresses, VPN endpoints only when opted in
+// (e.g. TLS_ALLOW_CGNAT=true) or explicitly pinned via PREFERRED_INTERFACE/BIND_MODE,
+// and any explicit IP host in PUBLIC_BASE_URL (still bounded by CA Name Constraints).
+func selectTLSIPs(endpoints []lan.Endpoint, listenAddr, publicBaseURL string, opts lan.AdvertiseOptions) []netip.Addr {
+	seen := make(map[netip.Addr]struct{}, len(endpoints)+4)
+	out := make([]netip.Addr, 0, len(endpoints)+4)
+	add := func(addr netip.Addr) {
+		addr = addr.Unmap()
+		if !addr.IsValid() || addr.IsUnspecified() {
+			return
+		}
+		if _, ok := seen[addr]; !ok {
+			seen[addr] = struct{}{}
+			out = append(out, addr)
+		}
+	}
+
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(listenAddr)); err == nil && host != "" && host != "0.0.0.0" && host != "::" {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			add(addr)
+		}
+	}
+	if trimmed := strings.TrimSpace(publicBaseURL); trimmed != "" {
+		if parsed, err := url.Parse(trimmed); err == nil && parsed.Hostname() != "" {
+			if addr, err := netip.ParseAddr(parsed.Hostname()); err == nil {
+				add(addr)
+			}
+		}
+	}
+	for _, ep := range lan.SelectAdvertisedEndpoints(endpoints, opts) {
+		add(ep.Addr)
+	}
+	for _, ep := range endpoints {
+		if ep.Class == lan.ClassLoopback {
+			add(ep.Addr)
+		}
+	}
+	return out
+}
+
+// selectMDNSIPs picks the IP addresses advertised in mDNS A/AAAA records:
+// strictly physical LAN interfaces (plus an explicitly bound/preferred interface),
+// excluding virtualization bridges and VPN tunnels so local .local resolution stays reachable.
+func selectMDNSIPs(endpoints []lan.Endpoint, listenAddr string, opts lan.AdvertiseOptions) []netip.Addr {
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(listenAddr)); err == nil && host != "" && host != "0.0.0.0" && host != "::" {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			addr = addr.Unmap()
+			if addr.IsValid() && !addr.IsLoopback() && !addr.IsUnspecified() {
+				return []netip.Addr{addr}
+			}
+		}
+	}
+	mdnsOpts := lan.AdvertiseOptions{
+		IncludeVPN:         false,
+		PreferredInterface: opts.PreferredInterface,
+	}
+	selected := lan.SelectAdvertisedEndpoints(endpoints, mdnsOpts)
+	out := make([]netip.Addr, 0, len(selected))
+	for _, ep := range selected {
+		out = append(out, ep.Addr)
+	}
 	return out
 }
 

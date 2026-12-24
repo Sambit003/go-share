@@ -17,10 +17,23 @@ func TestClassifyAndRankEndpoints(t *testing.T) {
 		{"eth0", "192.168.1.42", ClassLAN},
 		{"wlan0", "10.0.0.15", ClassLAN},
 		{"en0", "172.20.10.2", ClassLAN},
+		{"br0", "192.168.10.5", ClassLAN}, // Linux physical LAN bridge
 		{"eth0", "fd12:3456:789a::1", ClassLAN},
 		{"tailscale0", "100.88.1.20", ClassVPN},
+		{"utun0", "100.92.10.5", ClassVPN},
+		{"utun0", "fd7a:115c:a1e0::42", ClassVPN},
+		{"eth9", "fd7a:115c:a1e0::99", ClassVPN}, // Tailscale ULA prefix even on renamed NIC
+		{"WireGuard Tunnel", "10.66.66.2", ClassVPN},
+		{"bridge100", "192.168.64.1", ClassVirtual},
+		{"bridge0", "192.168.2.1", ClassVirtual},
+		{"vmenet0", "192.168.64.2", ClassVirtual},
+		{"vmnet8", "192.168.100.1", ClassVirtual},
+		{"awdl0", "fd00::1", ClassVirtual},
+		{"llw0", "fd00::2", ClassVirtual},
+		{"anpi0", "169.254.1.1", ClassVirtual},
 		{"docker0", "172.17.0.1", ClassVirtual},
 		{"vEthernet (WSL)", "172.28.0.1", ClassVirtual},
+		{"VirtualBox Host-Only Network", "192.168.56.1", ClassVirtual},
 		{"br-123456", "172.18.0.1", ClassVirtual},
 		{"lo", "127.0.0.1", ClassLoopback},
 		{"eth1", "203.0.113.5", ClassPublic},
@@ -35,12 +48,14 @@ func TestClassifyAndRankEndpoints(t *testing.T) {
 	eps := []Endpoint{
 		{InterfaceName: "lo", Addr: netip.MustParseAddr("127.0.0.1"), Class: ClassLoopback},
 		{InterfaceName: "docker0", Addr: netip.MustParseAddr("172.17.0.1"), Class: ClassVirtual},
-		{InterfaceName: "tailscale0", Addr: netip.MustParseAddr("100.88.1.20"), Class: ClassVPN},
-		{InterfaceName: "wlan0", Addr: netip.MustParseAddr("192.168.1.50"), Class: ClassLAN},
+		{InterfaceName: "bridge100", Addr: netip.MustParseAddr("192.168.64.1"), Class: ClassVirtual},
+		{InterfaceName: "utun0", Addr: netip.MustParseAddr("100.88.1.20"), Class: ClassVPN},
+		{InterfaceName: "en1", Addr: netip.MustParseAddr("192.168.1.50"), Class: ClassLAN},
+		{InterfaceName: "wlan0", Addr: netip.MustParseAddr("10.171.5.20"), Class: ClassLAN, DefaultRoute: true},
 	}
 	RankEndpoints(eps)
 	if eps[0].InterfaceName != "wlan0" || !eps[0].Preferred {
-		t.Fatalf("expected wlan0 to rank first & preferred, got %+v", eps[0])
+		t.Fatalf("expected default-route wlan0 to rank first & preferred over alphabetically earlier en1/bridge100, got %+v", eps[0])
 	}
 	for i := 1; i < len(eps); i++ {
 		if eps[i].Preferred {
@@ -51,7 +66,7 @@ func TestClassifyAndRankEndpoints(t *testing.T) {
 
 func TestResolveBindAddrAndReachableURLs(t *testing.T) {
 	eps := []Endpoint{
-		{InterfaceName: "eth0", Addr: netip.MustParseAddr("192.168.1.42"), Class: ClassLAN, Preferred: true},
+		{InterfaceName: "eth0", Addr: netip.MustParseAddr("192.168.1.42"), Class: ClassLAN, Preferred: true, DefaultRoute: true},
 		{InterfaceName: "tailscale0", Addr: netip.MustParseAddr("100.64.0.9"), Class: ClassVPN},
 		{InterfaceName: "docker0", Addr: netip.MustParseAddr("172.17.0.1"), Class: ClassVirtual},
 	}
@@ -72,9 +87,55 @@ func TestResolveBindAddrAndReachableURLs(t *testing.T) {
 		t.Fatal("expected error for unsupported BIND_MODE")
 	}
 
+	// Default ReachableURLs excludes VPN/tailnet and virtual interfaces.
 	urls := ReachableURLs("http", ":8080", eps, "http://goshare.local:8080/")
-	if len(urls) != 4 || urls[0] != "http://goshare.local:8080" || urls[1] != "http://192.168.1.42:8080" {
-		t.Fatalf("unexpected reachable URLs: %v", urls)
+	if len(urls) != 3 || urls[0] != "http://goshare.local:8080" || urls[1] != "http://192.168.1.42:8080" || urls[2] != "http://127.0.0.1:8080" {
+		t.Fatalf("unexpected default reachable URLs: %v", urls)
+	}
+
+	// With IncludeVPN opted in, tailscale0 is included after the physical LAN interface.
+	vpnURLs := ReachableURLsWithOptions("http", ":8080", eps, "http://goshare.local:8080/", AdvertiseOptions{IncludeVPN: true})
+	if len(vpnURLs) != 4 || vpnURLs[0] != "http://goshare.local:8080" || vpnURLs[1] != "http://192.168.1.42:8080" || vpnURLs[2] != "http://100.64.0.9:8080" {
+		t.Fatalf("unexpected VPN-enabled reachable URLs: %v", vpnURLs)
+	}
+}
+
+func TestMacOSBridgeAndTailnetSelection(t *testing.T) {
+	// Reproduces issue #113: macOS host with en0 (default-route LAN), bridge100/vmenet0 (VM bridge),
+	// and utun0 (Tailscale CGNAT IPv4 + ULA IPv6).
+	eps := []Endpoint{
+		{InterfaceName: "bridge100", Addr: netip.MustParseAddr("192.168.64.1"), Class: ClassifyInterface("bridge100", netip.MustParseAddr("192.168.64.1"))},
+		{InterfaceName: "vmenet0", Addr: netip.MustParseAddr("192.168.64.2"), Class: ClassifyInterface("vmenet0", netip.MustParseAddr("192.168.64.2"))},
+		{InterfaceName: "en0", Addr: netip.MustParseAddr("10.171.5.20"), Class: ClassifyInterface("en0", netip.MustParseAddr("10.171.5.20")), DefaultRoute: true},
+		{InterfaceName: "utun0", Addr: netip.MustParseAddr("100.92.1.5"), Class: ClassifyInterface("utun0", netip.MustParseAddr("100.92.1.5"))},
+		{InterfaceName: "utun0", Addr: netip.MustParseAddr("fd7a:115c:a1e0::42"), Class: ClassifyInterface("utun0", netip.MustParseAddr("fd7a:115c:a1e0::42"))},
+	}
+
+	defaultURLs := ReachableURLs("https", ":8443", eps, "")
+	if len(defaultURLs) != 2 || defaultURLs[0] != "https://10.171.5.20:8443" || defaultURLs[1] != "https://127.0.0.1:8443" {
+		t.Fatalf("expected only en0 + loopback in default reachable URLs, got %v", defaultURLs)
+	}
+
+	// Opt-in VPN includes utun0 after en0, while still excluding bridge100/vmenet0.
+	cgnatURLs := ReachableURLsWithOptions("https", ":8443", eps, "", AdvertiseOptions{IncludeVPN: true})
+	if len(cgnatURLs) != 4 || cgnatURLs[0] != "https://10.171.5.20:8443" || cgnatURLs[1] != "https://100.92.1.5:8443" || cgnatURLs[2] != "https://[fd7a:115c:a1e0::42]:8443" || cgnatURLs[3] != "https://127.0.0.1:8443" {
+		t.Fatalf("unexpected CGNAT-enabled reachable URLs: %v", cgnatURLs)
+	}
+
+	// Pinning PREFERRED_INTERFACE=utun0 promotes utun0 IPv4 ahead of en0.
+	pinnedURLs := ReachableURLsWithOptions("https", ":8443", eps, "", AdvertiseOptions{PreferredInterface: "utun0"})
+	if len(pinnedURLs) < 3 || pinnedURLs[0] != "https://100.92.1.5:8443" || pinnedURLs[1] != "https://[fd7a:115c:a1e0::42]:8443" || pinnedURLs[2] != "https://10.171.5.20:8443" {
+		t.Fatalf("expected utun0 promoted first when pinned, got %v", pinnedURLs)
+	}
+
+	// Full-tunnel VPN holding default route still stays ClassVPN and does not hijack physical LAN.
+	fullTunnel := []Endpoint{
+		{InterfaceName: "en0", Addr: netip.MustParseAddr("10.171.5.20"), Class: ClassLAN},
+		{InterfaceName: "utun0", Addr: netip.MustParseAddr("100.92.1.5"), Class: ClassVPN, DefaultRoute: true},
+	}
+	RankEndpoints(fullTunnel)
+	if fullTunnel[0].InterfaceName != "en0" || !fullTunnel[0].Preferred {
+		t.Fatalf("expected physical LAN en0 to rank ahead of full-tunnel VPN utun0, got %+v", fullTunnel)
 	}
 }
 
