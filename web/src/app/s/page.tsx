@@ -1,9 +1,10 @@
 "use client";
 
 import * as React from "react";
-import { AlertCircle, Download, Eye, Loader2, Lock, QrCode, Share2, ShieldCheck } from "lucide-react";
+import { AlertCircle, Download, Eye, Globe, Loader2, Lock, QrCode, Share2, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { BrandWordmark } from "@/components/brand-logo";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -33,6 +34,7 @@ export default function PublicSharePage() {
   const [mediaURL, setMediaURL] = React.useState("");
   const [previewBusy, setPreviewBusy] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
+  const [isFunnelHost, setIsFunnelHost] = React.useState(false);
 
   const dlAbortRef = React.useRef<AbortController | null>(null);
   const mediaURLRef = React.useRef("");
@@ -40,6 +42,7 @@ export default function PublicSharePage() {
 
   React.useEffect(() => {
     if (typeof window === "undefined") return;
+    setIsFunnelHost(/\.ts\.net$/i.test(window.location.hostname));
     const parts = window.location.pathname.split("/").filter(Boolean);
     const queryTok = new URLSearchParams(window.location.search).get("t") || "";
     const tok = parts[0] === "s" && parts[1] ? decodeURIComponent(parts[1]) : queryTok.trim();
@@ -200,6 +203,18 @@ export default function PublicSharePage() {
             </div>
           ) : (
             <div className="space-y-5 p-5 sm:p-6">
+              {isFunnelHost && (
+                <div className="space-y-1 rounded-xl border border-amber-500/30 bg-amber-500/5 px-3 py-2">
+                  <Badge variant="warning" className="gap-1">
+                    <Globe className="h-3 w-3" />
+                    Public Internet Guest Link (Funnel)
+                  </Badge>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    Tailscale Funnel is best for quick guest drops/links; use Tailnet Overlay for multi-GB builds.
+                  </p>
+                </div>
+              )}
+
               <div className="min-w-0">
                 <h1 className="truncate text-lg font-semibold tracking-[-0.02em] text-foreground">
                   {preview.file_name}
@@ -320,7 +335,9 @@ export default function PublicSharePage() {
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img src={`/api/v1/s/${encodeURIComponent(token)}/qr`} alt="Share QR" className="h-40 w-40" />
                   </div>
-                  <p className="text-[11px] text-muted-foreground">Scan from any device on the same Wi-Fi</p>
+                  <p className="text-[11px] text-muted-foreground">
+                    {isFunnelHost ? "Scan from any device" : "Scan from any device on the same Wi-Fi"}
+                  </p>
                 </div>
               )}
 

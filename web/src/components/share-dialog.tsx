@@ -49,19 +49,30 @@ function maskShareURL(rawURL: string): string {
   }
 }
 
+const FUNNEL_BANDWIDTH_NOTE =
+  "Tailscale Funnel is best for quick guest drops/links; use Tailnet Overlay for multi-GB builds.";
+
 function resolveLinkScope(
   scope?: string,
   url?: string,
   wanMode?: string
 ): { kind: "public" | "overlay" | "lan"; label: string } {
   const s = (scope || "").toLowerCase();
-  if (s === "public" || wanMode === "guest-funnel") {
-    return { kind: "public", label: "Public Guest Link" };
+  const mode = (wanMode || "").toLowerCase();
+  const isTsNetURL = Boolean(url && /\.ts\.net(?:[:/?#]|$)/i.test(url));
+  if (
+    s === "public" ||
+    s === "funnel" ||
+    s === "guest-funnel" ||
+    mode === "guest-funnel" ||
+    (isTsNetURL && mode !== "overlay" && mode !== "tsnet")
+  ) {
+    return { kind: "public", label: "Public Internet Guest Link (Funnel)" };
   }
   if (
     s === "overlay" ||
-    wanMode === "overlay" ||
-    wanMode === "tsnet" ||
+    mode === "overlay" ||
+    mode === "tsnet" ||
     (url && (/\.ts\.net\b|\.internal\b/i.test(url) || /\/\/100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(url)))
   ) {
     return { kind: "overlay", label: "Tailnet Overlay" };
@@ -273,6 +284,18 @@ export const ShareDialog = React.memo(function ShareDialog({
           </TabsList>
 
           <TabsContent value="links" className="space-y-4">
+            {setupStatus?.wan_mode === "guest-funnel" && !shareURL && (
+              <div className="space-y-1 rounded-xl border border-amber-500/30 bg-amber-500/5 px-3.5 py-2.5">
+                <Badge variant="warning" className="gap-1">
+                  <Globe className="h-3 w-3" />
+                  Public Internet Guest Link (Funnel)
+                </Badge>
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  {FUNNEL_BANDWIDTH_NOTE}
+                </p>
+              </div>
+            )}
+
             {/* Friendly TTL Preset Chips */}
             <div className="space-y-1.5">
               <label className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
@@ -374,6 +397,12 @@ export const ShareDialog = React.memo(function ShareDialog({
                   )}
                 </div>
 
+                {activeScope.kind === "public" && (
+                  <p className="w-full text-[11px] leading-relaxed text-muted-foreground">
+                    {FUNNEL_BANDWIDTH_NOTE}
+                  </p>
+                )}
+
                 {!createdHasPassword && (
                   <div className="flex w-full items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
@@ -456,8 +485,8 @@ export const ShareDialog = React.memo(function ShareDialog({
                         <div className="min-w-0 flex-1 space-y-0.5">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="font-mono">{l.id.slice(0, 8)}</span>
-                            <Badge variant="outline" className="text-[10px]">
-                              {linkScope.kind === "lan" ? "LAN" : linkScope.kind === "overlay" ? "Overlay" : "Public"}
+                            <Badge variant={linkScope.kind === "public" ? "warning" : "outline"} className="text-[10px]">
+                              {linkScope.kind === "lan" ? "LAN" : linkScope.kind === "overlay" ? "Overlay" : "Public (Funnel)"}
                             </Badge>
                             {l.has_password && <Badge variant="secondary">Password</Badge>}
                             {!hasReconstructible && (

@@ -9,10 +9,12 @@ import {
   Download,
   ExternalLink,
   EyeOff,
+  Globe,
   HardDrive,
   KeyRound,
   Lock,
   Network,
+  Power,
   Radio,
   RefreshCw,
   RotateCw,
@@ -32,9 +34,45 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api, AuditEntry, DiscoveryTelemetry, LocalSendStatus, MeshPKIStatus, StorageSummary, User } from "@/lib/api";
-import { safeCopyText } from "@/lib/preview";
+import {
+  api,
+  AuditEntry,
+  DiscoveryTelemetry,
+  GuestFunnelStatus,
+  LocalSendStatus,
+  MeshPKIStatus,
+  StorageSummary,
+  User,
+} from "@/lib/api";
+import { isSafeHTTPURL, safeCopyText } from "@/lib/preview";
 import { cn, formatBytes, formatDateTime, truncateHash } from "@/lib/utils";
+
+function formatWanModeLabel(mode?: string): string {
+  switch ((mode || "off").toLowerCase()) {
+    case "off":
+      return "Pure LAN (off)";
+    case "overlay":
+      return "Tailnet Overlay";
+    case "tsnet":
+      return "Embedded tsnet";
+    case "guest-funnel":
+      return "Guest Funnel";
+    default:
+      return mode || "Pure LAN (off)";
+  }
+}
+
+function wanModeBadgeVariant(mode?: string): "outline" | "success" | "warning" {
+  switch ((mode || "off").toLowerCase()) {
+    case "guest-funnel":
+      return "warning";
+    case "overlay":
+    case "tsnet":
+      return "success";
+    default:
+      return "outline";
+  }
+}
 
 export function AdminDrawer({
   open,
@@ -43,7 +81,7 @@ export function AdminDrawer({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const { user, isAdmin, setupStatus } = useAuth();
+  const { user, isAdmin, setupStatus, refreshSetupStatus } = useAuth();
   const { selfNode, peers } = useMesh();
   const { privacyMode, setPrivacyMode, lockVault, idleMinutes, setIdleMinutes, sudoActive, requestSudo } =
     useSecurityUX();
@@ -59,6 +97,10 @@ export function AdminDrawer({
   const [adminUsers, setAdminUsers] = React.useState<User[]>([]);
   const [rotatingRoot, setRotatingRoot] = React.useState(false);
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
+
+  // WAN & Guest Funnel state (admin only)
+  const [funnelStatus, setFunnelStatus] = React.useState<GuestFunnelStatus | null>(null);
+  const [funnelSaving, setFunnelSaving] = React.useState(false);
 
   // LocalSend v2 bridge state (admin only)
   const [lsStatus, setLsStatus] = React.useState<LocalSendStatus | null>(null);
@@ -94,11 +136,19 @@ export function AdminDrawer({
         syncLocalSendForm(updated);
       }
     };
+    const onFunnelUpdated = (e: Event) => {
+      const updated = (e as CustomEvent<GuestFunnelStatus>)?.detail;
+      if (updated && typeof updated.enabled === "boolean") {
+        setFunnelStatus(updated);
+      }
+    };
     window.addEventListener("goshare:open-admin-drawer", onOpenAdmin);
     window.addEventListener("goshare:localsend-updated", onLsUpdated);
+    window.addEventListener("goshare:guest-funnel-updated", onFunnelUpdated);
     return () => {
       window.removeEventListener("goshare:open-admin-drawer", onOpenAdmin);
       window.removeEventListener("goshare:localsend-updated", onLsUpdated);
+      window.removeEventListener("goshare:guest-funnel-updated", onFunnelUpdated);
     };
   }, [syncLocalSendForm]);
 
@@ -115,9 +165,10 @@ export function AdminDrawer({
         isAdmin ? api.getAuditLog(25, 0) : Promise.resolve(null),
         isAdmin ? api.listAdminUsers() : Promise.resolve(null),
         isAdmin ? api.getLocalSendStatus() : Promise.resolve(null),
+        isAdmin ? api.getGuestFunnelStatus() : Promise.resolve(null),
       ]);
 
-      const [cRes, sRes, nRes, pRes, aRes, uRes, lsRes] = results;
+      const [cRes, sRes, nRes, pRes, aRes, uRes, lsRes, gfRes] = results;
       if (cRes.status === "fulfilled") setCryptoInfo(cRes.value);
       if (sRes.status === "fulfilled") setStorage(sRes.value);
       if (nRes.status === "fulfilled" && nRes.value) setNetInfo(nRes.value);
@@ -125,6 +176,7 @@ export function AdminDrawer({
       if (aRes.status === "fulfilled" && aRes.value) setAuditEntries(aRes.value.items || []);
       if (uRes.status === "fulfilled" && uRes.value) setAdminUsers(uRes.value.items || []);
       if (lsRes.status === "fulfilled" && lsRes.value) syncLocalSendForm(lsRes.value);
+      if (gfRes.status === "fulfilled" && gfRes.value) setFunnelStatus(gfRes.value);
 
       if (cRes.status === "rejected" && sRes.status === "rejected") {
         setError("Could not load system telemetry from this node.");
@@ -206,6 +258,28 @@ export function AdminDrawer({
       toast.success(`Updated ${target.email} to ${nextRole}`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to change role");
+    }
+  };
+
+  const handleToggleGuestFunnel = async () => {
+    const nextEnabled = !(funnelStatus?.enabled ?? false);
+    setFunnelSaving(true);
+    try {
+      const updated = await api.setGuestFunnelEnabled(nextEnabled);
+      setFunnelStatus(updated);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("goshare:guest-funnel-updated", { detail: updated }));
+      }
+      void refreshSetupStatus();
+      toast.success(
+        updated.enabled
+          ? "Guest Funnel enabled — public /drop & /s/<token> active"
+          : "Guest Funnel disabled — public guest routes closed"
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to update Guest Funnel state");
+    } finally {
+      setFunnelSaving(false);
     }
   };
 
@@ -662,7 +736,9 @@ export function AdminDrawer({
                     <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
                       <Network className="h-3.5 w-3.5 text-muted-foreground" /> Discovery &amp; WAN Mode
                     </span>
-                    <Badge variant="outline">WAN: {setupStatus?.wan_mode || "off"}</Badge>
+                    <Badge variant={wanModeBadgeVariant(setupStatus?.wan_mode)}>
+                      {formatWanModeLabel(setupStatus?.wan_mode)}
+                    </Badge>
                   </div>
                   <DiscoveryStatusPill discovery={discovery} />
                   <p className="text-xs text-muted-foreground tabular-nums">
@@ -673,6 +749,145 @@ export function AdminDrawer({
                       Manage LAN Mesh Pairing &amp; Transfers <ExternalLink className="h-3 w-3" />
                     </Link>
                   </Button>
+                </div>
+
+                {/* WAN & Guest Funnel Kill Switch (Admin Only) */}
+                <div className="space-y-3.5 rounded-xl border border-border/80 bg-card p-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                          <Globe
+                            className={cn(
+                              "h-3.5 w-3.5",
+                              funnelStatus?.running ? "text-amber-500" : "text-muted-foreground"
+                            )}
+                          />
+                          WAN &amp; Guest Funnel
+                        </span>
+                        <Badge variant={wanModeBadgeVariant(setupStatus?.wan_mode)}>
+                          {formatWanModeLabel(setupStatus?.wan_mode)}
+                        </Badge>
+                        {funnelStatus && (
+                          funnelStatus.running ? (
+                            <Badge variant="warning">Funnel Live</Badge>
+                          ) : funnelStatus.enabled ? (
+                            <Badge variant="warning">Starting</Badge>
+                          ) : (
+                            <Badge variant="secondary">Funnel Off</Badge>
+                          )
+                        )}
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        Exposes ONLY <code className="font-mono text-foreground">/drop</code> and{" "}
+                        <code className="font-mono text-foreground">/s/&lt;token&gt;</code> — WebDAV, Clipboard, Vault
+                        &amp; Admin APIs remain strictly private.
+                      </p>
+                    </div>
+                  </div>
+
+                  {funnelStatus?.running && funnelStatus.public_url && (
+                    <div className="space-y-1.5 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-400">
+                          <Globe className="h-3 w-3" /> Active Public Funnel URL
+                        </span>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            className="h-6 gap-1 px-2 text-[11px]"
+                            onClick={() =>
+                              copyItem("funnel-url", funnelStatus.public_url, "Copied Guest Funnel public URL")
+                            }
+                          >
+                            {copiedKey === "funnel-url" ? (
+                              <Check className="h-3 w-3 text-emerald-500" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                            Copy
+                          </Button>
+                          {isSafeHTTPURL(funnelStatus.public_url) && (
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="ghost"
+                              className="h-6 w-6"
+                              aria-label="Open Funnel public URL"
+                              asChild
+                            >
+                              <a href={funnelStatus.public_url} target="_blank" rel="noopener noreferrer">
+                                <ExternalLink className="h-3 w-3" />
+                              </a>
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                      <code className="block truncate font-mono text-[11px] text-foreground">
+                        {funnelStatus.public_url}
+                      </code>
+                    </div>
+                  )}
+
+                  {funnelStatus && (funnelStatus.max_upload_bytes > 0 || funnelStatus.rate_limit_rps > 0) && (
+                    <dl className="grid grid-cols-2 gap-3 rounded-lg border border-border/60 bg-background/50 p-2.5 text-xs tabular-nums">
+                      <div className="min-w-0">
+                        <dt className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          Guest Upload Cap
+                        </dt>
+                        <dd className="mt-0.5 truncate font-mono text-[11px] text-foreground">
+                          {funnelStatus.max_upload_bytes > 0
+                            ? formatBytes(funnelStatus.max_upload_bytes)
+                            : "Default"}
+                        </dd>
+                      </div>
+                      <div className="min-w-0">
+                        <dt className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          Per-IP Rate Limit
+                        </dt>
+                        <dd className="mt-0.5 truncate font-mono text-[11px] text-foreground">
+                          {funnelStatus.rate_limit_rps > 0 ? `${funnelStatus.rate_limit_rps} req/s` : "Default"}
+                        </dd>
+                      </div>
+                    </dl>
+                  )}
+
+                  {funnelStatus?.last_error && (
+                    <div
+                      role="alert"
+                      className="flex items-start gap-2 rounded-lg border border-destructive/35 bg-destructive/10 px-3 py-2 text-[11px] text-destructive"
+                    >
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <span className="min-w-0 break-words">{funnelStatus.last_error}</span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    <span className="text-[11px] text-muted-foreground">
+                      Instant public guest exposure kill switch
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={funnelStatus?.enabled ? "destructive" : "outline"}
+                      className="h-8 gap-1.5 text-xs"
+                      disabled={funnelSaving || !funnelStatus}
+                      onClick={() => void handleToggleGuestFunnel()}
+                    >
+                      <Power className="h-3.5 w-3.5" />
+                      {funnelSaving
+                        ? "Updating…"
+                        : funnelStatus?.enabled
+                        ? "Disable Guest Funnel"
+                        : "Enable Guest Funnel"}
+                    </Button>
+                  </div>
+
+                  <p className="text-[10px] leading-relaxed text-muted-foreground">
+                    Tailscale Funnel is best for quick guest drops/links; use Tailnet Overlay for multi-GB builds.
+                  </p>
                 </div>
 
                 {/* LocalSend v2 Interop Bridge (Admin Only) */}

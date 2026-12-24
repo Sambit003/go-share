@@ -66,19 +66,30 @@ interface GuestQueueItem {
   error?: string;
 }
 
+const FUNNEL_BANDWIDTH_NOTE =
+  "Tailscale Funnel is best for quick guest drops/links; use Tailnet Overlay for multi-GB builds.";
+
 function resolveDropScope(
   scope?: string,
   url?: string,
   wanMode?: string
 ): { kind: "public" | "overlay" | "lan"; label: string } {
   const s = (scope || "").toLowerCase();
-  if (s === "public" || wanMode === "guest-funnel") {
-    return { kind: "public", label: "Public Guest Link" };
+  const mode = (wanMode || "").toLowerCase();
+  const isTsNetURL = Boolean(url && /\.ts\.net(?:[:/?#]|$)/i.test(url));
+  if (
+    s === "public" ||
+    s === "funnel" ||
+    s === "guest-funnel" ||
+    mode === "guest-funnel" ||
+    (isTsNetURL && mode !== "overlay" && mode !== "tsnet")
+  ) {
+    return { kind: "public", label: "Public Internet Guest Link (Funnel)" };
   }
   if (
     s === "overlay" ||
-    wanMode === "overlay" ||
-    wanMode === "tsnet" ||
+    mode === "overlay" ||
+    mode === "tsnet" ||
     (url && (/\.ts\.net\b|\.internal\b/i.test(url) || /\/\/100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(url)))
   ) {
     return { kind: "overlay", label: "Tailnet Overlay" };
@@ -87,12 +98,13 @@ function resolveDropScope(
 }
 
 function QuickDropWorkspace() {
-  const { user, isAdmin, setupStatus } = useAuth();
+  const { user, isAdmin, setupStatus, guestOnlyOrigin } = useAuth();
   const { eventTick, lastEvent } = useSSE();
   const { privacyMode } = useSecurityUX();
   const router = useRouter();
 
   const [urlPin, setUrlPin] = React.useState("");
+  const [isTsNetHost, setIsTsNetHost] = React.useState(false);
   const [activeTab, setActiveTab] = React.useState<"receive" | "send">(user ? "receive" : "send");
 
   // Guest / Send-to-PIN state
@@ -177,9 +189,10 @@ function QuickDropWorkspace() {
     }
   }, []);
 
-  // Read ?pin=XXXXXX from query string on mount
+  // Read ?pin=XXXXXX from query string & detect .ts.net Funnel guest host on mount
   React.useEffect(() => {
     if (typeof window === "undefined") return;
+    setIsTsNetHost(/\.ts\.net$/i.test(window.location.hostname));
     const pinParam = new URLSearchParams(window.location.search).get("pin");
     if (pinParam) {
       const digits = pinParam.replace(/\D/g, "").slice(0, 6);
@@ -192,7 +205,12 @@ function QuickDropWorkspace() {
     }
   }, [verifyPin]);
 
-  const singleFocusGuest = Boolean(!user && urlPin.length === 6);
+  const singleFocusGuest = Boolean(!user && (urlPin.length === 6 || guestOnlyOrigin));
+  const isFunnelGuestView = Boolean(
+    guestOnlyOrigin ||
+      setupStatus?.wan_mode === "guest-funnel" ||
+      (!user && isTsNetHost)
+  );
 
   const handleScannedDropQR = React.useCallback(
     (raw: string) => {
@@ -568,6 +586,18 @@ function QuickDropWorkspace() {
         }}
       />
 
+      {isFunnelGuestView && (
+        <div className="space-y-1 rounded-xl border border-amber-500/30 bg-amber-500/5 px-3.5 py-2.5">
+          <Badge variant="warning" className="gap-1">
+            <Globe className="h-3 w-3" />
+            Public Internet Guest Link (Funnel)
+          </Badge>
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            {FUNNEL_BANDWIDTH_NOTE}
+          </p>
+        </div>
+      )}
+
       {/* PIN Input or Verified Sticky PIN Banner */}
       {pinInfo ? (
         <div className="gs-bar-enter flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/5 px-4 py-3">
@@ -825,11 +855,24 @@ function QuickDropWorkspace() {
         <>
           {/* Create Inbox Card */}
           <div className="space-y-4 rounded-xl border border-border/80 bg-card p-5">
-            <div>
-              <h2 className="text-sm font-semibold tracking-tight">Open a Receiving PIN Inbox</h2>
-              <p className="mt-0.5 text-xs text-muted-foreground">
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold tracking-tight">Open a Receiving PIN Inbox</h2>
+                {setupStatus?.wan_mode === "guest-funnel" && (
+                  <Badge variant="warning" className="gap-1">
+                    <Globe className="h-3 w-3" />
+                    Public Internet Guest Link (Funnel)
+                  </Badge>
+                )}
+              </div>
+              <p className="text-xs text-muted-foreground">
                 Guests scan the QR or type the 6-digit PIN to send files straight into your encrypted vault.
               </p>
+              {setupStatus?.wan_mode === "guest-funnel" && (
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  {FUNNEL_BANDWIDTH_NOTE}
+                </p>
+              )}
             </div>
 
             <div className="space-y-1.5">
@@ -939,6 +982,12 @@ function QuickDropWorkspace() {
                   <span className="font-mono text-[11px] text-muted-foreground">/{createdSession.folder_path}</span>
                 )}
               </div>
+
+              {createdScope.kind === "public" && (
+                <p className="w-full text-left text-[11px] leading-relaxed text-muted-foreground">
+                  {FUNNEL_BANDWIDTH_NOTE}
+                </p>
+              )}
 
               {createdQRSrc && (
                 <div className="relative">
@@ -1098,8 +1147,8 @@ function QuickDropWorkspace() {
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
                           <span className="font-medium text-foreground">{s.description || s.id.slice(0, 8)}</span>
-                          <Badge variant="outline" className="text-[10px]">
-                            {sScope.kind === "lan" ? "LAN" : sScope.kind === "overlay" ? "Overlay" : "Public"}
+                          <Badge variant={sScope.kind === "public" ? "warning" : "outline"} className="text-[10px]">
+                            {sScope.kind === "lan" ? "LAN" : sScope.kind === "overlay" ? "Overlay" : "Public (Funnel)"}
                           </Badge>
                           <span className="text-muted-foreground">
                             {s.uploaded}/{s.max_files} files
@@ -1155,7 +1204,9 @@ function QuickDropWorkspace() {
         <div className="min-w-0">
           <h1 className="font-display text-2xl font-semibold tracking-[-0.035em]">
             {singleFocusGuest
-              ? `Drop to ${pinInfo?.host_name || "Go-Share"}`
+              ? pinInfo?.host_name
+                ? `Drop to ${pinInfo.host_name}`
+                : "Quick Drop"
               : "Drop"}
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">

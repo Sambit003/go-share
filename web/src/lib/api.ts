@@ -66,7 +66,17 @@ export interface NearbyDevice {
   url?: string;
   ip?: string;
   transport?: "lan" | "overlay" | "lan_direct" | "wan_overlay" | string;
+  overlay_fqdn?: string;
   last_seen?: string;
+}
+
+export interface GuestFunnelStatus {
+  enabled: boolean;
+  running: boolean;
+  public_url: string;
+  max_upload_bytes: number;
+  rate_limit_rps: number;
+  last_error?: string;
 }
 
 export interface NearbyResponse {
@@ -629,6 +639,14 @@ export class APIError extends Error {
   }
 }
 
+function isGuestOptionalProbePath(path: string): boolean {
+  return (
+    path === "/api/v1/mesh/self" ||
+    path === "/api/v1/auth/setup-status" ||
+    path === "/api/v1/auth/refresh"
+  );
+}
+
 let refreshPromise: Promise<boolean> | null = null;
 
 async function tryRefreshTokens(): Promise<boolean> {
@@ -646,6 +664,10 @@ async function tryRefreshTokens(): Promise<boolean> {
         body: legacyRT ? JSON.stringify({ refresh_token: legacyRT }) : "{}",
       });
       if (!resp.ok) {
+        // 404 means /api/v1/auth/* is intentionally unmounted (e.g. --wan=guest-funnel): stay completely silent.
+        if (resp.status === 404) {
+          return false;
+        }
         if (resp.status === 401 || resp.status === 403) {
           clearTokens(false);
         }
@@ -707,13 +729,17 @@ export async function apiFetch(path: string, init: RequestInit = {}, retryAuth =
     }
     throw new APIError(0, "network_unreachable", formatNetworkUnreachableMessage());
   }
-  // Do not auto-refresh on credential/refresh endpoints to avoid loops or masking bad passwords.
+  // Do not auto-refresh on credential/refresh/guest-probe endpoints to avoid loops or masking bad passwords.
   const skipAutoRefresh =
     path === "/api/v1/auth/login" ||
     path === "/api/v1/auth/register" ||
     path === "/api/v1/auth/refresh" ||
     path === "/api/v1/auth/logout" ||
-    path === "/api/v1/auth/verify-password";
+    path === "/api/v1/auth/verify-password" ||
+    isGuestOptionalProbePath(path);
+  if (resp.status === 404 && isGuestOptionalProbePath(path)) {
+    return resp;
+  }
   if (resp.status === 401 && retryAuth && !skipAutoRefresh) {
     void resp.body?.cancel().catch(() => {});
     const ok = await tryRefreshTokens();
@@ -745,11 +771,24 @@ export async function apiJSON<T>(path: string, init: RequestInit = {}): Promise<
 }
 
 export const api = {
-  // Public node identity & setup status
+  // Public node identity & setup status (404-tolerant on --wan=guest-funnel)
   getSelfNode: () =>
     fetch("/api/v1/mesh/self")
       .then((r) => (r.ok ? (r.json() as Promise<NodeInfo>) : null))
       .catch(() => null),
+  probeSetupStatus: (signal?: AbortSignal): Promise<{ status: SetupStatus | null; notFound: boolean }> =>
+    fetch("/api/v1/auth/setup-status", { signal })
+      .then(async (r) => {
+        if (r.status === 404) {
+          return { status: null, notFound: true };
+        }
+        if (!r.ok) {
+          return { status: null, notFound: false };
+        }
+        const data = (await r.json().catch(() => null)) as SetupStatus | null;
+        return { status: data, notFound: false };
+      })
+      .catch(() => ({ status: null, notFound: false })),
   getSetupStatus: (signal?: AbortSignal) =>
     fetch("/api/v1/auth/setup-status", { signal })
       .then((r) => (r.ok ? (r.json() as Promise<SetupStatus>) : null))
@@ -1529,4 +1568,14 @@ export const api = {
   getCryptoInfo: (signal?: AbortSignal) => apiJSON<Record<string, unknown>>("/api/v1/system/crypto", { signal }),
   getAuditLog: (limit = 50, offset = 0, signal?: AbortSignal) =>
     apiJSON<Page<AuditEntry>>(`/api/v1/system/audit?limit=${limit}&offset=${offset}`, { signal }),
+
+  // WAN & Guest Funnel (Admin only)
+  getGuestFunnelStatus: (signal?: AbortSignal) =>
+    apiJSON<GuestFunnelStatus>("/api/v1/system/wan/guest-funnel", { signal }),
+  setGuestFunnelEnabled: (enabled: boolean) =>
+    apiJSON<GuestFunnelStatus>("/api/v1/system/wan/guest-funnel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    }),
 };

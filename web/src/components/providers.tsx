@@ -39,10 +39,20 @@ function isQuickPathname(pathname: string | null | undefined): boolean {
   return pathname === "/quick" || pathname.startsWith("/quick/") || pathname === "/quick.html";
 }
 
+function isPublicSharePathname(pathname: string | null | undefined): boolean {
+  if (!pathname) return false;
+  return pathname === "/s" || pathname.startsWith("/s/") || pathname === "/s.html";
+}
+
+function isDropPathname(pathname: string | null | undefined): boolean {
+  if (!pathname) return false;
+  return pathname === "/drop" || pathname === "/drop/" || pathname === "/drop.html";
+}
+
 function isGuestPinDropLocation(): boolean {
   if (typeof window === "undefined") return false;
   const p = window.location.pathname;
-  if (p !== "/drop" && p !== "/drop/" && p !== "/drop.html") return false;
+  if (!isDropPathname(p)) return false;
   return new URLSearchParams(window.location.search).has("pin");
 }
 
@@ -85,6 +95,7 @@ export interface AuthContextValue {
   authLoading: boolean;
   token: string;
   setupStatus: SetupStatus | null;
+  guestOnlyOrigin: boolean;
   refreshSetupStatus: () => Promise<SetupStatus | null>;
   mobileClaimError: string;
   clearMobileClaimError: () => void;
@@ -307,12 +318,15 @@ function LocalSendIncomingToast({
 function AppStateProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const isQuickRoute = isQuickPathname(pathname);
+  const isShareRoute = isPublicSharePathname(pathname);
+  const isDropRoute = isDropPathname(pathname);
   const authHydratedRef = React.useRef(false);
 
   const [token, setToken] = React.useState<string>("");
   const [user, setUser] = React.useState<User | null>(null);
   const [authLoading, setAuthLoading] = React.useState(true);
   const [setupStatus, setSetupStatus] = React.useState<SetupStatus | null>(null);
+  const [guestOnlyOrigin, setGuestOnlyOrigin] = React.useState(false);
   const [mobileClaimError, setMobileClaimError] = React.useState<string>("");
   const [selfNode, setSelfNode] = React.useState<NodeInfo | null>(null);
   const [peers, setPeers] = React.useState<NodeInfo[]>([]);
@@ -513,17 +527,31 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     return () => window.clearTimeout(timer);
   }, [sudoExpiresAt, clearSudo]);
 
-  // Register air-gapped Service Worker (skip on standalone plain-HTTP /quick)
+  // Register air-gapped Service Worker (skip on standalone plain-HTTP /quick and public /s/* links)
   React.useEffect(() => {
     if (typeof window === "undefined" || !("serviceWorker" in navigator)) return;
-    if (isQuickRoute || isQuickPathname(window.location.pathname)) return;
+    if (
+      isQuickRoute ||
+      isShareRoute ||
+      isQuickPathname(window.location.pathname) ||
+      isPublicSharePathname(window.location.pathname)
+    ) {
+      return;
+    }
     navigator.serviceWorker.register("/sw.js").catch(() => {});
-  }, [isQuickRoute]);
+  }, [isQuickRoute, isShareRoute]);
 
   const refreshSetupStatus = React.useCallback(async (): Promise<SetupStatus | null> => {
-    const st = await api.getSetupStatus();
-    if (st) setSetupStatus(st);
-    return st;
+    const res = await api.probeSetupStatus();
+    if (res.notFound) {
+      setGuestOnlyOrigin(true);
+      return null;
+    }
+    if (res.status) {
+      setGuestOnlyOrigin(false);
+      setSetupStatus(res.status);
+    }
+    return res.status;
   }, []);
 
   const refreshConnectedDevices = React.useCallback(async () => {
@@ -536,9 +564,16 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Fetch public self node identity immediately (skip on standalone plain-HTTP /quick)
+  // Fetch public self node identity immediately (skip on /quick, /s/*, and unauthenticated guest /drop to avoid 404 noise on --wan=guest-funnel)
   React.useEffect(() => {
-    if (isQuickRoute || (typeof window !== "undefined" && isQuickPathname(window.location.pathname))) {
+    if (typeof window !== "undefined") {
+      const locPath = window.location.pathname;
+      if (isQuickPathname(locPath) || isPublicSharePathname(locPath)) return;
+      if (isDropPathname(locPath) && !user && (guestOnlyOrigin || isGuestPinDropLocation() || !hasAuthHint())) {
+        return;
+      }
+    }
+    if (isQuickRoute || isShareRoute || guestOnlyOrigin) {
       return;
     }
     api
@@ -547,7 +582,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         if (n) setSelfNode(n);
       })
       .catch(() => {});
-  }, [isQuickRoute]);
+  }, [isQuickRoute, isShareRoute, isDropRoute, guestOnlyOrigin, user]);
 
   const refreshPeers = React.useCallback(async () => {
     if (!getAccessToken()) return;
@@ -560,11 +595,17 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Hydrate auth on mount: skip on standalone plain-HTTP /quick, handle 1-scan Mobile QR handoff
+  // Hydrate auth on mount: skip on standalone /quick and public /s/* routes, handle 1-scan Mobile QR handoff
   // (?mobile_login=1#t=<token>) first, check setup-status before attempting HttpOnly cookie refresh
-  // (skip when needs_setup === true), and skip unsolicited refresh on guest /drop?pin=... without an auth hint.
+  // (silently tolerating 404 on --wan=guest-funnel where /api/v1/auth/* & /api/v1/mesh/* are unmounted),
+  // and skip unsolicited refresh on guest /drop routes without an auth hint.
   React.useEffect(() => {
-    if (isQuickRoute || (typeof window !== "undefined" && isQuickPathname(window.location.pathname))) {
+    if (
+      isQuickRoute ||
+      isShareRoute ||
+      (typeof window !== "undefined" &&
+        (isQuickPathname(window.location.pathname) || isPublicSharePathname(window.location.pathname)))
+    ) {
       setAuthLoading(false);
       return;
     }
@@ -629,8 +670,21 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      const status = await refreshSetupStatus();
+      const probe = await api.probeSetupStatus();
       if (!active) return;
+
+      // On --wan=guest-funnel, /api/v1/auth/* is strictly unmounted (404): stay silent, never trigger AuthGate or refresh.
+      if (probe.notFound) {
+        setGuestOnlyOrigin(true);
+        setAuthLoading(false);
+        return;
+      }
+
+      const status = probe.status;
+      if (status) {
+        setGuestOnlyOrigin(false);
+        setSetupStatus(status);
+      }
 
       let current = getAccessToken();
       if (!current) {
@@ -640,7 +694,9 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
           setAuthLoading(false);
           return;
         }
-        if (isGuestPinDropLocation() && !hasAuthHint()) {
+        const onDropPage =
+          isDropRoute || (typeof window !== "undefined" && isDropPathname(window.location.pathname));
+        if ((isGuestPinDropLocation() || onDropPage) && !hasAuthHint()) {
           // Keep authHydratedRef false so navigating to Sign In (/) still hydrates if needed.
           setAuthLoading(false);
           return;
@@ -676,7 +732,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, [isQuickRoute, pathname, refreshPeers, refreshConnectedDevices, refreshSetupStatus]);
+  }, [isQuickRoute, isShareRoute, isDropRoute, pathname, refreshPeers, refreshConnectedDevices, refreshSetupStatus]);
 
   // Keep in-memory token React state aligned whenever silent cookie refresh rotates tokens
   React.useEffect(() => {
@@ -1129,6 +1185,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
       authLoading,
       token,
       setupStatus,
+      guestOnlyOrigin,
       refreshSetupStatus,
       mobileClaimError,
       clearMobileClaimError,
@@ -1141,6 +1198,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
       authLoading,
       token,
       setupStatus,
+      guestOnlyOrigin,
       refreshSetupStatus,
       mobileClaimError,
       clearMobileClaimError,

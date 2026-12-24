@@ -11,6 +11,7 @@ import {
   ExternalLink,
   File as FileIcon,
   FolderOpen,
+  Globe,
   KeyRound,
   Laptop,
   Loader2,
@@ -158,6 +159,7 @@ function DeviceTile({
   const [vaultPickerOpen, setVaultPickerOpen] = React.useState(false);
   const [vaultFiles, setVaultFiles] = React.useState<FileRecord[]>([]);
   const [loadingVaultFiles, setLoadingVaultFiles] = React.useState(false);
+  const [copiedFqdn, setCopiedFqdn] = React.useState(false);
   const inputRef = React.useRef<HTMLInputElement | null>(null);
 
   const plat = (device.platform || device.os || "").toLowerCase();
@@ -185,8 +187,15 @@ function DeviceTile({
         : "Offline"
       : "Tap to Pair";
 
-  const transportLabel =
-    device.transport === "overlay" || device.transport === "wan_overlay" ? "Overlay" : null;
+  const normalizedTransport = (device.transport || "").toLowerCase();
+  const transportKind: "lan" | "overlay" | null =
+    device.kind === "mesh_node"
+      ? normalizedTransport === "overlay" || normalizedTransport === "wan_overlay"
+        ? "overlay"
+        : normalizedTransport === "lan" || normalizedTransport === "lan_direct"
+        ? "lan"
+        : null
+      : null;
 
   React.useEffect(() => {
     if (!open) {
@@ -297,9 +306,16 @@ function DeviceTile({
                   LocalSend
                 </span>
               )}
-              {transportLabel && (
-                <span className="inline-block rounded border border-border/70 bg-secondary/60 px-1 py-0 font-mono text-[9px] text-muted-foreground">
-                  {transportLabel}
+              {transportKind === "lan" && (
+                <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0 font-mono text-[9px] font-medium text-emerald-700 dark:text-emerald-400">
+                  <span className="h-1 w-1 shrink-0 rounded-full bg-emerald-500" />
+                  LAN Direct
+                </span>
+              )}
+              {transportKind === "overlay" && (
+                <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-sky-500/35 bg-sky-500/10 px-1.5 py-0 font-mono text-[9px] font-medium text-sky-700 dark:text-sky-400">
+                  <Globe className="h-2.5 w-2.5 shrink-0" />
+                  WAN Overlay
                 </span>
               )}
             </div>
@@ -315,10 +331,59 @@ function DeviceTile({
                 {device.ip ? ` · ${device.ip}` : ""}
               </p>
             </div>
-            <Badge variant={device.online ? "success" : "secondary"} className="shrink-0">
-              {statusText}
-            </Badge>
+            <div className="flex shrink-0 flex-col items-end gap-1">
+              <Badge variant={device.online ? "success" : "secondary"} className="shrink-0">
+                {statusText}
+              </Badge>
+              {transportKind === "lan" && (
+                <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
+                  LAN Direct
+                </span>
+              )}
+              {transportKind === "overlay" && (
+                <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-700 dark:text-sky-400">
+                  <Globe className="h-2.5 w-2.5 shrink-0" />
+                  WAN Overlay
+                </span>
+              )}
+            </div>
           </div>
+
+          {device.kind === "mesh_node" && device.overlay_fqdn && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-sky-500/25 bg-sky-500/5 px-2.5 py-1.5">
+              <div className="min-w-0">
+                <p className="text-[10px] font-medium uppercase tracking-wider text-sky-700/80 dark:text-sky-400/80">
+                  Overlay FQDN
+                </p>
+                <p className="truncate font-mono text-[11px] text-foreground">{device.overlay_fqdn}</p>
+              </div>
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                className="h-6 w-6 shrink-0"
+                aria-label="Copy overlay FQDN"
+                onClick={() => {
+                  void safeCopyText(device.overlay_fqdn!).then((ok) => {
+                    if (!ok) {
+                      toast.error("Clipboard unavailable on this origin");
+                      return;
+                    }
+                    setCopiedFqdn(true);
+                    toast.success("Copied overlay FQDN");
+                    window.setTimeout(() => setCopiedFqdn(false), 1500);
+                  });
+                }}
+              >
+                {copiedFqdn ? (
+                  <Check className="h-3 w-3 text-emerald-500" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+              </Button>
+            </div>
+          )}
 
           {device.kind === "client_device" && (
             <div className="space-y-1.5">
