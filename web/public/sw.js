@@ -107,7 +107,8 @@ async function handleShareTargetPost(request) {
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
 
-  // Intercept same-origin PWA Share Target POSTs from Android/iOS OS Share Sheet.
+  // Intercept same-origin PWA Share Target POSTs from Android/Chrome PWA Share Sheet
+  // (iOS Safari does not implement the Web Share Target API).
   if (
     event.request.method === "POST" &&
     url.origin === self.location.origin &&
@@ -124,6 +125,7 @@ self.addEventListener("fetch", (event) => {
     url.pathname === "/dav" ||
     url.pathname === "/trust" ||
     url.pathname === "/ca.crt" ||
+    url.pathname === "/ca.der" ||
     url.pathname === "/ca.mobileconfig"
   ) {
     return;

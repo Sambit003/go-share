@@ -27,9 +27,9 @@
 
 ---
 
-**Go-Share** is a single-binary, zero-cloud encrypted LAN file mesh written in pure Go (`CGO_ENABLED=0`, zero third-party runtime dependencies) with an embedded air-gapped Next.js Web Portal.
+**Go-Share** — *Single-binary, post-quantum encrypted LAN/mesh file vault, WebDAV drive, and RAM clipboard—zero cloud.*
 
-Share gigabyte files, back up your phone's camera roll, mount your vault as a native OS network drive, sync your real OS clipboard (text & screenshots), or spin up live LAN broadcast rooms across **Windows, macOS, Linux, iOS, and Android** — all over padlock-trusted **Hybrid Post-Quantum TLS 1.3**, without a single byte ever leaving your local network.
+Written in pure Go (`CGO_ENABLED=0`, zero third-party runtime dependencies) with an embedded air-gapped Next.js Web Portal, Go-Share lets you move multi-gigabyte files, back up your phone's camera roll, mount your vault as a native OS network drive, sync your real OS clipboard (text & screenshots), or spin up live LAN broadcast rooms across **Windows, macOS, Linux, iOS, and Android** — all over padlock-trusted **Hybrid Post-Quantum TLS 1.3**, without a single byte ever leaving your network.
 
 > **New to Go-Share?** Read the complete **[Setup & Usage Guidebook](docs/GUIDE.md)** or download the printable **[13-page PDF Guidebook (`Go-Share-Guidebook-v0.3.x.pdf`)](docs/Go-Share-Guidebook-v0.3.x.pdf)** covering all 27 CLI commands, desktop & mobile onboarding, Dual-CA Mesh PKI, WebDAV mounting, Universal Clipboard shortcuts, and troubleshooting.
 
@@ -37,23 +37,26 @@ Share gigabyte files, back up your phone's camera roll, mount your vault as a na
 
 ## Quick Start
 
-### 1. Run in One Command
+### 1. Run in One Command (Zero Config)
 
-Download a single binary from **[Releases](https://github.com/Sambit003/go-share/releases)** (or [build from source](docs/GUIDE.md#option-b-build-from-source-go-127--node-20)), then start your node:
+Download a single binary from **[Releases](https://github.com/Sambit003/go-share/releases)** (or [build from source](docs/GUIDE.md#option-b-build-from-source-go-127--node-22)), then start your node:
 
 ```bash
-go-share serve --auto-init
+go-share
 ```
 
-Go-Share automatically generates 256-bit secrets (`0600`), mints a **FIPS 204 ML-DSA-87** node identity, provisions a **Name-Constrained 3-Tier LAN PKI Root CA**, opens the embedded Web Portal on **`https://<lan-ip>:8443`**, advertises via mDNS (`_goshare._tcp.local.`), and prints a scannable terminal QR code.
+**Go-Share auto-initializes on first run** — generating a `0600` config with a **FIPS 204 ML-DSA-87** signing identity, a 256-bit `STORAGE_MASTER_KEY`, a **Name-Constrained 3-Tier LAN PKI Root CA**, and a `10 GiB` default upload limit. It opens the embedded Web Portal on **`https://<lan-ip>:8443`** (with `:8080` HTTP redirect & `/trust` phone onboarding), advertises via mDNS (`_goshare._tcp.local.`), and prints a scannable terminal QR code.
+
+> **Need plain HTTP for local dev or a reverse proxy?** Run `go-share serve --insecure-http` (listens on `:8080`). For strict IaC/container setups that must not auto-initialize, pass `--auto-init=false`.
 
 ### 2. Trust Once on Desktop & Phone
 
 ```bash
 # Desktop (Windows / macOS / Linux) — 1-command OS trust store install
+# (Zero-sudo user login keychain on macOS by default; pass --system for machine-wide System.keychain)
 go-share trust-ca
 
-# Phone (iOS .mobileconfig / Android .crt) — scan the /trust onboarding QR
+# Phone (iOS .mobileconfig / Android .cer or .crt) — scan the /trust onboarding QR
 go-share qr --trust
 ```
 
@@ -73,15 +76,15 @@ go-share tray                   # Native Windows/Linux system tray companion
 
 | Pillar | Capabilities |
 | :--- | :--- |
-| **Encrypted File Vault** | Drag-and-drop resumable 256 KiB chunked uploads, folder uploads, **streaming multi-file batch ZIP** (`O(1)` RAM), Quick Look with **`O(1)` seekable encrypted video/audio** & VLC stream URLs, Version History, 7-day Trash, and local copy eviction |
-| **Camera Roll LAN Backup** | Select photos/videos from your phone — client-side **SHA-384 deduplication** uploads only new shots directly into `/Photos/YYYY-MM` |
+| **Encrypted File Vault** | Drag-and-drop resumable **4 MiB** chunked uploads (`10 GiB` default limit, configurable to unlimited), folder uploads, **streaming multi-file batch ZIP** (`O(1)` RAM), Quick Look with **`O(1)` seekable encrypted video/audio** & VLC stream URLs, Version History, 7-day Trash, and local copy eviction |
+| **Camera Roll LAN Backup** | Select photos/videos from your phone — client-side **SHA-384 deduplication** uploads only new shots directly into `"Camera Roll"` (customizable target folder) |
 | **Dual-CA Mesh PKI** | Zero-cloud mDNS discovery, mutual **ML-DSA-87** QR/6-digit pairing, **3-tier Name-Constrained PKI** (`CA₁` Founder + `CA₂` Standby failover + per-node 45d Sub-CA), TLS 1.3 channel-bound CSR enrollment, zero-downtime Root CA rotation, and duplicate-NodeID clone detection |
 | **Native OS Drive (WebDAV)** | Built-in RFC 4918 WebDAV server at `/dav/` — mount your encrypted vault directly in **Windows Explorer**, **macOS Finder (`⌘K`)**, **iOS Files**, and **Linux GVFS** |
 | **Universal RAM Clipboard v2** | Volatile **AES-256-GCM RAM history ring** (20 items, 16 MiB cap, never touches disk) for **text & PNG/JPEG/WebP screenshots**, native zero-subprocess Windows `user32.dll` / macOS / Linux auto-sync, **password-manager exclusion** (Bitwarden, 1Password, KeePassXC, Apple Passwords), mesh-wide wipe tombstones, and **scoped `gsc_...` iOS Back-Tap / Android Shortcuts** |
 | **Live Broadcast Rooms** | Ephemeral real-time LAN rooms (`/room`) with optional salted passphrase lock (10-attempt lockout), 15m–24h TTL, multi-line fenced code blocks with 1-click Copy, and live file/link streaming |
 | **Guest Quick-Drop & Share Links** | Time-boxed 6-digit PIN & QR inbox (`/drop`) for guests without login; expiring, download-capped (burn-after-reading), password-protected public links (`/s/<token>`) with downloadable **ML-DSA-87 signed manifests** |
 | **Security UX & Privacy Lock** | **Privacy / Screen-Share Mode (`⇧⌘P`)**, **Vault Lock (`⇧⌘L`) + Idle Auto-Lock**, **Password Step-Up ("Sudo Mode")** for PKI/pairing/destructive actions, masked-by-default secrets with **Copy Without Revealing**, and **`HttpOnly; SameSite=Strict`** refresh cookies (zero tokens in `localStorage`) |
-| **Desktop & Mobile Ecosystem** | Right-click **"Send with Go-Share"** context menu (Windows HKCU `.ico` / Linux hicolor SVG+PNG / macOS), **PWA Share Sheet** (photos, files, links, screenshots → Vault or Clipboard), System Tray, CLI `send` / `watch` / bidirectional `sync` / `beam`, and SHA-256 verified `backup` / `restore` |
+| **Desktop & Mobile Ecosystem** | Right-click **"Send with Go-Share"** context menu (Windows HKCU `.ico` / Linux hicolor SVG+PNG / macOS), **Android / Chrome PWA Share Sheet** (photos, files, links, screenshots → Vault or Clipboard; iOS Safari lacks Web Share Target API), System Tray, CLI `send` / `watch` / bidirectional `sync` / `beam`, and SHA-256 verified `backup` / `restore` |
 
 ---
 
@@ -128,10 +131,10 @@ Go-Share aligns with **NSA CNSA 2.0** and **NIST FIPS 203 / 204** standards with
 ## CLI Quick Reference
 
 ```text
-Server Lifecycle      go-share serve [--auto-init] [--clip-sync] [-d]
+Server Lifecycle      go-share [serve] [--insecure-http] [--clip-sync] [-d]
                       go-share start | stop | restart | status [--qr] | open | logs -f
 
-TLS & LAN Mesh        go-share trust-ca | tls enable | tls rotate-root | qr [--trust]
+TLS & LAN Mesh        go-share trust-ca [--system] | tls enable | tls rotate-root | qr [--trust]
                       go-share discover | mesh <status|peers|pair|unpair|rotate-root>
 
 Files & Sync          go-share send <path> (--to NODE | --all)

@@ -1,6 +1,6 @@
 # Go-Share Setup & Usage Guidebook
 
-> **Zero-cloud encrypted LAN file mesh** — built in pure Go (`CGO_ENABLED=0`, zero third-party core dependencies) with an embedded air-gapped Next.js Web UI, Dual-CA Post-Quantum TLS 1.3, Universal RAM Clipboard, WebDAV network drive, and Live Broadcast Rooms.
+> **Single-binary, post-quantum encrypted LAN/mesh file vault, WebDAV drive, and RAM clipboard—zero cloud.** Built in pure Go (`CGO_ENABLED=0`, zero third-party core dependencies) with an embedded air-gapped Next.js Web UI, Dual-CA Post-Quantum TLS 1.3, Universal RAM Clipboard, WebDAV network drive, and Live Broadcast Rooms.
 >
 > **Prefer an offline / printable manual?** Download the branded **[Go-Share v0.3.x PDF Guidebook](Go-Share-Guidebook-v0.3.x.pdf)** (13 pages, including architecture diagram, all 27 CLI commands & flags, REST API reference, and full troubleshooting playbook).
 
@@ -32,7 +32,7 @@ go-share update --check
 go-share update
 ```
 
-### Option B: Build From Source (Go 1.27+ & Node 20+)
+### Option B: Build From Source (Go 1.27+ & Node 22+)
 
 ```bash
 git clone https://github.com/Sambit003/go-share.git
@@ -45,37 +45,35 @@ cd web && npm ci && npm run build:embed && cd ..
 CGO_ENABLED=0 go build -ldflags "-s -w" -o go-share ./cmd/server
 ```
 
-> **Optional PostgreSQL build:** To compile with the native `pgx/v5` PostgreSQL driver instead of the default embedded WAL database (`DB_DRIVER=local`), run `go build -tags postgres -o go-share ./cmd/server`.
+> **Optional PostgreSQL build:** To compile with the native `pgx/v5` PostgreSQL driver instead of the default embedded WAL database (`DB_DRIVER=local`), run `make build-postgres` (builds with `-tags postgres` without adding third-party dependencies to default `go.mod`).
 
 ### Option C: Docker & Docker Compose
 
 ```bash
-# Single-node LAN appliance (host networking for mDNS + embedded localdb)
+# Linux ONLY — Single-node LAN appliance (uses `network_mode: host` for native mDNS + real LAN IP)
+# Note: `network_mode: host` does NOT bridge mDNS multicast on macOS or Windows Docker Desktop.
 docker compose -f docker-compose.lan.yml up -d
 
-# Full cluster stack (Go-Share + PostgreSQL 16 + MinIO S3)
+# macOS / Windows Docker Desktop — Cross-platform bridge mode (publishes :8443 & :8080)
+docker compose -f docker-compose.desktop.yml up -d
+
+# Full cluster stack (Go-Share with -tags postgres + PostgreSQL 16 + MinIO S3)
 docker compose up -d --build
 ```
 
 ### First-Run Bootstrap
 
-Go-Share needs **zero manual config**. On first launch it generates 256-bit `JWT_SECRET` and `STORAGE_MASTER_KEY` secrets (`0600` permissions), mints an **ML-DSA-87** (FIPS 204) node identity key, provisions a **3-tier Name-Constrained LAN PKI Root CA**, and prints a terminal QR code:
+Go-Share needs **zero manual config** — running bare `go-share` **auto-initializes on first run**. It writes a `0600` `go-share.env` with `JWT_ALG=MLDSA87` (FIPS 204 asymmetric JWT + node identity), a random 256-bit `STORAGE_MASTER_KEY`, an absolute `AUDIT_LOG_PATH`, a `10 GiB` default `MAX_UPLOAD_BYTES`, and a **3-tier Name-Constrained LAN PKI Root CA**, then prints a scannable terminal QR code:
 
 ```bash
-# Interactive setup (or pass --non-interactive)
-go-share init
+# Zero-config first launch (auto-initializes on first run & starts HTTPS on :8443 + :8080 redirect)
+go-share
 
-# Audit config permissions, key strength, and directories
-go-share doctor
-
-# Start foreground server (prints LAN URLs, Root CA SHA-256, and terminal QR)
-go-share serve
-```
-
-Or initialize and start in one command:
-
-```bash
-go-share serve --auto-init
+# Or customize explicitly before starting:
+go-share init                     # Interactive setup (or pass --non-interactive)
+go-share doctor                   # Audit config permissions, CA trust, firewall, mDNS, and directories
+go-share serve                    # Start foreground server (pass --insecure-http for plain HTTP :8080,
+                                  # or --auto-init=false in strict IaC/container setups)
 ```
 
 ### Background Daemon & Everyday CLI Lifecycle
@@ -112,7 +110,12 @@ Because Go-Share uses a **Mesh-Wide 3-Tier PKI (`CA₁` → Per-Node `Sub-CA` �
 go-share trust-ca
 ```
 
-This installs the local Root CA into your OS trust store (Windows User Root store, macOS System Keychain, or Linux `ca-certificates`).
+This installs the local Root CA into your OS trust store:
+* **macOS:** Installs into your user **login keychain** (`~/Library/Keychains/login.keychain-db`) with **zero `sudo`** (prompts via native macOS Touch ID / password sheet and skips cleanly if already trusted). Pass `go-share trust-ca --system` if you specifically want a machine-wide install into `/Library/Keychains/System.keychain`.
+* **Windows:** Installs into the Current User Root certificate store (no admin required).
+* **Linux:** Installs into system `ca-certificates`.
+
+> **Firefox users:** Firefox uses its own certificate store by default. Enable `security.enterprise_roots.enabled = true` in `about:config` so Firefox trusts your OS keychain / trust store.
 
 ### Step 2: Trust Once on iPhone / Android
 
@@ -121,10 +124,10 @@ This installs the local Root CA into your OS trust store (Windows User Root stor
    go-share qr --trust
    ```
 2. Scan the QR code with your phone camera to open `http://<your-lan-ip>:8080/trust`.
-3. **Verify the Root CA SHA-256 fingerprint** displayed on `/trust` matches the `CA SHA256: XXXX XXXX … XXXX XXXX` shown in your server terminal or `/security` page (anti-MITM check).
+3. **Verify the Root CA SHA-256 fingerprint** displayed on `/trust` matches the `CA SHA256: XXXX XXXX … XXXX XXXX` shown in your server terminal or **Security** tab (`/security`) (anti-MITM check).
 4. Install the certificate:
-   * **iOS / iPadOS:** Tap **Download iOS Profile (`.mobileconfig`)** → **Settings → Profile Downloaded → Install** → **Settings → General → About → Certificate Trust Settings** → enable full trust for **Go-Share Local Root CA**.
-   * **Android:** Tap **Download Root CA (`.crt`)** → **Settings → Security → Encryption & credentials → Install a certificate → CA certificate** → select `go-share-ca.crt`.
+   * **iOS / iPadOS (open `/trust` in Safari):** Tap **Download iOS Profile (`.mobileconfig`)** → **Settings → Profile Downloaded → Install** → **Settings → General → About → Certificate Trust Settings** → enable full trust for **Go-Share Local Root CA**.
+   * **Android:** Tap **Download Root CA (`.cer` / `/ca.der` or `.crt` / `/ca.crt`)** → **Settings → Security → Encryption & credentials → Install a certificate → CA certificate** → select the downloaded CA file.
 
 > **Upgrading an older HTTP-only setup:** Run `go-share tls enable && go-share trust-ca`.
 
@@ -187,7 +190,7 @@ go-share mesh unpair <NODE_ID>
 
 ### Encrypted File Vault (`/`)
 
-* **Drag & Drop Anywhere:** Drop individual files or entire nested folders onto the Web UI. Uploads stream in **256 KiB resumable chunks** with pause/resume/cancel and real-time throughput in the Upload Dock.
+* **Drag & Drop Anywhere:** Drop individual files or entire nested folders onto the Web UI. Uploads stream in **4 MiB resumable chunks** (`10 GiB` default `MAX_UPLOAD_BYTES`, configurable to `0` for unlimited) with pause/resume/cancel and real-time throughput in the Upload Dock.
 * **Three Encryption Modes:**
   * **Managed (Default):** Streaming `GSHR` v2 chunked `AES-256-GCM + HKDF-SHA384` with random 256-bit DEK wrapped by `STORAGE_MASTER_KEY`.
   * **Zero-Knowledge Passphrase:** DEK wrapped with your per-file passphrase (never stored on the server); prompts with a masked decrypt dialog on download.
@@ -198,7 +201,7 @@ go-share mesh unpair <NODE_ID>
 
 ### Camera Roll LAN Photo Backup
 
-Click **Photos** on the Files page (mobile or desktop) to select photos/videos from your camera roll. Go-Share hashes each file locally with **SHA-384** (`POST /api/v1/files/dedup-check`), automatically skips photos already backed up to your vault, and streams only new photos into `/Photos/YYYY-MM`.
+Click **Photos** on the Files page (mobile or desktop) to select photos/videos from your camera roll. Go-Share hashes each file locally with **SHA-384** (`POST /api/v1/files/dedup-check`), automatically skips photos already backed up to your vault, and streams only new photos into `"Camera Roll"` (or any target folder you specify in the dialog).
 
 ### Native OS Network Drive (WebDAV `/dav/`)
 
@@ -252,9 +255,11 @@ go-share watch ./exports --all --interval 2s
 go-share sync ./notes --folder notes --all
 ```
 
-### Mobile PWA Share Sheet
+### Mobile PWA Share Sheet (Android / Chrome PWA)
 
-Install Go-Share to your phone's Home Screen (Chrome/Edge/Safari PWA). Whenever you tap **Share → Go-Share** from Photos, Files, or your browser, Go-Share opens `/share-target` where you can **Upload to Vault**, **Beam to Paired Nodes**, or **Send directly to LAN Clipboard** (including screenshots!).
+On **Android** (Chrome / Edge), install Go-Share to your phone's Home Screen as a PWA. Whenever you tap **Share → Go-Share** from Photos, Files, or your browser, Go-Share opens `/share-target` where you can **Upload to Vault**, **Beam to Paired Nodes**, or **Send directly to LAN Clipboard** (including screenshots!).
+
+> **iOS / iPadOS note:** Apple Safari does not implement the Web Share Target API, so PWAs cannot register in the native iOS Share Sheet. On iPhone/iPad, upload directly via the Go-Share Web UI, mount your vault in the native **Apple Files** app via WebDAV (`/dav/`), or use **Apple Shortcuts** with a scoped `gsc_...` token to push clipboard items via Back-Tap.
 
 ---
 
@@ -387,17 +392,24 @@ See [`.env.example`](../.env.example) for the complete reference. Environment va
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `HTTP_ADDR` | `:8443` *(TLS)* / `:8080` | Primary server bind port |
+| `HTTP_ADDR` | `:8443` *(TLS)* / `:8080` | Primary server bind port (`:8443` HTTPS-first with `TLS_MODE=auto`; `:8080` with `TLS_MODE=off`) |
 | `HTTP_REDIRECT_ADDR` | `:8080` | Plain HTTP → HTTPS redirect & `/trust` phone onboarding port |
 | `BIND_MODE` | `lan` | `lan`, `loopback`, `all`, or `interface:<name>` |
 | `PREFERRED_INTERFACE` | *(auto)* | Pin a specific interface (e.g. `en0`, `eth0`, `utun0`) as the primary advertised URL/QR while still listening on all LAN/loopback addresses |
-| `PUBLIC_BASE_URL` | *(auto)* | Pin an explicit primary advertised/QR base URL (e.g. `https://10.0.0.5:8443` or `https://goshare-mac.local:8443`) |
+| `PUBLIC_BASE_URL` | *(auto)* | Pin an explicit primary advertised/QR/share base URL (e.g. `https://10.0.0.5:8443` or `https://goshare-mac.local:8443`) |
 | `LAN_ONLY` | `true` | Enforce private LAN / VPN / loopback CIDR allowlist |
+| `TRUSTED_PROXIES` | *(empty)* | Comma-separated proxy CIDRs/IPs trusted to supply `X-Forwarded-For` and `X-Forwarded-Proto` (prevents header spoofing from untrusted LAN peers) |
 | `TLS_MODE` | `auto` | `auto` (Dual-CA PQC LAN PKI), `custom`, or `off` |
 | `TLS_ALLOW_CGNAT` | `false` | Opt-in to include `100.64.0.0/10` & VPN/tailnet interfaces (`utun*`, `tailscale*`, `wg*`) in reachable URLs, TLS SANs, and Sub-CA Name Constraints |
+| `JWT_ALG` | `MLDSA87` | `MLDSA87` (default, FIPS 204 asymmetric post-quantum JWT), `HS384`, or `HS256` |
 | `PQC_PROFILE` | `hybrid` | `hybrid` (`X25519MLKEM768` / `SecP384r1MLKEM1024`) or `cnsa2` (strict) |
+| `MAX_UPLOAD_BYTES` | `10737418240` *(10 GiB)* | Per-file upload cap in bytes (`0` = unlimited) |
+| `DEFAULT_USER_QUOTA_BYTES` | `0` *(unlimited)* | Per-user vault quota in bytes (`0` = unlimited) |
+| `MAX_TOTAL_STORAGE_BYTES` | `0` *(unlimited)* | Node-wide total storage cap in bytes (`0` = unlimited) |
+| `AUDIT_LOG_PATH` | `<dataDir>/audit/audit.jsonl` | SHA-384 hash-chained, ML-DSA-87 signed audit log path (absolute path emitted by `go-share init`) |
+| `LOG_FILE` | `<dataDir>/logs/server.log` | Rotating JSONL server log path (set `off` or `none` to disable) |
 | `CLIPBOARD_SYNC` | `false` | Start built-in native OS clipboard bridge active on boot (`--clip-sync`) |
-| `DB_DRIVER` | `local` | `local` (embedded CRC32C WAL), `postgres` (`-tags postgres`), or `memory` |
+| `DB_DRIVER` | `local` | `local` (embedded CRC32C WAL), `postgres` (`make build-postgres`), or `memory` |
 | `STORAGE_DRIVER` | `local` | `local` filesystem or `s3` (AWS S3 / MinIO / Cloudflare R2) |
 
 ### Troubleshooting
@@ -407,3 +419,23 @@ See [`.env.example`](../.env.example) for the complete reference. Environment va
 * **Windows Firewall blocking phone access:** Allow inbound TCP `8443` and `8080` (and UDP `5353` for mDNS) on Private networks for `go-share.exe`.
 * **Using Tailscale / ZeroTier across subnets:** Set `TLS_ALLOW_CGNAT=true` in `go-share.env`, restart, and rotate Sub-CA/Root CA so `100.64.0.0/10` is permitted by Name Constraints and VPN/tailnet interfaces (`utun*`, `tailscale*`, `wg*`) are included in reachable URLs and TLS SANs. On multi-homed machines, you can also set `PREFERRED_INTERFACE=<name>` or `PUBLIC_BASE_URL=<url>`, or run `go-share qr --interface <name>`.
 * **Windows 11 right-click menu:** Classic HKCU Explorer verbs appear under **Show more options** (or `Shift + Right-Click`).
+
+#### macOS Discovery & Firewall Troubleshooting
+
+If a fresh macOS node is not discovered by other LAN peers or cannot accept incoming phone/peer connections, run `go-share doctor` first and check these three macOS-specific protections:
+
+1. **macOS Sequoia / Tahoe (15+) Local Network Privacy:**
+   * Open **System Settings → Privacy & Security → Local Network** and make sure **Go-Share** and/or your terminal app (**Terminal**, **iTerm2**, **Ghostty**, **VS Code**) is toggled **ON**.
+   * When you run `go-share` interactively in a terminal, macOS inherits the terminal's Local Network permission. Unsigned background `launchd` agents (`LaunchAgents`) may be silently blocked with `EPERM`/`EHOSTUNREACH` on LAN sockets until granted Local Network access (Go-Share uses native macOS Bonjour `/usr/bin/dns-sd -R` for peer advertising so remote nodes can still discover your Mac even if raw UDP `:5353` is restricted).
+2. **macOS Application Firewall (`socketfilterfw`):**
+   * If the macOS Firewall is enabled, **both** `--add` and `--unblockapp` are required (adding alone leaves incoming TCP `:8443`/`:8080` blocked):
+     ```bash
+     sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add /usr/local/bin/go-share
+     sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /usr/local/bin/go-share
+     ```
+     *(On Apple Silicon Homebrew installs, substitute `/opt/homebrew/bin/go-share`.)*
+   * **Stealth Mode:** If Firewall Stealth Mode is enabled, LAN discovery probes and port checks may silently time out — run `go-share doctor` to verify firewall and mDNS status.
+   * **Unsigned binary updates:** macOS tracks unsigned binaries by code hash. After replacing an unsigned `go-share` binary during an upgrade, re-run `--add` and `--unblockapp`.
+3. **macOS Docker Desktop (`docker-compose.lan.yml` vs `docker-compose.desktop.yml`):**
+   * `docker-compose.lan.yml` is **Linux-only**: Docker Desktop on macOS (and Windows) runs containers inside a Linux VM where `network_mode: host` does **not** bridge UDP `224.0.0.251:5353` mDNS multicast to your Mac's Wi-Fi (`en0`).
+   * On macOS Docker Desktop, use `docker compose -f docker-compose.desktop.yml up -d` (which publishes both `:8443` and `:8080` and uses `PUBLIC_BASE_URL`), or run the native `darwin` binary for full native Bonjour mDNS discovery.
