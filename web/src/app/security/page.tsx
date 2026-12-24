@@ -45,18 +45,23 @@ function SecurityAuditWorkspace() {
     abortRef.current = controller;
     setRefreshing(true);
     setLoadErrors([]);
+    const shouldFetchPKI = isAdmin && setupStatus?.tls_mode !== "off";
     try {
       const [cRes, nRes, aRes, pRes] = await Promise.allSettled([
         api.getCryptoInfo(controller.signal),
         isAdmin ? api.getNetworkInfo(controller.signal) : Promise.resolve(null),
         isAdmin ? api.getAuditLog(50, 0, controller.signal) : Promise.resolve(null),
-        isAdmin ? api.getPKIStatus(controller.signal) : Promise.resolve(null),
+        shouldFetchPKI ? api.getPKIStatus(controller.signal) : Promise.resolve(null),
       ]);
       if (controller.signal.aborted) return;
 
       const errs: string[] = [];
+      let resolvedTlsMode = setupStatus?.tls_mode || "";
       if (cRes.status === "fulfilled") {
         setCryptoInfo(cRes.value);
+        if (typeof cRes.value?.tls_mode === "string") {
+          resolvedTlsMode = cRes.value.tls_mode;
+        }
       } else if (!(cRes.reason instanceof DOMException && cRes.reason.name === "AbortError")) {
         errs.push(`Crypto posture: ${cRes.reason instanceof Error ? cRes.reason.message : "failed to load"}`);
       }
@@ -67,7 +72,10 @@ function SecurityAuditWorkspace() {
         errs.push(`Network info: ${nRes.reason instanceof Error ? nRes.reason.message : "failed to load"}`);
       }
 
-      if (pRes.status === "fulfilled") {
+      const tlsDisabled = resolvedTlsMode === "off";
+      if (tlsDisabled) {
+        setPkiStatus(null);
+      } else if (pRes.status === "fulfilled") {
         if (pRes.value) setPkiStatus(pRes.value);
       } else if (!(pRes.reason instanceof DOMException && pRes.reason.name === "AbortError")) {
         errs.push(`PKI status: ${pRes.reason instanceof Error ? pRes.reason.message : "failed to load"}`);
@@ -86,7 +94,7 @@ function SecurityAuditWorkspace() {
     } finally {
       if (abortRef.current === controller) setRefreshing(false);
     }
-  }, [isAdmin]);
+  }, [isAdmin, setupStatus?.tls_mode]);
 
   React.useEffect(() => {
     void loadAll();
@@ -200,7 +208,7 @@ function SecurityAuditWorkspace() {
       <Button
         variant="ghost"
         size="icon"
-        className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
+        className="h-9 w-9 shrink-0 text-muted-foreground hover:text-foreground sm:h-7 sm:w-7"
         onClick={() => copyCommand(key, cmd, `Copied ${label}`)}
         aria-label={`Copy ${label}`}
         title={`Copy ${label}`}
@@ -219,7 +227,7 @@ function SecurityAuditWorkspace() {
       {/* Canvas Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-5">
         <div className="min-w-0">
-          <h1 className="text-2xl font-semibold tracking-[-0.03em]">Security &amp; Audit</h1>
+          <h1 className="font-display text-2xl font-semibold tracking-[-0.03em]">Security &amp; Audit</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             CNSA 2.0 post-quantum posture, local Root CA trust, and ML-DSA-87 hash-chained audit trail
           </p>
@@ -419,7 +427,7 @@ function SecurityAuditWorkspace() {
                   <Button
                     variant="ghost"
                     size="icon"
-                    className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
+                    className="h-9 w-9 shrink-0 text-muted-foreground hover:text-foreground sm:h-7 sm:w-7"
                     onClick={() =>
                       copyCommand(
                         "ca-fp-full",
@@ -501,7 +509,7 @@ function SecurityAuditWorkspace() {
             {isTLSAuto && (
               <>
                 <Button variant="outline" size="sm" asChild>
-                  <a href="/trust">Open /trust Guide</a>
+                  <a href={trustURL}>Open /trust Guide</a>
                 </Button>
                 <Button
                   variant="outline"
@@ -555,7 +563,7 @@ function SecurityAuditWorkspace() {
           </TabsContent>
           <TabsContent value="mobile" className="rounded-lg border border-border/80 bg-card p-3.5 text-xs text-muted-foreground">
             Open <code className="break-all font-mono text-foreground">{trustURL}</code> (or{" "}
-            <a href="/trust" className="font-mono text-foreground underline underline-offset-4">
+            <a href={trustURL} className="font-mono text-foreground underline underline-offset-4">
               /trust
             </a>
             ) on your phone to install <code>go-share-ca.mobileconfig</code> (iOS) or <code>go-share-ca.crt</code> (Android).
@@ -628,101 +636,110 @@ function SecurityAuditWorkspace() {
         </Tabs>
       </section>
 
-      {/* Audit Log & Network Tabs */}
-      <section className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="min-w-0">
-            <h2 className="text-sm font-semibold tracking-tight">
-              Signed Audit Log{" "}
-              <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">
-                {auditTotal}
-              </span>
-            </h2>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              SHA-384 hash-chained · signed with FIPS 204 ML-DSA-87
-            </p>
-          </div>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => copyCommand("verify-cmd", verifyCmd, "Copied go-share audit-verify command")}
-          >
-            {copiedKey === "verify-cmd" ? (
-              <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
-            ) : (
-              <Copy className="h-3.5 w-3.5" />
-            )}
-            Copy Verify CLI
-          </Button>
-        </div>
-
-        <Tabs defaultValue="audit">
-          <TabsList>
-            <TabsTrigger value="audit">Audit Events</TabsTrigger>
-            {netInfo && <TabsTrigger value="network">Network Endpoints</TabsTrigger>}
-          </TabsList>
-
-          <TabsContent value="audit">
-            <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
-              {auditEntries.length === 0 ? (
-                <p className="px-6 py-10 text-center text-xs text-muted-foreground">No audit entries recorded yet.</p>
-              ) : (
-                <Table>
-                  <TableHeader>
-                    <TableRow className="border-border/60 hover:bg-transparent">
-                      <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Seq</TableHead>
-                      <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Action</TableHead>
-                      <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Detail</TableHead>
-                      <TableHead className="hidden text-[11px] font-medium uppercase tracking-wider text-muted-foreground md:table-cell">Remote IP</TableHead>
-                      <TableHead className="hidden text-[11px] font-medium uppercase tracking-wider text-muted-foreground lg:table-cell">Chain SHA-384</TableHead>
-                      <TableHead className="text-right text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Time</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {auditEntries.map((e) => (
-                      <TableRow key={e.seq} className="border-border/50">
-                        <TableCell className="whitespace-nowrap font-mono text-xs text-muted-foreground tabular-nums">
-                          #{e.seq}
-                        </TableCell>
-                        <TableCell>
-                          <Badge variant={e.action.includes("delete") || e.action.includes("unpair") ? "destructive" : "default"}>
-                            {e.action}
-                          </Badge>
-                        </TableCell>
-                        <TableCell className={cn("max-w-[140px] truncate text-xs text-foreground sm:max-w-xs", privacyMode && "select-none blur-[4px]")}>
-                          {e.detail || (e.target_id ? truncateHash(e.target_id, 10, 6) : "—")}
-                        </TableCell>
-                        <TableCell className={cn("hidden font-mono text-xs text-muted-foreground tabular-nums md:table-cell", privacyMode && "select-none blur-[4px]")}>
-                          {e.remote_ip || "—"}
-                        </TableCell>
-                        <TableCell className="hidden font-mono text-xs text-muted-foreground lg:table-cell">
-                          {truncateHash(e.entry_hash_sha384, 10, 8)}
-                        </TableCell>
-                        <TableCell className="whitespace-nowrap text-right text-xs text-muted-foreground tabular-nums">
-                          {formatDateTime(e.timestamp)}
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              )}
+      {/* Audit Log & Network Tabs (Admin Only) */}
+      {isAdmin ? (
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold tracking-tight">
+                Signed Audit Log{" "}
+                <span className="ml-1 font-mono text-xs font-normal text-muted-foreground tabular-nums">
+                  {auditTotal}
+                </span>
+              </h2>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                SHA-384 hash-chained · signed with FIPS 204 ML-DSA-87
+              </p>
             </div>
-          </TabsContent>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => copyCommand("verify-cmd", verifyCmd, "Copied go-share audit-verify command")}
+            >
+              {copiedKey === "verify-cmd" ? (
+                <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+              Copy Verify CLI
+            </Button>
+          </div>
 
-          {netInfo && (
-            <TabsContent value="network">
-              <pre
-                className={cn(
-                  "max-h-72 overflow-auto overscroll-contain rounded-xl border border-border/80 bg-card p-4 font-mono text-xs text-muted-foreground",
-                  privacyMode && "select-none blur-[5px]"
+          <Tabs defaultValue="audit">
+            <TabsList>
+              <TabsTrigger value="audit">Audit Events</TabsTrigger>
+              {netInfo && <TabsTrigger value="network">Network Endpoints</TabsTrigger>}
+            </TabsList>
+
+            <TabsContent value="audit">
+              <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
+                {auditEntries.length === 0 ? (
+                  <p className="px-6 py-10 text-center text-xs text-muted-foreground">No audit entries recorded yet.</p>
+                ) : (
+                  <Table>
+                    <TableHeader>
+                      <TableRow className="border-border/60 hover:bg-transparent">
+                        <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Seq</TableHead>
+                        <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Action</TableHead>
+                        <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Detail</TableHead>
+                        <TableHead className="hidden text-[11px] font-medium uppercase tracking-wider text-muted-foreground md:table-cell">Remote IP</TableHead>
+                        <TableHead className="hidden text-[11px] font-medium uppercase tracking-wider text-muted-foreground lg:table-cell">Chain SHA-384</TableHead>
+                        <TableHead className="text-right text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Time</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {auditEntries.map((e) => (
+                        <TableRow key={e.seq} className="border-border/50">
+                          <TableCell className="whitespace-nowrap font-mono text-xs text-muted-foreground tabular-nums">
+                            #{e.seq}
+                          </TableCell>
+                          <TableCell>
+                            <Badge variant={e.action.includes("delete") || e.action.includes("unpair") ? "destructive" : "default"}>
+                              {e.action}
+                            </Badge>
+                          </TableCell>
+                          <TableCell className={cn("max-w-[140px] truncate text-xs text-foreground sm:max-w-xs", privacyMode && "select-none blur-[4px]")}>
+                            {e.detail || (e.target_id ? truncateHash(e.target_id, 10, 6) : "—")}
+                          </TableCell>
+                          <TableCell className={cn("hidden font-mono text-xs text-muted-foreground tabular-nums md:table-cell", privacyMode && "select-none blur-[4px]")}>
+                            {e.remote_ip || "—"}
+                          </TableCell>
+                          <TableCell className="hidden font-mono text-xs text-muted-foreground lg:table-cell">
+                            {truncateHash(e.entry_hash_sha384, 10, 8)}
+                          </TableCell>
+                          <TableCell className="whitespace-nowrap text-right text-xs text-muted-foreground tabular-nums">
+                            {formatDateTime(e.timestamp)}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
                 )}
-              >
-                {networkJSON}
-              </pre>
+              </div>
             </TabsContent>
-          )}
-        </Tabs>
-      </section>
+
+            {netInfo && (
+              <TabsContent value="network">
+                <pre
+                  className={cn(
+                    "max-h-72 overflow-auto overscroll-contain rounded-xl border border-border/80 bg-card p-4 font-mono text-xs text-muted-foreground",
+                    privacyMode && "select-none blur-[5px]"
+                  )}
+                >
+                  {networkJSON}
+                </pre>
+              </TabsContent>
+            )}
+          </Tabs>
+        </section>
+      ) : (
+        <section className="rounded-xl border border-border/80 bg-card px-4 py-3.5 text-xs text-muted-foreground">
+          <p className="font-medium text-foreground">Signed Audit Log</p>
+          <p className="mt-0.5">
+            Workspace audit logs and network diagnostics are visible to workspace admins only.
+          </p>
+        </section>
+      )}
     </div>
   );
 }

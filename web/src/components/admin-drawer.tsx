@@ -161,7 +161,7 @@ export function AdminDrawer({
         api.getCryptoInfo(),
         api.getStorageSummary(),
         isAdmin ? api.getNetworkInfo() : Promise.resolve(null),
-        isAdmin ? api.getPKIStatus() : Promise.resolve(null),
+        isAdmin && setupStatus?.tls_mode !== "off" ? api.getPKIStatus() : Promise.resolve(null),
         isAdmin ? api.getAuditLog(25, 0) : Promise.resolve(null),
         isAdmin ? api.listAdminUsers() : Promise.resolve(null),
         isAdmin ? api.getLocalSendStatus() : Promise.resolve(null),
@@ -173,6 +173,7 @@ export function AdminDrawer({
       if (sRes.status === "fulfilled") setStorage(sRes.value);
       if (nRes.status === "fulfilled" && nRes.value) setNetInfo(nRes.value);
       if (pRes.status === "fulfilled" && pRes.value) setPkiStatus(pRes.value);
+      else if (setupStatus?.tls_mode === "off") setPkiStatus(null);
       if (aRes.status === "fulfilled" && aRes.value) setAuditEntries(aRes.value.items || []);
       if (uRes.status === "fulfilled" && uRes.value) setAdminUsers(uRes.value.items || []);
       if (lsRes.status === "fulfilled" && lsRes.value) syncLocalSendForm(lsRes.value);
@@ -184,7 +185,7 @@ export function AdminDrawer({
     } finally {
       setLoading(false);
     }
-  }, [user, isAdmin, syncLocalSendForm]);
+  }, [user, isAdmin, setupStatus?.tls_mode, syncLocalSendForm]);
 
   React.useEffect(() => {
     if (open) {
@@ -379,135 +380,184 @@ export function AdminDrawer({
   const discovery = (netInfo?.discovery as DiscoveryTelemetry | undefined) || selfNode?.discovery || null;
   const pairedPeers = peers.filter((p) => p.paired);
 
+  const headerRow = (
+    <div className="flex items-center justify-between gap-2 pr-8">
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2">
+          <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-500" />
+          <h2 className="truncate font-display text-base font-semibold tracking-tight text-foreground">
+            {isAdmin ? "Admin & Security" : "Settings & Device Trust"}
+          </h2>
+          <Badge variant={isAdmin ? "default" : "secondary"}>{isAdmin ? "Admin" : "Member"}</Badge>
+        </div>
+        <p className="mt-0.5 truncate text-xs text-muted-foreground" title={`${selfNode?.name || "This Node"} · ${userEmail}`}>
+          {selfNode?.name || "This Node"} · {userEmail}
+        </p>
+      </div>
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="h-9 w-9 shrink-0 p-0 text-xs sm:h-7 sm:w-auto sm:gap-1.5 sm:px-2.5"
+        disabled={loading}
+        aria-label="Refresh system status"
+        title="Refresh"
+        onClick={() => void loadDrawerData()}
+      >
+        <RefreshCw className={cn("h-3.5 w-3.5 sm:h-3 sm:w-3", loading && "animate-spin motion-reduce:animate-none")} />
+        <span className="hidden sm:inline">Refresh</span>
+      </Button>
+    </div>
+  );
+
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" className="w-full max-w-[95vw] sm:max-w-xl">
-        <div className="space-y-5 pr-6">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-4">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="h-4 w-4 text-emerald-500" />
-                <h2 className="font-display text-base font-semibold tracking-tight text-foreground">
-                  {isAdmin ? "Admin & Security" : "Settings & Device Trust"}
-                </h2>
-                <Badge variant={isAdmin ? "default" : "secondary"}>{isAdmin ? "Admin" : "Member"}</Badge>
+        {!isAdmin ? (
+          /* Non-admin Member view: Personal Settings, Device Trust, WebDAV & Storage only */
+          <div className="space-y-5">
+            <div className="sticky top-0 z-10 -mx-5 -mt-1 border-b border-border/60 bg-background/95 px-5 pb-3.5 pt-1 backdrop-blur-sm">
+              {headerRow}
+            </div>
+
+            {error && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                <span>{error}</span>
+                <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => void loadDrawerData()}>
+                  Retry
+                </Button>
               </div>
-              <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                {selfNode?.name || "This Node"} · {userEmail}
-              </p>
-            </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-7 gap-1.5 text-xs"
-              disabled={loading}
-              onClick={() => void loadDrawerData()}
-            >
-              <RefreshCw className={cn("h-3 w-3", loading && "animate-spin motion-reduce:animate-none")} />
-              Refresh
-            </Button>
-          </div>
+            )}
 
-          {error && (
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-              <span>{error}</span>
-              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => void loadDrawerData()}>
-                Retry
-              </Button>
-            </div>
-          )}
+            <section className="space-y-3 rounded-xl border border-border/80 bg-card p-4">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-foreground">Privacy &amp; Vault Lock</h3>
+                <Button size="sm" variant="outline" className="h-8 text-xs sm:h-7" onClick={lockVault}>
+                  <Lock className="h-3 w-3" /> Lock Vault
+                </Button>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-xs font-medium text-foreground">Privacy / Screen-Share Mode</p>
+                  <p className="text-[11px] text-muted-foreground">Blur filenames, PINs &amp; secrets (⇧⌘P)</p>
+                </div>
+                <Switch checked={privacyMode} onCheckedChange={setPrivacyMode} aria-label="Privacy Mode" />
+              </div>
+              <div className="flex items-center justify-between gap-3 border-t border-border/60 pt-3">
+                <p className="text-xs font-medium text-foreground">Idle Auto-Lock</p>
+                <Select value={String(idleMinutes)} onValueChange={(v) => setIdleMinutes(Number(v))}>
+                  <SelectTrigger className="h-8 w-24 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="0">Off</SelectItem>
+                    <SelectItem value="5">5 min</SelectItem>
+                    <SelectItem value="15">15 min</SelectItem>
+                    <SelectItem value="30">30 min</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </section>
 
-          {!isAdmin ? (
-            /* Non-admin Member view: Personal Settings, Device Trust, WebDAV & Storage only */
-            <div className="space-y-5">
-              <section className="space-y-3 rounded-xl border border-border/80 bg-card p-4">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-xs font-semibold text-foreground">Privacy &amp; Vault Lock</h3>
-                  <Button size="sm" variant="outline" className="h-7 text-xs" onClick={lockVault}>
-                    <Lock className="h-3 w-3" /> Lock Vault
-                  </Button>
-                </div>
-                <div className="flex items-center justify-between gap-3">
-                  <div>
-                    <p className="text-xs font-medium text-foreground">Privacy / Screen-Share Mode</p>
-                    <p className="text-[11px] text-muted-foreground">Blur filenames, PINs &amp; secrets (⇧⌘P)</p>
-                  </div>
-                  <Switch checked={privacyMode} onCheckedChange={setPrivacyMode} aria-label="Privacy Mode" />
-                </div>
-                <div className="flex items-center justify-between gap-3 border-t border-border/60 pt-3">
-                  <p className="text-xs font-medium text-foreground">Idle Auto-Lock</p>
-                  <Select value={String(idleMinutes)} onValueChange={(v) => setIdleMinutes(Number(v))}>
-                    <SelectTrigger className="h-8 w-24 text-xs">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="0">Off</SelectItem>
-                      <SelectItem value="5">5 min</SelectItem>
-                      <SelectItem value="15">15 min</SelectItem>
-                      <SelectItem value="30">30 min</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-              </section>
-
-              <section className="space-y-3 rounded-xl border border-border/80 bg-card p-4">
+            <section className="space-y-3 rounded-xl border border-border/80 bg-card p-4">
+              <div className="flex items-center justify-between gap-2">
                 <h3 className="text-xs font-semibold text-foreground">Device Trust &amp; WebDAV</h3>
-                <div className="flex flex-wrap gap-2">
-                  <Button size="sm" variant="outline" asChild>
-                    <a href={trustURL}>Open /trust Guide</a>
-                  </Button>
-                  <Button size="sm" asChild>
-                    <a href="/ca.crt">
-                      <Download className="h-3.5 w-3.5" /> Root CA (.crt)
-                    </a>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-8 gap-1 px-2 text-xs sm:h-7"
+                  onClick={() => copyItem("dav-url-member", davURL, "Copied WebDAV /dav/ URL")}
+                >
+                  {copiedKey === "dav-url-member" ? (
+                    <Check className="gs-check-pop h-3 w-3 text-emerald-500" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  Copy /dav/ URL
+                </Button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="outline" asChild>
+                  <a href={trustURL}>Open /trust Guide</a>
+                </Button>
+                <Button size="sm" asChild>
+                  <a href="/ca.crt">
+                    <Download className="h-3.5 w-3.5" /> Root CA (.crt)
+                  </a>
+                </Button>
+              </div>
+              <div className="rounded-lg border border-border/70 bg-background/60 p-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <code className="truncate font-mono text-[11px] text-foreground" title={winMountCmd}>
+                    {winMountCmd}
+                  </code>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    className="h-9 w-9 shrink-0 sm:h-7 sm:w-7"
+                    aria-label="Copy Windows WebDAV mount command"
+                    onClick={() => copyItem("dav-member", winMountCmd, "Copied WebDAV mount command")}
+                  >
+                    {copiedKey === "dav-member" ? (
+                      <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
                   </Button>
                 </div>
-                <div className="rounded-lg border border-border/70 bg-background/60 p-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <code className="truncate font-mono text-[11px] text-foreground">{winMountCmd}</code>
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      className="h-7 w-7 shrink-0"
-                      onClick={() => copyItem("dav-member", winMountCmd, "Copied WebDAV mount command")}
-                    >
-                      {copiedKey === "dav-member" ? (
-                        <Check className="h-3.5 w-3.5 text-emerald-500" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                    </Button>
-                  </div>
-                </div>
-              </section>
+              </div>
+            </section>
 
-              {storage && (
-                <section className="space-y-2 rounded-xl border border-border/80 bg-card p-4 text-xs">
-                  <p className="flex items-center gap-1.5 font-semibold text-foreground">
-                    <HardDrive className="h-3.5 w-3.5 text-muted-foreground" /> Your Vault Storage
-                  </p>
-                  <p className="font-mono text-muted-foreground tabular-nums">
-                    {formatBytes(storage.user_used_bytes)}
-                    {storage.user_quota_bytes > 0 ? ` / ${formatBytes(storage.user_quota_bytes)}` : " used"} ·{" "}
-                    {storage.local_files} local files
-                  </p>
-                </section>
-              )}
-            </div>
-          ) : (
-            /* Admin Full Tabbed Console */
-            <Tabs
-              value={activeTab}
-              onValueChange={(v) => setActiveTab(v as "trust" | "users" | "mesh" | "audit")}
-              className="space-y-4"
-            >
+            {storage && (
+              <section className="space-y-2 rounded-xl border border-border/80 bg-card p-4 text-xs">
+                <p className="flex items-center gap-1.5 font-semibold text-foreground">
+                  <HardDrive className="h-3.5 w-3.5 text-muted-foreground" /> Your Vault Storage
+                </p>
+                <p className="font-mono text-muted-foreground tabular-nums">
+                  {formatBytes(storage.user_used_bytes)}
+                  {storage.user_quota_bytes > 0 ? ` / ${formatBytes(storage.user_quota_bytes)}` : " used"} ·{" "}
+                  {storage.local_files} local files
+                </p>
+              </section>
+            )}
+          </div>
+        ) : (
+          /* Admin Full Tabbed Console with sticky header + tabs */
+          <Tabs
+            value={activeTab}
+            onValueChange={(v) => setActiveTab(v as "trust" | "users" | "mesh" | "audit")}
+            className="space-y-4"
+          >
+            <div className="sticky top-0 z-10 -mx-5 -mt-1 space-y-3 border-b border-border/60 bg-background/95 px-5 pb-3 pt-1 backdrop-blur-sm">
+              {headerRow}
               <TabsList className="grid w-full grid-cols-4">
-                <TabsTrigger value="trust" className="text-xs">Trust &amp; PKI</TabsTrigger>
-                <TabsTrigger value="users" className="text-xs">Users</TabsTrigger>
-                <TabsTrigger value="mesh" className="text-xs">Mesh &amp; Net</TabsTrigger>
-                <TabsTrigger value="audit" className="text-xs">Audit</TabsTrigger>
+                <TabsTrigger value="trust" className="px-1.5 text-[11px] sm:px-3 sm:text-xs">
+                  <span className="sm:hidden">PKI</span>
+                  <span className="hidden sm:inline">Trust &amp; PKI</span>
+                </TabsTrigger>
+                <TabsTrigger value="users" className="px-1.5 text-[11px] sm:px-3 sm:text-xs">
+                  Users
+                </TabsTrigger>
+                <TabsTrigger value="mesh" className="px-1.5 text-[11px] sm:px-3 sm:text-xs">
+                  <span className="sm:hidden">Mesh</span>
+                  <span className="hidden sm:inline">Mesh &amp; Net</span>
+                </TabsTrigger>
+                <TabsTrigger value="audit" className="px-1.5 text-[11px] sm:px-3 sm:text-xs">
+                  Audit
+                </TabsTrigger>
               </TabsList>
+            </div>
+
+            {error && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                <span>{error}</span>
+                <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => void loadDrawerData()}>
+                  Retry
+                </Button>
+              </div>
+            )}
 
               {/* Tab 1: Trust, Dual-CA PKI, WebDAV & Privacy */}
               <TabsContent value="trust" className="space-y-4">
@@ -588,14 +638,18 @@ export function AdminDrawer({
                     </Button>
                   </div>
                   <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 py-2">
-                    <code className="truncate font-mono text-[11px] text-foreground">{winMountCmd}</code>
+                    <code className="truncate font-mono text-[11px] text-foreground" title={winMountCmd}>
+                      {winMountCmd}
+                    </code>
                     <Button
+                      type="button"
                       size="icon"
                       variant="ghost"
-                      className="h-6 w-6 shrink-0"
+                      className="h-9 w-9 shrink-0 sm:h-6 sm:w-6"
+                      aria-label="Copy Windows WebDAV mount command"
                       onClick={() => copyItem("dav-win", winMountCmd, "Copied Windows WebDAV command")}
                     >
-                      {copiedKey === "dav-win" ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                      {copiedKey === "dav-win" ? <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500 sm:h-3 sm:w-3" /> : <Copy className="h-3.5 w-3.5 sm:h-3 sm:w-3" />}
                     </Button>
                   </div>
                 </div>
@@ -651,38 +705,47 @@ export function AdminDrawer({
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <Input
                       type="email"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      autoComplete="email"
+                      enterKeyHint="next"
                       placeholder="teammate@lan.local"
-                      className="h-8 text-xs"
+                      className="h-9 text-base sm:h-8 sm:text-xs"
                       value={newEmail}
                       onChange={(e) => setNewEmail(e.target.value)}
                     />
                     <Input
+                      enterKeyHint="next"
                       placeholder="Display name"
-                      className="h-8 text-xs"
+                      className="h-9 text-base sm:h-8 sm:text-xs"
                       value={newName}
                       onChange={(e) => setNewName(e.target.value)}
                     />
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex flex-col gap-2 sm:flex-row">
                     <Input
                       type="password"
+                      autoComplete="new-password"
+                      enterKeyHint="done"
                       placeholder="Password (8+ chars)"
-                      className="h-8 flex-1 text-xs"
+                      className="h-9 w-full text-base sm:h-8 sm:flex-1 sm:text-xs"
                       value={newPassword}
                       onChange={(e) => setNewPassword(e.target.value)}
                     />
-                    <Select value={newRole} onValueChange={(v) => setNewRole(v as "admin" | "member")}>
-                      <SelectTrigger className="h-8 w-28 text-xs">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="member">Member</SelectItem>
-                        <SelectItem value="admin">Admin</SelectItem>
-                      </SelectContent>
-                    </Select>
-                    <Button type="submit" size="sm" className="h-8 shrink-0 text-xs" disabled={creatingUser}>
-                      Add
-                    </Button>
+                    <div className="flex gap-2 sm:shrink-0">
+                      <Select value={newRole} onValueChange={(v) => setNewRole(v as "admin" | "member")}>
+                        <SelectTrigger className="h-9 flex-1 text-base sm:h-8 sm:w-28 sm:flex-none sm:text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="member">Member</SelectItem>
+                          <SelectItem value="admin">Admin</SelectItem>
+                        </SelectContent>
+                      </Select>
+                      <Button type="submit" size="sm" className="h-9 shrink-0 px-4 text-xs sm:h-8 sm:px-3" disabled={creatingUser}>
+                        Add
+                      </Button>
+                    </div>
                   </div>
                 </form>
 
@@ -699,27 +762,47 @@ export function AdminDrawer({
                       adminUsers.map((u) => {
                         const isSelf = u.id === user?.id;
                         return (
-                          <div key={u.id} className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
-                            <div className="min-w-0">
-                              <p className="truncate font-medium text-foreground">
+                          <div
+                            key={u.id}
+                            className="flex flex-col gap-2 px-3.5 py-3 text-xs sm:flex-row sm:items-center sm:justify-between sm:py-2.5"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <p
+                                className="truncate font-medium text-foreground"
+                                title={u.name || u.email}
+                              >
                                 {u.name || u.email} {isSelf && <span className="text-muted-foreground">(you)</span>}
                               </p>
-                              <p className="truncate font-mono text-[11px] text-muted-foreground">{u.email}</p>
+                              <p
+                                className="break-all font-mono text-[11px] text-muted-foreground sm:truncate"
+                                title={u.email}
+                              >
+                                {u.email}
+                              </p>
                             </div>
-                            <div className="flex shrink-0 items-center gap-2">
+                            <div className="flex shrink-0 items-center justify-between gap-2 sm:justify-end">
                               <Badge variant={u.role === "admin" ? "default" : "secondary"}>
                                 {u.role || "member"}
                               </Badge>
-                              {!isSelf && (
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  className="h-7 px-2 text-[11px]"
-                                  onClick={() => void handleToggleRole(u)}
-                                >
-                                  Make {u.role === "admin" ? "Member" : "Admin"}
-                                </Button>
-                              )}
+                              {!isSelf &&
+                                (u.role === "admin" ? (
+                                  <HoldButton
+                                    onConfirm={() => void handleToggleRole(u)}
+                                    holdingLabel="Demoting…"
+                                    className="h-8 px-2.5 text-[11px] sm:h-7 sm:px-2"
+                                  >
+                                    Hold to Demote
+                                  </HoldButton>
+                                ) : (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-8 px-2.5 text-[11px] sm:h-7 sm:px-2"
+                                    onClick={() => void handleToggleRole(u)}
+                                  >
+                                    Make Admin
+                                  </Button>
+                                ))}
                             </div>
                           </div>
                         );
@@ -759,15 +842,12 @@ export function AdminDrawer({
                         <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
                           <Globe
                             className={cn(
-                              "h-3.5 w-3.5",
+                              "h-3.5 w-3.5 shrink-0",
                               funnelStatus?.running ? "text-amber-500" : "text-muted-foreground"
                             )}
                           />
                           WAN &amp; Guest Funnel
                         </span>
-                        <Badge variant={wanModeBadgeVariant(setupStatus?.wan_mode)}>
-                          {formatWanModeLabel(setupStatus?.wan_mode)}
-                        </Badge>
                         {funnelStatus && (
                           funnelStatus.running ? (
                             <Badge variant="warning">Funnel Live</Badge>
@@ -789,23 +869,24 @@ export function AdminDrawer({
                   {funnelStatus?.running && funnelStatus.public_url && (
                     <div className="space-y-1.5 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2.5">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-400">
-                          <Globe className="h-3 w-3" /> Active Public Funnel URL
+                        <span className="inline-flex min-w-0 items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-400">
+                          <Globe className="h-3 w-3 shrink-0" />
+                          <span className="truncate">Active Public Funnel URL</span>
                         </span>
                         <div className="flex shrink-0 items-center gap-1">
                           <Button
                             type="button"
                             size="sm"
                             variant="ghost"
-                            className="h-6 gap-1 px-2 text-[11px]"
+                            className="h-9 gap-1 px-2.5 text-[11px] sm:h-6 sm:px-2"
                             onClick={() =>
                               copyItem("funnel-url", funnelStatus.public_url, "Copied Guest Funnel public URL")
                             }
                           >
                             {copiedKey === "funnel-url" ? (
-                              <Check className="h-3 w-3 text-emerald-500" />
+                              <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500 sm:h-3 sm:w-3" />
                             ) : (
-                              <Copy className="h-3 w-3" />
+                              <Copy className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
                             )}
                             Copy
                           </Button>
@@ -814,18 +895,21 @@ export function AdminDrawer({
                               type="button"
                               size="icon"
                               variant="ghost"
-                              className="h-6 w-6"
+                              className="h-9 w-9 sm:h-6 sm:w-6"
                               aria-label="Open Funnel public URL"
                               asChild
                             >
                               <a href={funnelStatus.public_url} target="_blank" rel="noopener noreferrer">
-                                <ExternalLink className="h-3 w-3" />
+                                <ExternalLink className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
                               </a>
                             </Button>
                           )}
                         </div>
                       </div>
-                      <code className="block truncate font-mono text-[11px] text-foreground">
+                      <code
+                        className="block truncate font-mono text-[11px] text-foreground"
+                        title={funnelStatus.public_url}
+                      >
                         {funnelStatus.public_url}
                       </code>
                     </div>
@@ -930,38 +1014,45 @@ export function AdminDrawer({
 
                   {lsStatus && (
                     <>
-                      <dl className="grid grid-cols-2 gap-3 rounded-lg border border-border/60 bg-background/50 p-2.5 text-xs">
+                      <dl className="grid grid-cols-1 gap-3 rounded-lg border border-border/60 bg-background/50 p-2.5 text-xs sm:grid-cols-2">
                         <div className="min-w-0">
                           <dt className="text-[10px] uppercase tracking-wider text-muted-foreground">
                             Active Alias &amp; Port
                           </dt>
-                          <dd className="mt-0.5 truncate font-mono text-[11px] text-foreground">
-                            {lsStatus.alias || "Go-Share"}:{lsStatus.port || 53317}
+                          <dd
+                            className="mt-0.5 flex min-w-0 items-baseline font-mono text-[11px] text-foreground"
+                            title={`${lsStatus.alias || "Go-Share"}:${lsStatus.port || 53317}`}
+                          >
+                            <span className="min-w-0 truncate">{lsStatus.alias || "Go-Share"}</span>
+                            <span className="shrink-0 text-muted-foreground">:{lsStatus.port || 53317}</span>
                           </dd>
                         </div>
                         <div className="min-w-0">
                           <dt className="text-[10px] uppercase tracking-wider text-muted-foreground">
                             SHA-256 Fingerprint
                           </dt>
-                          <dd className="mt-0.5 flex items-center gap-1">
-                            <span className="truncate font-mono text-[11px] text-foreground">
-                              {lsStatus.fingerprint ? truncateHash(lsStatus.fingerprint, 8, 6) : "—"}
+                          <dd className="mt-0.5 flex items-center justify-between gap-1 sm:justify-start">
+                            <span
+                              className="min-w-0 truncate font-mono text-[11px] text-foreground"
+                              title={lsStatus.fingerprint || undefined}
+                            >
+                              {lsStatus.fingerprint ? truncateHash(lsStatus.fingerprint, 6, 4) : "—"}
                             </span>
                             {lsStatus.fingerprint && (
                               <Button
                                 type="button"
                                 size="icon"
                                 variant="ghost"
-                                className="h-5 w-5 shrink-0"
+                                className="h-9 w-9 shrink-0 sm:h-6 sm:w-6"
                                 aria-label="Copy LocalSend fingerprint"
                                 onClick={() =>
                                   copyItem("ls-fp", lsStatus.fingerprint, "Copied LocalSend SHA-256 fingerprint")
                                 }
                               >
                                 {copiedKey === "ls-fp" ? (
-                                  <Check className="h-3 w-3 text-emerald-500" />
+                                  <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500 sm:h-3 sm:w-3" />
                                 ) : (
-                                  <Copy className="h-3 w-3" />
+                                  <Copy className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
                                 )}
                               </Button>
                             )}
@@ -985,7 +1076,7 @@ export function AdminDrawer({
                               if (lsStatus.auto_accept) void handleToggleLocalSendPolicy(false);
                             }}
                             className={cn(
-                              "rounded-md px-2 py-1.5 text-[11px] font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
+                              "min-h-[36px] rounded-md px-2 py-1.5 text-[11px] font-medium leading-tight transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
                               !lsStatus.auto_accept
                                 ? "bg-background text-foreground shadow-sm"
                                 : "text-muted-foreground hover:text-foreground"
@@ -1000,7 +1091,7 @@ export function AdminDrawer({
                               if (!lsStatus.auto_accept) void handleToggleLocalSendPolicy(true);
                             }}
                             className={cn(
-                              "rounded-md px-2 py-1.5 text-[11px] font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
+                              "min-h-[36px] rounded-md px-2 py-1.5 text-[11px] font-medium leading-tight transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98]",
                               lsStatus.auto_accept
                                 ? "bg-background text-foreground shadow-sm"
                                 : "text-muted-foreground hover:text-foreground"
@@ -1020,7 +1111,7 @@ export function AdminDrawer({
                             </label>
                             <Input
                               placeholder="Go-Share"
-                              className="h-8 text-xs"
+                              className="h-9 text-base sm:h-8 sm:text-xs"
                               value={lsAlias}
                               onChange={(e) => setLsAlias(e.target.value)}
                             />
@@ -1031,7 +1122,7 @@ export function AdminDrawer({
                             </label>
                             <Input
                               placeholder="LocalSend Inbox"
-                              className="h-8 text-xs"
+                              className="h-9 text-base sm:h-8 sm:text-xs"
                               value={lsFolder}
                               onChange={(e) => setLsFolder(e.target.value)}
                             />
@@ -1060,7 +1151,7 @@ export function AdminDrawer({
                                   ? "Enter new PIN to replace…"
                                   : "Optional PIN required from senders"
                               }
-                              className="h-8 flex-1 font-mono text-xs"
+                              className="h-9 flex-1 font-mono text-base sm:h-8 sm:text-xs"
                               value={lsPinInput}
                               onChange={(e) => setLsPinInput(e.target.value)}
                             />
@@ -1069,7 +1160,7 @@ export function AdminDrawer({
                                 type="button"
                                 size="sm"
                                 variant="outline"
-                                className="h-8 shrink-0 gap-1 px-2 text-xs text-destructive hover:text-destructive"
+                                className="h-9 shrink-0 gap-1 px-2 text-xs text-destructive hover:text-destructive sm:h-8"
                                 disabled={lsSaving}
                                 onClick={() => void handleClearLocalSendPin()}
                               >
@@ -1156,7 +1247,6 @@ export function AdminDrawer({
               </TabsContent>
             </Tabs>
           )}
-        </div>
       </SheetContent>
     </Sheet>
   );

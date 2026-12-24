@@ -9,6 +9,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Globe,
   KeyRound,
   Link2Off,
   RefreshCw,
@@ -18,14 +19,14 @@ import {
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { DiscoveryStatusPill } from "@/components/nearby-devices-strip";
-import { useMesh, useSecurityUX, useSSE } from "@/components/providers";
+import { useAuth, useMesh, useSecurityUX, useSSE } from "@/components/providers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { HoldButton } from "@/components/ui/hold-button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { api, DiscoveryTelemetry, MeshPKIStatus, MeshTransferJob, PairingOffer } from "@/lib/api";
+import { api, DiscoveryTelemetry, MeshPKIStatus, MeshTransferJob, NearbyDevice, PairingOffer } from "@/lib/api";
 import { isSafeHTTPURL, safeCopyText } from "@/lib/preview";
 import { cn, formatDateTime, truncateHash } from "@/lib/utils";
 
@@ -44,7 +45,15 @@ function directLANURL(urls?: string[]): string {
   return direct || safe[0];
 }
 
+function normalizeTransport(raw?: string): "lan" | "overlay" | null {
+  const t = (raw || "").toLowerCase();
+  if (t === "overlay" || t === "wan_overlay") return "overlay";
+  if (t === "lan" || t === "lan_direct") return "lan";
+  return null;
+}
+
 function MeshNodesWorkspace() {
+  const { setupStatus } = useAuth();
   const { selfNode, peers, refreshPeers, peerDisplayName } = useMesh();
   const { eventTick } = useSSE();
   const { privacyMode, requestSudo } = useSecurityUX();
@@ -52,6 +61,7 @@ function MeshNodesWorkspace() {
   const [offerRevealed, setOfferRevealed] = React.useState(!privacyMode);
   const [offerSecsLeft, setOfferSecsLeft] = React.useState(0);
   const [discovery, setDiscovery] = React.useState<DiscoveryTelemetry | null>(selfNode?.discovery || null);
+  const [nearbyMetaById, setNearbyMetaById] = React.useState<Record<string, { transport?: string; overlay_fqdn?: string }>>({});
   const [scanningNow, setScanningNow] = React.useState(false);
   const [cancellingOffer, setCancellingOffer] = React.useState(false);
   const [peerURL, setPeerURL] = React.useState("");
@@ -86,14 +96,29 @@ function MeshNodesWorkspace() {
     }
   }, []);
 
+  const syncNearbyMeta = React.useCallback((devs?: NearbyDevice[]) => {
+    if (!devs) return;
+    const next: Record<string, { transport?: string; overlay_fqdn?: string }> = {};
+    for (const d of devs) {
+      if (d.kind === "mesh_node") {
+        next[d.id] = { transport: d.transport, overlay_fqdn: d.overlay_fqdn };
+      }
+    }
+    setNearbyMetaById(next);
+  }, []);
+
   const loadPKI = React.useCallback(async () => {
+    if (setupStatus?.tls_mode === "off") {
+      setPkiStatus(null);
+      return;
+    }
     try {
       const st = await api.getPKIStatus();
       setPkiStatus(st);
     } catch {
       // ignore if TLS/PKI unavailable
     }
-  }, []);
+  }, [setupStatus?.tls_mode]);
 
   // Initial load on mount
   React.useEffect(() => {
@@ -104,9 +129,10 @@ function MeshNodesWorkspace() {
       .getNearby()
       .then((res) => {
         if (res.discovery) setDiscovery(res.discovery);
+        syncNearbyMeta(res.devices);
       })
       .catch(() => {});
-  }, [refreshPeers, loadTransfers, loadPKI]);
+  }, [refreshPeers, loadTransfers, loadPKI, syncNearbyMeta]);
 
   React.useEffect(() => {
     if (selfNode?.discovery) setDiscovery(selfNode.discovery);
@@ -173,7 +199,13 @@ function MeshNodesWorkspace() {
   const handleManualRefresh = async () => {
     setRefreshing(true);
     try {
-      await Promise.all([refreshPeers(), loadTransfers()]);
+      const [nearbyRes] = await Promise.all([
+        api.getNearby().catch(() => null),
+        refreshPeers(),
+        loadTransfers(),
+      ]);
+      if (nearbyRes?.discovery) setDiscovery(nearbyRes.discovery);
+      syncNearbyMeta(nearbyRes?.devices);
     } finally {
       setRefreshing(false);
     }
@@ -184,6 +216,7 @@ function MeshNodesWorkspace() {
     try {
       const res = await api.scanNearby();
       if (res.discovery) setDiscovery(res.discovery);
+      syncNearbyMeta(res.devices);
       await refreshPeers();
       toast.success("Scanned LAN for Go-Share peers");
     } catch (err) {
@@ -360,7 +393,7 @@ function MeshNodesWorkspace() {
       {/* Canvas Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-5">
         <div className="min-w-0">
-          <h1 className="text-2xl font-semibold tracking-[-0.03em]">LAN Mesh</h1>
+          <h1 className="font-display text-2xl font-semibold tracking-[-0.03em]">LAN Mesh</h1>
           <p className="mt-1 truncate text-sm text-muted-foreground">
             {selfNode?.name || "This Node"} · {selfNode?.os}/{selfNode?.arch} · {selfNode?.version || "dev"}
           </p>
@@ -498,6 +531,10 @@ function MeshNodesWorkspace() {
               {peers.map((p) => {
                 const lanURL = directLANURL(p.urls);
                 const mdnsURL = p.urls?.find((u) => isSafeHTTPURL(u) && u.includes(".local"));
+                const peerMeta = nearbyMetaById[p.node_id];
+                const rawTransport = peerMeta?.transport || (p as { transport?: string }).transport;
+                const transportKind = p.online ? normalizeTransport(rawTransport) : null;
+                const peerLabel = p.name || p.hostname || p.node_id;
                 return (
                   <div
                     key={p.node_id}
@@ -505,19 +542,36 @@ function MeshNodesWorkspace() {
                   >
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={cn(
-                            "h-2 w-2 shrink-0 rounded-full",
-                            p.online ? "bg-emerald-500" : "bg-muted-foreground/35"
-                          )}
-                        />
-                        <span className="min-w-0 truncate text-sm font-medium text-foreground">
-                          {p.name || p.hostname || p.node_id}
-                        </span>
-                        {p.paired && <Badge variant="default" className="shrink-0">Paired</Badge>}
+                        <div className="flex min-w-0 max-w-full items-center gap-2">
+                          <span
+                            className={cn(
+                              "h-2 w-2 shrink-0 rounded-full",
+                              p.online ? "bg-emerald-500" : "bg-muted-foreground/35"
+                            )}
+                          />
+                          <span
+                            className="min-w-0 truncate text-sm font-medium text-foreground"
+                            title={peerLabel}
+                          >
+                            {peerLabel}
+                          </span>
+                        </div>
+                        {p.paired && <Badge variant="default">Paired</Badge>}
                         <span className="shrink-0 text-xs text-muted-foreground">
                           {p.online ? "Online" : "Offline"}
                         </span>
+                        {transportKind === "lan" && (
+                          <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
+                            LAN Direct
+                          </span>
+                        )}
+                        {transportKind === "overlay" && (
+                          <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-sky-700 dark:text-sky-400">
+                            <Globe className="h-2.5 w-2.5 shrink-0" />
+                            WAN Overlay
+                          </span>
+                        )}
                       </div>
 
                       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 pl-4 font-mono text-xs text-muted-foreground">
@@ -718,6 +772,7 @@ function MeshNodesWorkspace() {
               autoCorrect="off"
               enterKeyHint="next"
               placeholder="https://192.168.0.129:8443"
+              className="text-base sm:text-sm"
               value={peerURL}
               onChange={(e) => setPeerURL(e.target.value)}
             />
@@ -728,7 +783,7 @@ function MeshNodesWorkspace() {
                 autoComplete="one-time-code"
                 enterKeyHint="go"
                 placeholder="6-digit code"
-                className="min-w-0 flex-1 font-mono tracking-widest tabular-nums"
+                className="min-w-0 flex-1 font-mono text-base tracking-widest tabular-nums sm:text-sm"
                 value={pairCode}
                 onChange={(e) => setPairCode(e.target.value.replace(/\D/g, ""))}
                 onKeyDown={(e) => e.key === "Enter" && handleAcceptPairing()}
@@ -759,7 +814,7 @@ function MeshNodesWorkspace() {
               autoCapitalize="none"
               autoCorrect="off"
               placeholder="Optional: Peer Root CA SHA-256 prefix (anti-MITM pin on shared Wi-Fi)"
-              className="font-mono text-xs"
+              className="font-mono text-base sm:text-xs"
               value={expectedRootCAFP}
               onChange={(e) => setExpectedRootCAFP(e.target.value)}
             />
@@ -783,64 +838,124 @@ function MeshNodesWorkspace() {
           {visibleTransfers.length === 0 ? (
             <p className="px-6 py-8 text-center text-xs text-muted-foreground">No pending or recent peer transfers.</p>
           ) : (
-            <Table>
-              <TableHeader>
-                <TableRow className="border-border/60 hover:bg-transparent">
-                  <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">File</TableHead>
-                  <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Target</TableHead>
-                  <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Status</TableHead>
-                  <TableHead className="hidden text-[11px] font-medium uppercase tracking-wider text-muted-foreground sm:table-cell">Attempts</TableHead>
-                  <TableHead className="text-right text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Action</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {visibleTransfers.map((j) => (
-                  <TableRow key={j.id} className="border-border/50">
-                    <TableCell className="max-w-[140px] truncate text-sm font-medium sm:max-w-[220px]">
-                      {j.file_name || j.file_id.slice(0, 8)}
-                    </TableCell>
-                    <TableCell className="max-w-[110px] truncate text-xs text-muted-foreground sm:max-w-[160px]">
-                      {peerDisplayName(j.target_node_id)}
-                    </TableCell>
-                    <TableCell>
-                      <Badge
-                        variant={
-                          j.status === "completed"
-                            ? "success"
-                            : j.status === "failed"
-                            ? "destructive"
-                            : j.status === "cancelled"
-                            ? "secondary"
-                            : "warning"
-                        }
-                      >
-                        {j.status}
-                      </Badge>
+            <>
+              {/* Stacked mobile cards so Cancel & last_error never clip off-screen at 320px–390px */}
+              <div className="divide-y divide-border/60 sm:hidden">
+                {visibleTransfers.map((j) => {
+                  const fileLabel = j.file_name || j.file_id.slice(0, 8);
+                  const targetLabel = peerDisplayName(j.target_node_id);
+                  const statusVariant =
+                    j.status === "completed"
+                      ? "success"
+                      : j.status === "failed"
+                      ? "destructive"
+                      : j.status === "cancelled"
+                      ? "secondary"
+                      : "warning";
+                  const canCancel = j.status === "pending" || j.status === "failed";
+                  return (
+                    <div key={j.id} className="space-y-2 px-4 py-3.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <p
+                          className="min-w-0 flex-1 break-words line-clamp-2 text-sm font-medium text-foreground [overflow-wrap:anywhere]"
+                          title={fileLabel}
+                        >
+                          {fileLabel}
+                        </p>
+                        <Badge variant={statusVariant}>{j.status}</Badge>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                        <span className="min-w-0 truncate" title={targetLabel}>
+                          To <span className="font-medium text-foreground/90">{targetLabel}</span>
+                        </span>
+                        <span className="shrink-0 font-mono text-[11px] tabular-nums">
+                          {j.attempts} attempt{j.attempts === 1 ? "" : "s"}
+                        </span>
+                      </div>
                       {j.last_error && (
-                        <p className="mt-1 max-w-[160px] truncate text-[11px] text-muted-foreground sm:max-w-xs" title={j.last_error}>
+                        <p className="break-words rounded-md border border-destructive/20 bg-destructive/5 px-2.5 py-1.5 text-xs leading-relaxed text-destructive [overflow-wrap:anywhere]">
                           {j.last_error}
                         </p>
                       )}
-                    </TableCell>
-                    <TableCell className="hidden font-mono text-xs text-muted-foreground tabular-nums sm:table-cell">
-                      {j.attempts}
-                    </TableCell>
-                    <TableCell className="whitespace-nowrap text-right">
-                      {(j.status === "pending" || j.status === "failed") && (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 text-xs text-destructive hover:text-destructive"
-                          onClick={() => handleCancelTransfer(j.id)}
-                        >
-                          <XCircle className="h-3.5 w-3.5" /> Cancel
-                        </Button>
+                      {canCancel && (
+                        <div className="flex justify-end pt-0.5">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-9 gap-1.5 text-xs text-destructive hover:text-destructive"
+                            onClick={() => handleCancelTransfer(j.id)}
+                          >
+                            <XCircle className="h-3.5 w-3.5" /> Cancel Transfer
+                          </Button>
+                        </div>
                       )}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Desktop table */}
+              <div className="hidden sm:block">
+                <Table>
+                  <TableHeader>
+                    <TableRow className="border-border/60 hover:bg-transparent">
+                      <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">File</TableHead>
+                      <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Target</TableHead>
+                      <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Status</TableHead>
+                      <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Attempts</TableHead>
+                      <TableHead className="text-right text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Action</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {visibleTransfers.map((j) => (
+                      <TableRow key={j.id} className="border-border/50">
+                        <TableCell className="max-w-[220px] truncate text-sm font-medium" title={j.file_name || j.file_id}>
+                          {j.file_name || j.file_id.slice(0, 8)}
+                        </TableCell>
+                        <TableCell className="max-w-[160px] truncate text-xs text-muted-foreground" title={peerDisplayName(j.target_node_id)}>
+                          {peerDisplayName(j.target_node_id)}
+                        </TableCell>
+                        <TableCell>
+                          <Badge
+                            variant={
+                              j.status === "completed"
+                                ? "success"
+                                : j.status === "failed"
+                                ? "destructive"
+                                : j.status === "cancelled"
+                                ? "secondary"
+                                : "warning"
+                            }
+                          >
+                            {j.status}
+                          </Badge>
+                          {j.last_error && (
+                            <p className="mt-1 max-w-xs break-words text-[11px] text-muted-foreground" title={j.last_error}>
+                              {j.last_error}
+                            </p>
+                          )}
+                        </TableCell>
+                        <TableCell className="font-mono text-xs text-muted-foreground tabular-nums">
+                          {j.attempts}
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap text-right">
+                          {(j.status === "pending" || j.status === "failed") && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-7 text-xs text-destructive hover:text-destructive"
+                              onClick={() => handleCancelTransfer(j.id)}
+                            >
+                              <XCircle className="h-3.5 w-3.5" /> Cancel
+                            </Button>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            </>
           )}
         </div>
       </section>
@@ -868,12 +983,18 @@ function MeshNodesWorkspace() {
           <form onSubmit={handleBeamSubmit} className="space-y-3">
             <Input
               type="url"
+              autoCapitalize="none"
+              autoCorrect="off"
+              enterKeyHint="next"
               placeholder="https://example.com/article"
+              className="text-base sm:text-sm"
               value={beamURL}
               onChange={(e) => setBeamURL(e.target.value)}
             />
             <Input
+              enterKeyHint="send"
               placeholder="Optional note or label"
+              className="text-base sm:text-sm"
               value={beamNote}
               onChange={(e) => setBeamNote(e.target.value)}
             />

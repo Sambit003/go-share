@@ -59,35 +59,37 @@ export function DiscoveryStatusPill({
 }) {
   if (!discovery) {
     return (
-      <span className="inline-flex items-center gap-1.5 rounded-full border border-border/80 bg-secondary/40 px-2.5 py-0.5 text-[11px] text-muted-foreground">
-        <Wifi className="h-3 w-3" />
-        <span>Checking LAN discovery…</span>
+      <span className="inline-flex max-w-full items-center gap-1.5 whitespace-nowrap rounded-full border border-border/80 bg-secondary/40 px-2.5 py-0.5 text-[11px] text-muted-foreground">
+        <Wifi className="h-3 w-3 shrink-0" />
+        <span className="truncate">Checking LAN…</span>
       </span>
     );
   }
   if (discovery.mdns_active) {
     const parts = [discovery.interface, discovery.ip, formatBackendLabel(discovery.backend)].filter(Boolean);
+    const fullLabel = parts.length > 0 ? `Visible on LAN (${parts.join(" · ")})` : "Visible on LAN";
     return (
       <span
         className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400"
-        title={discovery.hostname ? `Advertising ${discovery.hostname}` : "Visible on LAN"}
+        title={discovery.hostname ? `Advertising ${discovery.hostname} · ${fullLabel}` : fullLabel}
       >
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
         <span className="truncate">
-          Visible on LAN{!compact && parts.length > 0 ? ` (${parts.join(" · ")})` : ""}
+          Visible on LAN
+          {!compact && parts.length > 0 ? (
+            <span className="hidden sm:inline"> ({parts.join(" · ")})</span>
+          ) : null}
         </span>
       </span>
     );
   }
   return (
     <span
-      className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400"
+      className="inline-flex max-w-full items-center gap-1.5 whitespace-nowrap rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400"
       title={discovery.last_error || "LAN mDNS advertisement is inactive"}
     >
       <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
-      <span className="truncate">
-        Not Discoverable{discovery.last_error ? ` — ${discovery.last_error}` : ""}
-      </span>
+      <span className="truncate">Not Discoverable</span>
     </span>
   );
 }
@@ -96,31 +98,47 @@ function CircularProgressRing({ pct }: { pct: number }) {
   const radius = 22;
   const circ = 2 * Math.PI * radius;
   const clamped = Math.max(0, Math.min(100, pct));
+  const rounded = Math.round(clamped);
   const offset = circ - (clamped / 100) * circ;
+  const completed = clamped >= 100;
   return (
-    <svg className="pointer-events-none absolute -inset-1 h-[52px] w-[52px] -rotate-90" viewBox="0 0 52 52">
-      <circle
-        cx="26"
-        cy="26"
-        r={radius}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2.5"
-        className="text-emerald-500/20"
-      />
-      <circle
-        cx="26"
-        cy="26"
-        r={radius}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2.5"
-        strokeLinecap="round"
-        strokeDasharray={circ}
-        strokeDashoffset={offset}
-        className="text-emerald-500 transition-[stroke-dashoffset] duration-150"
-      />
-    </svg>
+    <div
+      role="progressbar"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={rounded}
+      aria-label={completed ? "Transfer complete" : `Sending ${rounded}%`}
+      className="pointer-events-none absolute -inset-1 flex items-center justify-center"
+    >
+      <svg className="h-[52px] w-[52px] -rotate-90" viewBox="0 0 52 52" aria-hidden="true">
+        <circle
+          cx="26"
+          cy="26"
+          r={radius}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.5"
+          className="text-emerald-500/20"
+        />
+        <circle
+          cx="26"
+          cy="26"
+          r={radius}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.5"
+          strokeLinecap="round"
+          strokeDasharray={circ}
+          strokeDashoffset={offset}
+          className="text-emerald-500 transition-[stroke-dashoffset] duration-150"
+        />
+      </svg>
+      {completed && (
+        <span className="gs-check-pop absolute inset-1 flex items-center justify-center rounded-full bg-emerald-500/95 text-white shadow-sm">
+          <Check className="h-5 w-5 stroke-[2.5]" />
+        </span>
+      )}
+    </div>
   );
 }
 
@@ -141,9 +159,9 @@ function DeviceTile({
   device: NearbyDevice;
   dragTarget: boolean;
   progressPct: number | null;
-  onDragOverTile: (e: React.DragEvent) => void;
-  onDragLeaveTile: () => void;
-  onDropFiles: (e: React.DragEvent, dev: NearbyDevice) => void;
+  onDragOverTile: (e: React.DragEvent<HTMLButtonElement>) => void;
+  onDragLeaveTile: (e: React.DragEvent<HTMLButtonElement>) => void;
+  onDropFiles: (e: React.DragEvent<HTMLButtonElement>, dev: NearbyDevice) => void;
   onSendPickedFiles: (dev: NearbyDevice, files: File[]) => void;
   onSendVaultFileToLocalSend: (dev: NearbyDevice, fileId: string, fileName: string) => Promise<void>;
   onPairNode: (dev: NearbyDevice, code: string) => Promise<void>;
@@ -189,7 +207,7 @@ function DeviceTile({
 
   const normalizedTransport = (device.transport || "").toLowerCase();
   const transportKind: "lan" | "overlay" | null =
-    device.kind === "mesh_node"
+    device.kind === "mesh_node" && device.online
       ? normalizedTransport === "overlay" || normalizedTransport === "wan_overlay"
         ? "overlay"
         : normalizedTransport === "lan" || normalizedTransport === "lan_direct"
@@ -274,13 +292,13 @@ function DeviceTile({
             onDragLeave={canDrop ? onDragLeaveTile : undefined}
             onDrop={canDrop ? (e) => onDropFiles(e, device) : undefined}
             className={cn(
-              "group flex w-[112px] shrink-0 flex-col items-center gap-1.5 rounded-xl border px-2.5 py-3 text-center transition-[border-color,background-color,transform] duration-150 ease-out-quint active:scale-[0.97]",
+              "group flex h-[128px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border px-2.5 py-3 text-center transition-[border-color,background-color,transform,box-shadow] duration-150 ease-out-quint active:scale-[0.97]",
               dragTarget
-                ? "border-emerald-500 bg-emerald-500/10 ring-2 ring-emerald-500/25"
+                ? "scale-[1.03] border-emerald-500 bg-emerald-500/10 shadow-md ring-2 ring-emerald-500/25"
                 : "border-border/80 bg-card hover:border-foreground/30 hover:bg-secondary/35"
             )}
           >
-            <div className="relative flex h-11 w-11 items-center justify-center rounded-full border border-border/80 bg-secondary/70 text-foreground">
+            <div className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-border/80 bg-secondary/70 text-foreground">
               {progressPct !== null && <CircularProgressRing pct={progressPct} />}
               {isPhone ? <Smartphone className="h-5 w-5" /> : <Laptop className="h-5 w-5" />}
               <span
@@ -291,48 +309,60 @@ function DeviceTile({
               />
             </div>
 
-            <div className="w-full min-w-0 space-y-0.5">
-              <p className="truncate text-xs font-medium text-foreground">{device.name}</p>
-              {dragTarget || progressPct !== null || device.kind !== "localsend_device" ? (
-                <p className="truncate text-[10px] text-muted-foreground">
-                  {dragTarget
-                    ? "Drop to send"
-                    : progressPct !== null
-                    ? `Sending ${Math.round(progressPct)}%`
-                    : statusText}
-                </p>
-              ) : (
-                <span className="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0 font-mono text-[9px] font-medium text-emerald-700 dark:text-emerald-400">
-                  LocalSend
-                </span>
-              )}
-              {transportKind === "lan" && (
-                <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0 font-mono text-[9px] font-medium text-emerald-700 dark:text-emerald-400">
-                  <span className="h-1 w-1 shrink-0 rounded-full bg-emerald-500" />
-                  LAN Direct
-                </span>
-              )}
-              {transportKind === "overlay" && (
-                <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-sky-500/35 bg-sky-500/10 px-1.5 py-0 font-mono text-[9px] font-medium text-sky-700 dark:text-sky-400">
-                  <Globe className="h-2.5 w-2.5 shrink-0" />
-                  WAN Overlay
-                </span>
-              )}
+            <div className="flex w-full min-w-0 flex-col items-center gap-0.5">
+              <p className="w-full truncate text-xs font-medium text-foreground" title={device.name}>
+                {device.name}
+              </p>
+              <div className="flex min-h-[30px] w-full flex-col items-center justify-start gap-0.5">
+                {dragTarget || progressPct !== null || device.kind !== "localsend_device" ? (
+                  <p className="w-full truncate text-[10px] leading-tight text-muted-foreground">
+                    {dragTarget
+                      ? "Drop to send"
+                      : progressPct !== null
+                      ? progressPct >= 100
+                        ? "Sent"
+                        : `Sending ${Math.round(progressPct)}%`
+                      : statusText}
+                  </p>
+                ) : (
+                  <span className="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0 font-mono text-[9px] font-medium text-emerald-700 dark:text-emerald-400">
+                    LocalSend
+                  </span>
+                )}
+                {transportKind === "lan" && (
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0 font-mono text-[9px] font-medium text-emerald-700 dark:text-emerald-400">
+                    <span className="h-1 w-1 shrink-0 rounded-full bg-emerald-500" />
+                    LAN Direct
+                  </span>
+                )}
+                {transportKind === "overlay" && (
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-sky-500/35 bg-sky-500/10 px-1.5 py-0 font-mono text-[9px] font-medium text-sky-700 dark:text-sky-400">
+                    <Globe className="h-2.5 w-2.5 shrink-0" />
+                    WAN Overlay
+                  </span>
+                )}
+              </div>
             </div>
           </button>
         </PopoverTrigger>
 
-        <PopoverContent align="start" className="w-72 space-y-3 p-3.5">
+        <PopoverContent
+          align="start"
+          collisionPadding={{ top: 64, bottom: 80, left: 12, right: 12 }}
+          className="w-[min(18rem,calc(100vw-1.5rem))] max-h-[min(24rem,calc(100dvh-9rem))] space-y-3 overflow-y-auto overscroll-contain p-3.5"
+        >
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
-              <p className="truncate text-xs font-semibold text-foreground">{device.name}</p>
+              <p className="truncate text-xs font-semibold text-foreground" title={device.name}>
+                {device.name}
+              </p>
               <p className="truncate font-mono text-[11px] text-muted-foreground">
                 {device.platform || device.os || device.kind}
                 {device.ip ? ` · ${device.ip}` : ""}
               </p>
             </div>
             <div className="flex shrink-0 flex-col items-end gap-1">
-              <Badge variant={device.online ? "success" : "secondary"} className="shrink-0">
+              <Badge variant={device.online ? "success" : "secondary"}>
                 {statusText}
               </Badge>
               {transportKind === "lan" && (
@@ -356,13 +386,18 @@ function DeviceTile({
                 <p className="text-[10px] font-medium uppercase tracking-wider text-sky-700/80 dark:text-sky-400/80">
                   Overlay FQDN
                 </p>
-                <p className="truncate font-mono text-[11px] text-foreground">{device.overlay_fqdn}</p>
+                <p
+                  className="truncate font-mono text-[11px] text-foreground"
+                  title={device.overlay_fqdn}
+                >
+                  {device.overlay_fqdn}
+                </p>
               </div>
               <Button
                 type="button"
                 size="icon"
                 variant="ghost"
-                className="h-6 w-6 shrink-0"
+                className="h-9 w-9 shrink-0 sm:h-7 sm:w-7"
                 aria-label="Copy overlay FQDN"
                 onClick={() => {
                   void safeCopyText(device.overlay_fqdn!).then((ok) => {
@@ -377,9 +412,9 @@ function DeviceTile({
                 }}
               >
                 {copiedFqdn ? (
-                  <Check className="h-3 w-3 text-emerald-500" />
+                  <Check className="gs-check-pop h-3.5 w-3.5 text-emerald-500 sm:h-3 sm:w-3" />
                 ) : (
-                  <Copy className="h-3 w-3" />
+                  <Copy className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
                 )}
               </Button>
             </div>
@@ -399,7 +434,7 @@ function DeviceTile({
                   onOpenClipboard();
                 }}
               >
-                <Clipboard className="h-3.5 w-3.5" /> Send Clipboard
+                <Clipboard className="h-3.5 w-3.5" /> Open Clipboard
               </Button>
               <Button
                 size="sm"
@@ -418,19 +453,34 @@ function DeviceTile({
           {device.kind === "mesh_node" && device.paired && (
             <div className="space-y-2.5">
               <Button size="sm" className="w-full justify-start gap-2 text-xs" onClick={() => inputRef.current?.click()}>
-                <Send className="h-3.5 w-3.5" /> Send File(s) via ML-KEM
+                <Send className="h-3.5 w-3.5" />
+                {device.online ? "Send File(s) via ML-KEM" : "Queue File(s) for Sync"}
               </Button>
-              <form className="flex gap-1.5" onSubmit={(e) => void handleBeam(e)}>
-                <Input
-                  placeholder="Beam URL or note…"
-                  className="h-8 text-xs"
-                  value={beamInput}
-                  onChange={(e) => setBeamInput(e.target.value)}
-                />
-                <Button size="sm" variant="secondary" className="h-8 shrink-0 px-2.5 text-xs" disabled={beaming || !beamInput.trim()}>
-                  Beam
-                </Button>
-              </form>
+              <div className="space-y-1">
+                <form className="flex gap-1.5" onSubmit={(e) => void handleBeam(e)}>
+                  <Input
+                    disabled={!device.online}
+                    enterKeyHint="send"
+                    placeholder={device.online ? "Beam URL or note…" : "Node offline"}
+                    className="h-9 text-base sm:h-8 sm:text-xs"
+                    value={beamInput}
+                    onChange={(e) => setBeamInput(e.target.value)}
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="h-9 shrink-0 px-2.5 text-xs sm:h-8"
+                    disabled={!device.online || beaming || !beamInput.trim()}
+                  >
+                    Beam
+                  </Button>
+                </form>
+                {!device.online && (
+                  <p className="text-[11px] text-muted-foreground">
+                    Node offline — Beam requires an online peer. Queued files sync automatically when it reconnects.
+                  </p>
+                )}
+              </div>
               {isSafeHTTPURL(device.url) && (
                 <Button size="sm" variant="outline" className="w-full justify-start gap-2 text-xs" asChild>
                   <a href={device.url} target="_blank" rel="noopener noreferrer">
@@ -450,12 +500,14 @@ function DeviceTile({
                 <Input
                   maxLength={6}
                   inputMode="numeric"
+                  autoComplete="one-time-code"
+                  enterKeyHint="go"
                   placeholder="6-digit code"
-                  className="h-8 font-mono text-xs tracking-widest tabular-nums"
+                  className="h-9 font-mono text-base tracking-widest tabular-nums sm:h-8 sm:text-xs"
                   value={pairCode}
                   onChange={(e) => setPairCode(e.target.value.replace(/\D/g, ""))}
                 />
-                <Button size="sm" className="h-8 shrink-0 gap-1 text-xs" disabled={pairing || pairCode.length !== 6}>
+                <Button size="sm" className="h-9 shrink-0 gap-1 text-xs sm:h-8" disabled={pairing || pairCode.length !== 6}>
                   <KeyRound className="h-3 w-3" /> Pair
                 </Button>
               </div>
@@ -547,6 +599,7 @@ export function NearbyDevicesStrip({
   const [dragTargetId, setDragTargetId] = React.useState<string | null>(null);
   const [progressById, setProgressById] = React.useState<Record<string, number>>({});
   const [copiedLAN, setCopiedLAN] = React.useState(false);
+  const [macChecklistOpen, setMacChecklistOpen] = React.useState(false);
 
   // PIN prompt state for remote LocalSend peers returning 401 PIN required
   const [pinPrompt, setPinPrompt] = React.useState<{
@@ -927,22 +980,24 @@ export function NearbyDevicesStrip({
     }
   };
 
-  const showTroubleshoot = (discovery && !discovery.mdns_active) || visibleDevices.length === 0;
+  const mdnsInactive = Boolean(discovery && !discovery.mdns_active);
+  const showEmptyTip = !mdnsInactive && visibleDevices.length === 0;
 
   return (
     <section
       aria-label="Nearby devices"
       className={cn("rounded-xl border border-border/80 bg-card/60 p-3.5 sm:p-4", className)}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+      {/* Non-wrapping header row: Scan Now stays pinned top-right at all viewports */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           {collapsible ? (
             <button
               type="button"
               onClick={() => setCollapsed((c) => !c)}
-              className="inline-flex items-center gap-1.5 text-xs font-semibold tracking-tight text-foreground"
+              className="inline-flex shrink-0 items-center gap-1.5 text-xs font-semibold tracking-tight text-foreground"
             >
-              <Radio className="h-3.5 w-3.5 text-emerald-500" />
+              <Radio className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
               <span>Nearby Devices</span>
               <span className="font-mono text-[11px] font-normal text-muted-foreground tabular-nums">
                 ({visibleDevices.length})
@@ -955,8 +1010,8 @@ export function NearbyDevicesStrip({
               />
             </button>
           ) : (
-            <div className="inline-flex items-center gap-1.5 text-xs font-semibold tracking-tight text-foreground">
-              <Radio className="h-3.5 w-3.5 text-emerald-500" />
+            <div className="inline-flex shrink-0 items-center gap-1.5 text-xs font-semibold tracking-tight text-foreground">
+              <Radio className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
               <span>Nearby Devices</span>
               <span className="font-mono text-[11px] font-normal text-muted-foreground tabular-nums">
                 ({visibleDevices.length})
@@ -964,89 +1019,159 @@ export function NearbyDevicesStrip({
             </div>
           )}
 
-          <DiscoveryStatusPill discovery={discovery} />
+          <div className="hidden min-w-0 md:inline-flex">
+            <DiscoveryStatusPill discovery={discovery} />
+          </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
-            disabled={scanning}
-            onClick={() => void handleScanNow()}
-          >
-            <RefreshCw className={cn("h-3 w-3", scanning && "animate-spin motion-reduce:animate-none")} />
-            <span>{scanning ? "Scanning…" : "Scan Now"}</span>
-          </Button>
-        </div>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="h-8 shrink-0 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground sm:h-7"
+          disabled={scanning}
+          onClick={() => void handleScanNow()}
+        >
+          <RefreshCw className={cn("h-3 w-3 shrink-0", scanning && "animate-spin motion-reduce:animate-none")} />
+          <span>{scanning ? "Scanning…" : "Scan Now"}</span>
+        </Button>
       </div>
+
+      {/* Compact discovery pill below header on mobile/tablet so Scan Now never wraps */}
+      {!collapsed && (
+        <div className="mt-1.5 md:hidden">
+          <DiscoveryStatusPill discovery={discovery} compact />
+        </div>
+      )}
 
       {!collapsed && (
         <div className="mt-3 space-y-3">
-          <div className="no-scrollbar flex items-stretch gap-2.5 overflow-x-auto pb-1">
-            {visibleDevices.map((dev) => (
-              <DeviceTile
-                key={`${dev.kind}:${dev.id}`}
-                device={dev}
-                dragTarget={dragTargetId === dev.id}
-                progressPct={typeof progressById[dev.id] === "number" ? progressById[dev.id] : null}
-                onDragOverTile={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  if (dragTargetId !== dev.id) setDragTargetId(dev.id);
-                }}
-                onDragLeaveTile={() => {
-                  if (dragTargetId === dev.id) setDragTargetId(null);
-                }}
-                onDropFiles={(e, d) => void handleDropOnTile(e, d)}
-                onSendPickedFiles={(d, picked) => void sendFilesToDevice(d, picked)}
-                onSendVaultFileToLocalSend={handleSendVaultFileToLocalSend}
-                onPairNode={handlePairNode}
-                onDisconnectDevice={handleDisconnectDevice}
-                onOpenClipboard={() => router.push("/clipboard")}
-                onBeamUrl={handleBeamUrl}
-              />
-            ))}
+          <div className="relative">
+            <div className="no-scrollbar flex snap-x snap-mandatory scroll-px-1 items-stretch gap-2.5 overflow-x-auto overscroll-x-contain pb-1 pr-6">
+              {visibleDevices.map((dev) => (
+                <DeviceTile
+                  key={`${dev.kind}:${dev.id}`}
+                  device={dev}
+                  dragTarget={dragTargetId === dev.id}
+                  progressPct={typeof progressById[dev.id] === "number" ? progressById[dev.id] : null}
+                  onDragOverTile={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (dragTargetId !== dev.id) setDragTargetId(dev.id);
+                  }}
+                  onDragLeaveTile={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                      if (dragTargetId === dev.id) setDragTargetId(null);
+                    }
+                  }}
+                  onDropFiles={(e, d) => void handleDropOnTile(e, d)}
+                  onSendPickedFiles={(d, picked) => void sendFilesToDevice(d, picked)}
+                  onSendVaultFileToLocalSend={handleSendVaultFileToLocalSend}
+                  onPairNode={handlePairNode}
+                  onDisconnectDevice={handleDisconnectDevice}
+                  onOpenClipboard={() => router.push("/clipboard")}
+                  onBeamUrl={handleBeamUrl}
+                />
+              ))}
 
-            {/* + Connect Phone chip */}
-            <button
-              type="button"
-              onClick={handleConnectClick}
-              className="flex w-[112px] shrink-0 flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-border/90 bg-background/40 px-2.5 py-3 text-center transition-[border-color,background-color,transform] duration-150 ease-out-quint hover:border-foreground/40 hover:bg-secondary/40 active:scale-[0.97]"
-            >
-              <span className="flex h-11 w-11 items-center justify-center rounded-full border border-dashed border-border text-muted-foreground">
-                <Plus className="h-5 w-5" />
-              </span>
-              <span className="text-xs font-medium text-foreground">Connect Phone</span>
-              <span className="text-[10px] text-muted-foreground">1-scan QR</span>
-            </button>
+              {/* + Connect Phone chip (matched 128px height & slot alignment) */}
+              <button
+                type="button"
+                onClick={handleConnectClick}
+                className="flex h-[128px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border border-dashed border-border/90 bg-background/40 px-2.5 py-3 text-center transition-[border-color,background-color,transform] duration-150 ease-out-quint hover:border-foreground/40 hover:bg-secondary/40 active:scale-[0.97]"
+              >
+                <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-dashed border-border text-muted-foreground">
+                  <Plus className="h-5 w-5" />
+                </span>
+                <div className="flex w-full flex-col items-center gap-0.5">
+                  <span className="w-full truncate text-xs font-medium text-foreground">Connect Phone</span>
+                  <div className="flex min-h-[30px] items-start justify-center">
+                    <span className="text-[10px] leading-tight text-muted-foreground">1-scan QR</span>
+                  </div>
+                </div>
+              </button>
+            </div>
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-card/90 to-transparent"
+            />
           </div>
 
-          {showTroubleshoot && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/50 px-3 py-2 text-[11px] text-muted-foreground">
-              <div className="flex min-w-0 items-start gap-2">
-                {discovery && !discovery.mdns_active ? (
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
-                ) : (
-                  <Wifi className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                )}
-                <p className="min-w-0 leading-relaxed">
-                  {discovery && !discovery.mdns_active
-                    ? "On macOS, check System Settings → Privacy & Security → Local Network and Network → Firewall → Options (allow go-share)."
-                    : "Drag files onto any connected phone, paired node, or LocalSend device above to beam directly. Not seeing a Mac? Check Local Network privacy & Firewall."}
-                </p>
+          {mdnsInactive && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-muted-foreground">
+              <div className="flex min-w-0 flex-1 items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+                <div className="min-w-0 space-y-0.5 leading-relaxed">
+                  {discovery?.last_error && (
+                    <p className="break-words font-medium text-amber-700 dark:text-amber-400">
+                      {discovery.last_error}
+                    </p>
+                  )}
+                  <p>
+                    On macOS, check System Settings → Privacy &amp; Security → Local Network and Network → Firewall →
+                    Options (allow go-share).
+                  </p>
+                </div>
               </div>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-7 shrink-0 gap-1.5 px-2.5 text-[11px]"
+                className="h-8 shrink-0 gap-1.5 px-2.5 text-[11px] sm:h-7"
                 onClick={() => void handleCopyLAN()}
               >
                 {copiedLAN ? <Check className="gs-check-pop h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
                 Copy Direct LAN URL
               </Button>
+            </div>
+          )}
+
+          {showEmptyTip && (
+            <div className="space-y-2 rounded-lg border border-border/60 bg-background/50 px-3 py-2 text-[11px] text-muted-foreground">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <Wifi className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  <p className="min-w-0 leading-relaxed">
+                    Drag files onto any phone, paired node, or LocalSend tile to beam directly.
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-expanded={macChecklistOpen}
+                    onClick={() => setMacChecklistOpen((v) => !v)}
+                    className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground sm:h-7"
+                  >
+                    <span>Not seeing a Mac?</span>
+                    <ChevronDown
+                      className={cn(
+                        "h-3 w-3 transition-transform duration-150",
+                        macChecklistOpen && "rotate-180"
+                      )}
+                    />
+                  </button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-8 shrink-0 gap-1.5 px-2.5 text-[11px] sm:h-7"
+                    onClick={() => void handleCopyLAN()}
+                  >
+                    {copiedLAN ? (
+                      <Check className="gs-check-pop h-3 w-3 text-emerald-500" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    Copy LAN URL
+                  </Button>
+                </div>
+              </div>
+              {macChecklistOpen && (
+                <p className="border-t border-border/60 pt-2 leading-relaxed">
+                  On macOS, allow Go-Share in <strong>System Settings → Privacy &amp; Security → Local Network</strong>{" "}
+                  and <strong>Network → Firewall → Options</strong> (disable Stealth Mode if blocked).
+                </p>
+              )}
             </div>
           )}
         </div>
@@ -1068,8 +1193,9 @@ export function NearbyDevicesStrip({
               autoFocus
               type="password"
               autoComplete="one-time-code"
+              enterKeyHint="send"
               placeholder={`Enter PIN for ${pinPrompt.peerName}`}
-              className="font-mono text-sm tracking-widest"
+              className="font-mono text-base tracking-widest sm:text-sm"
               value={pinValue}
               onChange={(e) => setPinValue(e.target.value)}
             />
