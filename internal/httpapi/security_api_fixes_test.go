@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -1098,5 +1099,346 @@ func TestM2_LogoutRevokesBearerAccessRefreshCookiePairedSessionAndDevice(t *test
 	}
 	if !tokens.IsUserDeviceRevoked(reg.User.ID, "phone-dev-99") {
 		t.Fatal("SECURITY FAILURE (M2): (userID, deviceID) was not revoked in TokenManager")
+	}
+}
+
+func TestDeviceModelClientHintsAndOwnerScopedRename(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+	client := env.server.Client()
+
+	// 1. Primary portal emits Accept-CH for Chromium mobile hardware model hints.
+	setupResp, err := client.Get(env.server.URL + "/api/v1/auth/setup-status")
+	if err != nil {
+		t.Fatalf("GET /api/v1/auth/setup-status: %v", err)
+	}
+	gotAcceptCH := setupResp.Header.Get("Accept-CH")
+	setupResp.Body.Close()
+	wantAcceptCH := "Sec-CH-UA-Model, Sec-CH-UA-Platform, Sec-CH-UA-Mobile"
+	if gotAcceptCH != wantAcceptCH {
+		t.Fatalf("Accept-CH = %q, want %q", gotAcceptCH, wantAcceptCH)
+	}
+
+	// Guest Funnel MUST NOT emit Accept-CH and MUST NOT expose PATCH /api/v1/devices/{id}.
+	guestHandler := httpapi.NewGuestFunnelRouter(httpapi.GuestRouterDeps{})
+	guestRec := httptest.NewRecorder()
+	guestReq := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	guestHandler.ServeHTTP(guestRec, guestReq)
+	if guestCH := guestRec.Header().Get("Accept-CH"); guestCH != "" {
+		t.Fatalf("Guest Funnel must not emit Accept-CH, got %q", guestCH)
+	}
+	guestPatchRec := httptest.NewRecorder()
+	guestPatchReq := httptest.NewRequest(http.MethodPatch, "/api/v1/devices/pixel-phone-1", strings.NewReader(`{"device_name":"Pwned"}`))
+	guestHandler.ServeHTTP(guestPatchRec, guestPatchReq)
+	if guestPatchRec.Code != http.StatusNotFound && guestPatchRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("Guest Funnel PATCH /api/v1/devices/{id} status = %d, want 404/405", guestPatchRec.Code)
+	}
+
+	_, aliceTok, _ := env.registerUser(t, "alice-devmodel@lan.local", "Alice", "StrongPassword123!")
+	_, bobTok, _ := env.registerUser(t, "bob-devmodel@lan.local", "Bob", "StrongPassword123!")
+
+	type sseMsg struct {
+		event string
+		data  string
+	}
+	openSSE := func(tok string, query url.Values, headers map[string]string) (context.CancelFunc, <-chan sseMsg) {
+		ctx, cancel := context.WithCancel(t.Context())
+		u := env.server.URL + "/api/v1/events?" + query.Encode()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := client.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			cancel()
+			t.Fatalf("openSSE %s failed: resp=%v err=%v", u, resp, err)
+		}
+		ch := make(chan sseMsg, 32)
+		go func() {
+			defer resp.Body.Close()
+			defer close(ch)
+			rd := bufio.NewReader(resp.Body)
+			var curEvent, curData string
+			for {
+				line, readErr := rd.ReadString('\n')
+				if readErr != nil {
+					return
+				}
+				line = strings.TrimRight(line, "\r\n")
+				if line == "" {
+					if curEvent != "" || curData != "" {
+						select {
+						case ch <- sseMsg{event: curEvent, data: curData}:
+						case <-ctx.Done():
+							return
+						}
+						curEvent, curData = "", ""
+					}
+					continue
+				}
+				if strings.HasPrefix(line, "event:") {
+					curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+				} else if strings.HasPrefix(line, "data:") {
+					curData = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+				}
+			}
+		}()
+		// Wait for initial "connected" handshake so presence & broker subscriptions are active.
+		select {
+		case msg := <-ch:
+			if msg.event != "connected" {
+				t.Fatalf("expected initial connected event, got %+v", msg)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for SSE connected handshake")
+		}
+		return cancel, ch
+	}
+
+	waitForDeviceEvent := func(ch <-chan sseMsg, wantEvent, wantDeviceID string) map[string]any {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case msg, ok := <-ch:
+				if !ok {
+					t.Fatalf("SSE stream closed before receiving %s for %s", wantEvent, wantDeviceID)
+				}
+				if msg.event != wantEvent {
+					continue
+				}
+				var envelope struct {
+					Type string         `json:"type"`
+					Data map[string]any `json:"data"`
+				}
+				if err := json.Unmarshal([]byte(msg.data), &envelope); err != nil {
+					continue
+				}
+				if envelope.Data["device_id"] == wantDeviceID {
+					return envelope.Data
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for SSE %s for device_id=%s", wantEvent, wantDeviceID)
+			}
+		}
+	}
+
+	// 2. Open Alice's laptop observer stream first.
+	laptopCancel, laptopEvents := openSSE(aliceTok, url.Values{
+		"device_id":   {"alice-laptop"},
+		"device_name": {"MacBook Pro"},
+		"platform":    {"macos"},
+	}, nil)
+	defer laptopCancel()
+
+	// 3. Connect Alice's Android phone with generic "Android · Chrome" + Sec-CH-UA-Model: "Pixel 9 Pro".
+	reducedChromeUA := "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+	pixelCancel, _ := openSSE(aliceTok, url.Values{
+		"device_id":   {"pixel-phone-1"},
+		"device_name": {"Android · Chrome"},
+		"platform":    {"android"},
+	}, map[string]string{
+		"User-Agent":      reducedChromeUA,
+		"Sec-CH-UA-Model": `"Pixel 9 Pro"`,
+	})
+	defer pixelCancel()
+
+	connEv := waitForDeviceEvent(laptopEvents, "device.connected", "pixel-phone-1")
+	if connEv["device_name"] != "Pixel 9 Pro" || connEv["device_model"] != "Pixel 9 Pro" {
+		t.Fatalf("device.connected did not upgrade generic Android · Chrome: %+v", connEv)
+	}
+
+	// 4. Reduced UA "K" and XSS/control-char Client Hints must be ignored.
+	kCancel, _ := openSSE(aliceTok, url.Values{
+		"device_id":   {"reduced-k-phone"},
+		"device_name": {"Android · Chrome"},
+		"platform":    {"android"},
+	}, map[string]string{
+		"User-Agent":      reducedChromeUA,
+		"Sec-CH-UA-Model": `"K"`,
+	})
+	defer kCancel()
+	kEv := waitForDeviceEvent(laptopEvents, "device.connected", "reduced-k-phone")
+	if kEv["device_name"] != "Android · Chrome" || kEv["device_model"] != nil {
+		t.Fatalf("expected reduced-UA K to be ignored, got %+v", kEv)
+	}
+
+	xssCancel, _ := openSSE(aliceTok, url.Values{
+		"device_id":    {"xss-phone"},
+		"device_name":  {"Android · Chrome"},
+		"device_model": {"<script>alert(1)</script>"},
+		"platform":     {"android"},
+	}, map[string]string{
+		"User-Agent":      reducedChromeUA,
+		"Sec-CH-UA-Model": `"<img src=x onerror=alert(1)>"`,
+	})
+	defer xssCancel()
+	xssEv := waitForDeviceEvent(laptopEvents, "device.connected", "xss-phone")
+	if xssEv["device_name"] != "Android · Chrome" || xssEv["device_model"] != nil {
+		t.Fatalf("XSS Client Hint was not rejected: %+v", xssEv)
+	}
+
+	// 5. Verify mobile-claim captures Sec-CH-UA-Model and upgrades generic name + carries into SSE.
+	qrResp := env.doJSON(t, http.MethodPost, "/api/v1/auth/mobile-qr", aliceTok, map[string]any{}, nil)
+	var qrOut struct {
+		ClaimURL string `json:"claim_url"`
+	}
+	_ = json.NewDecoder(qrResp.Body).Decode(&qrOut)
+	qrResp.Body.Close()
+	handoffTok := strings.SplitN(qrOut.ClaimURL, "#t=", 2)[1]
+
+	claimBody, _ := json.Marshal(map[string]string{
+		"token":       handoffTok,
+		"device_id":   "realme-claim-1",
+		"device_name": "Android · Chrome",
+		"platform":    "android",
+	})
+	claimReq, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/auth/mobile-claim", bytes.NewReader(claimBody))
+	claimReq.Header.Set("Content-Type", "application/json")
+	claimReq.Header.Set("User-Agent", reducedChromeUA)
+	claimReq.Header.Set("Sec-CH-UA-Model", `"RMX3851"`)
+	claimResp, err := client.Do(claimReq)
+	if err != nil || claimResp.StatusCode != http.StatusOK {
+		t.Fatalf("mobile-claim failed: resp=%v err=%v", claimResp, err)
+	}
+	var claimOut struct {
+		AccessToken string `json:"access_token"`
+		DeviceID    string `json:"device_id"`
+		DeviceName  string `json:"device_name"`
+		DeviceModel string `json:"device_model"`
+	}
+	_ = json.NewDecoder(claimResp.Body).Decode(&claimOut)
+	claimResp.Body.Close()
+	if claimOut.DeviceName != "RMX3851" || claimOut.DeviceModel != "RMX3851" {
+		t.Fatalf("mobile-claim did not upgrade model: %+v", claimOut)
+	}
+
+	// Connect SSE for claimed device WITHOUT Sec-CH-UA-Model header or device_model param:
+	// remembered hint from mobile-claim still supplies RMX3851.
+	realmeCancel, _ := openSSE(claimOut.AccessToken, url.Values{
+		"device_name": {"Android · Chrome"},
+		"platform":    {"android"},
+	}, map[string]string{
+		"User-Agent": reducedChromeUA,
+	})
+	defer realmeCancel()
+	realmeEv := waitForDeviceEvent(laptopEvents, "device.connected", "realme-claim-1")
+	if realmeEv["device_name"] != "RMX3851" || realmeEv["device_model"] != "RMX3851" {
+		t.Fatalf("SSE after mobile-claim did not inherit RMX3851: %+v", realmeEv)
+	}
+
+	// 6. Owner-scoped PATCH /api/v1/devices/{id}: Alice renames her Pixel -> 200 + device.updated SSE.
+	renameResp := env.doJSON(t, http.MethodPatch, "/api/v1/devices/pixel-phone-1", aliceTok, map[string]string{
+		"device_name": "Sambit's Phone",
+	}, nil)
+	if renameResp.StatusCode != http.StatusOK {
+		t.Fatalf("owner PATCH /api/v1/devices/pixel-phone-1 status = %d, want 200", renameResp.StatusCode)
+	}
+	var renamedDev struct {
+		DeviceID    string `json:"device_id"`
+		DeviceName  string `json:"device_name"`
+		DeviceModel string `json:"device_model"`
+	}
+	_ = json.NewDecoder(renameResp.Body).Decode(&renamedDev)
+	renameResp.Body.Close()
+	if renamedDev.DeviceID != "pixel-phone-1" || renamedDev.DeviceName != "Sambit's Phone" || renamedDev.DeviceModel != "Pixel 9 Pro" {
+		t.Fatalf("unexpected PATCH response: %+v", renamedDev)
+	}
+
+	updEv := waitForDeviceEvent(laptopEvents, "device.updated", "pixel-phone-1")
+	if updEv["device_name"] != "Sambit's Phone" || updEv["device_model"] != "Pixel 9 Pro" {
+		t.Fatalf("device.updated SSE mismatch: %+v", updEv)
+	}
+
+	// GET /api/v1/devices reflects renamed device + preserved device_model.
+	listResp := env.doJSON(t, http.MethodGet, "/api/v1/devices", aliceTok, nil, nil)
+	var listOut struct {
+		Devices []struct {
+			DeviceID    string `json:"device_id"`
+			DeviceName  string `json:"device_name"`
+			DeviceModel string `json:"device_model"`
+		} `json:"devices"`
+	}
+	_ = json.NewDecoder(listResp.Body).Decode(&listOut)
+	listResp.Body.Close()
+	foundPixel := false
+	for _, d := range listOut.Devices {
+		if d.DeviceID == "pixel-phone-1" {
+			foundPixel = true
+			if d.DeviceName != "Sambit's Phone" || d.DeviceModel != "Pixel 9 Pro" {
+				t.Fatalf("GET /api/v1/devices pixel-phone-1 = %+v", d)
+			}
+		}
+	}
+	if !foundPixel {
+		t.Fatalf("pixel-phone-1 missing from GET /api/v1/devices: %+v", listOut.Devices)
+	}
+
+	// 7. PATCH validation & sanitization: empty/control-only -> 400; HTML/control chars stripped; length capped to 64 runes.
+	blankResp := env.doJSON(t, http.MethodPatch, "/api/v1/devices/pixel-phone-1", aliceTok, map[string]string{
+		"device_name": "  \x00\r\n  ",
+	}, nil)
+	blankResp.Body.Close()
+	if blankResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("blank/control PATCH status = %d, want 400", blankResp.StatusCode)
+	}
+
+	sanResp := env.doJSON(t, http.MethodPatch, "/api/v1/devices/pixel-phone-1", aliceTok, map[string]string{
+		"device_name": "<script>Work\x00\r\nPhone</script>",
+	}, nil)
+	var sanDev struct {
+		DeviceName string `json:"device_name"`
+	}
+	_ = json.NewDecoder(sanResp.Body).Decode(&sanDev)
+	sanResp.Body.Close()
+	if sanResp.StatusCode != http.StatusOK || strings.ContainsAny(sanDev.DeviceName, "<>\x00\r\n") {
+		t.Fatalf("unsanitized PATCH result: status=%d name=%q", sanResp.StatusCode, sanDev.DeviceName)
+	}
+
+	longResp := env.doJSON(t, http.MethodPatch, "/api/v1/devices/pixel-phone-1", aliceTok, map[string]string{
+		"device_name": strings.Repeat("Z", 80),
+	}, nil)
+	var longDev struct {
+		DeviceName string `json:"device_name"`
+	}
+	_ = json.NewDecoder(longResp.Body).Decode(&longDev)
+	longResp.Body.Close()
+	if longResp.StatusCode != http.StatusOK || len([]rune(longDev.DeviceName)) != 64 {
+		t.Fatalf("expected 64-rune cap on PATCH, got status=%d len=%d", longResp.StatusCode, len([]rune(longDev.DeviceName)))
+	}
+
+	// 8. Strict cross-user ownership: Bob (member) cannot rename Alice's device; Alice (admin!) cannot rename Bob's device!
+	bobCancel, _ := openSSE(bobTok, url.Values{
+		"device_id":   {"bob-phone-1"},
+		"device_name": {"Bob's Phone"},
+		"platform":    {"android"},
+	}, nil)
+	defer bobCancel()
+
+	bobPatchAlice := env.doJSON(t, http.MethodPatch, "/api/v1/devices/pixel-phone-1", bobTok, map[string]string{
+		"device_name": "Hijacked By Bob",
+	}, nil)
+	bobPatchAlice.Body.Close()
+	if bobPatchAlice.StatusCode != http.StatusForbidden {
+		t.Fatalf("SECURITY FAILURE: member renaming another user's device returned %d, want 403", bobPatchAlice.StatusCode)
+	}
+
+	alicePatchBob := env.doJSON(t, http.MethodPatch, "/api/v1/devices/bob-phone-1", aliceTok, map[string]string{
+		"device_name": "Renamed By Admin",
+	}, nil)
+	alicePatchBob.Body.Close()
+	if alicePatchBob.StatusCode != http.StatusForbidden {
+		t.Fatalf("SECURITY FAILURE: admin renaming another user's device returned %d, want 403", alicePatchBob.StatusCode)
+	}
+
+	missingPatch := env.doJSON(t, http.MethodPatch, "/api/v1/devices/does-not-exist", aliceTok, map[string]string{
+		"device_name": "Ghost",
+	}, nil)
+	missingPatch.Body.Close()
+	if missingPatch.StatusCode != http.StatusNotFound {
+		t.Fatalf("PATCH unknown device status = %d, want 404", missingPatch.StatusCode)
 	}
 }

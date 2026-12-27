@@ -3,6 +3,7 @@ package presence
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -232,4 +233,162 @@ func TestRegistryConcurrentRaceStress(t *testing.T) {
 	}
 	wg.Wait()
 	time.Sleep(40 * time.Millisecond)
+}
+
+func TestParseClientHintModelAndSanitizeDeviceLabel(t *testing.T) {
+	modelCases := []struct {
+		in   string
+		want string
+	}{
+		{`"Pixel 9 Pro"`, "Pixel 9 Pro"},
+		{`"  RMX3851  "`, "RMX3851"},
+		{`SM-S928B`, "SM-S928B"},
+		{`"Galaxy S24 Ultra (SM-S928B)"`, "Galaxy S24 Ultra (SM-S928B)"},
+		{`"K"`, ""},
+		{`K`, ""},
+		{`""`, ""},
+		{`"   "`, ""},
+		{`"Pixel 9`, ""},
+		{`"Pixel \n 9"`, ""},
+		{"\"Pixel\r\n9\"", ""},
+		{"\"Pixel\x009\"", ""},
+		{"\"Pixel\u202e9\"", ""},
+		{`"<script>alert(1)</script>"`, ""},
+		{`"Pixel' onload=alert(1)"`, ""},
+		{`"Pixel \"9\""`, ""},
+		{`"Android"`, ""},
+		{`"` + strings.Repeat("M", 80) + `"`, strings.Repeat("M", 64)},
+	}
+	for _, tc := range modelCases {
+		if got := ParseClientHintModel(tc.in); got != tc.want {
+			t.Errorf("ParseClientHintModel(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	labelCases := []struct {
+		in   string
+		want string
+	}{
+		{"  Sambit's Phone  ", "Sambit's Phone"},
+		{"iPhone · Safari", "iPhone · Safari"},
+		{"My\x00\r\nPhone", "MyPhone"},
+		{"<script>alert(1)</script>", "scriptalert(1)/script"},
+		{"\x00\r\n\t   ", ""},
+		{"<>", ""},
+		{strings.Repeat("A", 80), strings.Repeat("A", 64)},
+	}
+	for _, tc := range labelCases {
+		if got := SanitizeDeviceLabel(tc.in); got != tc.want {
+			t.Errorf("SanitizeDeviceLabel(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	uaCases := []struct {
+		ua   string
+		want string
+	}{
+		{"Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36", ""},
+		{"Mozilla/5.0 (Linux; Android 14; RMX3851 Build/UKQ1.230924.001) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36", "RMX3851"},
+		{"Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36", "Pixel 9"},
+		{"Mozilla/5.0 (Linux; U; Android 11; en-us; Pixel 5 Build/RQ3A.210805.001.A1) AppleWebKit/537.36 Mobile Safari/537.36", "Pixel 5"},
+		{"Mozilla/5.0 (Android 14; Mobile; rv:132.0) Gecko/132.0 Firefox/132.0", ""},
+		{"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1", ""},
+	}
+	for _, tc := range uaCases {
+		if got := ExtractUADeviceModel(tc.ua); got != tc.want {
+			t.Errorf("ExtractUADeviceModel(%q) = %q, want %q", tc.ua, got, tc.want)
+		}
+	}
+}
+
+func TestRegistryDeviceModelUpgradeAndRename(t *testing.T) {
+	reg := NewRegistry(60 * time.Millisecond)
+	defer reg.Close()
+
+	var (
+		mu      sync.Mutex
+		updates []Device
+	)
+	reg.SetOnUpdate(func(_ string, dev Device) {
+		mu.Lock()
+		updates = append(updates, dev)
+		mu.Unlock()
+	})
+
+	// 1. Generic "Android · Chrome" + real model upgrades DeviceName to "Pixel 9 Pro".
+	_, dev, first := reg.ConnectWithInput(ConnectInput{
+		UserID:      "u1",
+		DeviceID:    "phone-1",
+		DeviceName:  "Android · Chrome",
+		DeviceModel: `"Pixel 9 Pro"`,
+		Platform:    "android",
+		IP:          "192.168.1.50",
+		UserAgent:   "Mozilla/5.0 (Linux; Android 10; K) Chrome/131.0.0.0 Mobile Safari/537.36",
+	})
+	if !first || dev.DeviceName != "Pixel 9 Pro" || dev.DeviceModel != "Pixel 9 Pro" {
+		t.Fatalf("unexpected upgraded device: %+v first=%v", dev, first)
+	}
+
+	// 2. Reduced UA "K" is ignored and does not replace generic name.
+	_, devK, _ := reg.ConnectWithInput(ConnectInput{
+		UserID:      "u1",
+		DeviceID:    "phone-k",
+		DeviceName:  "Android · Chrome",
+		DeviceModel: `"K"`,
+		Platform:    "android",
+		IP:          "192.168.1.51",
+		UserAgent:   "Mozilla/5.0 (Linux; Android 10; K) Chrome/131.0.0.0 Mobile Safari/537.36",
+	})
+	if devK.DeviceName != "Android · Chrome" || devK.DeviceModel != "" {
+		t.Fatalf("expected K to be ignored, got %+v", devK)
+	}
+
+	// 3. Owner Rename updates DeviceName, preserves DeviceModel, and fires onUpdate.
+	renamed, ok := reg.Rename("u1", "phone-1", "  Sambit's Phone  ")
+	if !ok || renamed == nil || renamed.DeviceName != "Sambit's Phone" || renamed.DeviceModel != "Pixel 9 Pro" {
+		t.Fatalf("Rename failed: dev=%+v ok=%v", renamed, ok)
+	}
+
+	// 4. Another user cannot rename u1's device, and empty/control names fail.
+	if other, ok := reg.Rename("u2", "phone-1", "Hijacked"); ok || other != nil {
+		t.Fatalf("expected cross-user Rename to fail, got %+v ok=%v", other, ok)
+	}
+	if bad, ok := reg.Rename("u1", "phone-1", "\x00\r\n   "); ok || bad != nil {
+		t.Fatalf("expected blank/control Rename to fail, got %+v ok=%v", bad, ok)
+	}
+
+	// 5. Reconnecting with generic "Android · Chrome" or raw model must NOT clobber custom Rename.
+	_, reDev, _ := reg.ConnectWithInput(ConnectInput{
+		UserID:      "u1",
+		DeviceID:    "phone-1",
+		DeviceName:  "Android · Chrome",
+		DeviceModel: "Pixel 9 Pro",
+		Platform:    "android",
+		IP:          "192.168.1.50",
+		UserAgent:   "Mozilla/5.0 (Linux; Android 10; K) Chrome/131.0.0.0 Mobile Safari/537.36",
+	})
+	if reDev.DeviceName != "Sambit's Phone" || reDev.DeviceModel != "Pixel 9 Pro" {
+		t.Fatalf("custom rename was overwritten on reconnect: %+v", reDev)
+	}
+
+	mu.Lock()
+	updCount := len(updates)
+	mu.Unlock()
+	if updCount < 1 {
+		t.Fatalf("expected at least 1 onUpdate callback, got %d", updCount)
+	}
+
+	// 6. RememberHint (from mobile-claim) populates DeviceModel on subsequent SSE Connect.
+	reg.RememberHint("u1", "phone-hint", "Android · Chrome", `"RMX3851"`, "android")
+	_, hintedDev, _ := reg.ConnectWithInput(ConnectInput{
+		UserID:     "u1",
+		DeviceID:   "phone-hint",
+		DeviceName: "Android · Chrome",
+		Platform:   "android",
+		IP:         "192.168.1.52",
+		UserAgent:  "Mozilla/5.0 (Linux; Android 10; K) Chrome/131.0.0.0 Mobile Safari/537.36",
+	})
+	if hintedDev.DeviceName != "RMX3851" || hintedDev.DeviceModel != "RMX3851" {
+		t.Fatalf("expected RememberHint to upgrade device to RMX3851, got %+v", hintedDev)
+	}
 }

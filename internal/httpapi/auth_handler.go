@@ -76,6 +76,7 @@ type authHandler struct {
 	httpRedirectAddr   string
 	claimDeviceOwner   func(deviceID, userID string) bool
 	disconnectUserDev  func(userID, deviceID string)
+	rememberDeviceHint func(userID, deviceID, name, model, platform string)
 	logger             *slog.Logger
 
 	stepUpMu    sync.Mutex
@@ -847,10 +848,11 @@ func (h *authHandler) mobileClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Token      string `json:"token"`
-		DeviceID   string `json:"device_id"`
-		DeviceName string `json:"device_name"`
-		Platform   string `json:"platform"`
+		Token       string `json:"token"`
+		DeviceID    string `json:"device_id"`
+		DeviceName  string `json:"device_name"`
+		DeviceModel string `json:"device_model"`
+		Platform    string `json:"platform"`
 	}
 	if err := decodeJSON(r, &in, 32<<10); err != nil {
 		writeDomainError(w, r, h.logger, err)
@@ -885,24 +887,37 @@ func (h *authHandler) mobileClaim(w http.ResponseWriter, r *http.Request) {
 	if h.claimDeviceOwner != nil {
 		h.claimDeviceOwner(deviceID, userID)
 	}
+	resolvedName, resolvedModel, resolvedPlatform := resolveRequestDeviceIdentity(r, in.DeviceName, in.DeviceModel, in.Platform)
+	if h.rememberDeviceHint != nil {
+		h.rememberDeviceHint(userID, deviceID, resolvedName, resolvedModel, resolvedPlatform)
+	}
 	if h.auditLog != nil {
+		detail := fmt.Sprintf("handoff=%s device=%s platform=%s", handoffID, resolvedName, resolvedPlatform)
+		if resolvedModel != "" {
+			detail += " model=" + resolvedModel
+		}
 		_, _ = h.auditLog.Record(audit.RecordInput{
 			ActorID:  userID,
 			Action:   "auth.mobile_qr_login",
 			TargetID: deviceID,
 			RemoteIP: clientIP,
-			Detail:   fmt.Sprintf("handoff=%s device=%s platform=%s", handoffID, strings.TrimSpace(in.DeviceName), strings.TrimSpace(in.Platform)),
+			Detail:   detail,
 		})
 	}
 	setRefreshCookie(w, r, res.Tokens.RefreshToken, h.svc.RefreshTTL(), h.trustedProxies)
 	setAccessCookie(w, r, res.Tokens.AccessToken, h.svc.AccessTTL(), h.trustedProxies)
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"access_token": res.Tokens.AccessToken,
 		"expires_in":   res.Tokens.ExpiresIn,
 		"user":         res.User,
 		"device_id":    deviceID,
-	})
+		"device_name":  resolvedName,
+	}
+	if resolvedModel != "" {
+		resp["device_model"] = resolvedModel
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // cancelMobileQR serves DELETE /api/v1/auth/mobile-qr/{handoffId} (Bearer).

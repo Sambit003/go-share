@@ -104,6 +104,18 @@ func RequestIDMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+const acceptClientHintsHeader = "Sec-CH-UA-Model, Sec-CH-UA-Platform, Sec-CH-UA-Mobile"
+
+// ClientHintsMiddleware emits Accept-CH on primary portal responses (never on the public
+// Guest Funnel router) so Chromium-based mobile browsers (Chrome, Edge, Brave, Samsung Internet)
+// automatically include the real hardware model in Sec-CH-UA-Model on subsequent HTTPS requests.
+func ClientHintsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Accept-CH", acceptClientHintsHeader)
+		next.ServeHTTP(w, r)
+	})
+}
+
 // SecurityHeadersMiddleware adds baseline HTTP defense-in-depth headers (including HSTS over TLS).
 func SecurityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

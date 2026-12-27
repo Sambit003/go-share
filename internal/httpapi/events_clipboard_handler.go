@@ -133,22 +133,26 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 	streamCtx, streamCancel := context.WithCancel(r.Context())
 	defer streamCancel()
 
-	deviceName := strings.TrimSpace(q.Get("device_name"))
-	platform := strings.TrimSpace(q.Get("platform"))
-	if deviceName == "" || platform == "" {
-		parsedName, parsedPlatform := presence.ParseDeviceLabel(r.UserAgent())
-		if deviceName == "" {
-			deviceName = parsedName
-		}
-		if platform == "" {
-			platform = parsedPlatform
-		}
-	}
+	deviceName, deviceModel, platform := resolveRequestDeviceIdentity(
+		r,
+		q.Get("device_name"),
+		q.Get("device_model"),
+		q.Get("platform"),
+	)
 
 	effectiveDeviceID := deviceID
 	if h.presence != nil {
 		clientIP := lan.ClientIPString(r, h.trustedProxies)
-		connID, dev, _ := h.presence.Connect(claims.Subject, deviceID, deviceName, platform, clientIP, r.UserAgent(), streamCancel)
+		connID, dev, _ := h.presence.ConnectWithInput(presence.ConnectInput{
+			UserID:      claims.Subject,
+			DeviceID:    deviceID,
+			DeviceName:  deviceName,
+			DeviceModel: deviceModel,
+			Platform:    platform,
+			IP:          clientIP,
+			UserAgent:   r.UserAgent(),
+			CancelFn:    streamCancel,
+		})
 		effectiveDeviceID = dev.DeviceID
 		if h.claimDeviceOwner != nil {
 			h.claimDeviceOwner(dev.DeviceID, claims.Subject)
@@ -226,7 +230,12 @@ func (h *clipboardHandler) selfNodeName() string {
 }
 
 func (h *clipboardHandler) resolveOriginDeviceName(r *http.Request, explicit string) string {
-	if clean := strings.TrimSpace(explicit); clean != "" {
+	if clean := sanitizeDeviceLabel(explicit); clean != "" {
+		if presence.IsGenericDeviceName(clean) && r != nil {
+			if resolved, model, _ := resolveRequestDeviceIdentity(r, clean, "", ""); model != "" && resolved != "" {
+				return resolved
+			}
+		}
 		return clean
 	}
 	if r != nil {
@@ -235,8 +244,8 @@ func (h *clipboardHandler) resolveOriginDeviceName(r *http.Request, explicit str
 				return dev.DeviceName
 			}
 		}
-		if parsed, _ := presence.ParseDeviceLabel(r.UserAgent()); parsed != "" && parsed != "Unknown Device" {
-			return parsed
+		if resolved, _, _ := resolveRequestDeviceIdentity(r, "", "", ""); resolved != "" && resolved != "Unknown Device" {
+			return resolved
 		}
 	}
 	return h.selfNodeName()

@@ -289,9 +289,10 @@ func NewHandler(deps Dependencies) http.Handler {
 		wanMode:           deps.WANMode,
 		guestFunnel:       deps.GuestFunnel,
 		httpRedirectAddr:  deps.HTTPRedirectAddr,
-		claimDeviceOwner:  deviceH.claimOwner,
-		disconnectUserDev: deviceH.disconnectUserDevice,
-		logger:            deps.Logger,
+		claimDeviceOwner:   deviceH.claimOwner,
+		disconnectUserDev:  deviceH.disconnectUserDevice,
+		rememberDeviceHint: presReg.RememberHint,
+		logger:             deps.Logger,
 	}
 	fileH := &fileHandler{
 		svc:            deps.FileService,
@@ -560,6 +561,7 @@ func NewHandler(deps Dependencies) http.Handler {
 
 	// Unified Nearby Devices & Connected Client Devices (AirDrop / Quick Share style)
 	rt.handle(http.MethodGet, "/api/v1/devices", limitMW(requireAuth(http.HandlerFunc(deviceH.list))))
+	rt.handle(http.MethodPatch, "/api/v1/devices/{deviceId}", limitMW(requireAuth(http.HandlerFunc(deviceH.rename))))
 	rt.handle(http.MethodDelete, "/api/v1/devices/{deviceId}", limitMW(requireAuth(http.HandlerFunc(deviceH.revoke))))
 	rt.handle(http.MethodPost, "/api/v1/devices/{deviceId}/beam-file", limitMW(requireAuth(http.HandlerFunc(deviceH.beamFile))))
 	rt.handle(http.MethodGet, "/api/v1/nearby", limitMW(requireAuth(http.HandlerFunc(nearbyH.list))))
@@ -699,6 +701,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		RequestIDMiddleware,
 		RecoveryMiddleware(deps.Logger),
 		SecurityHeadersMiddleware,
+		ClientHintsMiddleware,
 		CORSMiddleware(deps.CORSAllowedOrigins),
 		LoggingMiddleware(deps.Logger, deps.TrustedProxies),
 		lan.AllowlistMiddleware(deps.AllowedCIDRs, deps.TrustedProxies, deps.Logger),
