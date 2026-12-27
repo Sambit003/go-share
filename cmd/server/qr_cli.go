@@ -63,6 +63,7 @@ func runQR(args []string, out, errOut io.Writer) error {
 		wantTrust  bool
 		wantMDNS   bool
 		wantPortal bool
+		wantIP     bool
 		styleStr   string
 		noColor    bool
 		noBanner   bool
@@ -73,8 +74,9 @@ func runQR(args []string, out, errOut io.Writer) error {
 	fs.StringVar(&configPath, "config", "", "Path to configuration file")
 	fs.StringVar(&ifaceName, "interface", "", "Pin QR and /trust URL to a specific local network interface (e.g. en0, eth0, utun0)")
 	fs.BoolVar(&wantTrust, "trust", false, "Encode the HTTP /trust CA onboarding URL for new devices")
-	fs.BoolVar(&wantMDNS, "mdns", false, "Encode the .local mDNS URL instead of the direct LAN IP")
+	fs.BoolVar(&wantMDNS, "mdns", false, "Encode the direct .local mDNS HTTPS portal URL")
 	fs.BoolVar(&wantPortal, "portal", false, "Encode the raw HTTPS portal URL directly (skip smart /trust auto-probe)")
+	fs.BoolVar(&wantIP, "ip", false, "Encode the direct LAN IP URL instead of .local mDNS (fallback for networks without mDNS)")
 	fs.StringVar(&styleStr, "style", "", "Terminal QR rendering style: compact, large, invert, or ascii (default: large on macOS Terminal.app, compact otherwise)")
 	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI colors (falls back to ASCII QR unless --style is set)")
 	fs.BoolVar(&noBanner, "no-banner", false, "Suppress the ASCII brand banner above the QR card")
@@ -85,6 +87,9 @@ func runQR(args []string, out, errOut io.Writer) error {
 	}
 	if strings.TrimSpace(ifaceName) != "" && wantMDNS {
 		return errors.New("cannot combine --interface and --mdns")
+	}
+	if wantIP && wantMDNS {
+		return errors.New("cannot combine --ip and --mdns")
 	}
 
 	style, err := resolveQRStyle(styleStr, noColor, out)
@@ -106,7 +111,8 @@ func runQR(args []string, out, errOut io.Writer) error {
 		}
 	}
 
-	title, qrURL, err := pickQRTargetURLWithOptions(details, wantTrust, wantMDNS, wantPortal)
+	effectiveWantIP := wantIP || strings.TrimSpace(ifaceName) != ""
+	title, qrURL, err := pickQRTargetURLWithMode(details, wantTrust, wantMDNS, wantPortal, effectiveWantIP)
 	if err != nil {
 		return err
 	}
@@ -323,11 +329,73 @@ func loadCAFingerprintSHA256(caPEM []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func isValidMDNSHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if len(h) <= len(".local") || !strings.HasSuffix(h, ".local") {
+		return false
+	}
+	if strings.HasPrefix(h, ".") || strings.HasPrefix(h, "-") || strings.Contains(h, "..") {
+		return false
+	}
+	for _, r := range h {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isMDNSURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u == nil {
+		return false
+	}
+	return isValidMDNSHost(u.Hostname())
+}
+
+// deriveMDNSTrustURL derives the plain-HTTP .local /trust onboarding URL
+// (e.g. http://goshare-foo.local:8080/trust) from mdnsURL and trustURL,
+// preserving the exact HTTP redirect port from trustURL and validating that
+// the mDNS host is a well-formed .local name.
+func deriveMDNSTrustURL(mdnsURL, trustURL string) string {
+	mu, err := url.Parse(strings.TrimSpace(mdnsURL))
+	if err != nil || mu == nil || mu.User != nil {
+		return ""
+	}
+	if !strings.EqualFold(mu.Scheme, "https") && !strings.EqualFold(mu.Scheme, "http") {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(mu.Hostname()), "."))
+	if !isValidMDNSHost(host) {
+		return ""
+	}
+
+	tu, err := url.Parse(strings.TrimSpace(trustURL))
+	if err != nil || tu == nil || tu.User != nil || !strings.EqualFold(tu.Scheme, "http") || tu.Hostname() == "" {
+		return ""
+	}
+	port := strings.TrimSpace(tu.Port())
+	if port != "" {
+		if p, ok := parsePortUint16(":" + port); !ok || p == 0 {
+			return ""
+		}
+	}
+	if port == "" || port == "80" {
+		return fmt.Sprintf("http://%s/trust", host)
+	}
+	return fmt.Sprintf("http://%s/trust", net.JoinHostPort(host, port))
+}
+
 func pickQRTargetURL(details nodeRuntimeDetails, wantTrust, wantMDNS bool) (string, string, error) {
 	return pickQRTargetURLWithOptions(details, wantTrust, wantMDNS, false)
 }
 
 func pickQRTargetURLWithOptions(details nodeRuntimeDetails, wantTrust, wantMDNS, wantPortal bool) (string, string, error) {
+	return pickQRTargetURLWithMode(details, wantTrust, wantMDNS, wantPortal, false)
+}
+
+func pickQRTargetURLWithMode(details nodeRuntimeDetails, wantTrust, wantMDNS, wantPortal, wantIP bool) (string, string, error) {
 	if wantTrust {
 		if details.TrustURL == "" {
 			return "", "", errors.New("HTTP /trust onboarding URL is unavailable (HTTPS auto TLS redirect listener is not configured)")
@@ -350,7 +418,15 @@ func pickQRTargetURLWithOptions(details nodeRuntimeDetails, wantTrust, wantMDNS,
 		return "Go-Share Quick Drop (Zero-CA)", details.QuickURL, nil
 	}
 	if strings.EqualFold(strings.TrimSpace(details.TLSMode), string(tlsutil.ModeAuto)) && details.TrustURL != "" {
+		if !wantIP {
+			if mdnsTrust := deriveMDNSTrustURL(details.MDNSURL, details.TrustURL); mdnsTrust != "" {
+				return "Go-Share Smart Connect", mdnsTrust + "?next=portal", nil
+			}
+		}
 		return "Go-Share Smart Connect", details.TrustURL + "?next=portal", nil
+	}
+	if !wantIP && details.MDNSURL != "" {
+		return "Go-Share LAN Portal", details.MDNSURL, nil
 	}
 	if details.PortalURL == "" {
 		return "", "", errors.New("no reachable portal URL found")
@@ -432,8 +508,8 @@ func buildConnectionInfoLinesWithVerbose(ui *termui.Renderer, title, qrURL strin
 	subtitle := "Scan with your phone camera to connect"
 	if d.QuickPIN != "" {
 		subtitle = "Scan with any phone " + dash + " no certificate install needed"
-	} else if cleanMDNS != "" && strings.Contains(cleanQRURL, "/trust") {
-		subtitle = "Scan with phone" + sep + "auto-upgrades to .local when supported"
+	} else if isMDNSURL(cleanQRURL) {
+		subtitle = "Scan with phone" + sep + "IP fallback: go-share qr --ip"
 	}
 	cleanName := ""
 	cleanNodeID := ""

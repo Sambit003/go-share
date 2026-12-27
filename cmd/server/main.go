@@ -198,7 +198,7 @@ func printUsage(w io.Writer) {
 				{"stop", "Stop the background server"},
 				{"restart", "Restart the background server"},
 				{"status", "Check if Go-Share is running (--qr, --verbose)"},
-				{"qr", "Show phone QR code (--trust, --portal, --mdns, --verbose)"},
+				{"qr", "Show phone QR code (--ip, --trust, --portal, --verbose)"},
 				{"open", "Open Go-Share in your web browser"},
 				{"logs", "View live activity logs (-f, --json)"},
 			},

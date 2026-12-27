@@ -9,10 +9,14 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"go-share/internal/bootstrap"
@@ -25,6 +29,12 @@ import (
 
 const onboardingStateFileName = "onboarding-state.json"
 
+const (
+	ansiAltScreenEnter = "\x1b[?1049h"
+	ansiAltScreenLeave = "\x1b[?1049l"
+	ansiClearHome      = "\x1b[2J\x1b[H"
+)
+
 // onboardingState persists strictly non-sensitive setup progress markers in
 // <dataDir>/onboarding-state.json so `go-share setup` / `go-share guide` can
 // stop at any step and resume automatically where the user left off.
@@ -36,6 +46,7 @@ type onboardingState struct {
 	TrustCADone    bool      `json:"trust_ca_done,omitempty"`
 	PhoneConnected bool      `json:"phone_connected,omitempty"`
 	PhoneSkipped   bool      `json:"phone_skipped,omitempty"`
+	PreferIPQR     bool      `json:"prefer_ip_qr,omitempty"`
 	Completed      bool      `json:"completed,omitempty"`
 }
 
@@ -49,11 +60,12 @@ const (
 )
 
 type setupStep struct {
-	Number  int
-	Title   string
-	Status  setupStepStatus
-	Detail  string
-	NextCmd string
+	Number     int
+	ShortLabel string
+	Title      string
+	Status     setupStepStatus
+	Detail     string
+	NextCmd    string
 }
 
 type onboardingSnapshot struct {
@@ -76,6 +88,8 @@ type onboardingSnapshot struct {
 
 type guideDeps struct {
 	isInteractive    func(in io.Reader, out io.Writer) bool
+	useAltScreen     func(out io.Writer) bool
+	exitOnSignal     func(code int)
 	isLocalCATrusted func(certsDir string) bool
 	initConfig       func(configPath, dataDir string) (bootstrap.Result, error)
 	startServer      func(configPath, dataDir string, out, errOut io.Writer) error
@@ -88,6 +102,8 @@ func defaultGuideDeps() guideDeps {
 		isInteractive: func(in io.Reader, out io.Writer) bool {
 			return isInteractiveTTY(out) && isInteractiveReader(in)
 		},
+		useAltScreen:     isInteractiveTTY,
+		exitOnSignal:     os.Exit,
 		isLocalCATrusted: bootstrap.IsLocalCATrusted,
 		initConfig: func(configPath, dataDir string) (bootstrap.Result, error) {
 			return bootstrap.EnsureConfig(bootstrap.InitOptions{
@@ -130,6 +146,19 @@ func isInteractiveReader(r io.Reader) bool {
 	return fi.Mode()&os.ModeCharDevice != 0
 }
 
+// syncWriter serializes writes so the SIGINT/SIGTERM alt-screen cleanup handler
+// can never race with main-goroutine rendering.
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (sw *syncWriter) Write(p []byte) (int, error) {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.w.Write(p)
+}
+
 func runGuide(args []string, out, errOut io.Writer) error {
 	return runGuideIO(args, os.Stdin, out, errOut)
 }
@@ -162,26 +191,38 @@ func runGuideWithDeps(args []string, in io.Reader, out, errOut io.Writer, deps g
 		return err
 	}
 
+	def := defaultGuideDeps()
 	if deps.isInteractive == nil {
-		deps.isInteractive = defaultGuideDeps().isInteractive
+		deps.isInteractive = def.isInteractive
+	}
+	if deps.useAltScreen == nil {
+		deps.useAltScreen = def.useAltScreen
+	}
+	if deps.exitOnSignal == nil {
+		deps.exitOnSignal = def.exitOnSignal
 	}
 	if deps.isLocalCATrusted == nil {
-		deps.isLocalCATrusted = bootstrap.IsLocalCATrusted
+		deps.isLocalCATrusted = def.isLocalCATrusted
 	}
 	if deps.initConfig == nil {
-		deps.initConfig = defaultGuideDeps().initConfig
+		deps.initConfig = def.initConfig
 	}
 	if deps.startServer == nil {
-		deps.startServer = defaultGuideDeps().startServer
+		deps.startServer = def.startServer
 	}
 	if deps.openBrowser == nil {
-		deps.openBrowser = openBrowser
+		deps.openBrowser = def.openBrowser
 	}
 	if deps.trustCA == nil {
-		deps.trustCA = defaultGuideDeps().trustCA
+		deps.trustCA = def.trustCA
 	}
 
-	ui := termui.NewWithOptions(out, noColor)
+	origOut := out
+	origCaps := termui.Detect(origOut)
+	if noColor {
+		origCaps.Profile = termui.ProfileNone
+	}
+	ui := termui.NewWithCaps(origOut, origCaps)
 	snap := probeOnboardingSnapshot(baseURL, configPath, dataDir, timeout, deps)
 
 	if resetState {
@@ -190,41 +231,46 @@ func runGuideWithDeps(args []string, in io.Reader, out, errOut io.Writer, deps g
 				return fmt.Errorf("reset onboarding state: %w", err)
 			}
 		}
-		fmt.Fprintf(out, "\n  %s Saved setup progress cleared.\n", ui.Signal(checkGlyph(ui)))
+		fmt.Fprintf(origOut, "\n  %s Saved setup progress cleared.\n", ui.Signal(checkGlyph(ui)))
 		snap = probeOnboardingSnapshot(baseURL, configPath, dataDir, timeout, deps)
 	}
 
 	state, _ := loadOnboardingState(snap.StateFile)
-	interactive := !statusOnly && deps.isInteractive(in, out)
+	interactive := !statusOnly && deps.isInteractive(in, origOut)
 
+	// Non-interactive / --status / piped output: emit ZERO alternate-screen or
+	// clear-screen escapes and never block on stdin.
 	if !interactive {
 		steps, currentIdx := evaluateOnboardingSteps(snap, state)
-		renderOnboardingChecklist(out, ui, steps, currentIdx)
+		renderOnboardingChecklist(origOut, ui, steps, currentIdx)
 		if currentIdx < 0 {
-			fmt.Fprintf(out, "\n  %s %s\n", ui.Signal(checkGlyph(ui)), ui.Bold("All 5 setup steps are complete!"))
+			fmt.Fprintf(origOut, "\n  %s %s\n", ui.Signal(checkGlyph(ui)), ui.Bold("All 5 setup steps are complete!"))
+			if snap.Details.MDNSURL != "" {
+				fmt.Fprintf(origOut, "  %s %s\n", ui.Muted("mDNS:  "), ui.Bold(termui.Sanitize(snap.Details.MDNSURL)))
+			}
 			if snap.PortalURL != "" {
-				fmt.Fprintf(out, "  %s %s\n", ui.Muted("Portal:"), ui.Bold(termui.Sanitize(snap.PortalURL)))
+				fmt.Fprintf(origOut, "  %s %s\n", ui.Muted("Portal:"), ui.Bold(termui.Sanitize(snap.PortalURL)))
 			}
 			ui.Hint("run `go-share open` to launch the app, `go-share qr` to connect another phone, or `go-share setup --reset` to re-run.")
 			return nil
 		}
 
 		cur := steps[currentIdx]
-		fmt.Fprintf(out, "\n  %s %s\n",
+		fmt.Fprintf(origOut, "\n  %s %s\n",
 			ui.SignalBold(arrowGlyph(ui)),
 			ui.Bold(fmt.Sprintf("Next (Step %d/5): %s", cur.Number, cur.Title)),
 		)
 		if cur.Detail != "" {
-			fmt.Fprintf(out, "    %s\n", ui.Muted(termui.Sanitize(cur.Detail)))
+			fmt.Fprintf(origOut, "    %s\n", ui.Muted(termui.Sanitize(cur.Detail)))
 		}
 		if cur.NextCmd != "" {
-			fmt.Fprintf(out, "    %s %s\n", ui.Muted("Run:"), ui.Bold(cur.NextCmd))
+			fmt.Fprintf(origOut, "    %s %s\n", ui.Muted("Run:"), ui.Bold(cur.NextCmd))
 		}
 		if cur.Number == 5 && snap.ServerRunning {
-			if title, qrURL, pErr := pickQRTargetURLWithOptions(snap.Details, false, false, false); pErr == nil {
-				style, _ := resolveQRStyle("", noColor, out)
-				useColor := !noColor && shouldUseColor(out) && style != qr.TerminalASCII
-				_ = renderConnectionCard(out, title, qrURL, snap.Details, style, useColor)
+			if title, qrURL, pErr := pickQRTargetURLWithMode(snap.Details, false, false, false, state.PreferIPQR); pErr == nil {
+				style, _ := resolveQRStyle("", noColor, origOut)
+				useColor := !noColor && shouldUseColor(origOut) && style != qr.TerminalASCII
+				_ = renderConnectionCard(origOut, title, qrURL, snap.Details, style, useColor)
 			}
 		}
 		if statusOnly {
@@ -235,19 +281,66 @@ func runGuideWithDeps(args []string, in io.Reader, out, errOut io.Writer, deps g
 		return nil
 	}
 
+	// Interactive full-screen TUI lifecycle.
+	altScreen := deps.useAltScreen(origOut)
+	screenOut := origOut
+	var postExitNotice string
+	if altScreen {
+		sw := &syncWriter{w: origOut}
+		screenOut = sw
+		ui = termui.NewWithCaps(screenOut, origCaps)
+
+		var leaveOnce sync.Once
+		leaveAltScreen := func() {
+			leaveOnce.Do(func() {
+				_, _ = io.WriteString(sw, ansiAltScreenLeave)
+			})
+		}
+
+		_, _ = io.WriteString(sw, ansiAltScreenEnter)
+
+		sigCh := make(chan os.Signal, 1)
+		sigDone := make(chan struct{})
+		sigExited := make(chan struct{})
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		go func() {
+			defer close(sigExited)
+			select {
+			case <-sigCh:
+				leaveAltScreen()
+				if deps.exitOnSignal != nil {
+					deps.exitOnSignal(130)
+				}
+			case <-sigDone:
+			}
+		}()
+
+		// Registered before leaveAltScreen defer (LIFO): prints concise takeaway
+		// onto the restored main terminal after leaving the alternate screen.
+		defer func() {
+			if postExitNotice != "" {
+				fmt.Fprint(origOut, postExitNotice)
+			}
+		}()
+		defer func() {
+			signal.Stop(sigCh)
+			close(sigDone)
+			<-sigExited
+			leaveAltScreen()
+		}()
+	}
+
 	dash := "—"
-	sep := "  ·  "
 	if !ui.Caps.Unicode {
 		dash = "-"
-		sep = "  |  "
 	}
 
 	reader := bufio.NewReader(in)
 	firstLoop := true
+
 	for {
 		snap = probeOnboardingSnapshot(baseURL, configPath, dataDir, timeout, deps)
 		steps, currentIdx := evaluateOnboardingSteps(snap, state)
-		renderOnboardingChecklist(out, ui, steps, currentIdx)
 
 		if currentIdx < 0 {
 			state.LastStep = 5
@@ -255,21 +348,41 @@ func runGuideWithDeps(args []string, in io.Reader, out, errOut io.Writer, deps g
 			if snap.StateFile != "" {
 				_ = saveOnboardingState(snap.StateFile, state)
 			}
-			fmt.Fprintf(out, "\n  %s %s\n", ui.Signal(checkGlyph(ui)), ui.Bold("Go-Share first-time setup is complete!"))
-			if snap.PortalURL != "" {
-				fmt.Fprintf(out, "  %s %s\n", ui.Muted("Portal:"), ui.Bold(termui.Sanitize(snap.PortalURL)))
+			renderWizardScreen(screenOut, ui, altScreen, steps, 0)
+			fmt.Fprintf(screenOut, "\n  %s %s\n", ui.Signal(checkGlyph(ui)), ui.Bold("All Set! Go-Share first-time setup is complete!"))
+			fmt.Fprintf(screenOut, "  %s\n\n", ui.Muted("Your devices can now share files privately over local Wi-Fi."))
+			var summaryRows []termui.KVRow
+			if snap.Details.MDNSURL != "" {
+				summaryRows = append(summaryRows, termui.KVRow{Key: "mDNS", Value: snap.Details.MDNSURL, Bold: true})
 			}
+			if snap.PortalURL != "" {
+				summaryRows = append(summaryRows, termui.KVRow{Key: "Portal", Value: snap.PortalURL})
+			}
+			if state.PreferIPQR {
+				summaryRows = append(summaryRows, termui.KVRow{Key: "Phone QR", Value: "IP fallback (`go-share qr --ip`)"})
+			} else if snap.Details.MDNSURL != "" {
+				summaryRows = append(summaryRows, termui.KVRow{Key: "Phone QR", Value: ".local mDNS (`go-share qr`)"})
+			}
+			ui.KV(summaryRows)
 			ui.Hint("run `go-share open`, `go-share qr`, `go-share --quick`, or `go-share setup --reset` anytime.")
+			if altScreen {
+				fmt.Fprintf(screenOut, "\n  %s ", ui.Muted("[Enter] Exit to terminal:"))
+				_, _ = readWizardChoice(reader)
+				portal := snap.Details.MDNSURL
+				if portal == "" {
+					portal = snap.PortalURL
+				}
+				if portal != "" {
+					postExitNotice = fmt.Sprintf("  %s Go-Share setup complete %s %s\n", ui.Signal(checkGlyph(ui)), dash, termui.Sanitize(portal))
+				} else {
+					postExitNotice = fmt.Sprintf("  %s Go-Share setup complete.\n", ui.Signal(checkGlyph(ui)))
+				}
+			}
 			return nil
 		}
 
 		cur := steps[currentIdx]
-		if firstLoop && cur.Number > 1 {
-			fmt.Fprintf(out, "\n  %s %s\n",
-				ui.Signal(arrowGlyph(ui)),
-				ui.Muted(fmt.Sprintf("Resuming at Step %d of 5 (earlier steps already complete).", cur.Number)),
-			)
-		}
+		resumeBanner := firstLoop && cur.Number > 1
 		firstLoop = false
 
 		state.LastStep = cur.Number
@@ -277,17 +390,26 @@ func runGuideWithDeps(args []string, in io.Reader, out, errOut io.Writer, deps g
 
 		switch cur.Number {
 		case 1:
-			fmt.Fprintf(out, "\n  %s\n", ui.Bold("Step 1/5 "+dash+" Initialize private config & keys"))
-			fmt.Fprintf(out, "  %s\n", ui.Muted("Creates your local go-share.env with unique encryption keys (0600 permissions)."))
-			fmt.Fprintf(out, "  %s ", ui.Muted("[Enter] Initialize now"+sep+"[q] Save & resume later:"))
+			renderWizardScreen(screenOut, ui, altScreen, steps, 1)
+			fmt.Fprintf(screenOut, "\n  %s\n", ui.Bold("Step 1 of 5 "+dash+" Initialize Private Config & Keys"))
+			fmt.Fprintf(screenOut, "  %s\n\n", ui.Muted("Creates your local go-share.env with unique encryption keys (0600 permissions)."))
+			fmt.Fprintf(screenOut, "  %s  %s\n\n", ui.Muted("Status"), ui.Warn("Not initialized yet"))
+			fmt.Fprintf(screenOut, "  %s ", ui.Bold("Initialize private config and keys now? [Y/n]:"))
 			choice, eof := readWizardChoice(reader)
-			if eof || choice == "q" || choice == "quit" {
-				return pauseOnboarding(out, ui, snap.StateFile, state, 1)
+			if eof || isNo(choice) || isQuit(choice) {
+				postExitNotice = formatPausedNotice(ui, 1)
+				return pauseOnboarding(screenOut, ui, snap.StateFile, state, 1)
 			}
 			res, err := deps.initConfig(configPath, dataDir)
 			if err != nil {
-				fmt.Fprintf(out, "  %s Could not initialize config: %s\n", ui.Danger("!"), termui.Sanitize(err.Error()))
-				return pauseOnboarding(out, ui, snap.StateFile, state, 1)
+				fmt.Fprintf(screenOut, "\n  %s Could not initialize config: %s\n", ui.Danger("!"), termui.Sanitize(err.Error()))
+				fmt.Fprintf(screenOut, "  %s ", ui.Bold("Retry initializing config? [y] Yes  [n] No, save & resume later:"))
+				retryChoice, retryEOF := readWizardChoice(reader)
+				if retryEOF || !isYes(retryChoice, false) {
+					postExitNotice = formatPausedNotice(ui, 1)
+					return pauseOnboarding(screenOut, ui, snap.StateFile, state, 1)
+				}
+				continue
 			}
 			if configPath == "" && res.ConfigPath != "" {
 				configPath = res.ConfigPath
@@ -295,33 +417,66 @@ func runGuideWithDeps(args []string, in io.Reader, out, errOut io.Writer, deps g
 			if dataDir == "" && res.Paths.DataDir != "" {
 				dataDir = res.Paths.DataDir
 			}
-			fmt.Fprintf(out, "  %s Created %s\n", ui.Signal(checkGlyph(ui)), ui.Bold(termui.Sanitize(res.ConfigPath)))
-			// Update state file location once config & dataDir are initialized.
 			snap = probeOnboardingSnapshot(baseURL, configPath, dataDir, timeout, deps)
 			state.LastStep = 2
 			if snap.StateFile != "" {
 				_ = saveOnboardingState(snap.StateFile, state)
 			}
+			fmt.Fprintf(screenOut, "\n  %s Config ready (%s)\n\n", ui.Signal(checkGlyph(ui)), ui.Bold(termui.Sanitize(res.ConfigPath)))
+			fmt.Fprintf(screenOut, "  %s ", ui.Bold("Continue to Step 2? [Y/n]:"))
+			contChoice, contEOF := readWizardChoice(reader)
+			if contEOF || isNo(contChoice) || isQuit(contChoice) {
+				postExitNotice = formatPausedNotice(ui, 2)
+				return pauseOnboarding(screenOut, ui, snap.StateFile, state, 2)
+			}
 
 		case 2:
-			fmt.Fprintf(out, "\n  %s\n", ui.Bold("Step 2/5 "+dash+" Start Go-Share server"))
-			fmt.Fprintf(out, "  %s\n", ui.Muted("Runs Go-Share privately on your local Wi-Fi in the background."))
-			fmt.Fprintf(out, "  %s ", ui.Muted("[Enter] Start now"+sep+"[r] Re-check"+sep+"[q] Save & resume later:"))
-			choice, eof := readWizardChoice(reader)
-			if eof || choice == "q" || choice == "quit" {
-				return pauseOnboarding(out, ui, snap.StateFile, state, 2)
+			renderWizardScreen(screenOut, ui, altScreen, steps, 2)
+			if resumeBanner {
+				fmt.Fprintf(screenOut, "\n  %s %s\n", ui.Signal(arrowGlyph(ui)), ui.Muted("Resuming at Step 2 of 5 (earlier steps already complete)."))
 			}
-			if choice == "r" || choice == "recheck" {
+			fmt.Fprintf(screenOut, "\n  %s\n", ui.Bold("Step 2 of 5 "+dash+" Start Go-Share Server"))
+			fmt.Fprintf(screenOut, "  %s\n\n", ui.Muted("Runs Go-Share privately on your local Wi-Fi in the background."))
+			fmt.Fprintf(screenOut, "  %s  %s\n\n", ui.Muted("Status"), ui.Warn("Offline"))
+			fmt.Fprintf(screenOut, "  %s ", ui.Bold("Start Go-Share in the background now? [Y/n]:"))
+			choice, eof := readWizardChoice(reader)
+			if eof || isNo(choice) || isQuit(choice) {
+				postExitNotice = formatPausedNotice(ui, 2)
+				return pauseOnboarding(screenOut, ui, snap.StateFile, state, 2)
+			}
+			fmt.Fprintln(screenOut)
+			if err := deps.startServer(snap.ConfigPath, dataDir, screenOut, errOut); err != nil {
+				fmt.Fprintf(screenOut, "\n  %s Could not start server: %s\n", ui.Danger("!"), termui.Sanitize(err.Error()))
+				fmt.Fprintf(screenOut, "  %s\n", ui.Muted("Tip: run `go-share start` manually, then re-run `go-share setup` to resume here."))
+				fmt.Fprintf(screenOut, "  %s ", ui.Bold("Retry starting server? [y] Yes  [n] No, save & resume later:"))
+				retryChoice, retryEOF := readWizardChoice(reader)
+				if retryEOF || !isYes(retryChoice, false) {
+					postExitNotice = formatPausedNotice(ui, 2)
+					return pauseOnboarding(screenOut, ui, snap.StateFile, state, 2)
+				}
 				continue
 			}
-			if err := deps.startServer(snap.ConfigPath, dataDir, out, errOut); err != nil {
-				fmt.Fprintf(out, "  %s Could not start server: %s\n", ui.Danger("!"), termui.Sanitize(err.Error()))
-				fmt.Fprintf(out, "  %s\n", ui.Muted("Tip: run `go-share start` manually, then re-run `go-share setup` to resume here."))
-				return pauseOnboarding(out, ui, snap.StateFile, state, 2)
+			recheck := probeOnboardingSnapshot(baseURL, configPath, dataDir, timeout, deps)
+			if !recheck.ServerRunning {
+				fmt.Fprintf(screenOut, "\n  %s Server did not respond to health check yet.\n", ui.Warn("!"))
+				fmt.Fprintf(screenOut, "  %s ", ui.Bold("Re-check server health now? [y] Yes  [n] No, save & resume later:"))
+				reChoice, reEOF := readWizardChoice(reader)
+				if reEOF || !isYes(reChoice, false) {
+					postExitNotice = formatPausedNotice(ui, 2)
+					return pauseOnboarding(screenOut, ui, snap.StateFile, state, 2)
+				}
+				continue
 			}
 			state.LastStep = 3
-			if snap.StateFile != "" {
-				_ = saveOnboardingState(snap.StateFile, state)
+			if recheck.StateFile != "" {
+				_ = saveOnboardingState(recheck.StateFile, state)
+			}
+			fmt.Fprintf(screenOut, "\n  %s Server running at %s\n\n", ui.Signal(checkGlyph(ui)), ui.Bold(termui.Sanitize(recheck.PortalURL)))
+			fmt.Fprintf(screenOut, "  %s ", ui.Bold("Continue to Step 3? [Y/n]:"))
+			contChoice, contEOF := readWizardChoice(reader)
+			if contEOF || isNo(contChoice) || isQuit(contChoice) {
+				postExitNotice = formatPausedNotice(ui, 3)
+				return pauseOnboarding(screenOut, ui, recheck.StateFile, state, 3)
 			}
 
 		case 3:
@@ -329,48 +484,79 @@ func runGuideWithDeps(args []string, in io.Reader, out, errOut io.Writer, deps g
 			if portal == "" {
 				portal = snap.TargetURL
 			}
-			fmt.Fprintf(out, "\n  %s\n", ui.Bold("Step 3/5 "+dash+" Create your admin account"))
-			fmt.Fprintf(out, "  %s %s\n", ui.Muted("Open:"), ui.Bold(termui.Sanitize(portal)))
-			fmt.Fprintf(out, "  %s\n", ui.Muted("Create your private account in the browser, then press Enter to continue."))
+			renderWizardScreen(screenOut, ui, altScreen, steps, 3)
+			if resumeBanner {
+				fmt.Fprintf(screenOut, "\n  %s %s\n", ui.Signal(arrowGlyph(ui)), ui.Muted("Resuming at Step 3 of 5 (earlier steps already complete)."))
+			}
+			fmt.Fprintf(screenOut, "\n  %s\n", ui.Bold("Step 3 of 5 "+dash+" Create Your Admin Account"))
+			fmt.Fprintf(screenOut, "  %s\n\n", ui.Muted("Create your private admin account in the browser so only you control this node."))
+			var links []termui.KVRow
+			if snap.Details.MDNSURL != "" {
+				links = append(links, termui.KVRow{Key: "mDNS", Value: snap.Details.MDNSURL, Bold: true})
+			}
+			if portal != "" {
+				links = append(links, termui.KVRow{Key: "Portal", Value: portal, Bold: snap.Details.MDNSURL == ""})
+			}
+			links = append(links, termui.KVRow{Key: "Status", Value: "Waiting for admin account creation", Tone: termui.TokenAmber})
+			ui.KV(links)
+
+			fmt.Fprintf(screenOut, "\n  %s ", ui.Bold("Open Go-Share in your browser now? [Y/n]:"))
+			openChoice, openEOF := readWizardChoice(reader)
+			if openEOF || isQuit(openChoice) {
+				postExitNotice = formatPausedNotice(ui, 3)
+				return pauseOnboarding(screenOut, ui, snap.StateFile, state, 3)
+			}
+			if openChoice == "o" || openChoice == "open" || isYes(openChoice, true) {
+				if err := deps.openBrowser(portal); err != nil {
+					fmt.Fprintf(screenOut, "  %s Could not open browser automatically: %s\n", ui.Warn("!"), termui.Sanitize(err.Error()))
+					fmt.Fprintf(screenOut, "  %s %s\n", ui.Muted("Open manually:"), ui.Bold(termui.Sanitize(portal)))
+				} else {
+					fmt.Fprintf(screenOut, "  %s Opened %s\n", ui.Signal(checkGlyph(ui)), ui.Bold(termui.Sanitize(portal)))
+				}
+			}
+
 			for {
-				fmt.Fprintf(out, "  %s ", ui.Muted("[o] Open browser"+sep+"[Enter] Re-check"+sep+"[q] Save & resume later:"))
+				fmt.Fprintf(screenOut, "\n  %s ", ui.Bold("Did you finish creating your account?  [y] Yes, verify now  [o] Open browser  [n] No, save & resume later:"))
 				choice, eof := readWizardChoice(reader)
-				if eof || choice == "q" || choice == "quit" {
-					return pauseOnboarding(out, ui, snap.StateFile, state, 3)
+				if eof || isNo(choice) || isQuit(choice) {
+					postExitNotice = formatPausedNotice(ui, 3)
+					return pauseOnboarding(screenOut, ui, snap.StateFile, state, 3)
 				}
 				if choice == "o" || choice == "open" {
 					if err := deps.openBrowser(portal); err != nil {
-						fmt.Fprintf(out, "  %s Could not open browser automatically: %s\n", ui.Warn("!"), termui.Sanitize(err.Error()))
-						fmt.Fprintf(out, "  %s %s\n", ui.Muted("Open manually:"), ui.Bold(termui.Sanitize(portal)))
+						fmt.Fprintf(screenOut, "  %s Could not open browser automatically: %s\n", ui.Warn("!"), termui.Sanitize(err.Error()))
 					} else {
-						fmt.Fprintf(out, "  %s Opened %s\n", ui.Signal(checkGlyph(ui)), ui.Bold(termui.Sanitize(portal)))
+						fmt.Fprintf(screenOut, "  %s Opened %s\n", ui.Signal(checkGlyph(ui)), ui.Bold(termui.Sanitize(portal)))
 					}
 					continue
 				}
 				recheck := probeOnboardingSnapshot(baseURL, configPath, dataDir, timeout, deps)
 				if recheck.AdminCreated {
-					fmt.Fprintf(out, "  %s Admin account detected!\n", ui.Signal(checkGlyph(ui)))
+					fmt.Fprintf(screenOut, "  %s Admin account detected!\n", ui.Signal(checkGlyph(ui)))
 					state.LastStep = 4
 					if recheck.StateFile != "" {
 						_ = saveOnboardingState(recheck.StateFile, state)
 					}
 					break
 				}
-				fmt.Fprintf(out, "  %s Admin account not created yet %s finish signup in the browser, then press Enter (or 'q' to save & resume later).\n", ui.Warn("!"), dash)
+				fmt.Fprintf(screenOut, "  %s Admin account not created yet %s finish signup in the browser, then choose [y] to verify (or [n] to save & resume later).\n", ui.Warn("!"), dash)
 			}
 
 		case 4:
-			fmt.Fprintf(out, "\n  %s\n", ui.Bold("Step 4/5 "+dash+" Trust this computer (optional one-time HTTPS)"))
-			fmt.Fprintf(out, "  %s\n", ui.Muted("Installs Go-Share's local Root CA once so browsers show a green padlock with no warnings."))
-			fmt.Fprintf(out, "  %s ", ui.Muted("[Enter] Trust CA now"+sep+"[s] Skip"+sep+"[r] Re-check"+sep+"[q] Save & resume later:"))
+			renderWizardScreen(screenOut, ui, altScreen, steps, 4)
+			if resumeBanner {
+				fmt.Fprintf(screenOut, "\n  %s %s\n", ui.Signal(arrowGlyph(ui)), ui.Muted("Resuming at Step 4 of 5 (earlier steps already complete)."))
+			}
+			fmt.Fprintf(screenOut, "\n  %s\n", ui.Bold("Step 4 of 5 "+dash+" Trust This Computer (Optional One-Time HTTPS)"))
+			fmt.Fprintf(screenOut, "  %s\n\n", ui.Muted("Installs Go-Share's local Root CA once so browsers show a padlock with no warnings."))
+			fmt.Fprintf(screenOut, "  %s  %s\n\n", ui.Muted("Status"), ui.Warn("Local Root CA not trusted yet"))
+			fmt.Fprintf(screenOut, "  %s ", ui.Bold("Install Go-Share's local HTTPS certificate on this computer? [Y/n/s(kip)]:"))
 			choice, eof := readWizardChoice(reader)
-			if eof || choice == "q" || choice == "quit" {
-				return pauseOnboarding(out, ui, snap.StateFile, state, 4)
+			if eof || isNo(choice) || isQuit(choice) {
+				postExitNotice = formatPausedNotice(ui, 4)
+				return pauseOnboarding(screenOut, ui, snap.StateFile, state, 4)
 			}
-			if choice == "r" || choice == "recheck" {
-				continue
-			}
-			if choice == "s" || choice == "skip" {
+			if isSkip(choice) {
 				state.TrustCASkipped = true
 				state.LastStep = 5
 				if snap.StateFile != "" {
@@ -378,13 +564,34 @@ func runGuideWithDeps(args []string, in io.Reader, out, errOut io.Writer, deps g
 						return err
 					}
 				}
-				fmt.Fprintf(out, "  %s Skipped CA trust (run `go-share trust-ca` anytime).\n", ui.Muted(dash))
 				continue
 			}
-			if err := deps.trustCA(snap.ConfigPath, out, errOut); err != nil {
-				fmt.Fprintf(out, "  %s CA trust did not complete: %s\n", ui.Warn("!"), termui.Sanitize(err.Error()))
-				fmt.Fprintf(out, "  %s\n", ui.Muted("You can retry, press [s] to skip, or [q] to resume later."))
+			fmt.Fprintln(screenOut)
+			if err := deps.trustCA(snap.ConfigPath, screenOut, errOut); err != nil {
+				fmt.Fprintf(screenOut, "\n  %s CA trust did not complete: %s\n", ui.Warn("!"), termui.Sanitize(err.Error()))
+				fmt.Fprintf(screenOut, "  %s ", ui.Bold("What next?  [y] Retry  [s] Skip  [n] Save & resume later:"))
+				retryChoice, retryEOF := readWizardChoice(reader)
+				if retryEOF || isNo(retryChoice) || isQuit(retryChoice) {
+					postExitNotice = formatPausedNotice(ui, 4)
+					return pauseOnboarding(screenOut, ui, snap.StateFile, state, 4)
+				}
+				if isSkip(retryChoice) {
+					state.TrustCASkipped = true
+					state.LastStep = 5
+					if snap.StateFile != "" {
+						if err := saveOnboardingState(snap.StateFile, state); err != nil {
+							return err
+						}
+					}
+				}
 				continue
+			}
+
+			recheck := probeOnboardingSnapshot(baseURL, configPath, dataDir, timeout, deps)
+			if recheck.CATrusted {
+				fmt.Fprintf(screenOut, "\n  %s Local Root CA verified in OS trust store!\n\n", ui.Signal(checkGlyph(ui)))
+			} else {
+				fmt.Fprintf(screenOut, "\n  %s Local Root CA install command finished.\n\n", ui.Signal(checkGlyph(ui)))
 			}
 			state.TrustCADone = true
 			state.TrustCASkipped = false
@@ -394,39 +601,276 @@ func runGuideWithDeps(args []string, in io.Reader, out, errOut io.Writer, deps g
 					return err
 				}
 			}
-			fmt.Fprintf(out, "  %s Local Root CA trusted!\n", ui.Signal(checkGlyph(ui)))
+			fmt.Fprintf(screenOut, "  %s ", ui.Bold("Did that succeed? Continue to Step 5? [Y/n]:"))
+			contChoice, contEOF := readWizardChoice(reader)
+			if contEOF || isNo(contChoice) || isQuit(contChoice) {
+				postExitNotice = formatPausedNotice(ui, 5)
+				return pauseOnboarding(screenOut, ui, snap.StateFile, state, 5)
+			}
 
 		case 5:
-			fmt.Fprintf(out, "\n  %s\n", ui.Bold("Step 5/5 "+dash+" Connect your phone (1 camera scan)"))
-			fmt.Fprintf(out, "  %s\n", ui.Muted("Point your phone camera at this QR code to open Smart Connect."))
-			if title, qrURL, pErr := pickQRTargetURLWithOptions(snap.Details, false, false, false); pErr == nil {
-				style, _ := resolveQRStyle("", noColor, out)
-				useColor := !noColor && shouldUseColor(out) && style != qr.TerminalASCII
-				_ = renderConnectionCard(out, title, qrURL, snap.Details, style, useColor)
-			} else if snap.PortalURL != "" {
-				fmt.Fprintf(out, "  %s %s\n", ui.Muted("Phone URL:"), ui.Bold(termui.Sanitize(snap.PortalURL)))
-			}
-			fmt.Fprintf(out, "  %s ", ui.Muted("[Enter] Done "+dash+" phone connected"+sep+"[s] Skip"+sep+"[q] Save & resume later:"))
-			choice, eof := readWizardChoice(reader)
-			if eof || choice == "q" || choice == "quit" {
-				return pauseOnboarding(out, ui, snap.StateFile, state, 5)
-			}
-			if choice == "s" || choice == "skip" {
-				state.PhoneSkipped = true
-				state.PhoneConnected = false
-			} else {
-				state.PhoneConnected = true
-				state.PhoneSkipped = false
-			}
-			state.LastStep = 5
-			state.Completed = true
-			if snap.StateFile != "" {
-				if err := saveOnboardingState(snap.StateFile, state); err != nil {
-					return err
+			hasMDNS := hasMDNSQRTarget(snap.Details)
+			useIP := state.PreferIPQR || !hasMDNS
+			showWifiHelp := false
+			step5ResumeBanner := resumeBanner
+
+			for {
+				renderWizardScreen(screenOut, ui, altScreen, steps, 5)
+				if step5ResumeBanner {
+					fmt.Fprintf(screenOut, "\n  %s %s\n", ui.Signal(arrowGlyph(ui)), ui.Muted("Resuming at Step 5 of 5 (earlier steps already complete)."))
+					step5ResumeBanner = false
 				}
+				fmt.Fprintf(screenOut, "\n  %s\n", ui.Bold("Step 5 of 5 "+dash+" Connect Your Phone (1 Camera Scan)"))
+				fmt.Fprintf(screenOut, "  %s\n", ui.Muted("Point your phone camera at the QR code below to open Smart Connect."))
+				if !useIP {
+					fmt.Fprintf(screenOut, "  %s  %s\n", ui.Muted("Address"), ui.SignalBold(".local (recommended)"))
+				} else {
+					fmt.Fprintf(screenOut, "  %s  %s\n", ui.Muted("Address"), ui.WarnBold("IP fallback"))
+				}
+
+				if title, qrURL, pErr := pickQRTargetURLWithMode(snap.Details, false, false, false, useIP); pErr == nil {
+					style, _ := resolveQRStyle("", noColor, origOut)
+					useColor := !noColor && shouldUseColor(origOut) && style != qr.TerminalASCII
+					_ = renderConnectionCard(screenOut, title, qrURL, snap.Details, style, useColor)
+				} else if snap.PortalURL != "" {
+					fmt.Fprintf(screenOut, "\n  %s %s\n", ui.Muted("Phone URL:"), ui.Bold(termui.Sanitize(snap.PortalURL)))
+				}
+
+				if showWifiHelp {
+					renderWifiTroubleshootingBox(screenOut, ui, snap.Details)
+				}
+
+				if !useIP {
+					fmt.Fprintf(screenOut, "\n  %s ", ui.Bold("Did the page open on your phone?  [y] Yes, finish setup  [n] No, switch QR to IP address  [q] Save & resume later:"))
+					choice, eof := readWizardChoice(reader)
+					if eof || isQuit(choice) {
+						postExitNotice = formatPausedNotice(ui, 5)
+						return pauseOnboarding(screenOut, ui, snap.StateFile, state, 5)
+					}
+					if isNo(choice) {
+						useIP = true
+						showWifiHelp = false
+						state.PreferIPQR = true
+						state.LastStep = 5
+						if snap.StateFile != "" {
+							if err := saveOnboardingState(snap.StateFile, state); err != nil {
+								return err
+							}
+						}
+						continue
+					}
+					if isSkip(choice) {
+						state.PhoneSkipped = true
+						state.PhoneConnected = false
+					} else if isYes(choice, true) {
+						state.PhoneConnected = true
+						state.PhoneSkipped = false
+					} else {
+						continue
+					}
+				} else {
+					if hasMDNS {
+						fmt.Fprintf(screenOut, "\n  %s ", ui.Bold("Try scanning the IP QR code above. Did it open on your phone?  [y] Yes, finish setup  [m] Switch back to .local  [n] Still not opening (show Wi-Fi help)  [q] Save & resume later:"))
+					} else {
+						fmt.Fprintf(screenOut, "\n  %s ", ui.Bold("Try scanning the IP QR code above. Did it open on your phone?  [y] Yes, finish setup  [n] Still not opening (show Wi-Fi help)  [q] Save & resume later:"))
+					}
+					choice, eof := readWizardChoice(reader)
+					if eof || isQuit(choice) {
+						postExitNotice = formatPausedNotice(ui, 5)
+						return pauseOnboarding(screenOut, ui, snap.StateFile, state, 5)
+					}
+					if hasMDNS && (choice == "m" || choice == "mdns" || choice == "local") {
+						useIP = false
+						showWifiHelp = false
+						state.PreferIPQR = false
+						state.LastStep = 5
+						if snap.StateFile != "" {
+							if err := saveOnboardingState(snap.StateFile, state); err != nil {
+								return err
+							}
+						}
+						continue
+					}
+					if isNo(choice) {
+						showWifiHelp = true
+						continue
+					}
+					if isSkip(choice) {
+						state.PhoneSkipped = true
+						state.PhoneConnected = false
+					} else if isYes(choice, true) {
+						state.PhoneConnected = true
+						state.PhoneSkipped = false
+					} else {
+						continue
+					}
+				}
+
+				state.LastStep = 5
+				state.Completed = true
+				if snap.StateFile != "" {
+					if err := saveOnboardingState(snap.StateFile, state); err != nil {
+						return err
+					}
+				}
+				break
 			}
 		}
 	}
+}
+
+func hasMDNSQRTarget(d nodeRuntimeDetails) bool {
+	if strings.EqualFold(strings.TrimSpace(d.TLSMode), string(tlsutil.ModeAuto)) && d.TrustURL != "" {
+		return deriveMDNSTrustURL(d.MDNSURL, d.TrustURL) != ""
+	}
+	return isMDNSURL(d.MDNSURL)
+}
+
+func renderWizardScreen(out io.Writer, ui *termui.Renderer, altScreen bool, steps []setupStep, currentStepNum int) {
+	if altScreen {
+		_, _ = io.WriteString(out, ansiClearHome)
+	} else {
+		fmt.Fprintln(out)
+	}
+
+	sep := " · "
+	if !ui.Caps.Unicode {
+		sep = " - "
+	}
+
+	stepTag := "All Set"
+	if currentStepNum >= 1 && currentStepNum <= len(steps) {
+		stepTag = fmt.Sprintf("Step %d of %d", currentStepNum, len(steps))
+	}
+
+	ruleW := ui.Caps.Width - 4
+	if ruleW > 76 {
+		ruleW = 76
+	}
+	if ruleW < 40 {
+		ruleW = 40
+	}
+
+	leftPlain := "↗ Go-Share" + sep + "First-Time Setup"
+	if !ui.Caps.Unicode {
+		leftPlain = "-> Go-Share" + sep + "First-Time Setup"
+	}
+	pad := ruleW - termui.VisibleWidth(leftPlain) - termui.VisibleWidth(stepTag)
+	if pad < 2 {
+		pad = 2
+	}
+	styledTag := ui.Muted(stepTag)
+	if currentStepNum == 0 {
+		styledTag = ui.SignalBold(stepTag)
+	}
+	fmt.Fprintf(out, "  %s %s%s%s%s%s\n",
+		ui.BrandMark(),
+		ui.Bold("Go-Share"),
+		ui.Muted(sep),
+		ui.Bold("First-Time Setup"),
+		strings.Repeat(" ", pad),
+		styledTag,
+	)
+
+	renderStepProgressStrip(out, ui, steps)
+	fmt.Fprintf(out, "  %s\n", ui.Rule(ruleW))
+}
+
+func renderStepProgressStrip(out io.Writer, ui *termui.Renderer, steps []setupStep) {
+	doneMark := "[✓]"
+	curMark := "[→]"
+	pendMark := "[ ]"
+	skipMark := "[-]"
+	if !ui.Caps.Unicode {
+		doneMark = "[x]"
+		curMark = "[>]"
+		pendMark = "[ ]"
+		skipMark = "[-]"
+	}
+
+	parts := make([]string, 0, len(steps))
+	plainLen := 2
+	for i, s := range steps {
+		short := s.ShortLabel
+		if short == "" {
+			short = s.Title
+		}
+		itemText := fmt.Sprintf("%d. %s", s.Number, short)
+		var styled string
+		switch s.Status {
+		case stepDone:
+			styled = ui.Signal(doneMark) + " " + itemText
+		case stepSkipped:
+			styled = ui.Muted(skipMark + " " + itemText)
+		case stepCurrent:
+			styled = ui.SignalBold(curMark) + " " + ui.Bold(itemText)
+		default:
+			styled = ui.Muted(pendMark + " " + itemText)
+		}
+		parts = append(parts, styled)
+		plainLen += termui.VisibleWidth(doneMark) + 1 + termui.VisibleWidth(itemText)
+		if i > 0 {
+			plainLen += 2
+		}
+	}
+
+	if ui.Caps.Width > 0 && plainLen > ui.Caps.Width && len(parts) > 3 {
+		fmt.Fprintf(out, "  %s\n  %s\n", strings.Join(parts[:3], "  "), strings.Join(parts[3:], "  "))
+		return
+	}
+	fmt.Fprintf(out, "  %s\n", strings.Join(parts, "  "))
+}
+
+func renderWifiTroubleshootingBox(out io.Writer, ui *termui.Renderer, d nodeRuntimeDetails) {
+	httpPort, httpsPort := extractTroubleshootingPorts(d)
+	bullet := "•"
+	if !ui.Caps.Unicode {
+		bullet = "-"
+	}
+	lines := []string{
+		ui.WarnBold("Wi-Fi Connection Checklist"),
+		fmt.Sprintf("%s Confirm phone and computer are on the same Wi-Fi (not Guest Wi-Fi).", bullet),
+		fmt.Sprintf("%s Temporarily disable mobile data or any VPN on your phone.", bullet),
+		fmt.Sprintf("%s Allow local firewall ports %s and %s (check with `go-share doctor`).", bullet, httpPort, httpsPort),
+	}
+	fmt.Fprintln(out)
+	for _, line := range ui.Box(lines) {
+		fmt.Fprintf(out, "  %s\n", line)
+	}
+}
+
+func extractTroubleshootingPorts(d nodeRuntimeDetails) (httpPort, httpsPort string) {
+	httpPort = "8080"
+	httpsPort = "8443"
+	if d.TrustURL != "" {
+		if u, err := url.Parse(d.TrustURL); err == nil {
+			if p := u.Port(); p != "" {
+				httpPort = p
+			} else if strings.EqualFold(u.Scheme, "http") {
+				httpPort = "80"
+			}
+		}
+	} else if d.RedirectAddr != "" {
+		if p, ok := parsePortUint16(d.RedirectAddr); ok && p > 0 {
+			httpPort = fmt.Sprintf("%d", p)
+		}
+	}
+	if d.PortalURL != "" {
+		if u, err := url.Parse(d.PortalURL); err == nil {
+			if p := u.Port(); p != "" {
+				httpsPort = p
+			} else if strings.EqualFold(u.Scheme, "https") {
+				httpsPort = "443"
+			} else if strings.EqualFold(u.Scheme, "http") {
+				httpsPort = "80"
+			}
+		}
+	}
+	return httpPort, httpsPort
+}
+
+func formatPausedNotice(ui *termui.Renderer, stepNum int) string {
+	return fmt.Sprintf("  %s Progress saved at Step %d/5. Run `go-share setup` anytime to resume.\n", ui.Signal(checkGlyph(ui)), stepNum)
 }
 
 func pauseOnboarding(out io.Writer, ui *termui.Renderer, stateFile string, state onboardingState, stepNum int) error {
@@ -449,6 +893,25 @@ func readWizardChoice(r *bufio.Reader) (string, bool) {
 		return "", true
 	}
 	return trimmed, false
+}
+
+func isYes(choice string, defaultYes bool) bool {
+	if choice == "" {
+		return defaultYes
+	}
+	return choice == "y" || choice == "yes"
+}
+
+func isNo(choice string) bool {
+	return choice == "n" || choice == "no"
+}
+
+func isQuit(choice string) bool {
+	return choice == "q" || choice == "quit"
+}
+
+func isSkip(choice string) bool {
+	return choice == "s" || choice == "skip"
 }
 
 func probeOnboardingSnapshot(baseURL, configPath, dataDir string, timeout time.Duration, deps guideDeps) onboardingSnapshot {
@@ -577,39 +1040,44 @@ func evaluateOnboardingSteps(snap onboardingSnapshot, state onboardingState) ([]
 
 	steps := []setupStep{
 		{
-			Number:  1,
-			Title:   "Initialize private config & keys",
-			Status:  stepPending,
-			Detail:  "Generates local go-share.env with unique 0600 keys",
-			NextCmd: "go-share init",
+			Number:     1,
+			ShortLabel: "Config",
+			Title:      "Initialize private config & keys",
+			Status:     stepPending,
+			Detail:     "Generates local go-share.env with unique 0600 keys",
+			NextCmd:    "go-share init",
 		},
 		{
-			Number:  2,
-			Title:   "Start Go-Share server",
-			Status:  stepPending,
-			Detail:  "Launches Go-Share on your local Wi-Fi",
-			NextCmd: "go-share start",
+			Number:     2,
+			ShortLabel: "Server",
+			Title:      "Start Go-Share server",
+			Status:     stepPending,
+			Detail:     "Launches Go-Share on your local Wi-Fi",
+			NextCmd:    "go-share start",
 		},
 		{
-			Number:  3,
-			Title:   "Create your admin account",
-			Status:  stepPending,
-			Detail:  "Open your portal URL to create the first admin account",
-			NextCmd: "go-share open",
+			Number:     3,
+			ShortLabel: "Account",
+			Title:      "Create your admin account",
+			Status:     stepPending,
+			Detail:     "Open your portal URL to create the first admin account",
+			NextCmd:    "go-share open",
 		},
 		{
-			Number:  4,
-			Title:   "Trust this computer (optional HTTPS)",
-			Status:  stepPending,
-			Detail:  "Removes local HTTPS browser warnings on this computer",
-			NextCmd: "go-share trust-ca",
+			Number:     4,
+			ShortLabel: "Trust PC",
+			Title:      "Trust this computer (optional HTTPS)",
+			Status:     stepPending,
+			Detail:     "Removes local HTTPS browser warnings on this computer",
+			NextCmd:    "go-share trust-ca",
 		},
 		{
-			Number:  5,
-			Title:   "Connect your phone (1 camera scan)",
-			Status:  stepPending,
-			Detail:  "Scan Smart Connect QR with your phone camera",
-			NextCmd: "go-share qr",
+			Number:     5,
+			ShortLabel: "Phone",
+			Title:      "Connect your phone (1 camera scan)",
+			Status:     stepPending,
+			Detail:     "Scan Smart Connect QR with your phone camera",
+			NextCmd:    "go-share qr",
 		},
 	}
 

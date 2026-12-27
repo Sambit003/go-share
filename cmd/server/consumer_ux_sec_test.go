@@ -54,19 +54,21 @@ func TestConsumerStartupCardVerboseAndTruthfulTLS(t *testing.T) {
 		LogFile:    "/tmp/server.log",
 	}
 
-	// 1. Default crisp compact side-by-side KV card shows aligned fields, omits Mode on pure LAN,
-	// and does NOT print misleading [VERIFIED] when CA is untrusted.
+	// 1. Default crisp compact side-by-side KV card encodes .local Smart Connect QR,
+	// lists IP Portal & Trust CA underneath, omits Mode on pure LAN, and does NOT print
+	// misleading [VERIFIED] when CA is untrusted.
+	mdnsSmartURL := deriveMDNSTrustURL(base.MDNSURL, base.TrustURL) + "?next=portal"
 	var defBuf bytes.Buffer
-	if err := renderConnectionCardWithVerbose(&defBuf, "Go-Share Smart Connect", base.TrustURL+"?next=portal", base, qr.TerminalASCII, false, false); err != nil {
+	if err := renderConnectionCardWithVerbose(&defBuf, "Go-Share Smart Connect", mdnsSmartURL, base, qr.TerminalASCII, false, false); err != nil {
 		t.Fatalf("renderConnectionCard default: %v", err)
 	}
 	defStr := defBuf.String()
 	for _, want := range []string{
 		"Go-Share Smart Connect",
 		"Scan with phone",
-		"auto-upgrades to .local when supported",
+		"IP fallback: go-share qr --ip",
 		"QR URL",
-		"http://192.168.0.129:8080/trust?next=portal",
+		"http://goshare-sambit.local:8080/trust?next=portal",
 		"Portal",
 		"https://192.168.0.129:8443",
 		"mDNS",
@@ -93,6 +95,15 @@ func TestConsumerStartupCardVerboseAndTruthfulTLS(t *testing.T) {
 		if strings.Contains(defStr, forbid) {
 			t.Fatalf("default compact card must NOT contain %q:\n%s", forbid, defStr)
 		}
+	}
+
+	// 1b. IP fallback card uses clean camera subtitle.
+	var ipBuf bytes.Buffer
+	if err := renderConnectionCardWithVerbose(&ipBuf, "Go-Share Smart Connect", base.TrustURL+"?next=portal", base, qr.TerminalASCII, false, false); err != nil {
+		t.Fatalf("renderConnectionCard ip fallback: %v", err)
+	}
+	if !strings.Contains(ipBuf.String(), "Scan with your phone camera to connect") {
+		t.Fatalf("expected IP fallback subtitle:\n%s", ipBuf.String())
 	}
 
 	// 2. Trusted local CA lights up [VERIFIED] on Security row.
@@ -304,11 +315,11 @@ func TestResumableSetupWizardAutoPickupPersistResumeAndReset(t *testing.T) {
 
 	statePath := filepath.Join(dataDir, onboardingStateFileName)
 
-	// 1. Auto-pickup skips already-completed Steps 1-3 and resumes at Step 4; user presses 'q' to stop early.
+	// 1. Auto-pickup skips already-completed Steps 1-3 and resumes at Step 4; user presses 'n' to stop early.
 	var out, errOut bytes.Buffer
 	err := runGuideWithDeps(
 		[]string{"--url", ts.URL, "--config", cfgPath, "--data-dir", dataDir, "--no-color"},
-		strings.NewReader("q\n"),
+		strings.NewReader("n\n"),
 		&out, &errOut, deps,
 	)
 	if err != nil {
@@ -316,11 +327,14 @@ func TestResumableSetupWizardAutoPickupPersistResumeAndReset(t *testing.T) {
 	}
 	s1 := out.String()
 	for _, want := range []string{
-		"✓ Step 1: Initialize private config & keys",
-		"✓ Step 2: Start Go-Share server",
-		"✓ Step 3: Create your admin account",
-		"→ Step 4: Trust this computer",
+		"[✓] 1. Config",
+		"[✓] 2. Server",
+		"[✓] 3. Account",
+		"[→] 4. Trust PC",
+		"[ ] 5. Phone",
+		"Step 4 of 5",
 		"Resuming at Step 4 of 5",
+		"Install Go-Share's local HTTPS certificate on this computer? [Y/n/s(kip)]:",
 		"Progress saved at Step 4/5",
 	} {
 		if !strings.Contains(s1, want) {
@@ -361,7 +375,7 @@ func TestResumableSetupWizardAutoPickupPersistResumeAndReset(t *testing.T) {
 		}
 	}
 
-	// 2. Next run resumes at Step 4, user skips Step 4 ('s'), sees Step 5 QR card (/trust?next=portal), and quits ('q').
+	// 2. Next run resumes at Step 4, user skips Step 4 ('s'), sees Step 5 .local QR card, and quits ('q').
 	out.Reset()
 	errOut.Reset()
 	err = runGuideWithDeps(
@@ -374,8 +388,10 @@ func TestResumableSetupWizardAutoPickupPersistResumeAndReset(t *testing.T) {
 	}
 	s2 := out.String()
 	for _, want := range []string{
-		"Step 5/5 — Connect your phone",
-		"http://192.168.1.50:8080/trust?next=portal",
+		"Step 5 of 5 — Connect Your Phone",
+		"Address  .local (recommended)",
+		"http://goshare-studio.local:8080/trust?next=portal",
+		"Did the page open on your phone?  [y] Yes, finish setup  [n] No, switch QR to IP address  [q] Save & resume later:",
 		"Progress saved at Step 5/5",
 	} {
 		if !strings.Contains(s2, want) {
@@ -383,12 +399,12 @@ func TestResumableSetupWizardAutoPickupPersistResumeAndReset(t *testing.T) {
 		}
 	}
 
-	// 3. Subsequent run resumes directly at Step 5 (Steps 1-4 all marked complete/skipped), user presses Enter to finish.
+	// 3. Subsequent run resumes directly at Step 5 (Steps 1-4 all marked complete/skipped), user enters 'y' to finish.
 	out.Reset()
 	errOut.Reset()
 	err = runGuideWithDeps(
 		[]string{"--url", ts.URL, "--config", cfgPath, "--data-dir", dataDir, "--no-color"},
-		strings.NewReader("\n"),
+		strings.NewReader("y\n"),
 		&out, &errOut, deps,
 	)
 	if err != nil {
@@ -397,14 +413,14 @@ func TestResumableSetupWizardAutoPickupPersistResumeAndReset(t *testing.T) {
 	s3 := out.String()
 	for _, want := range []string{
 		"Resuming at Step 5 of 5",
-		"Go-Share first-time setup is complete!",
+		"All Set! Go-Share first-time setup is complete!",
 	} {
 		if !strings.Contains(s3, want) {
 			t.Fatalf("Step 5 completion output missing %q:\n%s", want, s3)
 		}
 	}
 
-	// 4. --status never blocks on stdin and shows all 5 steps complete.
+	// 4. --status never blocks on stdin, emits zero alt-screen/clear escapes, and shows all 5 steps complete.
 	out.Reset()
 	errOut.Reset()
 	err = runGuideWithDeps(
@@ -417,6 +433,11 @@ func TestResumableSetupWizardAutoPickupPersistResumeAndReset(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "All 5 setup steps are complete!") {
 		t.Fatalf("--status expected completed summary, got:\n%s", out.String())
+	}
+	for _, forbidden := range []string{ansiAltScreenEnter, ansiAltScreenLeave, ansiClearHome} {
+		if strings.Contains(out.String(), forbidden) {
+			t.Fatalf("--status must never emit screen control escape %q", forbidden)
+		}
 	}
 
 	// 5. --reset clears saved state file and resets Step 4/5 while live Steps 1-3 stay auto-detected.
@@ -437,23 +458,232 @@ func TestResumableSetupWizardAutoPickupPersistResumeAndReset(t *testing.T) {
 		t.Fatalf("--reset --status output unexpected:\n%s", out.String())
 	}
 
-	// 6. Step 3 interactive browser open + live re-check detects admin account creation and advances.
+	// 6. Step 3 interactive browser open ('y') + live Yes/No verify ('y') detects admin account creation and advances to Step 4 ('q').
 	needsSetup = true
 	out.Reset()
 	errOut.Reset()
 	err = runGuideWithDeps(
 		[]string{"--url", ts.URL, "--config", cfgPath, "--data-dir", dataDir, "--no-color"},
-		strings.NewReader("o\n\nq\n"),
+		strings.NewReader("y\ny\nq\n"),
 		&out, &errOut, deps,
 	)
 	if err != nil {
-		t.Fatalf("runGuideWithDeps Step 3 open & recheck failed: %v", err)
+		t.Fatalf("runGuideWithDeps Step 3 open & verify failed: %v", err)
 	}
 	if openedURL != "https://192.168.1.50:8443" {
 		t.Fatalf("expected Step 3 openBrowser to launch portal URL, got %q", openedURL)
 	}
-	if !strings.Contains(out.String(), "Admin account detected!") || !strings.Contains(out.String(), "Progress saved at Step 4/5") {
-		t.Fatalf("expected Step 3 -> Step 4 transition, got:\n%s", out.String())
+	if !strings.Contains(out.String(), "https://goshare-studio.local:8443") || !strings.Contains(out.String(), "Admin account detected!") || !strings.Contains(out.String(), "Progress saved at Step 4/5") {
+		t.Fatalf("expected Step 3 (.local + IP) -> Step 4 transition, got:\n%s", out.String())
+	}
+}
+
+func TestSetupWizardStep5LiveMDNSToIPFlipAndAltScreenLifecycle(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("COLUMNS", "110")
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "go-share.env")
+	dataDir := filepath.Join(tmp, "data")
+	if _, err := bootstrap.InitConfig(bootstrap.InitOptions{
+		ConfigPath: cfgPath,
+		DataDir:    dataDir,
+	}); err != nil {
+		t.Fatalf("InitConfig: %v", err)
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/api/v1/mesh/self":
+			_ = json.NewEncoder(w).Encode(mesh.NodeInfo{
+				NodeID: "9f15c03fd942b9cb",
+				Name:   "StudioMac",
+				URLs: []string{
+					"https://192.168.1.50:8443",
+					"https://goshare-studio.local:8443",
+					"https://127.0.0.1:8443",
+				},
+			})
+		case "/api/v1/auth/setup-status":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"needs_setup": false,
+				"tls_mode":    "auto",
+				"trust_url":   "http://192.168.1.50:8080/trust",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	deps := guideDeps{
+		isInteractive:    func(io.Reader, io.Writer) bool { return true },
+		useAltScreen:     func(io.Writer) bool { return true },
+		exitOnSignal:     func(int) {},
+		isLocalCATrusted: func(string) bool { return true },
+	}
+
+	// Scripted Step 5 journey:
+	//   1) Starts on .local QR -> user enters 'n' (flips to IP QR + saves prefer_ip_qr:true)
+	//   2) On IP QR -> user enters 'n' (shows calm 3-bullet Wi-Fi help without exiting)
+	//   3) On IP QR -> user enters 'm' (flips back to .local QR + saves prefer_ip_qr:false)
+	//   4) On .local QR -> user enters 'n' (flips to IP QR again + saves prefer_ip_qr:true)
+	//   5) On IP QR -> user enters 'y' (marks Step 5 complete + shows All Set! summary)
+	//   6) Final Enter exits alt-screen cleanly back to main terminal.
+	var out, errOut bytes.Buffer
+	err := runGuideWithDeps(
+		[]string{"--url", ts.URL, "--config", cfgPath, "--data-dir", dataDir},
+		strings.NewReader("n\nn\nm\nn\ny\n\n"),
+		&out, &errOut, deps,
+	)
+	if err != nil {
+		t.Fatalf("runGuideWithDeps Step 5 live flip failed: %v", err)
+	}
+	raw := out.String()
+	plain := termui.StripANSI(raw)
+
+	// Verify full-screen alt-screen enter/clear/leave balance and zero Cyan escapes.
+	if strings.Count(raw, ansiAltScreenEnter) != 1 {
+		t.Fatalf("expected exactly 1 alt-screen enter sequence, got %d", strings.Count(raw, ansiAltScreenEnter))
+	}
+	if strings.Count(raw, ansiAltScreenLeave) != 1 {
+		t.Fatalf("expected exactly 1 alt-screen leave sequence, got %d", strings.Count(raw, ansiAltScreenLeave))
+	}
+	if !strings.Contains(raw, ansiClearHome) {
+		t.Fatalf("expected full-screen clear+home escapes on redraws")
+	}
+	if strings.Contains(raw, "1;36m") || strings.Contains(raw, "[36m") {
+		t.Fatalf("full-screen wizard must never emit Cyan ANSI escapes")
+	}
+
+	// Verify .local QR rendered first, then IP QR after 'n', then Wi-Fi help, then All Set!
+	mdnsIdx := strings.Index(plain, "http://goshare-studio.local:8080/trust?next=portal")
+	ipIdx := strings.Index(plain, "http://192.168.1.50:8080/trust?next=portal")
+	helpIdx := strings.Index(plain, "Wi-Fi Connection Checklist")
+	doneIdx := strings.Index(plain, "All Set! Go-Share first-time setup is complete!")
+	if mdnsIdx < 0 || ipIdx < 0 || helpIdx < 0 || doneIdx < 0 {
+		t.Fatalf("missing expected Step 5 milestones (mdns=%d ip=%d help=%d done=%d):\n%s", mdnsIdx, ipIdx, helpIdx, doneIdx, plain)
+	}
+	if !(mdnsIdx < ipIdx && ipIdx < helpIdx && helpIdx < doneIdx) {
+		t.Fatalf("Step 5 transitions out of order (mdns=%d ip=%d help=%d done=%d)", mdnsIdx, ipIdx, helpIdx, doneIdx)
+	}
+	for _, want := range []string{
+		".local (recommended)",
+		"IP fallback",
+		"same Wi-Fi",
+		"mobile data or any VPN",
+		"ports 8080 and 8443",
+		"Try scanning the IP QR code above. Did it open on your phone?",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("Step 5 output missing %q:\n%s", want, plain)
+		}
+	}
+
+	// Verify prefer_ip_qr: true and phone_connected: true persisted cleanly to onboarding-state.json.
+	statePath := filepath.Join(dataDir, onboardingStateFileName)
+	st, err := loadOnboardingState(statePath)
+	if err != nil {
+		t.Fatalf("loadOnboardingState: %v", err)
+	}
+	if !st.PreferIPQR || !st.PhoneConnected || !st.Completed {
+		t.Fatalf("expected PreferIPQR=true, PhoneConnected=true, Completed=true; got %+v", st)
+	}
+
+	// Verify EOF during full-screen session still restores main screen (\x1b[?1049l).
+	_ = os.Remove(statePath)
+	out.Reset()
+	errOut.Reset()
+	if err := runGuideWithDeps(
+		[]string{"--url", ts.URL, "--config", cfgPath, "--data-dir", dataDir},
+		strings.NewReader(""), // immediate EOF
+		&out, &errOut, deps,
+	); err != nil {
+		t.Fatalf("runGuideWithDeps EOF failed: %v", err)
+	}
+	if strings.Count(out.String(), ansiAltScreenEnter) != 1 || strings.Count(out.String(), ansiAltScreenLeave) != 1 {
+		t.Fatalf("alt-screen not balanced on EOF: enter=%d leave=%d",
+			strings.Count(out.String(), ansiAltScreenEnter),
+			strings.Count(out.String(), ansiAltScreenLeave))
+	}
+}
+
+func TestSetupWizardSteps1And2YesNoWalkthrough(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "go-share.env")
+	dataDir := filepath.Join(tmp, "data")
+
+	serverStarted := false
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !serverStarted {
+			http.Error(w, "offline", http.StatusServiceUnavailable)
+			return
+		}
+		switch r.URL.Path {
+		case "/healthz":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/api/v1/mesh/self":
+			_ = json.NewEncoder(w).Encode(mesh.NodeInfo{
+				NodeID: "step12test",
+				Name:   "DeskPC",
+				URLs:   []string{"https://192.168.1.99:8443"},
+			})
+		case "/api/v1/auth/setup-status":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"needs_setup": true,
+				"tls_mode":    "auto",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	deps := guideDeps{
+		isInteractive:    func(io.Reader, io.Writer) bool { return true },
+		isLocalCATrusted: func(string) bool { return false },
+		initConfig: func(cp, dd string) (bootstrap.Result, error) {
+			return bootstrap.EnsureConfig(bootstrap.InitOptions{
+				ConfigPath:     cp,
+				DataDir:        dd,
+				NonInteractive: true,
+			})
+		},
+		startServer: func(cp, dd string, out, errOut io.Writer) error {
+			serverStarted = true
+			return nil
+		},
+	}
+
+	// Step 1: 'y' init -> 'y' continue to Step 2
+	// Step 2: 'y' start -> 'n' save & resume at Step 3
+	var out, errOut bytes.Buffer
+	err := runGuideWithDeps(
+		[]string{"--url", ts.URL, "--config", cfgPath, "--data-dir", dataDir, "--no-color"},
+		strings.NewReader("y\ny\ny\nn\n"),
+		&out, &errOut, deps,
+	)
+	if err != nil {
+		t.Fatalf("runGuideWithDeps Steps 1->2 failed: %v", err)
+	}
+	got := out.String()
+	for _, want := range []string{
+		"Initialize private config and keys now? [Y/n]:",
+		"Config ready",
+		"Continue to Step 2? [Y/n]:",
+		"Start Go-Share in the background now? [Y/n]:",
+		"Server running at",
+		"Continue to Step 3? [Y/n]:",
+		"Progress saved at Step 3/5",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("Steps 1->2 walkthrough missing %q:\n%s", want, got)
+		}
 	}
 }
 

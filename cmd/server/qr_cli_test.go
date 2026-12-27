@@ -31,6 +31,31 @@ func TestDeriveTrustURLAndURLSelection(t *testing.T) {
 		t.Fatalf("expected empty trust URL without redirect addr, got %q", got)
 	}
 
+	if got := deriveMDNSTrustURL("https://goshare-box.local:8443", "http://192.168.0.129:8080/trust"); got != "http://goshare-box.local:8080/trust" {
+		t.Fatalf("unexpected mDNS trust URL: %q", got)
+	}
+	if got := deriveMDNSTrustURL("https://goshare-box.local:8443", "http://192.168.0.129/trust"); got != "http://goshare-box.local/trust" {
+		t.Fatalf("unexpected port-80 mDNS trust URL: %q", got)
+	}
+	if got := deriveMDNSTrustURL("https://goshare-box.local.:8443", "http://192.168.0.129:28080/trust"); got != "http://goshare-box.local:28080/trust" {
+		t.Fatalf("unexpected custom-port mDNS trust URL: %q", got)
+	}
+	for _, bad := range []struct {
+		mdns  string
+		trust string
+	}{
+		{"https://evil.example.com:8443", "http://192.168.0.129:8080/trust"},
+		{"https://.local:8443", "http://192.168.0.129:8080/trust"},
+		{"https://user@goshare-box.local:8443", "http://192.168.0.129:8080/trust"},
+		{"https://goshare-box.local:8443", "https://192.168.0.129:8443/trust"},
+		{"", "http://192.168.0.129:8080/trust"},
+		{"https://goshare-box.local:8443", ""},
+	} {
+		if got := deriveMDNSTrustURL(bad.mdns, bad.trust); got != "" {
+			t.Fatalf("deriveMDNSTrustURL(%q, %q) = %q, want empty", bad.mdns, bad.trust, got)
+		}
+	}
+
 	details := nodeRuntimeDetails{
 		RedirectAddr: ":8080",
 	}
@@ -52,9 +77,14 @@ func TestDeriveTrustURLAndURLSelection(t *testing.T) {
 		t.Fatalf("expected Trust URL, got %q", details.TrustURL)
 	}
 
+	// Non-auto default prefers .local when mDNS is available, with --ip fallback to direct IP.
 	title, target, err := pickQRTargetURL(details, false, false)
+	if err != nil || title != "Go-Share LAN Portal" || target != "https://goshare-box.local:8443" {
+		t.Fatalf("default .local QR target mismatch: title=%q target=%q err=%v", title, target, err)
+	}
+	title, target, err = pickQRTargetURLWithMode(details, false, false, false, true)
 	if err != nil || title != "Go-Share LAN Portal" || target != "https://192.168.0.129:8443" {
-		t.Fatalf("default QR target mismatch: title=%q target=%q err=%v", title, target, err)
+		t.Fatalf("--ip QR target mismatch: title=%q target=%q err=%v", title, target, err)
 	}
 	title, target, err = pickQRTargetURL(details, true, false)
 	if err != nil || title != "Go-Share CA Trust Onboarding" || target != "http://192.168.0.129:8080/trust" {
@@ -124,6 +154,23 @@ func TestRunQRAndStatusWithQRFlag(t *testing.T) {
 	}
 	if !strings.Contains(asciiGot, "##") || !strings.Contains(asciiGot, "Go-Share LAN Portal (mDNS)") {
 		t.Fatalf("expected ASCII QR and mDNS title, got:\n%s", asciiGot)
+	}
+
+	// 2b. Test `go-share qr --url ... --ip --no-color` encodes direct IP fallback
+	out.Reset()
+	errOut.Reset()
+	if err := runQR([]string{"--url", ts.URL, "--ip", "--no-color"}, &out, &errOut); err != nil {
+		t.Fatalf("runQR --ip --no-color failed: %v", err)
+	}
+	ipGot := out.String()
+	if !strings.Contains(ipGot, "QR URL      https://192.168.0.129:8443") {
+		t.Fatalf("expected --ip to encode direct LAN IP in QR URL, got:\n%s", ipGot)
+	}
+	if !strings.Contains(ipGot, "Scan with your phone camera to connect") {
+		t.Fatalf("expected IP fallback subtitle on --ip card, got:\n%s", ipGot)
+	}
+	if err := runQR([]string{"--ip", "--mdns"}, &out, &errOut); err == nil {
+		t.Fatal("expected runQR to reject conflicting --ip and --mdns")
 	}
 
 	// 3. Test `go-share status --url ... --qr --style invert`
@@ -534,7 +581,8 @@ func TestRenderConnectionCard80ColLongMDNSNoWrap(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := renderConnectionCardWithVerbose(&buf, "Go-Share Smart Connect", details.TrustURL+"?next=portal", details, qr.TerminalCompact, true, false); err != nil {
+	mdnsTrust := deriveMDNSTrustURL(details.MDNSURL, details.TrustURL)
+	if err := renderConnectionCardWithVerbose(&buf, "Go-Share Smart Connect", mdnsTrust+"?next=portal", details, qr.TerminalCompact, true, false); err != nil {
 		t.Fatalf("renderConnectionCardWithVerbose: %v", err)
 	}
 	got := buf.String()
@@ -550,13 +598,13 @@ func TestRenderConnectionCard80ColLongMDNSNoWrap(t *testing.T) {
 			t.Fatalf("rendered 80-col TUI card line exceeds 78 visible cols (%d): %q", w, line)
 		}
 	}
-	if !strings.Contains(plain, "Scan with phone") || !strings.Contains(plain, "auto-upgrades to .local when supported") {
-		t.Fatalf("expected Smart Connect mDNS auto-upgrade subtitle in rendered card:\n%s", plain)
+	if !strings.Contains(plain, "Scan with phone") || !strings.Contains(plain, "IP fallback: go-share qr --ip") {
+		t.Fatalf("expected Smart Connect .local IP fallback subtitle in rendered card:\n%s", plain)
 	}
 }
 
 func TestSmartConnectSubtitleAndRedirectMDNSWiring(t *testing.T) {
-	// 1. Smart Connect with mDNS shows concise auto-upgrade subtitle while preserving side-by-side layout on 110 cols.
+	// 1. Default Smart Connect with mDNS encodes .local /trust?next=portal with IP fallback listed cleanly underneath.
 	t.Setenv("COLUMNS", "110")
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("TERM", "xterm-256color")
@@ -569,16 +617,25 @@ func TestSmartConnectSubtitleAndRedirectMDNSWiring(t *testing.T) {
 		TLSMode:      "auto",
 	}
 	title, target, err := pickQRTargetURLWithOptions(details, false, false, false)
-	if err != nil || target != "http://192.168.0.129:8080/trust?next=portal" {
-		t.Fatalf("expected Smart Connect IP /trust default, got title=%q target=%q err=%v", title, target, err)
+	if err != nil || title != "Go-Share Smart Connect" || target != "http://goshare-studio.local:8080/trust?next=portal" {
+		t.Fatalf("expected Smart Connect .local /trust default, got title=%q target=%q err=%v", title, target, err)
 	}
 	var wide bytes.Buffer
 	if err := renderConnectionCardWithVerbose(&wide, title, target, details, qr.TerminalCompact, true, false); err != nil {
 		t.Fatalf("renderConnectionCardWithVerbose: %v", err)
 	}
 	widePlain := termui.StripANSI(wide.String())
-	if !strings.Contains(widePlain, "Scan with phone · auto-upgrades to .local when supported") {
-		t.Fatalf("expected concise Smart Connect .local auto-upgrade subtitle:\n%s", widePlain)
+	if !strings.Contains(widePlain, "Scan with phone · IP fallback: go-share qr --ip") {
+		t.Fatalf("expected concise Smart Connect .local IP fallback subtitle:\n%s", widePlain)
+	}
+	for _, want := range []string{
+		"http://goshare-studio.local:8080/trust?next=portal",
+		"https://192.168.0.129:8443",
+		"http://192.168.0.129:8080/trust",
+	} {
+		if !strings.Contains(widePlain, want) {
+			t.Fatalf("Smart Connect card missing %q:\n%s", want, widePlain)
+		}
 	}
 	// Verify side-by-side layout stayed intact (QR blocks appear on the same line as the title).
 	sideBySideFound := false
@@ -590,6 +647,27 @@ func TestSmartConnectSubtitleAndRedirectMDNSWiring(t *testing.T) {
 	}
 	if !sideBySideFound {
 		t.Fatalf("expected side-by-side layout to remain intact at 110 cols:\n%s", widePlain)
+	}
+
+	// 1b. --ip forces IP Smart Connect URL and uses the clean direct camera subtitle.
+	ipTitle, ipTarget, err := pickQRTargetURLWithMode(details, false, false, false, true)
+	if err != nil || ipTitle != "Go-Share Smart Connect" || ipTarget != "http://192.168.0.129:8080/trust?next=portal" {
+		t.Fatalf("expected Smart Connect --ip fallback, got title=%q target=%q err=%v", ipTitle, ipTarget, err)
+	}
+	var ipCard bytes.Buffer
+	if err := renderConnectionCardWithVerbose(&ipCard, ipTitle, ipTarget, details, qr.TerminalCompact, true, false); err != nil {
+		t.Fatalf("renderConnectionCardWithVerbose --ip: %v", err)
+	}
+	if !strings.Contains(termui.StripANSI(ipCard.String()), "Scan with your phone camera to connect") {
+		t.Fatalf("expected IP Smart Connect subtitle:\n%s", termui.StripANSI(ipCard.String()))
+	}
+
+	// 1c. When mDNS is absent, default Smart Connect automatically falls back to IP.
+	noMDNS := details
+	noMDNS.MDNSURL = ""
+	_, fbTarget, err := pickQRTargetURLWithOptions(noMDNS, false, false, false)
+	if err != nil || fbTarget != "http://192.168.0.129:8080/trust?next=portal" {
+		t.Fatalf("expected IP fallback when mDNS unavailable, got target=%q err=%v", fbTarget, err)
 	}
 
 	// 2. --mdns continues to encode the direct .local portal URL cleanly.
