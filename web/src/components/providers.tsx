@@ -24,7 +24,12 @@ import {
   TokenPair,
   User,
 } from "@/lib/api";
-import { filterAndSortOtherDevices, parseDeviceEventPayload } from "@/lib/devices";
+import { resolveClientDeviceIdentity } from "@/lib/device-identity";
+import {
+  filterAndSortOtherDevices,
+  getDeviceDisplayMeta,
+  parseDeviceEventPayload,
+} from "@/lib/devices";
 import { formatFolderDisplay } from "@/lib/folder-labels";
 import { friendlyErrorMessage } from "@/lib/friendly-error";
 import { downloadBlobSafely, isSafeHTTPURL, isSafeRelativePath, safeCopyText } from "@/lib/preview";
@@ -118,6 +123,7 @@ export interface DevicesContextValue {
   otherDevices: ConnectedDevice[];
   selfDeviceId: string;
   refreshConnectedDevices: () => Promise<void>;
+  patchConnectedDevice: (device: ConnectedDevice) => void;
   lastDeviceConnected: { device_id?: string; device_name?: string; platform?: string; at: number } | null;
 }
 
@@ -861,6 +867,25 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const patchConnectedDevice = React.useCallback((device: ConnectedDevice) => {
+    const dId = device.device_id || device.id || "";
+    if (!dId) return;
+    setConnectedDevices((prev) => {
+      const idx = prev.findIndex((d) => (d.device_id || d.id) === dId);
+      if (idx === -1) return [...prev, { ...device, device_id: dId }];
+      const next = prev.slice();
+      next[idx] = {
+        ...prev[idx],
+        ...device,
+        device_id: dId,
+        device_model: device.device_model || prev[idx].device_model,
+        ip: device.ip || prev[idx].ip,
+        connected_at: device.connected_at || prev[idx].connected_at,
+      };
+      return next;
+    });
+  }, []);
+
   // Fetch public self node identity immediately (skip on /quick, /s/*, and unauthenticated guest /drop to avoid 404 noise on --wan=guest-funnel)
   React.useEffect(() => {
     if (typeof window !== "undefined") {
@@ -924,12 +949,14 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
           } catch {
             // ignore
           }
-          const dev = getOrCreateClientDeviceInfo();
+          const dev = await resolveClientDeviceIdentity(250);
+          if (!active) return;
           try {
             const res = await api.claimMobileQR({
               token: claimToken,
               device_id: dev.deviceId,
               device_name: dev.deviceName,
+              device_model: dev.deviceModel,
               platform: dev.platform,
             });
             if (!active) return;
@@ -1092,9 +1119,23 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         } else if (parsedDev) {
           setConnectedDevices((prev) => {
             const idx = prev.findIndex((d) => (d.device_id || d.id) === parsedDev.device_id);
-            if (idx === -1) return [...prev, parsedDev];
+            if (idx === -1) {
+              return [
+                ...prev,
+                {
+                  ...parsedDev,
+                  connected_at: parsedDev.connected_at || new Date().toISOString(),
+                },
+              ];
+            }
             const next = prev.slice();
-            next[idx] = { ...prev[idx], ...parsedDev };
+            next[idx] = {
+              ...prev[idx],
+              ...parsedDev,
+              device_model: parsedDev.device_model || prev[idx].device_model,
+              ip: parsedDev.ip || prev[idx].ip,
+              connected_at: parsedDev.connected_at || prev[idx].connected_at,
+            };
             return next;
           });
         }
@@ -1103,7 +1144,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
 
         if (msg.type === "device.connected") {
           const dId = parsedDev?.device_id;
-          const dName = parsedDev?.device_name || "Device";
+          const dName = parsedDev ? getDeviceDisplayMeta(parsedDev).title : "Device";
           const dPlat = parsedDev?.platform || "web";
           const myId = typeof window !== "undefined" ? getOrCreateClientDeviceInfo().deviceId : "";
           setLastDeviceConnected({ device_id: dId, device_name: dName, platform: dPlat, at: Date.now() });
@@ -1695,9 +1736,10 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
       otherDevices,
       selfDeviceId,
       refreshConnectedDevices,
+      patchConnectedDevice,
       lastDeviceConnected,
     }),
-    [connectedDevices, otherDevices, selfDeviceId, refreshConnectedDevices, lastDeviceConnected]
+    [connectedDevices, otherDevices, selfDeviceId, refreshConnectedDevices, patchConnectedDevice, lastDeviceConnected]
   );
 
   const meshValue = React.useMemo<MeshContextValue>(

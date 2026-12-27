@@ -1,5 +1,10 @@
 "use client";
 
+import {
+  ClientDeviceIdentity,
+  getCachedClientDeviceIdentity,
+  resolveClientDeviceIdentity,
+} from "./device-identity";
 import { translateAPIError } from "./friendly-error";
 
 export interface User {
@@ -50,6 +55,7 @@ export interface ConnectedDevice {
   id?: string;
   device_id: string;
   device_name: string;
+  device_model?: string;
   platform: string;
   ip?: string;
   user_agent?: string;
@@ -65,6 +71,7 @@ export interface NearbyDevice {
   id: string;
   kind: "mesh_node" | "client_device" | "localsend_device";
   name: string;
+  device_model?: string;
   platform?: string;
   os?: string;
   paired?: boolean;
@@ -479,87 +486,11 @@ const LEGACY_ACCESS_TOKEN_KEY = "goshare_access_token";
 const LEGACY_REFRESH_TOKEN_KEY = "goshare_refresh_token";
 const LEGACY_SESSION_TOKEN_KEY = "goshare_token";
 const LOGOUT_SYNC_KEY = "goshare_logout_at";
-const CLIENT_DEVICE_ID_KEY = "goshare_device_id";
-let memoryClientDeviceId = "";
 
-export interface ClientDeviceInfo {
-  deviceId: string;
-  deviceName: string;
-  platform: string;
-}
-
-function generateUUID(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  const bytes = new Uint8Array(16);
-  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
-  }
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
+export type ClientDeviceInfo = ClientDeviceIdentity;
 
 export function getOrCreateClientDeviceInfo(): ClientDeviceInfo {
-  if (typeof window === "undefined") {
-    return { deviceId: "web-ssr", deviceName: "Browser", platform: "web" };
-  }
-  let deviceId = memoryClientDeviceId;
-  try {
-    const stored = localStorage.getItem(CLIENT_DEVICE_ID_KEY) || "";
-    if (stored) {
-      deviceId = stored;
-    } else {
-      if (!deviceId) {
-        deviceId = generateUUID();
-      }
-      localStorage.setItem(CLIENT_DEVICE_ID_KEY, deviceId);
-    }
-  } catch {
-    if (!deviceId) {
-      deviceId = generateUUID();
-    }
-  }
-  memoryClientDeviceId = deviceId;
-
-  const ua = navigator.userAgent || "";
-  let platform = "web";
-  let deviceLabel = "Browser";
-  if (/iPhone/i.test(ua)) {
-    platform = "ios";
-    deviceLabel = "iPhone";
-  } else if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1)) {
-    platform = "ios";
-    deviceLabel = "iPad";
-  } else if (/Android/i.test(ua)) {
-    platform = "android";
-    deviceLabel = "Android";
-  } else if (/Macintosh|Mac OS X/i.test(ua)) {
-    platform = "macos";
-    deviceLabel = "Mac";
-  } else if (/Windows/i.test(ua)) {
-    platform = "windows";
-    deviceLabel = "Windows";
-  } else if (/Linux/i.test(ua)) {
-    platform = "linux";
-    deviceLabel = "Linux";
-  }
-
-  let browser = "Browser";
-  if (/Edg\//i.test(ua)) browser = "Edge";
-  else if (/FxiOS|Firefox/i.test(ua)) browser = "Firefox";
-  else if (/CriOS|Chrome/i.test(ua)) browser = "Chrome";
-  else if (/Safari/i.test(ua)) browser = "Safari";
-
-  return {
-    deviceId,
-    deviceName: `${deviceLabel} · ${browser}`,
-    platform,
-  };
+  return getCachedClientDeviceIdentity();
 }
 
 function normalizeAuthResult(raw: Record<string, unknown>): AuthResult {
@@ -891,15 +822,24 @@ export const api = {
     }),
   claimMobileQR: async (payload: {
     token: string;
-    device_id: string;
-    device_name: string;
-    platform: string;
+    device_id?: string;
+    device_name?: string;
+    device_model?: string;
+    platform?: string;
   }): Promise<AuthResult & { device_id?: string }> => {
+    const identity = await resolveClientDeviceIdentity(250);
+    const body = {
+      token: payload.token,
+      device_id: payload.device_id || identity.deviceId,
+      device_name: payload.device_name || identity.deviceName,
+      device_model: payload.device_model ?? identity.deviceModel,
+      platform: payload.platform || identity.platform,
+    };
     const resp = await fetch("/api/v1/auth/mobile-claim", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json", "X-GoShare-Client": "web" },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(body),
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
@@ -907,7 +847,7 @@ export const api = {
     }
     return {
       ...normalizeAuthResult(data),
-      device_id: typeof data.device_id === "string" ? data.device_id : payload.device_id,
+      device_id: typeof data.device_id === "string" ? data.device_id : body.device_id,
     };
   },
   cancelMobileQR: (handoffId: string) =>
@@ -916,6 +856,12 @@ export const api = {
     apiJSON<{ devices?: ConnectedDevice[]; items?: ConnectedDevice[] }>("/api/v1/devices", { signal }).then(
       (res) => res.devices || res.items || []
     ),
+  renameDevice: (deviceId: string, deviceName: string) =>
+    apiJSON<ConnectedDevice>(`/api/v1/devices/${encodeURIComponent(deviceId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_name: deviceName }),
+    }),
   disconnectDevice: (deviceId: string) =>
     apiJSON<void>(`/api/v1/devices/${encodeURIComponent(deviceId)}`, { method: "DELETE" }),
   beamFileToDevice: (deviceId: string, fileId: string) =>

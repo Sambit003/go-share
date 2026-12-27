@@ -3,10 +3,10 @@
 import * as React from "react";
 import {
   getAccessToken,
-  getOrCreateClientDeviceInfo,
   isAccessTokenExpiringSoon,
   refreshAccessToken,
 } from "@/lib/api";
+import { resolveClientDeviceIdentity } from "@/lib/device-identity";
 
 export type SSEStatus = "disconnected" | "connecting" | "connected";
 
@@ -109,12 +109,16 @@ export function useEventStream(
           return;
         }
 
-        const dev = getOrCreateClientDeviceInfo();
+        const dev = await resolveClientDeviceIdentity(250);
+        if (closed || gen !== myGen) return;
         const qs = new URLSearchParams({
           device_id: dev.deviceId,
           device_name: dev.deviceName,
           platform: dev.platform,
         });
+        if (dev.deviceModel) {
+          qs.set("device_model", dev.deviceModel);
+        }
         // Authenticate cleanly via the HttpOnly goshare_access cookie (never place JWTs in query strings).
         const source = new EventSource(`/api/v1/events?${qs.toString()}`, {
           withCredentials: true,
