@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	_ "image/gif"
 	_ "image/jpeg"
 	"image/png"
 	"strings"
@@ -321,6 +322,16 @@ func (a *windowsAdapter) Write(ctx context.Context, p Payload) error {
 }
 
 func normalizeImageForWindows(raw []byte) (pngBytes []byte, dibBytes []byte, err error) {
+	if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(raw)); cfgErr == nil {
+		if cfg.Width <= 0 || cfg.Height <= 0 ||
+			cfg.Width > clipboard.MaxImageDimension || cfg.Height > clipboard.MaxImageDimension ||
+			int64(cfg.Width)*int64(cfg.Height) > clipboard.MaxImagePixels {
+			return nil, nil, fmt.Errorf("clipboard image dimensions %dx%d exceed safe decode limit", cfg.Width, cfg.Height)
+		}
+	}
+	if err := clipboard.ValidateImageDimensions(raw); err != nil {
+		return nil, nil, err
+	}
 	img, format, decErr := image.Decode(bytes.NewReader(raw))
 	if decErr != nil {
 		// If WebP or undecodable by stdlib image, still allow raw PNG if magic matches.
@@ -364,8 +375,8 @@ func dibToPNG(dib []byte) ([]byte, error) {
 	if topDown {
 		height = -height
 	}
-	if height > 8192 {
-		return nil, errors.New("DIB height too large")
+	if height > clipboard.MaxImageDimension || int64(width)*int64(height) > clipboard.MaxImagePixels {
+		return nil, errors.New("DIB dimensions exceed safe decode limit")
 	}
 	if bpp != 24 && bpp != 32 {
 		return nil, fmt.Errorf("unsupported DIB bpp %d", bpp)
@@ -433,7 +444,7 @@ func dibToPNG(dib []byte) ([]byte, error) {
 func imageToDIB(img image.Image) []byte {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
-	if w <= 0 || h <= 0 {
+	if w <= 0 || h <= 0 || w > clipboard.MaxImageDimension || h > clipboard.MaxImageDimension || int64(w)*int64(h) > clipboard.MaxImagePixels {
 		return nil
 	}
 	rowStride := w * 4

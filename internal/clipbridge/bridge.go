@@ -124,10 +124,28 @@ func (b *Bridge) PersistPref(enabled bool, ownerID string) error {
 }
 
 // SetOwner sets or updates the active Go-Share owner user ID synced by an in-process bridge.
+// Binding or switching to a non-empty owner while unpaused marks the bridge for a clean reseed
+// so pre-signup or previous-owner clipboard contents are never broadcast retroactively.
 func (b *Bridge) SetOwner(ownerID string) {
 	b.mu.Lock()
-	b.ownerID = ownerID
+	changed := b.ownerID != ownerID
+	var shouldWake bool
+	if changed {
+		b.ownerID = ownerID
+		if ownerID != "" && !b.paused {
+			b.needsReseed = true
+			b.writeGen++
+			shouldWake = b.running
+		}
+	}
 	b.mu.Unlock()
+
+	if shouldWake {
+		b.wake()
+	}
+	if changed {
+		b.notifyStatusChange()
+	}
 }
 
 // OwnerID returns the currently bound owner user ID.
@@ -513,6 +531,19 @@ func (b *Bridge) pollOnce(ctx context.Context) bool {
 
 	if cb != nil {
 		if err := cb(ctx, *payload); err != nil {
+			if errors.Is(err, ErrUnbound) {
+				b.mu.Lock()
+				if b.writeGen == gen {
+					b.lastObservedHash = h
+				}
+				hadErr := b.lastError != ""
+				b.lastError = ""
+				b.mu.Unlock()
+				if hadErr {
+					b.notifyStatusChange()
+				}
+				return false
+			}
 			b.mu.Lock()
 			prevErr := b.lastError
 			b.lastError = err.Error()

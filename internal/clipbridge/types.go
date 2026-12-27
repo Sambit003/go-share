@@ -16,6 +16,11 @@ var ErrConcealed = errors.New("clipboard item marked concealed by password manag
 // ErrEmpty indicates the OS clipboard has no supported text or image content.
 var ErrEmpty = errors.New("clipboard is empty")
 
+// ErrUnbound indicates the in-process clipboard bridge does not yet have a bound Go-Share owner
+// (e.g., before first-admin signup), so observed clipboard changes should reseed dedup state
+// without recording outbound sync telemetry or errors.
+var ErrUnbound = errors.New("clipboard bridge has no bound owner")
+
 // ErrWatchUnsupported indicates an adapter does not support event-driven change notifications
 // and should use adaptive polling instead.
 var ErrWatchUnsupported = errors.New("event-driven clipboard watch is not supported")

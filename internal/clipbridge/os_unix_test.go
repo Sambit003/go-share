@@ -8,9 +8,11 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -592,5 +594,27 @@ func TestLinuxClipNoneReportsAvailableFalseAndXselReportsUnsafe(t *testing.T) {
 	safe, warn, _ := adapter.SafetyStatus()
 	if safe || warn == "" {
 		t.Fatalf("expected passwordSafe=false and warning for xsel, got safe=%v warn=%q", safe, warn)
+	}
+}
+
+func TestPrefStoreRejectsFIFO(t *testing.T) {
+	fifoPath := filepath.Join(t.TempDir(), SyncPrefFilename)
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Skipf("mkfifo unsupported in test filesystem: %v", err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, err := NewPrefStore(fifoPath).Load()
+		errCh <- err
+	}()
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected Load to reject FIFO non-regular file")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("PrefStore.Load blocked opening FIFO instead of checking IsRegular via Lstat")
 	}
 }

@@ -260,7 +260,7 @@ func (h *clipboardHandler) attachBridge(b *clipbridge.Bridge) {
 	b.SetOnLocal(func(_ context.Context, p clipbridge.Payload) error {
 		ownerID := b.OwnerID()
 		if ownerID == "" || h.store == nil {
-			return nil
+			return clipbridge.ErrUnbound
 		}
 		originID := h.selfNodeID()
 		originDev := h.selfNodeName()
@@ -666,6 +666,17 @@ func (h *clipboardHandler) delete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func maskBridgeStatusForCaller(st clipbridge.Status, callerID string) clipbridge.Status {
+	// Do not leak another user's owner_id; show bound status relative to caller.
+	if st.OwnerID != "" && st.OwnerID != callerID {
+		st.OwnerID = ""
+		st.Bound = false
+		st.Paused = true
+		st.Enabled = false
+	}
+	return st
+}
+
 func (h *clipboardHandler) bridgeStatus(w http.ResponseWriter, r *http.Request) {
 	if UserRoleFromContext(r.Context()) != domain.RoleAdmin {
 		writeJSON(w, http.StatusOK, clipbridge.Status{Available: false, Running: false, Paused: true, Enabled: false, Bound: false})
@@ -675,15 +686,8 @@ func (h *clipboardHandler) bridgeStatus(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, clipbridge.Status{Available: false, Running: false, Paused: true, Enabled: false, Bound: false})
 		return
 	}
-	st := h.bridge.Status()
 	ownerID := UserIDFromContext(r.Context())
-	// Do not leak another user's owner_id; show bound status relative to caller.
-	if st.OwnerID != "" && st.OwnerID != ownerID {
-		st.OwnerID = ""
-		st.Bound = false
-		st.Paused = true
-		st.Enabled = false
-	}
+	st := maskBridgeStatusForCaller(h.bridge.Status(), ownerID)
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -704,6 +708,7 @@ func (h *clipboardHandler) toggleBridge(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	ownerID := UserIDFromContext(r.Context())
+	prevOwner := h.bridge.OwnerID()
 	prevPaused := h.bridge.Status().Paused
 	if in.Enabled {
 		h.bridge.SetOwner(ownerID)
@@ -712,17 +717,21 @@ func (h *clipboardHandler) toggleBridge(w http.ResponseWriter, r *http.Request) 
 			h.logger.Warn("failed to persist clipboard sync preference", "error", err)
 		}
 	} else {
-		if h.bridge.OwnerID() == ownerID || h.bridge.OwnerID() == "" {
+		if prevOwner == ownerID || prevOwner == "" {
 			h.bridge.SetPaused(true)
 			if err := h.bridge.PersistPref(false, ownerID); err != nil && h.logger != nil {
 				h.logger.Warn("failed to persist clipboard sync preference", "error", err)
 			}
 		}
 	}
-	st := h.bridge.Status()
-	// Ensure WebUI receives a real-time bridge_updated event even when SetPaused was a no-op (e.g., owner bind).
-	if st.Paused == prevPaused {
+	rawSt := h.bridge.Status()
+	st := maskBridgeStatusForCaller(rawSt, ownerID)
+	// Ensure WebUI receives a real-time bridge_updated event even when neither SetOwner nor SetPaused fired one.
+	if rawSt.Paused == prevPaused && rawSt.OwnerID == prevOwner {
 		h.publishBridgeStatus(ownerID, st)
+	}
+	if prevOwner != "" && prevOwner != rawSt.OwnerID {
+		h.publishBridgeStatus(prevOwner, maskBridgeStatusForCaller(rawSt, prevOwner))
 	}
 	writeJSON(w, http.StatusOK, st)
 }

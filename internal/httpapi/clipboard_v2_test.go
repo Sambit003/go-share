@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"hash/crc32"
 	"io"
 	"log/slog"
 	"net/http"
@@ -604,4 +606,190 @@ func mustLocalStorage(t *testing.T, dir string) *storage.LocalStorage {
 		t.Fatalf("NewLocalStorage: %v", err)
 	}
 	return st
+}
+
+func TestClipboardPreSignupNoPhantomSyncAndMultiAdminToggleMasking(t *testing.T) {
+	mem := memory.NewStore()
+	localStore, err := storage.NewLocalStorage(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	tokens, err := auth.NewTokenManager([]byte("0123456789abcdef0123456789abcdef"), "go-share-test", time.Hour, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	authSvc := service.NewAuthService(mem.Users(), crypto.NewPasswordHasher(1000), tokens)
+	authSvc.SetRegistrationMode(service.RegistrationModeOpen)
+	clipStore, err := clipboard.NewStore()
+	if err != nil {
+		t.Fatalf("clipboard.NewStore: %v", err)
+	}
+	broker := events.NewBroker()
+
+	adapter := &mockOSAdapter{seq: 1}
+	adapter.setLocal("boot-host-text")
+	bridge := clipbridge.NewBridge(adapter, 15*time.Millisecond, nil)
+	bridge.SetPaused(false) // Default ON before first-admin signup (OwnerID == "")
+
+	handler := httpapi.NewHandler(httpapi.Dependencies{
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Tokens:          tokens,
+		AuthService:     authSvc,
+		FileService:     service.NewFileService(mem.Files(), mem.Shares(), localStore, nil),
+		DBHealth:        mem,
+		Storage:         localStore,
+		MaxUploadBytes:  10 << 20,
+		AllowedCIDRs:    lan.DefaultPrivateCIDRs(),
+		EventBroker:     broker,
+		Clipboard:       clipStore,
+		ClipboardBridge: bridge,
+	})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	bridgeCtx, bridgeCancel := context.WithCancel(t.Context())
+	bridgeDone := make(chan error, 1)
+	go func() { bridgeDone <- bridge.Run(bridgeCtx) }()
+	defer func() {
+		bridgeCancel()
+		<-bridgeDone
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	// 1. Copy on host OS BEFORE first admin signs up: zero phantom SyncedOut / LastDirection / LastError.
+	adapter.setLocal("pre-signup-host-secret")
+	time.Sleep(60 * time.Millisecond)
+	preSt := bridge.Status()
+	if preSt.SyncedOut != 0 || preSt.PushedCount != 0 || preSt.LastDirection != "" || preSt.LastError != "" || preSt.Bound {
+		t.Fatalf("expected zero phantom telemetry while unbound before signup, got %+v", preSt)
+	}
+
+	// 2. Copy immediately before first-admin HTTP registration (which calls h.clipBridge.SetOwner).
+	adapter.setLocal("copied-just-before-signup")
+	regBody, _ := json.Marshal(map[string]string{
+		"email":    "admin-a@lan.local",
+		"name":     "Admin A",
+		"password": "StrongPassword#123",
+	})
+	regResp, err := srv.Client().Post(srv.URL+"/api/v1/auth/register", "application/json", bytes.NewReader(regBody))
+	if err != nil {
+		t.Fatalf("POST register admin-a: %v", err)
+	}
+	var adminAReg struct {
+		User struct {
+			ID string `json:"id"`
+		} `json:"user"`
+		Tokens struct {
+			AccessToken string `json:"access_token"`
+		} `json:"tokens"`
+	}
+	if err := json.NewDecoder(regResp.Body).Decode(&adminAReg); err != nil {
+		t.Fatalf("decode admin-a register: %v", err)
+	}
+	regResp.Body.Close()
+	if regResp.StatusCode != http.StatusCreated || adminAReg.User.ID == "" {
+		t.Fatalf("expected 201 admin-a signup, got status=%d body=%+v", regResp.StatusCode, adminAReg)
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	// Pre-signup copies must NOT appear in Admin A's clipboard store!
+	items, err := clipStore.List(adminAReg.User.ID)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("pre-signup clipboard leaked into Admin A history: items=%+v err=%v", items, err)
+	}
+
+	// 3. Post-signup copy syncs into Admin A's clipboard store cleanly.
+	adapter.setLocal("post-signup-hello")
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		items, _ = clipStore.List(adminAReg.User.ID)
+		if len(items) == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(items) != 1 || items[0].Text != "post-signup-hello" {
+		t.Fatalf("expected post-signup copy synced to Admin A, got %+v", items)
+	}
+
+	// 4. Create a second RoleAdmin user to verify caller-relative masking in bridgeStatus & toggleBridge.
+	adminBID, err := domain.NewUUID()
+	if err != nil {
+		t.Fatalf("NewUUID admin-b: %v", err)
+	}
+	if err := mem.Users().Create(t.Context(), &domain.User{
+		ID:           adminBID,
+		Email:        "admin-b@lan.local",
+		Name:         "Admin B",
+		PasswordHash: "h",
+		Role:         domain.RoleAdmin,
+		CreatedAt:    time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("create admin-b: %v", err)
+	}
+	adminBPair, err := tokens.IssuePair(adminBID, "admin-b@lan.local", domain.RoleAdmin)
+	if err != nil {
+		t.Fatalf("IssuePair admin-b: %v", err)
+	}
+
+	// Admin B sending {"enabled": false} while Admin A owns the bridge must return caller-masked status
+	// (bound=false, enabled=false, paused=true, no owner_id leak) and leave Admin A's bridge active!
+	toggleBReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/clipboard/bridge", bytes.NewReader([]byte(`{"enabled":false}`)))
+	toggleBReq.Header.Set("Content-Type", "application/json")
+	toggleBReq.Header.Set("Authorization", "Bearer "+adminBPair.AccessToken)
+	toggleBResp, err := srv.Client().Do(toggleBReq)
+	if err != nil {
+		t.Fatalf("Admin B POST bridge false: %v", err)
+	}
+	var toggleBSt map[string]any
+	_ = json.NewDecoder(toggleBResp.Body).Decode(&toggleBSt)
+	toggleBResp.Body.Close()
+	if toggleBResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on Admin B toggle false, got %d", toggleBResp.StatusCode)
+	}
+	if toggleBSt["bound"] != false || toggleBSt["enabled"] != false || toggleBSt["paused"] != true {
+		t.Fatalf("expected caller-masked status for non-owner Admin B on toggleBridge(false), got %v", toggleBSt)
+	}
+	if ownerField, exists := toggleBSt["owner_id"]; exists && ownerField != "" {
+		t.Fatalf("toggleBridge(false) leaked Admin A owner_id to Admin B: %v", toggleBSt)
+	}
+	if liveSt := bridge.Status(); liveSt.Paused || liveSt.OwnerID != adminAReg.User.ID {
+		t.Fatalf("Admin B toggle(false) unexpectedly altered Admin A's active bridge: %+v", liveSt)
+	}
+
+	// 5. POST /api/v1/clipboard/image rejects a 10000x10000 PNG decompression bomb at API ingress with 400.
+	var bomb bytes.Buffer
+	bomb.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	writePNGChunk := func(typ string, data []byte) {
+		var l [4]byte
+		binary.BigEndian.PutUint32(l[:], uint32(len(data)))
+		bomb.Write(l[:])
+		bomb.WriteString(typ)
+		bomb.Write(data)
+		c := crc32.NewIEEE()
+		c.Write([]byte(typ))
+		c.Write(data)
+		var cb [4]byte
+		binary.BigEndian.PutUint32(cb[:], c.Sum32())
+		bomb.Write(cb[:])
+	}
+	var ihdr [13]byte
+	binary.BigEndian.PutUint32(ihdr[0:4], 10000)
+	binary.BigEndian.PutUint32(ihdr[4:8], 10000)
+	ihdr[8] = 8
+	ihdr[9] = 6
+	writePNGChunk("IHDR", ihdr[:])
+	writePNGChunk("IEND", nil)
+
+	bombReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/clipboard/image", bytes.NewReader(bomb.Bytes()))
+	bombReq.Header.Set("Content-Type", "image/png")
+	bombReq.Header.Set("Authorization", "Bearer "+adminAReg.Tokens.AccessToken)
+	bombResp, err := srv.Client().Do(bombReq)
+	if err != nil {
+		t.Fatalf("POST bomb PNG: %v", err)
+	}
+	bombResp.Body.Close()
+	if bombResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for 10000x10000 PNG bomb at API ingress, got %d", bombResp.StatusCode)
+	}
 }

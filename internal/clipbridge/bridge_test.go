@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -547,5 +548,159 @@ func TestPrefStoreAtomic0600AndSymlinkSafe(t *testing.T) {
 		if err := symStore.Save(SyncPref{Enabled: true}); err == nil {
 			t.Fatal("expected Save to reject symlink target")
 		}
+	}
+}
+
+func TestBridgeUnboundNoPhantomTelemetryAndSetOwnerReseeds(t *testing.T) {
+	adapter := newFakeAdapter(1, &Payload{Kind: clipboard.KindText, Text: "boot-seed"})
+
+	type syncedItem struct {
+		ownerID string
+		text    string
+	}
+	var (
+		mu       sync.Mutex
+		outbound []syncedItem
+		statuses []Status
+		bridge   *Bridge
+	)
+	bridge = NewBridge(adapter, 15*time.Millisecond, func(_ context.Context, p Payload) error {
+		owner := bridge.OwnerID()
+		if owner == "" {
+			return ErrUnbound
+		}
+		mu.Lock()
+		outbound = append(outbound, syncedItem{ownerID: owner, text: p.Text})
+		mu.Unlock()
+		return nil
+	})
+	bridge.SetOnStatusChange(func(st Status) {
+		mu.Lock()
+		statuses = append(statuses, st)
+		mu.Unlock()
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- bridge.Run(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	// 1. Copy while unbound (before first-admin signup): must reseed without phantom syncedOut, pushed direction, or LastError!
+	adapter.setLocal(&Payload{Kind: clipboard.KindText, Text: "copied-before-signup"}, false)
+	time.Sleep(60 * time.Millisecond)
+
+	st := bridge.Status()
+	if st.SyncedOut != 0 || st.PushedCount != 0 || st.LastDirection != "" || st.LastError != "" || st.Bound {
+		t.Fatalf("expected clean unbound telemetry with 0 phantom pushes, got %+v", st)
+	}
+
+	// 2. Copy immediately before SetOwner("admin-1") (within poll interval): SetOwner must reseed and emit status notification!
+	adapter.setLocal(&Payload{Kind: clipboard.KindText, Text: "copied-just-before-bind"}, false)
+	bridge.SetOwner("admin-1")
+	time.Sleep(60 * time.Millisecond)
+
+	mu.Lock()
+	gotOutbound := len(outbound)
+	var sawAdmin1Bind bool
+	for _, s := range statuses {
+		if s.Bound && s.OwnerID == "admin-1" {
+			sawAdmin1Bind = true
+			break
+		}
+	}
+	mu.Unlock()
+	if !sawAdmin1Bind {
+		t.Fatal("expected SetOwner to invoke onStatusChange with Bound=true OwnerID=admin-1")
+	}
+	if gotOutbound != 0 {
+		t.Fatalf("pre-bind clipboard leaked after SetOwner: %+v", outbound)
+	}
+
+	// 3. Post-signup copy syncs normally to admin-1.
+	adapter.setLocal(&Payload{Kind: clipboard.KindText, Text: "admin-1-post-bind"}, false)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(outbound)
+		mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 4. Unpolled copy right before switching ownership to admin-2 must NOT leak to admin-2!
+	adapter.setLocal(&Payload{Kind: clipboard.KindText, Text: "admin-1-unpolled-secret"}, false)
+	bridge.SetOwner("admin-2")
+	time.Sleep(60 * time.Millisecond)
+
+	mu.Lock()
+	for _, item := range outbound {
+		if item.ownerID == "admin-2" {
+			mu.Unlock()
+			t.Fatalf("admin-1 clipboard leaked to admin-2 on owner switch: %+v", outbound)
+		}
+	}
+	mu.Unlock()
+
+	// 5. Subsequent copy while bound to admin-2 syncs to admin-2.
+	adapter.setLocal(&Payload{Kind: clipboard.KindText, Text: "admin-2-fresh-copy"}, false)
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(outbound)
+		mu.Unlock()
+		if n == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(outbound) != 2 || outbound[0].ownerID != "admin-1" || outbound[1].ownerID != "admin-2" || outbound[1].text != "admin-2-fresh-copy" {
+		t.Fatalf("unexpected outbound sequence across owner switch: %+v", outbound)
+	}
+}
+
+func TestPrefStoreRejectsNonRegularAndOversizedFiles(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Directory at pref path is rejected as non-regular on both Load and Save.
+	dirPref := filepath.Join(dir, "dir-pref.json")
+	if err := os.Mkdir(dirPref, 0o700); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	dirStore := NewPrefStore(dirPref)
+	if _, _, err := dirStore.Load(); err == nil {
+		t.Fatal("expected Load to reject directory path")
+	}
+	if err := dirStore.Save(SyncPref{Enabled: true}); err == nil {
+		t.Fatal("expected Save to reject directory path")
+	}
+
+	// 2. Oversized regular file (> 64 KiB) is rejected by Load without unbounded read.
+	hugePref := filepath.Join(dir, "huge-pref.json")
+	paddedJSON := `{"enabled":true,"owner_id":"admin-1"}` + strings.Repeat(" ", maxSyncPrefBytes) + "\n"
+	if err := os.WriteFile(hugePref, []byte(paddedJSON), 0o600); err != nil {
+		t.Fatalf("WriteFile hugePref: %v", err)
+	}
+	if _, _, err := NewPrefStore(hugePref).Load(); err == nil {
+		t.Fatal("expected Load to reject >64 KiB pref file")
+	}
+
+	// 3. Valid regular file within 64 KiB limit loads cleanly.
+	exactPref := filepath.Join(dir, "exact-pref.json")
+	exactBody := `{"enabled":false,"owner_id":"admin-ok"}`
+	exactBody += strings.Repeat(" ", maxSyncPrefBytes-len(exactBody))
+	if err := os.WriteFile(exactPref, []byte(exactBody), 0o600); err != nil {
+		t.Fatalf("WriteFile exactPref: %v", err)
+	}
+	loaded, found, err := NewPrefStore(exactPref).Load()
+	if err != nil || !found || loaded.Enabled != false || loaded.OwnerID != "admin-ok" {
+		t.Fatalf("expected valid <=64 KiB pref loaded, got pref=%+v found=%v err=%v", loaded, found, err)
 	}
 }

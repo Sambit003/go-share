@@ -2,7 +2,13 @@ package clipboard
 
 import (
 	"bytes"
+	"compress/zlib"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -271,5 +277,168 @@ func TestClipboardStoreCanonicalizesCRLFAndAdvancesSeqOnPromotion(t *testing.T) 
 	items, err := st.List("u1")
 	if err != nil || len(items) != 2 || items[0].ID != s1.ID {
 		t.Fatalf("expected 2 items with promoted alpha at index 0, got %+v (err=%v)", items, err)
+	}
+}
+
+func buildValidCompressedBombPNG(t *testing.T, width, height uint32) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	out.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+
+	writeChunk := func(typ string, payload []byte) {
+		var lenBuf [4]byte
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(payload)))
+		out.Write(lenBuf[:])
+		out.WriteString(typ)
+		out.Write(payload)
+		crc := crc32.NewIEEE()
+		crc.Write([]byte(typ))
+		crc.Write(payload)
+		var crcBuf [4]byte
+		binary.BigEndian.PutUint32(crcBuf[:], crc.Sum32())
+		out.Write(crcBuf[:])
+	}
+
+	// 1-bit grayscale IHDR (valid spec-compliant PNG that png.Decode expands to width*height Gray pixels).
+	var ihdr [13]byte
+	binary.BigEndian.PutUint32(ihdr[0:4], width)
+	binary.BigEndian.PutUint32(ihdr[4:8], height)
+	ihdr[8] = 1 // bit depth = 1
+	ihdr[9] = 0 // color type = grayscale
+	writeChunk("IHDR", ihdr[:])
+
+	var idat bytes.Buffer
+	zw, err := zlib.NewWriterLevel(&idat, zlib.BestSpeed)
+	if err != nil {
+		t.Fatalf("zlib.NewWriterLevel: %v", err)
+	}
+	rowBytes := 1 + (int(width)+7)/8
+	totalZeroBytes := rowBytes * int(height)
+	var zeroChunk [4096]byte
+	for rem := totalZeroBytes; rem > 0; {
+		n := len(zeroChunk)
+		if rem < n {
+			n = rem
+		}
+		if _, err := zw.Write(zeroChunk[:n]); err != nil {
+			t.Fatalf("zlib write: %v", err)
+		}
+		rem -= n
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zlib close: %v", err)
+	}
+	writeChunk("IDAT", idat.Bytes())
+	writeChunk("IEND", nil)
+	return out.Bytes()
+}
+
+func buildHeaderOnlyPNG(width, height uint32) []byte {
+	var out bytes.Buffer
+	out.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	writeChunk := func(typ string, payload []byte) {
+		var lenBuf [4]byte
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(payload)))
+		out.Write(lenBuf[:])
+		out.WriteString(typ)
+		out.Write(payload)
+		crc := crc32.NewIEEE()
+		crc.Write([]byte(typ))
+		crc.Write(payload)
+		var crcBuf [4]byte
+		binary.BigEndian.PutUint32(crcBuf[:], crc.Sum32())
+		out.Write(crcBuf[:])
+	}
+	var ihdr [13]byte
+	binary.BigEndian.PutUint32(ihdr[0:4], width)
+	binary.BigEndian.PutUint32(ihdr[4:8], height)
+	ihdr[8] = 8
+	ihdr[9] = 6 // RGBA
+	writeChunk("IHDR", ihdr[:])
+	writeChunk("IEND", nil)
+	return out.Bytes()
+}
+
+func TestSetItemRejectsImageDecompressionBombs(t *testing.T) {
+	st, err := NewStore()
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	// 1. Construct a tiny (<20 KB) valid compressed 10000x10000 PNG with full IDAT stream.
+	bomb10k := buildValidCompressedBombPNG(t, 10000, 10000)
+	if len(bomb10k) > 64<<10 {
+		t.Fatalf("expected compressed 10000x10000 PNG < 64 KiB, got %d bytes", len(bomb10k))
+	}
+
+	runtime.GC()
+	var mBefore, mAfter runtime.MemStats
+	runtime.ReadMemStats(&mBefore)
+	if _, _, err := st.SetItem("u1", SetInput{Kind: KindImage, Data: bomb10k}); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected validation error for 10000x10000 PNG bomb, got %v", err)
+	}
+	runtime.ReadMemStats(&mAfter)
+	if allocDelta := mAfter.TotalAlloc - mBefore.TotalAlloc; allocDelta > 2<<20 {
+		t.Fatalf("unexpectedly large allocation rejecting 10000x10000 PNG bomb: %d bytes", allocDelta)
+	}
+
+	// 2. Reject 9000x9000 PNG header (> 8192 per side) and 8192x8192 PNG header (> 33,554,432 pixels).
+	for _, dims := range [][2]uint32{{9000, 9000}, {8192, 8192}, {0, 100}} {
+		hdr := buildHeaderOnlyPNG(dims[0], dims[1])
+		if _, _, err := st.SetItem("u1", SetInput{Kind: KindImage, Data: hdr}); !errors.Is(err, domain.ErrValidation) {
+			t.Fatalf("expected validation error for %dx%d PNG header, got %v", dims[0], dims[1], err)
+		}
+	}
+
+	// 3. Reject 9000x9000 JPEG SOF0+SOS header verified parseable by stdlib image.DecodeConfig.
+	jpegBomb := []byte{
+		0xff, 0xd8, // SOI
+		0xff, 0xc0, 0x00, 0x11, // SOF0, length 17
+		0x08,       // 8-bit precision
+		0x23, 0x28, // height = 9000
+		0x23, 0x28, // width  = 9000
+		0x03,             // 3 components
+		0x01, 0x11, 0x00, // Y
+		0x02, 0x11, 0x00, // Cb
+		0x03, 0x11, 0x00, // Cr
+		0xff, 0xda, 0x00, 0x0c, // SOS, length 12
+		0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00,
+		0xff, 0xd9, // EOI
+	}
+	if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(jpegBomb)); cfgErr != nil || cfg.Width != 9000 || cfg.Height != 9000 {
+		t.Fatalf("expected valid 9000x9000 JPEG config fixture, got cfg=%+v err=%v", cfg, cfgErr)
+	}
+	if _, _, err := st.SetItem("u1", SetInput{Kind: KindImage, Data: jpegBomb}); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected validation error for 9000x9000 JPEG bomb, got %v", err)
+	}
+
+	// 4. Reject 10000x10000 WebP VP8X header.
+	webpBomb := make([]byte, 30)
+	copy(webpBomb[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(webpBomb[4:8], 22)
+	copy(webpBomb[8:12], "WEBP")
+	copy(webpBomb[12:16], "VP8X")
+	binary.LittleEndian.PutUint32(webpBomb[16:20], 10)
+	wMinus1 := uint32(10000 - 1)
+	hMinus1 := uint32(10000 - 1)
+	webpBomb[24], webpBomb[25], webpBomb[26] = byte(wMinus1), byte(wMinus1>>8), byte(wMinus1>>16)
+	webpBomb[27], webpBomb[28], webpBomb[29] = byte(hMinus1), byte(hMinus1>>8), byte(hMinus1>>16)
+	if _, _, err := st.SetItem("u1", SetInput{Kind: KindImage, Data: webpBomb}); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected validation error for 10000x10000 WebP bomb, got %v", err)
+	}
+
+	// 5. Valid real 32x32 PNG and exact 8192x4096 (33,554,432 px) boundary succeed cleanly.
+	img := image.NewNRGBA(image.Rect(0, 0, 32, 32))
+	img.SetNRGBA(0, 0, color.NRGBA{R: 12, G: 34, B: 56, A: 255})
+	var validPNG bytes.Buffer
+	if err := png.Encode(&validPNG, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	if snip, _, err := st.SetItem("u1", SetInput{Kind: KindImage, Data: validPNG.Bytes()}); err != nil || snip == nil {
+		t.Fatalf("expected valid 32x32 PNG accepted, got snip=%+v err=%v", snip, err)
+	}
+	boundaryHdr := buildHeaderOnlyPNG(8192, 4096)
+	if snip, _, err := st.SetItem("u1", SetInput{Kind: KindImage, Data: boundaryHdr}); err != nil || snip == nil {
+		t.Fatalf("expected 8192x4096 boundary PNG accepted, got snip=%+v err=%v", snip, err)
 	}
 }

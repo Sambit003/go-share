@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,7 +15,10 @@ import (
 
 // SyncPrefFilename is persisted inside the node's state directory to preserve explicit
 // WebUI pause/resume preferences across restarts while allowing fresh installs to default ON.
-const SyncPrefFilename = "clipboard-sync-pref.json"
+const (
+	SyncPrefFilename = "clipboard-sync-pref.json"
+	maxSyncPrefBytes = 64 << 10 // 64 KiB cap matching loadOnboardingState
+)
 
 // SyncPref captures the administrator's persisted auto-sync preference.
 type SyncPref struct {
@@ -58,15 +62,33 @@ func (s *PrefStore) Load() (SyncPref, bool, error) {
 		}
 		return SyncPref{}, false, err
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return SyncPref{}, false, fmt.Errorf("refusing to read symlink clipboard sync pref %s", s.filePath)
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return SyncPref{}, false, fmt.Errorf("refusing to read non-regular clipboard sync pref %s", s.filePath)
 	}
-	raw, err := os.ReadFile(s.filePath)
+	if fi.Size() > maxSyncPrefBytes {
+		return SyncPref{}, false, fmt.Errorf("clipboard sync pref %s exceeds maximum size (%d bytes)", s.filePath, maxSyncPrefBytes)
+	}
+	f, err := os.Open(s.filePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return SyncPref{}, false, nil
 		}
 		return SyncPref{}, false, err
+	}
+	defer f.Close()
+	if openFI, statErr := f.Stat(); statErr != nil {
+		return SyncPref{}, false, statErr
+	} else if !openFI.Mode().IsRegular() {
+		return SyncPref{}, false, fmt.Errorf("refusing to read non-regular clipboard sync pref %s", s.filePath)
+	} else if openFI.Size() > maxSyncPrefBytes {
+		return SyncPref{}, false, fmt.Errorf("clipboard sync pref %s exceeds maximum size (%d bytes)", s.filePath, maxSyncPrefBytes)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxSyncPrefBytes+1))
+	if err != nil {
+		return SyncPref{}, false, err
+	}
+	if int64(len(raw)) > maxSyncPrefBytes {
+		return SyncPref{}, false, fmt.Errorf("clipboard sync pref %s exceeds maximum size (%d bytes)", s.filePath, maxSyncPrefBytes)
 	}
 	var pref SyncPref
 	if err := json.Unmarshal(raw, &pref); err != nil {
@@ -83,8 +105,8 @@ func (s *PrefStore) Save(pref SyncPref) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if fi, err := os.Lstat(s.filePath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to overwrite symlink clipboard sync pref %s", s.filePath)
+	if fi, err := os.Lstat(s.filePath); err == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular()) {
+		return fmt.Errorf("refusing to overwrite non-regular clipboard sync pref %s", s.filePath)
 	}
 
 	if pref.UpdatedAt.IsZero() {
