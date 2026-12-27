@@ -12,12 +12,13 @@ import (
 const (
 	dnsHeaderSize = 12
 
-	typeA    uint16 = 1
-	typePTR  uint16 = 12
-	typeTXT  uint16 = 16
-	typeAAAA uint16 = 28
-	typeSRV  uint16 = 33
-	typeANY  uint16 = 255
+	typeA     uint16 = 1
+	typePTR   uint16 = 12
+	typeTXT   uint16 = 16
+	typeAAAA  uint16 = 28
+	typeSRV   uint16 = 33
+	typeHTTPS uint16 = 65
+	typeANY   uint16 = 255
 
 	classIN        uint16 = 1
 	classTopBit    uint16 = 0x8000 // QU bit in questions, cache-flush bit in answers
