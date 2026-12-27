@@ -41,7 +41,7 @@ export function ConnectPhonePanel({
 
   const tlsAuto = setupStatus?.tls_mode === "auto" || (typeof window !== "undefined" && window.location.protocol === "https:");
   const [firstTimePhone, setFirstTimePhone] = React.useState<boolean>(tlsAuto);
-  const [qrMode, setQrMode] = React.useState<"smart" | "mdns">("smart");
+  const [qrAddressMode, setQrAddressMode] = React.useState<"mdns" | "ip">("mdns");
   const [handoff, setHandoff] = React.useState<MobileQRHandoff | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState("");
@@ -96,7 +96,7 @@ export function ConnectPhonePanel({
       cancelCurrent();
       setHandoff(null);
       setConnectedInfo(null);
-      setQrMode("smart");
+      setQrAddressMode("mdns");
       return;
     }
     void mintQR(tlsAuto, false);
@@ -139,22 +139,22 @@ export function ConnectPhonePanel({
     onConnectedRef.current?.(info);
   }, [active, lastDeviceConnected, selfDeviceId]);
 
-  const hasMdnsQR = Boolean(handoff?.mdns_qr_svg || handoff?.mdns_trust_qr_svg);
-  const useMdns = qrMode === "mdns" && hasMdnsQR;
-  const activeURL = useMdns
-    ? firstTimePhone && handoff?.mdns_trust_url
-      ? handoff.mdns_trust_url
-      : handoff?.mdns_url || handoff?.claim_url || ""
-    : firstTimePhone && handoff?.trust_claim_url
-    ? handoff.trust_claim_url
-    : handoff?.claim_url || "";
-  const activeSVG = useMdns
-    ? firstTimePhone && handoff?.mdns_trust_qr_svg
-      ? handoff.mdns_trust_qr_svg
-      : handoff?.mdns_qr_svg || ""
-    : firstTimePhone && handoff?.trust_qr_svg
-    ? handoff.trust_qr_svg
-    : handoff?.qr_svg || "";
+  const ipPair =
+    firstTimePhone && handoff?.trust_claim_url && handoff?.trust_qr_svg
+      ? { url: handoff.trust_claim_url, svg: handoff.trust_qr_svg }
+      : { url: handoff?.claim_url || "", svg: handoff?.qr_svg || "" };
+  const mdnsPair = firstTimePhone
+    ? handoff?.mdns_trust_url && handoff?.mdns_trust_qr_svg
+      ? { url: handoff.mdns_trust_url, svg: handoff.mdns_trust_qr_svg }
+      : null
+    : handoff?.mdns_url && handoff?.mdns_qr_svg
+    ? { url: handoff.mdns_url, svg: handoff.mdns_qr_svg }
+    : null;
+  const hasMdnsQR = Boolean(mdnsPair);
+  const useMdns = qrAddressMode === "mdns" && hasMdnsQR;
+  const activePair = useMdns && mdnsPair ? mdnsPair : ipPair;
+  const activeURL = activePair.url;
+  const activeSVG = activePair.svg;
   const qrSrc = React.useMemo(
     () => (activeSVG ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(activeSVG)}` : ""),
     [activeSVG]
@@ -298,31 +298,45 @@ export function ConnectPhonePanel({
         {!error && !expired && handoff && (
           <div className="w-full space-y-2">
             {hasMdnsQR && (
-              <div className="mx-auto grid w-full max-w-[304px] grid-cols-2 rounded-lg border border-border/80 bg-secondary/40 p-0.5 text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => setQrMode("smart")}
-                  className={cn(
-                    "min-h-[38px] whitespace-nowrap rounded-md px-2 py-1 font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98] sm:min-h-[28px]",
-                    !useMdns
-                      ? "border border-border/80 bg-background text-foreground"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  Smart (recommended)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setQrMode("mdns")}
-                  className={cn(
-                    "min-h-[38px] whitespace-nowrap rounded-md px-2 py-1 font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98] sm:min-h-[28px]",
-                    useMdns
-                      ? "border border-border/80 bg-background text-foreground"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  Direct .local
-                </button>
+              <div className="space-y-1.5">
+                <div className="mx-auto grid w-full max-w-[356px] grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)] rounded-lg border border-border/80 bg-secondary/40 p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    aria-pressed={useMdns}
+                    onClick={() => setQrAddressMode("mdns")}
+                    className={cn(
+                      "min-h-[44px] rounded-md px-2 py-1 font-medium leading-tight transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98] sm:min-h-[30px]",
+                      useMdns
+                        ? "border border-border/80 bg-background text-foreground"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    Direct .local (recommended)
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={!useMdns}
+                    onClick={() => setQrAddressMode("ip")}
+                    className={cn(
+                      "min-h-[44px] rounded-md px-2 py-1 font-medium leading-tight transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98] sm:min-h-[30px]",
+                      !useMdns
+                        ? "border border-border/80 bg-background text-foreground"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    IP fallback
+                  </button>
+                </div>
+                <p className="flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 text-[11px] leading-relaxed text-muted-foreground">
+                  <span>{useMdns ? "Didn't open on your phone?" : "Using IP address fallback."}</span>
+                  <button
+                    type="button"
+                    onClick={() => setQrAddressMode(useMdns ? "ip" : "mdns")}
+                    className="inline-flex min-h-[44px] items-center rounded-sm px-1 font-medium text-foreground underline decoration-border underline-offset-4 transition-[color,text-decoration-color] duration-150 ease-out-quint hover:text-signal-ink hover:decoration-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-0 sm:px-0.5"
+                  >
+                    {useMdns ? "Switch to IP address" : "Switch back to .local"}
+                  </button>
+                </p>
               </div>
             )}
             <div className="flex items-center justify-center gap-1.5 font-mono text-xs text-muted-foreground">
