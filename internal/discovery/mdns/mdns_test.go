@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -191,9 +192,9 @@ func TestAdvertiserQueryBrowseUpdateAndGoodbye(t *testing.T) {
 
 func TestDecodeDNSMessageRejectsSpoofedRecordCounts(t *testing.T) {
 	cases := []struct {
-		name      string
-		fieldOff  int
-		fieldVal  uint16
+		name     string
+		fieldOff int
+		fieldVal uint16
 	}{
 		{name: "QDCOUNT=65535", fieldOff: 4, fieldVal: 65535},
 		{name: "ANCOUNT=65535", fieldOff: 6, fieldVal: 65535},
@@ -267,7 +268,7 @@ func TestSanitizeInstanceLabelUTF8Safe(t *testing.T) {
 		{"ascii-long", strings.Repeat("a", 80)},
 		{"dots-replaced", "MacBook.Pro.local"},
 		{"japanese-3byte-runes", strings.Repeat("日", 30)}, // 90 bytes -> 21 runes = 63 bytes
-		{"emoji-4byte-runes", strings.Repeat("🚀", 20)},   // 80 bytes -> 15 runes = 60 bytes
+		{"emoji-4byte-runes", strings.Repeat("🚀", 20)},    // 80 bytes -> 15 runes = 60 bytes
 		{"mixed-utf8-boundary", strings.Repeat("x", 61) + "éé"},
 		{"empty-fallback", "   "},
 	}
@@ -859,7 +860,9 @@ func (m *mockMDNSPacketConn) Close() error {
 	return nil
 }
 
-func (m *mockMDNSPacketConn) LocalAddr() net.Addr              { return &net.UDPAddr{IP: net.IPv4(192, 168, 1, 10), Port: 5353} }
+func (m *mockMDNSPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(192, 168, 1, 10), Port: 5353}
+}
 func (m *mockMDNSPacketConn) SetDeadline(time.Time) error      { return nil }
 func (m *mockMDNSPacketConn) SetReadDeadline(time.Time) error  { return nil }
 func (m *mockMDNSPacketConn) SetWriteDeadline(time.Time) error { return nil }
@@ -900,17 +903,17 @@ func TestMDNSQUUnicastSourceValidationAndMulticastRateLimit(t *testing.T) {
 		{&net.UDPAddr{IP: net.ParseIP("fe80::1"), Port: 54321}, true},
 		{&net.UDPAddr{IP: net.ParseIP("fe80::1"), Port: 54321, Zone: "wlp0s20f3"}, true},
 		{&net.UDPAddr{IP: net.ParseIP("fd00::42"), Port: 54321}, true},
-		{&net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 5353}, false},                // public IPv4
-		{&net.UDPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 54321}, false},               // public IPv4
+		{&net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 5353}, false},                 // public IPv4
+		{&net.UDPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 54321}, false},                // public IPv4
 		{&net.UDPAddr{IP: net.ParseIP("2001:4860:4860::8888"), Port: 54321}, false}, // public IPv6
-		{&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5353}, false},              // loopback
-		{&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}, false},             // loopback ephemeral
-		{&net.UDPAddr{IP: net.IPv6loopback, Port: 5353}, false},                    // IPv6 loopback
-		{&net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}, false},            // IPv4 multicast
-		{&net.UDPAddr{IP: net.ParseIP("ff02::fb"), Port: 5353}, false},             // IPv6 multicast
-		{&net.UDPAddr{IP: net.IPv4(192, 168, 1, 20), Port: 53}, false},             // privileged port < 1024
-		{&net.UDPAddr{IP: net.IPv4(192, 168, 1, 20), Port: 80}, false},             // privileged port < 1024
-		{&net.UDPAddr{IP: net.IPv4(192, 168, 1, 20), Port: 0}, false},              // port 0
+		{&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5353}, false},               // loopback
+		{&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}, false},              // loopback ephemeral
+		{&net.UDPAddr{IP: net.IPv6loopback, Port: 5353}, false},                     // IPv6 loopback
+		{&net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}, false},             // IPv4 multicast
+		{&net.UDPAddr{IP: net.ParseIP("ff02::fb"), Port: 5353}, false},              // IPv6 multicast
+		{&net.UDPAddr{IP: net.IPv4(192, 168, 1, 20), Port: 53}, false},              // privileged port < 1024
+		{&net.UDPAddr{IP: net.IPv4(192, 168, 1, 20), Port: 80}, false},              // privileged port < 1024
+		{&net.UDPAddr{IP: net.IPv4(192, 168, 1, 20), Port: 0}, false},               // port 0
 	}
 	for _, tc := range cases {
 		if got := isAllowedMDNSUnicastSource(tc.addr); got != tc.want {
@@ -1416,5 +1419,457 @@ func TestResponderPerSocketIPv4AndIPv6Targets(t *testing.T) {
 	}
 	if got := mockV6.sentAddrs(); len(got) != 1 || got[0] != v6Target.String() {
 		t.Fatalf("expected IPv6 TTL=0 goodbye to %s, got %v", v6Target.String(), got)
+	}
+}
+
+func TestLegacyUnicastCompressedQuestionAmplificationAndMTUGuard(t *testing.T) {
+	mockConn := newMockMDNSPacketConn()
+	mcastTarget := mdnsIPv4Addr
+
+	resp, err := newResponder(ServiceConfig{
+		InstanceName: "AmpGuard",
+		Hostname:     "goshare-amp",
+		Port:         8443,
+		IPs:          []netip.Addr{netip.MustParseAddr("192.168.0.105")},
+		TXT:          map[string]string{"version": "0.5.0", "tls": "true"},
+		TTL:          120,
+	}, mockConn, mcastTarget)
+	if err != nil {
+		t.Fatalf("newResponder: %v", err)
+	}
+	resp.startupAnnounceDelays = nil
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := resp.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer resp.Close()
+
+	mockConn.clearSent()
+
+	waitSent := func(want int) []mockSentPkt {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for len(mockConn.sentPackets()) < want && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		return mockConn.sentPackets()
+	}
+
+	// 1. Build a 300-compressed-question legacy unicast packet:
+	//    - Question 0 (offset 12): matched "goshare-amp.local" A (".local\0" begins at offset 24 = 0x0018)
+	//    - Question 1 (offset 35 = 0x0023): 4x 58-byte labels + compression pointer 0xC0 0x18 -> ~242B unmatched name
+	//    - Questions 2..299 (298 questions): 6-byte compression pointers 0xC0 0x23 -> Question 1
+	//    Total = 300 questions (1 matched hostFQDN A + 299 compressed pointer questions) in ~2 KB.
+	var pkt bytes.Buffer
+	var hdr [dnsHeaderSize]byte
+	binary.BigEndian.PutUint16(hdr[0:2], 0xCAFE) // ID
+	binary.BigEndian.PutUint16(hdr[2:4], 0)      // standard query
+	binary.BigEndian.PutUint16(hdr[4:6], 300)    // QDCOUNT = 300
+	pkt.Write(hdr[:])
+
+	hostEnc, err := encodeDNSName("goshare-amp.local")
+	if err != nil {
+		t.Fatalf("encodeDNSName: %v", err)
+	}
+	// Offset 12: "\x0bgoshare-amp\x05local\x00" -> ".local\x00" starts at offset 12 + 12 = 24 (0x0018).
+	localOff := dnsHeaderSize + 1 + len("goshare-amp")
+	pkt.Write(hostEnc)
+	_ = binary.Write(&pkt, binary.BigEndian, typeA)
+	_ = binary.Write(&pkt, binary.BigEndian, classIN)
+
+	q1Off := pkt.Len()
+	for i := 0; i < 4; i++ {
+		lbl := bytes.Repeat([]byte{byte('a' + i)}, 58)
+		pkt.WriteByte(byte(len(lbl)))
+		pkt.Write(lbl)
+	}
+	pkt.Write([]byte{0xC0 | byte(localOff>>8), byte(localOff)})
+	_ = binary.Write(&pkt, binary.BigEndian, typeA)
+	_ = binary.Write(&pkt, binary.BigEndian, classIN)
+
+	for i := 0; i < 298; i++ {
+		pkt.Write([]byte{0xC0 | byte(q1Off>>8), byte(q1Off)})
+		_ = binary.Write(&pkt, binary.BigEndian, typeA)
+		_ = binary.Write(&pkt, binary.BigEndian, classIN)
+	}
+
+	rawQuery := pkt.Bytes()
+	parsedQuery, err := decodeDNSMessage(rawQuery)
+	if err != nil || len(parsedQuery.Questions) != 300 {
+		t.Fatalf("expected valid 300-question query packet (%d bytes), len=%d err=%v", len(rawQuery), len(parsedQuery.Questions), err)
+	}
+
+	lanClient := &net.UDPAddr{IP: net.IPv4(192, 168, 0, 200), Port: 54321}
+	mockConn.in <- mockInboundPkt{data: rawQuery, src: lanClient}
+
+	pkts := waitSent(1)
+	if len(pkts) != 1 {
+		t.Fatalf("expected 1 bounded legacy unicast reply, got %d", len(pkts))
+	}
+	replyWire := pkts[0].data
+	if len(replyWire) > maxLegacyUnicastWire {
+		t.Fatalf("legacy unicast reply size %d exceeds 1472-byte MTU bound", len(replyWire))
+	}
+	replyMsg, err := decodeDNSMessage(replyWire)
+	if err != nil {
+		t.Fatalf("decode reply: %v", err)
+	}
+	if replyMsg.ID != 0xCAFE {
+		t.Fatalf("reply ID = 0x%04x, want 0xCAFE", replyMsg.ID)
+	}
+	if len(replyMsg.Questions) != 1 || len(replyMsg.Questions) > maxLegacyEchoQuestions {
+		t.Fatalf("expected only 1 matched question echoed (<= %d), got %d (%+v)", maxLegacyEchoQuestions, len(replyMsg.Questions), replyMsg.Questions)
+	}
+	if normalizeDNSName(replyMsg.Questions[0].Name) != "goshare-amp.local" || replyMsg.Questions[0].Type != typeA {
+		t.Fatalf("unexpected echoed question: %+v", replyMsg.Questions[0])
+	}
+	if len(replyMsg.Answers) != 1 || !bytes.Equal(replyMsg.Answers[0].RData, []byte{192, 168, 0, 105}) {
+		t.Fatalf("unexpected answers: %+v", replyMsg.Answers)
+	}
+	if st := resp.Status(); !st.MDNSActive || st.LastError != "" {
+		t.Fatalf("expected MDNSActive=true and empty LastError, got %+v", st)
+	}
+
+	// 2. Send 300 duplicate matched compressed questions + >4 distinct matched questions:
+	//    verify deduplication and hard cap at maxLegacyEchoQuestions = 4.
+	mockConn.clearSent()
+	var dupPkt bytes.Buffer
+	binary.BigEndian.PutUint16(hdr[0:2], 0xBEEF)
+	binary.BigEndian.PutUint16(hdr[4:6], 300)
+	dupPkt.Write(hdr[:])
+	dupPkt.Write(hostEnc)
+	_ = binary.Write(&dupPkt, binary.BigEndian, typeA)
+	_ = binary.Write(&dupPkt, binary.BigEndian, classIN)
+	// Pad Question 1 with a 240-byte unmatched name so packet length satisfies rem/5 >= 300,
+	// and point Questions 2..299 (298 compressed pointers) at offset 12 ("goshare-amp.local").
+	for i := 0; i < 4; i++ {
+		lbl := bytes.Repeat([]byte{'z'}, 58)
+		dupPkt.WriteByte(byte(len(lbl)))
+		dupPkt.Write(lbl)
+	}
+	dupPkt.Write([]byte{0xC0 | byte(localOff>>8), byte(localOff)})
+	_ = binary.Write(&dupPkt, binary.BigEndian, typeA)
+	_ = binary.Write(&dupPkt, binary.BigEndian, classIN)
+	for i := 0; i < 298; i++ {
+		dupPkt.Write([]byte{0xC0, 0x0C})
+		_ = binary.Write(&dupPkt, binary.BigEndian, typeA)
+		_ = binary.Write(&dupPkt, binary.BigEndian, classIN)
+	}
+
+	mockConn.in <- mockInboundPkt{data: dupPkt.Bytes(), src: lanClient}
+	pkts = waitSent(1)
+	dupReply, err := decodeDNSMessage(pkts[0].data)
+	if err != nil {
+		t.Fatalf("decode dup reply: %v", err)
+	}
+	if len(pkts[0].data) > maxLegacyUnicastWire || len(dupReply.Questions) != 1 {
+		t.Fatalf("expected deduplicated 1 echoed question and <= 1472 bytes, got len(wire)=%d questions=%d", len(pkts[0].data), len(dupReply.Questions))
+	}
+
+	manyDistinct, ok := resp.buildLegacyUnicastResponse(dnsMessage{
+		ID: 0x7777,
+		Questions: []dnsQuestion{
+			{Name: dnsSDMetaService, Type: typePTR, Class: classIN},
+			{Name: "_goshare._tcp.local", Type: typePTR, Class: classIN},
+			{Name: "AmpGuard._goshare._tcp.local", Type: typeSRV, Class: classIN},
+			{Name: "AmpGuard._goshare._tcp.local", Type: typeTXT, Class: classIN},
+			{Name: "goshare-amp.local", Type: typeA, Class: classIN},
+			{Name: "goshare-amp.local", Type: typeAAAA, Class: classIN},
+			{Name: "goshare-amp.local", Type: typeHTTPS, Class: classIN},
+		},
+	})
+	if !ok || len(manyDistinct.Questions) != maxLegacyEchoQuestions {
+		t.Fatalf("expected matched questions capped at %d, got ok=%v questions=%d", maxLegacyEchoQuestions, ok, len(manyDistinct.Questions))
+	}
+
+	// 3. MTU guard (if len(wire) > 1472 { continue }): oversized legacy unicast payload is dropped safely.
+	bigTXT := make(map[string]string, 8)
+	for i := 0; i < 8; i++ {
+		bigTXT[string(rune('a'+i))] = strings.Repeat("x", 210)
+	}
+	bigMock := newMockMDNSPacketConn()
+	bigResp, err := newResponder(ServiceConfig{
+		InstanceName: "BigTXT",
+		Hostname:     "goshare-big",
+		Port:         8443,
+		IPs:          []netip.Addr{netip.MustParseAddr("192.168.0.105")},
+		TXT:          bigTXT,
+	}, bigMock, mcastTarget)
+	if err != nil {
+		t.Fatalf("newResponder bigTXT: %v", err)
+	}
+	bigResp.startupAnnounceDelays = nil
+	if err := bigResp.Start(ctx); err != nil {
+		t.Fatalf("bigResp.Start: %v", err)
+	}
+	defer bigResp.Close()
+	bigMock.clearSent()
+
+	txtQuery, err := encodeDNSMessage(dnsMessage{
+		ID: 0x9999,
+		Questions: []dnsQuestion{{
+			Name:  "BigTXT._goshare._tcp.local",
+			Type:  typeTXT,
+			Class: classIN,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("encode txtQuery: %v", err)
+	}
+	bigMock.in <- mockInboundPkt{data: txtQuery, src: lanClient}
+	time.Sleep(40 * time.Millisecond)
+	if got := len(bigMock.sentPackets()); got != 0 {
+		t.Fatalf("expected oversized (>1472B) legacy unicast reply to be dropped by MTU guard, got %d packets", got)
+	}
+	if st := bigResp.Status(); !st.MDNSActive {
+		t.Fatalf("expected MDNSActive=true after MTU guard drop, got %+v", st)
+	}
+}
+
+type selectiveFailPacketConn struct {
+	*mockMDNSPacketConn
+	mu          sync.Mutex
+	unicastErr  error
+	mcastErr    error
+	unicastFail atomic.Int32
+}
+
+func (s *selectiveFailPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	s.mu.Lock()
+	uErr := s.unicastErr
+	mErr := s.mcastErr
+	s.mu.Unlock()
+
+	if addr != nil && addr.String() == mdnsIPv4Addr.String() {
+		if mErr != nil {
+			return 0, mErr
+		}
+		return s.mockMDNSPacketConn.WriteTo(p, addr)
+	}
+	if uErr != nil {
+		s.unicastFail.Add(1)
+		return 0, uErr
+	}
+	return s.mockMDNSPacketConn.WriteTo(p, addr)
+}
+
+func TestPerClientUnicastWriteErrorDoesNotDisableMDNSActive(t *testing.T) {
+	baseMock := newMockMDNSPacketConn()
+	conn := &selectiveFailPacketConn{
+		mockMDNSPacketConn: baseMock,
+		unicastErr:         syscall.EHOSTUNREACH,
+	}
+
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
+
+	resp, err := newResponder(ServiceConfig{
+		InstanceName: "UnicastErrIsolation",
+		Hostname:     "goshare-iso",
+		Port:         8443,
+		IPs:          []netip.Addr{netip.MustParseAddr("192.168.1.10")},
+	}, conn, mdnsIPv4Addr)
+	if err != nil {
+		t.Fatalf("newResponder: %v", err)
+	}
+	resp.startupAnnounceDelays = nil
+	resp.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := resp.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer resp.Close()
+
+	if st := resp.Status(); !st.MDNSActive || st.LastError != "" {
+		t.Fatalf("expected active status after startup, got %+v", st)
+	}
+
+	legacyQuery, err := encodeDNSMessage(dnsMessage{
+		ID: 0x1111,
+		Questions: []dnsQuestion{{
+			Name:  "goshare-iso.local",
+			Type:  typeA,
+			Class: classIN,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("encode legacy query: %v", err)
+	}
+	quQuery, err := encodeDNSMessage(dnsMessage{
+		Questions: []dnsQuestion{{
+			Name:        "goshare-iso.local",
+			Type:        typeA,
+			Class:       classIN,
+			UnicastResp: true,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("encode QU query: %v", err)
+	}
+
+	waitUnicastFails := func(want int32) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for conn.unicastFail.Load() < want && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if conn.unicastFail.Load() < want {
+			t.Fatalf("timed out waiting for %d unicast WriteTo failures (got %d)", want, conn.unicastFail.Load())
+		}
+	}
+
+	// 1. Legacy unicast failing with EHOSTUNREACH MUST NOT flip MDNSActive=false.
+	baseMock.in <- mockInboundPkt{data: legacyQuery, src: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 50), Port: 54321}}
+	waitUnicastFails(1)
+	if st := resp.Status(); !st.MDNSActive || st.LastError != "" {
+		t.Fatalf("EHOSTUNREACH on legacy unicast must not flip MDNSActive or set LastError, got %+v", st)
+	}
+
+	// 2. Legacy unicast failing with EMSGSIZE MUST NOT flip MDNSActive=false.
+	conn.mu.Lock()
+	conn.unicastErr = syscall.EMSGSIZE
+	conn.mu.Unlock()
+	baseMock.in <- mockInboundPkt{data: legacyQuery, src: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 51), Port: 54322}}
+	waitUnicastFails(2)
+	if st := resp.Status(); !st.MDNSActive || st.LastError != "" {
+		t.Fatalf("EMSGSIZE on legacy unicast must not flip MDNSActive or set LastError, got %+v", st)
+	}
+
+	// 3. QU=1 unicast failing BOTH alongside multicast send AND inside the 1 Hz multicast throttle window
+	//    (when multicast send is skipped) MUST NOT flip MDNSActive=false.
+	conn.mu.Lock()
+	conn.unicastErr = syscall.EHOSTUNREACH
+	conn.mu.Unlock()
+	baseMock.in <- mockInboundPkt{data: quQuery, src: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 52), Port: 5353}}
+	waitUnicastFails(3)
+	baseMock.in <- mockInboundPkt{data: quQuery, src: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 53), Port: 5353}}
+	waitUnicastFails(4)
+	if st := resp.Status(); !st.MDNSActive || st.LastError != "" {
+		t.Fatalf("QU=1 per-client unicast WriteTo failure must not flip MDNSActive, got %+v", st)
+	}
+
+	// 4. Genuine multicast target write failure MUST still flip MDNSActive=false.
+	conn.mu.Lock()
+	conn.mcastErr = errors.New("multicast network unreachable")
+	conn.mu.Unlock()
+	clockMu.Lock()
+	curTime = curTime.Add(2 * time.Second)
+	clockMu.Unlock()
+	baseMock.in <- mockInboundPkt{data: quQuery, src: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 54), Port: 5353}}
+	waitUnicastFails(5)
+	if st := resp.Status(); st.MDNSActive || !strings.Contains(st.LastError, "multicast network unreachable") {
+		t.Fatalf("expected multicast target WriteTo failure to set MDNSActive=false, got %+v", st)
+	}
+}
+
+func TestMDNSQUUnicastPort5353RateLimited(t *testing.T) {
+	mockConn := newMockMDNSPacketConn()
+	mcastTarget := mdnsIPv4Addr
+
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 27, 21, 0, 0, 0, time.UTC)
+
+	resp, err := newResponder(ServiceConfig{
+		InstanceName: "QULimitBox",
+		Hostname:     "goshare-qulimit",
+		Port:         8443,
+		IPs:          []netip.Addr{netip.MustParseAddr("192.168.1.10")},
+	}, mockConn, mcastTarget)
+	if err != nil {
+		t.Fatalf("newResponder: %v", err)
+	}
+	resp.startupAnnounceDelays = nil
+	resp.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := resp.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer resp.Close()
+
+	mockConn.clearSent()
+
+	quQuery, err := encodeDNSMessage(dnsMessage{
+		Questions: []dnsQuestion{{
+			Name:        "goshare-qulimit.local",
+			Type:        typeA,
+			Class:       classIN,
+			UnicastResp: true,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("encode QU query: %v", err)
+	}
+
+	peer5353 := &net.UDPAddr{IP: net.IPv4(192, 168, 1, 88), Port: 5353}
+	for i := 0; i < 20; i++ {
+		mockConn.in <- mockInboundPkt{data: quQuery, src: peer5353}
+	}
+
+	// Expect 1 multicast reply (1 Hz throttle) + 8 QU=1 unicast replies (per-IP burst = 8).
+	wantTotal := 1 + int(legacyUnicastBurst)
+	deadline := time.Now().Add(time.Second)
+	for len(mockConn.sentAddrs()) < wantTotal && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(35 * time.Millisecond)
+
+	var mcastCount, unicastCount int
+	for _, a := range mockConn.sentAddrs() {
+		switch a {
+		case mcastTarget.String():
+			mcastCount++
+		case peer5353.String():
+			unicastCount++
+		default:
+			t.Fatalf("unexpected destination %s", a)
+		}
+	}
+	if mcastCount != 1 {
+		t.Fatalf("expected 1 multicast reply at t=0, got %d", mcastCount)
+	}
+	if unicastCount != int(legacyUnicastBurst) {
+		t.Fatalf("expected QU=1 port-5353 flood capped at burst=%d, got %d", int(legacyUnicastBurst), unicastCount)
+	}
+
+	// Advance clock by 1 refill interval (250ms < 1s multicast window) -> 1 more QU=1 unicast allowed immediately.
+	clockMu.Lock()
+	curTime = curTime.Add(legacyUnicastRefillEvery)
+	clockMu.Unlock()
+	mockConn.in <- mockInboundPkt{data: quQuery, src: peer5353}
+	mockConn.in <- mockInboundPkt{data: quQuery, src: peer5353}
+
+	deadline = time.Now().Add(time.Second)
+	for len(mockConn.sentAddrs()) < wantTotal+1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(25 * time.Millisecond)
+
+	mcastCount, unicastCount = 0, 0
+	for _, a := range mockConn.sentAddrs() {
+		if a == mcastTarget.String() {
+			mcastCount++
+		} else if a == peer5353.String() {
+			unicastCount++
+		}
+	}
+	if mcastCount != 1 {
+		t.Fatalf("expected multicast still throttled within 1s window, got %d", mcastCount)
+	}
+	if unicastCount != int(legacyUnicastBurst)+1 {
+		t.Fatalf("expected exactly 1 refilled QU=1 unicast reply after %v, got %d", legacyUnicastRefillEvery, unicastCount)
 	}
 }

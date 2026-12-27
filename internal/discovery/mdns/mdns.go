@@ -28,10 +28,12 @@ const (
 	sendWarnMinInterval       = 30 * time.Second
 	defaultMulticastReplyRate = 1 * time.Second
 
-	// RFC 6762 §6.7 legacy unicast response parameters & LAN flood protection.
+	// RFC 6762 §6.7 legacy unicast & QU=1 unicast response parameters & LAN flood protection.
 	// Allow a burst of >= 4 rapid queries per client IP so simultaneous A + AAAA + HTTPS
 	// (or Browse PTR + SRV/TXT + A/AAAA) queries from the same phone all succeed cleanly.
 	legacyUnicastMaxTTL       = uint32(10)
+	maxLegacyEchoQuestions    = 4
+	maxLegacyUnicastWire      = 1472
 	legacyUnicastBurst        = 8.0
 	legacyUnicastRefillEvery  = 250 * time.Millisecond
 	legacyUnicastGlobalBurst  = 64.0
@@ -48,9 +50,9 @@ var (
 
 // ServiceConfig defines the DNS-SD service record published on the local network.
 type ServiceConfig struct {
-	InstanceName string            // e.g. "Go-Share"
-	ServiceType  string            // default "_goshare._tcp"
-	Hostname     string            // e.g. "goshare" -> advertises goshare.local
+	InstanceName string // e.g. "Go-Share"
+	ServiceType  string // default "_goshare._tcp"
+	Hostname     string // e.g. "goshare" -> advertises goshare.local
 	Port         uint16
 	IPs          []netip.Addr      // LAN IPv4/IPv6 addresses
 	TXT          map[string]string // e.g. version=0.1.0, tls=false, api=/api/v1
@@ -227,17 +229,18 @@ type responder struct {
 	hostFQDN     string // goshare.local
 	ips          []netip.Addr
 
-	conn       net.PacketConn // optional injected conn for deterministic unit tests
-	sockets    []boundSocket  // active per-interface IPv4/IPv6 multicast sockets
-	target     net.Addr       // default multicast target when a boundSocket has target == nil
-	started    bool
-	closed     bool
-	backend    string // "off", "bonjour", "multicast"
-	mdnsActive bool
-	ifaceName  string
-	primaryIP  string
-	lastError  string
-	lastWarnAt time.Time
+	conn              net.PacketConn // optional injected conn for deterministic unit tests
+	sockets           []boundSocket  // active per-interface IPv4/IPv6 multicast sockets
+	target            net.Addr       // default multicast target when a boundSocket has target == nil
+	started           bool
+	closed            bool
+	backend           string // "off", "bonjour", "multicast"
+	mdnsActive        bool
+	ifaceName         string
+	primaryIP         string
+	lastError         string
+	lastWarnAt        time.Time
+	lastUnicastWarnAt time.Time
 
 	bonjour                bonjourHandle
 	bonjourStarter         func(ctx context.Context, cfg ServiceConfig, onExit func(error)) (bonjourHandle, error)
@@ -303,16 +306,16 @@ func newResponder(cfg ServiceConfig, conn net.PacketConn, target net.Addr) (*res
 	ips := dedupeAddrs(cfg.IPs)
 	ifaceName, primaryIP := primaryInterfaceAndIP(ips)
 	return &responder{
-		cfg:                   cfg,
-		serviceFQDN:           svc,
-		instanceFQDN:          inst,
-		hostFQDN:              host,
-		ips:                   ips,
-		conn:                  conn,
-		target:                target,
-		backend:               "off",
-		ifaceName:             ifaceName,
-		primaryIP:             primaryIP,
+		cfg:                    cfg,
+		serviceFQDN:            svc,
+		instanceFQDN:           inst,
+		hostFQDN:               host,
+		ips:                    ips,
+		conn:                   conn,
+		target:                 target,
+		backend:                "off",
+		ifaceName:              ifaceName,
+		primaryIP:              primaryIP,
 		bonjourStarter:         startPlatformBonjour,
 		socketOpener:           openMulticastSockets,
 		fallbackMulticastDial:  defaultListenMulticastUDP,
@@ -990,6 +993,28 @@ func (r *responder) recordSendResult(sentOK int, err error, op string) {
 	}
 }
 
+func (r *responder) recordUnicastSendError(err error, op string) {
+	if err == nil {
+		return
+	}
+	var (
+		shouldLog bool
+		logger    *slog.Logger
+	)
+	now := time.Now()
+	r.mu.Lock()
+	logger = r.cfg.Logger
+	if r.lastUnicastWarnAt.IsZero() || now.Sub(r.lastUnicastWarnAt) >= sendWarnMinInterval {
+		r.lastUnicastWarnAt = now
+		shouldLog = true
+	}
+	r.mu.Unlock()
+
+	if shouldLog && logger != nil {
+		logger.Debug("mDNS unicast reply send failed", "op", op, "error", err)
+	}
+}
+
 func isAllowedMDNSUnicastSource(src net.Addr) bool {
 	udpAddr, ok := src.(*net.UDPAddr)
 	if !ok || udpAddr == nil || udpAddr.IP == nil {
@@ -1074,8 +1099,9 @@ func (r *responder) serveLoop(ctx context.Context, sock boundSocket) {
 		// RFC 6762 §6.7: Queries originating from a UDP source port other than 5353 are
 		// legacy unicast queries (used by Android netd, stub resolvers, Chrome/macOS
 		// fallback resolvers). Only respond to private/link-local LAN peers with port >= 1024,
-		// echo ID + Questions, clear CacheFlush, cap TTL <= 10s, answer ONLY matched records,
-		// and reply unicast directly to src without spamming multicast.
+		// echo ID + bounded Questions, clear CacheFlush, cap TTL <= 10s, answer ONLY matched
+		// records, enforce <= 1472-byte MTU payload bound, and reply unicast directly to src
+		// without spamming multicast or letting per-client write errors affect MDNSActive.
 		if srcUDP, ok := src.(*net.UDPAddr); ok && srcUDP != nil && srcUDP.Port != 5353 {
 			if !allowUnicast(src) {
 				continue
@@ -1091,10 +1117,11 @@ func (r *responder) serveLoop(ctx context.Context, sock boundSocket) {
 			if err != nil {
 				continue
 			}
+			if len(wire) > maxLegacyUnicastWire {
+				continue
+			}
 			if _, wErr := conn.WriteTo(wire, src); wErr != nil {
-				r.recordSendResult(0, wErr, "legacy_unicast_response")
-			} else {
-				r.recordSendResult(1, nil, "legacy_unicast_response")
+				r.recordUnicastSendError(wErr, "legacy_unicast_response")
 			}
 			continue
 		}
@@ -1109,35 +1136,25 @@ func (r *responder) serveLoop(ctx context.Context, sock boundSocket) {
 		}
 
 		// Throttle multicast query replies to at most 1 Hz per socket (RFC 6762 §6),
-		// and validate unicast QU=1 destinations to private/link-local LAN peers only
-		// (blocking off-link UDP reflection/amplification per RFC 6762 §5.4 / §6.7).
-		// QU=1 unicast replies are sent immediately without waiting on the 1 Hz multicast timer.
-		var (
-			sentOK   int
-			firstErr error
-		)
+		// and validate + rate-limit unicast QU=1 destinations to private/link-local LAN peers only
+		// (blocking off-link UDP reflection and LAN QU=1 floods per RFC 6762 §5.4 / §6.7).
+		// QU=1 unicast replies are sent immediately (within the per-IP burst) without waiting on
+		// the 1 Hz multicast timer, and per-client unicast errors never mark MDNSActive=false.
 		if target != nil {
 			now := nowFn()
 			if mcastInterval <= 0 || lastMulticastReply.IsZero() || now.Sub(lastMulticastReply) >= mcastInterval {
 				lastMulticastReply = now
 				if _, wErr := conn.WriteTo(wire, target); wErr != nil {
-					firstErr = wErr
+					r.recordSendResult(0, wErr, "query_response")
 				} else {
-					sentOK++
+					r.recordSendResult(1, nil, "query_response")
 				}
 			}
 		}
-		if unicast && src != nil && (target == nil || src.String() != target.String()) && allowUnicast(src) {
+		if unicast && src != nil && (target == nil || src.String() != target.String()) && allowUnicast(src) && limiter.allow(src, nowFn()) {
 			if _, wErr := conn.WriteTo(wire, src); wErr != nil {
-				if firstErr == nil {
-					firstErr = wErr
-				}
-			} else {
-				sentOK++
+				r.recordUnicastSendError(wErr, "unicast_query_response")
 			}
-		}
-		if firstErr != nil || sentOK > 0 {
-			r.recordSendResult(sentOK, firstErr, "query_response")
 		}
 	}
 }
@@ -1504,8 +1521,10 @@ func (r *responder) buildQueryResponse(questions []dnsQuestion) (dnsMessage, boo
 }
 
 // buildLegacyUnicastResponse builds a minimal RFC 6762 §6.7 legacy unicast response:
-// copies the query ID, echoes the Question section, clears CacheFlush on all records,
-// caps TTL to min(ttl, 10) seconds, and answers ONLY the records matching msg.Questions.
+// copies the query ID, echoes the Question section when len(msg.Questions) <= 4 (or only
+// deduplicated matched questions capped at maxLegacyEchoQuestions when len(msg.Questions) > 4),
+// clears CacheFlush on all records, caps TTL to min(ttl, 10) seconds, and answers ONLY the
+// records matching msg.Questions.
 func (r *responder) buildLegacyUnicastResponse(msg dnsMessage) (dnsMessage, bool) {
 	r.mu.RLock()
 	svcFQDN := r.serviceFQDN
@@ -1530,14 +1549,15 @@ func (r *responder) buildLegacyUnicastResponse(msg dnsMessage) (dnsMessage, bool
 	metaNorm := normalizeDNSName(dnsSDMetaService)
 
 	var (
-		matched      bool
-		answers      []dnsRecord
-		addedMetaPTR bool
-		addedSvcPTR  bool
-		addedSRV     bool
-		addedTXT     bool
-		addedA       bool
-		addedAAAA    bool
+		matched          bool
+		matchedQuestions []dnsQuestion
+		answers          []dnsRecord
+		addedMetaPTR     bool
+		addedSvcPTR      bool
+		addedSRV         bool
+		addedTXT         bool
+		addedA           bool
+		addedAAAA        bool
 	)
 
 	for _, q := range msg.Questions {
@@ -1545,10 +1565,11 @@ func (r *responder) buildLegacyUnicastResponse(msg dnsMessage) (dnsMessage, bool
 			continue
 		}
 		qName := normalizeDNSName(q.Name)
+		qMatched := false
 		switch qName {
 		case metaNorm:
 			if q.Type == typePTR || q.Type == typeANY {
-				matched = true
+				qMatched = true
 				if !addedMetaPTR {
 					if ptrSvc, err := encodeDNSName(svcFQDN); err == nil {
 						answers = append(answers, dnsRecord{
@@ -1565,7 +1586,7 @@ func (r *responder) buildLegacyUnicastResponse(msg dnsMessage) (dnsMessage, bool
 			}
 		case svcNorm:
 			if q.Type == typePTR || q.Type == typeANY {
-				matched = true
+				qMatched = true
 				if !addedSvcPTR {
 					if ptrInst, err := encodeDNSName(instFQDN); err == nil {
 						answers = append(answers, dnsRecord{
@@ -1582,7 +1603,7 @@ func (r *responder) buildLegacyUnicastResponse(msg dnsMessage) (dnsMessage, bool
 			}
 		case instNorm:
 			if q.Type == typeSRV || q.Type == typeANY {
-				matched = true
+				qMatched = true
 				if !addedSRV {
 					if srvData, err := encodeSRVRData(0, 0, port, hostFQDN); err == nil {
 						answers = append(answers, dnsRecord{
@@ -1598,7 +1619,7 @@ func (r *responder) buildLegacyUnicastResponse(msg dnsMessage) (dnsMessage, bool
 				}
 			}
 			if q.Type == typeTXT || q.Type == typeANY {
-				matched = true
+				qMatched = true
 				if !addedTXT {
 					answers = append(answers, dnsRecord{
 						Name:       instFQDN,
@@ -1613,7 +1634,7 @@ func (r *responder) buildLegacyUnicastResponse(msg dnsMessage) (dnsMessage, bool
 			}
 		case hostNorm:
 			if q.Type == typeA || q.Type == typeANY {
-				matched = true
+				qMatched = true
 				if !addedA {
 					for _, ip := range ips {
 						if ip.Unmap().Is4() {
@@ -1632,7 +1653,7 @@ func (r *responder) buildLegacyUnicastResponse(msg dnsMessage) (dnsMessage, bool
 				}
 			}
 			if q.Type == typeAAAA || q.Type == typeANY {
-				matched = true
+				qMatched = true
 				if !addedAAAA {
 					for _, ip := range ips {
 						if ip.Unmap().Is6() {
@@ -1653,7 +1674,31 @@ func (r *responder) buildLegacyUnicastResponse(msg dnsMessage) (dnsMessage, bool
 			if q.Type == typeHTTPS {
 				// Authoritative NODATA for our unique hostFQDN prevents mobile browsers
 				// and stub resolvers from stalling on HTTPS RR lookups.
-				matched = true
+				qMatched = true
+			}
+		}
+
+		if qMatched {
+			matched = true
+			if len(msg.Questions) > maxLegacyEchoQuestions && len(matchedQuestions) < maxLegacyEchoQuestions {
+				effClass := q.Class
+				if effClass == 0 {
+					effClass = classIN
+				}
+				dup := false
+				for _, mq := range matchedQuestions {
+					mqClass := mq.Class
+					if mqClass == 0 {
+						mqClass = classIN
+					}
+					if normalizeDNSName(mq.Name) == qName && mq.Type == q.Type && mqClass == effClass {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					matchedQuestions = append(matchedQuestions, q)
+				}
 			}
 		}
 	}
@@ -1662,7 +1707,12 @@ func (r *responder) buildLegacyUnicastResponse(msg dnsMessage) (dnsMessage, bool
 		return dnsMessage{}, false
 	}
 
-	echoed := append([]dnsQuestion(nil), msg.Questions...)
+	var echoed []dnsQuestion
+	if len(msg.Questions) <= maxLegacyEchoQuestions {
+		echoed = append([]dnsQuestion(nil), msg.Questions...)
+	} else {
+		echoed = matchedQuestions
+	}
 	return dnsMessage{
 		ID:        msg.ID,
 		Flags:     flagResponseAA,
