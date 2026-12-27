@@ -7,6 +7,7 @@ import { useTheme } from "next-themes";
 import {
   AlertCircle,
   Clipboard,
+  Download,
   Eye,
   EyeOff,
   FileText,
@@ -26,6 +27,7 @@ import {
   Smartphone,
   Sun,
   User as UserIcon,
+  WifiOff,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -34,7 +36,8 @@ import { BrandLogo, BrandWordmark } from "@/components/brand-logo";
 import { ConnectPhoneDialog } from "@/components/connect-phone-dialog";
 import { ConnectedDevicesPopover } from "@/components/connected-devices-popover";
 import { ProductTour } from "@/components/product-tour";
-import { useAuth, useDevices, useMesh, useSecurityUX, useSSE, useUploads } from "@/components/providers";
+import { useAuth, useDevices, useMesh, usePWA, useSecurityUX, useSSE, useUploads } from "@/components/providers";
+import { PWAInstallDialog } from "@/components/pwa-install-banner";
 import { QuickGuideDialog } from "@/components/quick-guide-dialog";
 import { PasswordInput, VaultLockScreen } from "@/components/security-dialogs";
 import {
@@ -813,8 +816,20 @@ export function AppShell({
 }) {
   const { user, isAdmin, authLoading, setupStatus, logout } = useAuth();
   const { otherDevices } = useDevices();
-  const { selfNode, refreshPeers } = useMesh();
+  const { selfNode } = useMesh();
   const { sseStatus, eventTick } = useSSE();
+  const {
+    isStandalone,
+    canInstallPrompt,
+    isIOS,
+    installGuideOpen,
+    setInstallGuideOpen,
+    promptInstall,
+    isOnline,
+    serverUnreachable,
+    retryingConnection,
+    retryConnection,
+  } = usePWA();
   const { privacyMode, togglePrivacyMode, vaultLocked, lockVault, unlockVaultWithPassword } = useSecurityUX();
   const { uploads } = useUploads();
   const pathname = usePathname();
@@ -829,25 +844,15 @@ export function AppShell({
   const [wizardResumeMode, setWizardResumeMode] = React.useState(false);
   const [setupCheckpoint, setSetupCheckpoint] = React.useState<SetupCheckpoint | null>(null);
   const [storage, setStorage] = React.useState<StorageSummary | null>(null);
-  const [isOnline, setIsOnline] = React.useState(true);
   const [showConnectionStrip, setShowConnectionStrip] = React.useState(false);
 
+  // Show immediately when offline or health probe fails; debounce SSE-only blips by 2.5s.
   React.useEffect(() => {
-    if (typeof window === "undefined") return;
-    setIsOnline(navigator.onLine);
-    const onOnline = () => setIsOnline(true);
-    const onOffline = () => setIsOnline(false);
-    window.addEventListener("online", onOnline);
-    window.addEventListener("offline", onOffline);
-    return () => {
-      window.removeEventListener("online", onOnline);
-      window.removeEventListener("offline", onOffline);
-    };
-  }, []);
-
-  // Debounce mobile/tablet connection banner by 2.5s so normal initial SSE handshake never flashes.
-  React.useEffect(() => {
-    if (!user || (isOnline && sseStatus === "connected")) {
+    if (!isOnline || serverUnreachable) {
+      setShowConnectionStrip(true);
+      return;
+    }
+    if (!user || sseStatus === "connected") {
       setShowConnectionStrip(false);
       return;
     }
@@ -855,7 +860,7 @@ export function AppShell({
       setShowConnectionStrip(true);
     }, 2500);
     return () => window.clearTimeout(timer);
-  }, [user, isOnline, sseStatus]);
+  }, [user, isOnline, serverUnreachable, sseStatus]);
 
   const fileCreatedTick = eventTick["file.created"] || 0;
   const fileDeletedTick = eventTick["file.deleted"] || 0;
@@ -1291,6 +1296,11 @@ export function AppShell({
                     <DropdownMenuItem onClick={() => setConnectPhoneOpen(true)}>
                       <Smartphone className="h-3.5 w-3.5 text-muted-foreground" /> Connect Phone
                     </DropdownMenuItem>
+                    {!isStandalone && (canInstallPrompt || isIOS) && (
+                      <DropdownMenuItem onClick={() => void promptInstall()}>
+                        <Download className="h-3.5 w-3.5 text-muted-foreground" /> Install Go-Share App
+                      </DropdownMenuItem>
+                    )}
                     <DropdownMenuItem onClick={() => setHelpOpen(true)}>
                       <HelpCircle className="h-3.5 w-3.5 text-muted-foreground" /> Quick Tour &amp; Help
                     </DropdownMenuItem>
@@ -1340,32 +1350,32 @@ export function AppShell({
           </div>
         </header>
 
-        {/* Debounced mobile/tablet offline & SSE reconnecting indicator */}
-        {user && showConnectionStrip && (
+        {/* Calm offline / away-from-Wi-Fi recovery banner (all viewports) */}
+        {showConnectionStrip && (
           <div
             role="status"
             aria-live="polite"
-            className="gs-bar-enter flex items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 py-1.5 pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] text-xs text-amber-800 dark:text-amber-300 lg:hidden"
+            className="gs-bar-enter flex flex-wrap items-center justify-between gap-2 border-b border-border bg-secondary/80 py-2 pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] text-xs text-foreground lg:px-8"
           >
-            <span className="flex min-w-0 items-center gap-2">
-              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-              <span className="truncate font-medium">
-                {!isOnline
-                  ? "Offline — waiting for Wi-Fi…"
-                  : `Reconnecting to ${selfNode?.name || "vault"}…`}
+            <span className="flex min-w-0 flex-1 items-center gap-2">
+              <WifiOff className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <span className="min-w-0 leading-snug">
+                Can&apos;t reach your computer right now — make sure you&apos;re on the same Wi-Fi and Go-Share is running.
               </span>
             </span>
             <button
               type="button"
-              onClick={() => {
-                if (typeof window !== "undefined") {
-                  window.dispatchEvent(new Event("online"));
-                }
-                void refreshPeers();
-              }}
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-background/70 px-2.5 text-[11px] font-medium text-foreground transition-[background-color,transform] duration-150 ease-out-quint active:scale-[0.96]"
+              disabled={retryingConnection}
+              onClick={() => void retryConnection()}
+              className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-md border border-border bg-background px-3 text-xs font-medium text-foreground transition-[background-color,transform] duration-150 ease-out-quint hover:bg-secondary active:scale-[0.97] disabled:opacity-60 sm:min-h-[30px]"
             >
-              <RefreshCw className="h-3 w-3" /> Retry
+              <RefreshCw
+                className={cn(
+                  "h-3 w-3 text-muted-foreground",
+                  retryingConnection && "animate-spin motion-reduce:animate-none"
+                )}
+              />
+              {retryingConnection ? "Checking…" : "Retry now"}
             </button>
           </div>
         )}
@@ -1480,6 +1490,8 @@ export function AppShell({
           <ProductTour enabled={!vaultLocked} />
         </>
       )}
+
+      <PWAInstallDialog open={installGuideOpen} onOpenChange={setInstallGuideOpen} />
 
       <CommandPalette
         open={cmdOpen}

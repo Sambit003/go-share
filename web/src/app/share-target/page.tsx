@@ -3,7 +3,7 @@
 import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ArrowLeft, ClipboardCopy, ExternalLink, FileUp, Send, Trash2, Upload } from "lucide-react";
+import { ArrowLeft, ClipboardCopy, ExternalLink, FileText, FileUp, Send, Trash2, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { useMesh, useUploadActions } from "@/components/providers";
@@ -168,6 +168,27 @@ function ShareTargetWorkspace() {
     (files[0].type === "image/png" || files[0].type === "image/jpeg" || files[0].type === "image/webp") &&
     files[0].size <= 8 * 1024 * 1024;
 
+  const handleSaveTextToVault = () => {
+    const parts = [title, sharedURL, text && text !== sharedURL ? text : ""].filter(Boolean);
+    const content = parts.join("\n\n") || sharedURL || text || title;
+    if (!content) return;
+    const rawBase = (title || "shared-note")
+      .toLowerCase()
+      .replace(/[^a-z0-9-_]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48);
+    const fileName = `${rawBase || "shared-note"}-${Date.now().toString(36)}.txt`;
+    const file = new File([content], fileName, { type: "text/plain;charset=utf-8" });
+    enqueueUploads([{ file, folderPath: "" }], {
+      encryptionMode: "managed",
+      passphrase: "",
+      description: title || "Shared link / note",
+      syncPolicy: "local",
+    });
+    toast.success(`Saving "${fileName}" to Vault`);
+    router.push("/");
+  };
+
   const handleSendToClipboard = async () => {
     const content = sharedURL || text || title;
     if (!content) return;
@@ -224,20 +245,31 @@ function ShareTargetWorkspace() {
                   </Badge>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button variant="ghost" size="sm" onClick={() => setFiles([])}>
+                  <Button variant="ghost" size="sm" className="min-h-[44px] sm:min-h-[34px]" onClick={() => setFiles([])}>
                     <Trash2 className="h-3.5 w-3.5" /> Clear
                   </Button>
                   {singleClipboardImage && (
-                    <Button variant="outline" size="sm" disabled={busy} onClick={() => void handleSendImageToClipboard()}>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="min-h-[44px] sm:min-h-[34px]"
+                      disabled={busy}
+                      onClick={() => void handleSendImageToClipboard()}
+                    >
                       <ClipboardCopy className="h-3.5 w-3.5" /> Send to Clipboard
                     </Button>
                   )}
-                  <Button size="sm" onClick={() => handleUploadToVault(false)}>
-                    <Upload className="h-3.5 w-3.5" /> Save to Vault
+                  <Button size="sm" className="min-h-[44px] sm:min-h-[34px]" onClick={() => handleUploadToVault(false)}>
+                    <Upload className="h-3.5 w-3.5" /> Upload to Vault
                   </Button>
                   {pairedCount > 0 && (
-                    <Button variant="outline" size="sm" onClick={() => handleUploadToVault(true)}>
-                      <Send className="h-3.5 w-3.5" /> Save to All Devices
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="min-h-[44px] sm:min-h-[34px]"
+                      onClick={() => handleUploadToVault(true)}
+                    >
+                      <Send className="h-3.5 w-3.5" /> Upload to All Devices
                     </Button>
                   )}
                 </div>
@@ -280,14 +312,34 @@ function ShareTargetWorkspace() {
                 )}
               </div>
               <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  className="min-h-[44px] sm:min-h-[36px]"
+                  disabled={busy}
+                  onClick={() => void handleSendToClipboard()}
+                >
+                  <ClipboardCopy className="h-3.5 w-3.5" /> Send to Shared Clipboard
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="min-h-[44px] sm:min-h-[36px]"
+                  disabled={busy}
+                  onClick={handleSaveTextToVault}
+                >
+                  <FileText className="h-3.5 w-3.5" /> Save as text file in Vault
+                </Button>
                 {pairedCount > 0 && (
-                  <Button size="sm" disabled={busy} onClick={() => void handleBeamLink()}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="min-h-[44px] sm:min-h-[36px]"
+                    disabled={busy}
+                    onClick={() => void handleBeamLink()}
+                  >
                     <Send className="h-3.5 w-3.5" /> Send to {pairedCount} Device{pairedCount === 1 ? "" : "s"}
                   </Button>
                 )}
-                <Button variant="outline" size="sm" disabled={busy} onClick={() => void handleSendToClipboard()}>
-                  <ClipboardCopy className="h-3.5 w-3.5" /> Send to Clipboard
-                </Button>
               </div>
             </section>
           )}

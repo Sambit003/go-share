@@ -41,6 +41,7 @@ export function ConnectPhonePanel({
 
   const tlsAuto = setupStatus?.tls_mode === "auto" || (typeof window !== "undefined" && window.location.protocol === "https:");
   const [firstTimePhone, setFirstTimePhone] = React.useState<boolean>(tlsAuto);
+  const [qrMode, setQrMode] = React.useState<"smart" | "mdns">("smart");
   const [handoff, setHandoff] = React.useState<MobileQRHandoff | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState("");
@@ -95,6 +96,7 @@ export function ConnectPhonePanel({
       cancelCurrent();
       setHandoff(null);
       setConnectedInfo(null);
+      setQrMode("smart");
       return;
     }
     void mintQR(tlsAuto, false);
@@ -137,8 +139,20 @@ export function ConnectPhonePanel({
     onConnectedRef.current?.(info);
   }, [active, lastDeviceConnected, selfDeviceId]);
 
-  const activeURL = firstTimePhone && handoff?.trust_claim_url ? handoff.trust_claim_url : handoff?.claim_url || "";
-  const activeSVG = firstTimePhone && handoff?.trust_qr_svg ? handoff.trust_qr_svg : handoff?.qr_svg || "";
+  const hasMdnsQR = Boolean(handoff?.mdns_qr_svg);
+  const useMdns = qrMode === "mdns" && hasMdnsQR;
+  const activeURL = useMdns
+    ? firstTimePhone && handoff?.mdns_trust_url
+      ? handoff.mdns_trust_url
+      : handoff?.mdns_url || handoff?.claim_url || ""
+    : firstTimePhone && handoff?.trust_claim_url
+    ? handoff.trust_claim_url
+    : handoff?.claim_url || "";
+  const activeSVG = useMdns
+    ? handoff?.mdns_qr_svg || ""
+    : firstTimePhone && handoff?.trust_qr_svg
+    ? handoff.trust_qr_svg
+    : handoff?.qr_svg || "";
   const qrSrc = React.useMemo(
     () => (activeSVG ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(activeSVG)}` : ""),
     [activeSVG]
@@ -280,7 +294,35 @@ export function ConnectPhonePanel({
         ) : null}
 
         {!error && !expired && handoff && (
-          <div className="space-y-2">
+          <div className="w-full space-y-2">
+            {hasMdnsQR && (
+              <div className="mx-auto grid w-full max-w-[304px] grid-cols-2 rounded-lg border border-border/80 bg-secondary/40 p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setQrMode("smart")}
+                  className={cn(
+                    "min-h-[38px] whitespace-nowrap rounded-md px-2 py-1 font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98] sm:min-h-[28px]",
+                    !useMdns
+                      ? "border border-border/80 bg-background text-foreground"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  Smart (recommended)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQrMode("mdns")}
+                  className={cn(
+                    "min-h-[38px] whitespace-nowrap rounded-md px-2 py-1 font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98] sm:min-h-[28px]",
+                    useMdns
+                      ? "border border-border/80 bg-background text-foreground"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  Direct .local
+                </button>
+              </div>
+            )}
             <div className="flex items-center justify-center gap-1.5 font-mono text-xs text-muted-foreground">
               <Loader2 className="h-3 w-3 shrink-0 animate-spin text-muted-foreground motion-reduce:animate-none" />
               <span>{loading ? "Refreshing QR…" : "Waiting for phone to scan…"}</span>

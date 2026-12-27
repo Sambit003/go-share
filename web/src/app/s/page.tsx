@@ -148,6 +148,7 @@ export default function PublicSharePage() {
   const [showQR, setShowQR] = React.useState(false);
   const [showProvenance, setShowProvenance] = React.useState(false);
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
+  const [canNativeShare, setCanNativeShare] = React.useState(false);
 
   const [mediaURL, setMediaURL] = React.useState("");
   const [textPreview, setTextPreview] = React.useState<string | null>(null);
@@ -165,6 +166,7 @@ export default function PublicSharePage() {
 
   React.useEffect(() => {
     if (typeof window === "undefined") return;
+    setCanNativeShare(typeof navigator !== "undefined" && typeof navigator.share === "function");
     setIsFunnelHost(/\.ts\.net$/i.test(window.location.hostname));
     const parts = window.location.pathname.split("/").filter(Boolean);
     const queryTok = new URLSearchParams(window.location.search).get("t") || "";
@@ -412,12 +414,12 @@ export default function PublicSharePage() {
   const handleNativeShare = async () => {
     const shareURL = typeof window !== "undefined" ? window.location.href : "";
     if (!shareURL) return;
-    if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+    if (canNativeShare) {
       try {
         await navigator.share({ title: preview?.file_name || "Go-Share File", url: shareURL });
         return;
-      } catch {
-        // user cancelled
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
       }
     }
     await copyWithFeedback("share-url", shareURL, "Link copied");
@@ -716,12 +718,35 @@ export default function PublicSharePage() {
                       variant="outline"
                       size="icon"
                       className="h-11 w-11 shrink-0 sm:h-10 sm:w-10"
-                      onClick={() => void handleNativeShare()}
-                      title="Share link"
-                      aria-label="Share link"
+                      onClick={() =>
+                        void copyWithFeedback(
+                          "share-url",
+                          typeof window !== "undefined" ? window.location.href : "",
+                          "Link copied"
+                        )
+                      }
+                      title="Copy link"
+                      aria-label="Copy link"
                     >
-                      <Share2 className="h-4 w-4" />
+                      {copiedKey === "share-url" ? (
+                        <Check className="gs-check-pop h-4 w-4 text-signal-ink" />
+                      ) : (
+                        <Copy className="h-4 w-4" />
+                      )}
                     </Button>
+                    {canNativeShare && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        className="min-h-[44px] shrink-0 gap-1.5 px-3 text-xs sm:min-h-[40px]"
+                        onClick={() => void handleNativeShare()}
+                        title="Share link"
+                        aria-label="Share link"
+                      >
+                        <Share2 className="h-4 w-4" />
+                        <span>Share…</span>
+                      </Button>
+                    )}
                     <Button
                       type="button"
                       variant="outline"

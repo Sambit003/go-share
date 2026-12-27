@@ -61,6 +61,7 @@ import { formatFolderDisplay } from "@/lib/folder-labels";
 import { downloadBlobSafely, safeCopyText } from "@/lib/preview";
 import { extractDroppedFiles } from "@/lib/uploader";
 import { cn, formatBytes, formatDateTime } from "@/lib/utils";
+import { acquireWakeLock, releaseWakeLock } from "@/lib/wake-lock";
 
 const QRScannerDialog = dynamic(
   () => import("@/components/qr-scanner-dialog").then((m) => m.QRScannerDialog),
@@ -340,6 +341,15 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
   const copyTimerRef = React.useRef<number | null>(null);
   const pinAbortRef = React.useRef<AbortController | null>(null);
   const sessionQrCacheRef = React.useRef<Map<string, string>>(new Map());
+
+  const hasActiveGuestUpload = queue.some((q) => q.status === "uploading" || q.status === "queued");
+  React.useEffect(() => {
+    if (!hasActiveGuestUpload) return;
+    acquireWakeLock();
+    return () => {
+      releaseWakeLock();
+    };
+  }, [hasActiveGuestUpload]);
 
   React.useEffect(() => {
     const map = abortMapRef.current;

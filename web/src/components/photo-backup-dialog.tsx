@@ -13,6 +13,7 @@ import { Switch } from "@/components/ui/switch";
 import { api, EncryptionMode, SyncPolicy } from "@/lib/api";
 import { formatFolderDisplay } from "@/lib/folder-labels";
 import { formatBytes } from "@/lib/utils";
+import { acquireWakeLock, releaseWakeLock } from "@/lib/wake-lock";
 
 interface PhotoBackupDialogProps {
   open: boolean;
@@ -76,6 +77,14 @@ export function PhotoBackupDialog({
       setScanPhase("idle");
     }
   }, [open]);
+
+  React.useEffect(() => {
+    if (!scanning) return;
+    acquireWakeLock();
+    return () => {
+      releaseWakeLock();
+    };
+  }, [scanning]);
 
   const runDedupCheck = React.useCallback(
     async (

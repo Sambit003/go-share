@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import {
   ArrowRight,
   Clipboard,
+  Download,
   Inbox,
   RotateCcw,
   ShieldCheck,
@@ -12,7 +13,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { readSavedTourStep, TOUR_STEPS_COUNT } from "@/components/product-tour";
-import { useAuth } from "@/components/providers";
+import { useAuth, usePWA } from "@/components/providers";
 import { readSetupCheckpoint, SetupCheckpoint } from "@/components/setup-wizard";
 import { Button } from "@/components/ui/button";
 import {
@@ -38,6 +39,7 @@ export function QuickGuideDialog({
 }) {
   const router = useRouter();
   const { setupStatus } = useAuth();
+  const { isStandalone, canInstallPrompt, isIOS, promptInstall } = usePWA();
   const [savedTourStep, setSavedTourStep] = React.useState<number | null>(null);
   const [setupCheckpoint, setSetupCheckpoint] = React.useState<SetupCheckpoint | null>(null);
 
@@ -98,6 +100,22 @@ export function QuickGuideDialog({
   };
 
   const items = [
+    ...(!isStandalone && (canInstallPrompt || isIOS)
+      ? [
+          {
+            icon: Download,
+            title: "Install Go-Share App",
+            body: canInstallPrompt
+              ? "Add Go-Share to your home screen for one-tap launching and direct sharing from other apps."
+              : "On iPhone or iPad, tap Share in Safari then Add to Home Screen for full-screen access.",
+            actionLabel: canInstallPrompt ? "Install" : "Show steps",
+            onAction: () => {
+              onOpenChange(false);
+              void promptInstall();
+            },
+          },
+        ]
+      : []),
     {
       icon: Smartphone,
       title: "Send to your phone",

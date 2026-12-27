@@ -13,6 +13,7 @@ import {
   Link2,
   Plus,
   QrCode,
+  Share2,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -323,8 +324,13 @@ export const ShareDialog = React.memo(function ShareDialog({
   const [shareEmail, setShareEmail] = React.useState("");
   const [shareRole, setShareRole] = React.useState<"viewer" | "editor">("viewer");
   const [copiedId, setCopiedId] = React.useState<string | null>(null);
+  const [canNativeShare, setCanNativeShare] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const copyTimerRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    setCanNativeShare(typeof navigator !== "undefined" && typeof navigator.share === "function");
+  }, []);
 
   React.useEffect(() => {
     return () => {
@@ -503,6 +509,19 @@ export const ShareDialog = React.memo(function ShareDialog({
     setCreatedScope(l.scope);
     setLinkRevealed(!privacyMode);
     setShowCreateAnother(false);
+  };
+
+  const handleNativeShare = async () => {
+    if (!shareURL || !canNativeShare) return;
+    try {
+      await navigator.share({
+        title: privacyMode ? "Go-Share file" : file.name,
+        url: shareURL,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      await copyValue("created", shareURL, "Share URL copied");
+    }
   };
 
   const renderCreationForm = () => (
@@ -810,6 +829,17 @@ export const ShareDialog = React.memo(function ShareDialog({
                     )}
                     {copiedId === "created" ? "Copied!" : "Copy Link"}
                   </Button>
+                  {canNativeShare && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="h-10 shrink-0 gap-1.5 px-3.5 text-xs sm:h-9"
+                      onClick={() => void handleNativeShare()}
+                    >
+                      <Share2 className="h-3.5 w-3.5" />
+                      Share…
+                    </Button>
+                  )}
                 </div>
 
                 <p className="w-full text-center text-[11px] text-muted-foreground">

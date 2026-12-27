@@ -1,10 +1,13 @@
 {
-  "name": "Go-Share — Post-Quantum LAN File Mesh",
+  "id": "/",
+  "name": "Go-Share",
   "short_name": "Go-Share",
-  "description": "Zero-cloud, CNSA 2.0 post-quantum encrypted LAN file sharing, Quick-Drop PINs, RAM clipboard, and multi-node mesh.",
+  "description": "Private file and clipboard sharing over your own Wi-Fi — no cloud.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone"],
+  "categories": ["productivity", "utilities"],
   "background_color": "#09090b",
   "theme_color": "#09090b",
   "icons": [
@@ -12,7 +15,48 @@
       "src": "/icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Instant Drop",
+      "short_name": "Drop",
+      "description": "Receive or send files with a 6-digit PIN or QR",
+      "url": "/drop",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Shared Clipboard",
+      "short_name": "Clipboard",
+      "description": "Copy and paste text or screenshots across your devices",
+      "url": "/clipboard",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "My Vault",
+      "short_name": "Vault",
+      "description": "Browse and upload your private files",
+      "url": "/",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     }
   ],
   "share_target": {

@@ -24,6 +24,7 @@ import { formatFolderDisplay } from "@/lib/folder-labels";
 import { safeCopyText } from "@/lib/preview";
 import type { QueuedUploadItem } from "@/lib/uploader";
 import { cn, formatBytes } from "@/lib/utils";
+import { acquireWakeLock, releaseWakeLock } from "@/lib/wake-lock";
 
 const UploadRow = React.memo(function UploadRow({
   item,
@@ -204,6 +205,15 @@ export function UploadDock() {
   const [copiedId, setCopiedId] = React.useState<string | null>(null);
   const copyTimerRef = React.useRef<number | null>(null);
   const initializedMobileRef = React.useRef(false);
+  const hasActiveTransfer = uploads.some((u) => u.status === "uploading" || u.status === "queued");
+
+  React.useEffect(() => {
+    if (!hasActiveTransfer) return;
+    acquireWakeLock();
+    return () => {
+      releaseWakeLock();
+    };
+  }, [hasActiveTransfer]);
 
   // Start compact on small phones so the dock stays a slim pill above the bottom tab bar until tapped.
   React.useEffect(() => {

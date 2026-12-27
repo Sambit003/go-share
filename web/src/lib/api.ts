@@ -34,6 +34,7 @@ export interface SetupStatus {
   wan_mode: "off" | "overlay" | "tsnet" | "guest-funnel" | string;
   trust_url?: string;
   quick_drop_url?: string;
+  mdns_url?: string;
 }
 
 export interface DiscoveryTelemetry {
@@ -125,6 +126,9 @@ export interface MobileQRHandoff {
   trust_claim_url?: string;
   qr_svg?: string;
   trust_qr_svg?: string;
+  mdns_url?: string;
+  mdns_qr_svg?: string;
+  mdns_trust_url?: string;
   expires_at: string;
   ttl_seconds?: number;
 }

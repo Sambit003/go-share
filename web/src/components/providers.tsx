@@ -150,6 +150,33 @@ export interface UploadContextValue extends UploadActionsValue {
   uploads: QueuedUploadItem[];
 }
 
+interface BeforeInstallPromptEvent extends Event {
+  readonly platforms?: string[];
+  readonly userChoice: Promise<{ outcome: "accepted" | "dismissed"; platform: string }>;
+  prompt: () => Promise<void>;
+}
+
+interface NavigatorWithBadge {
+  setAppBadge?: (contents?: number) => Promise<void>;
+  clearAppBadge?: () => Promise<void>;
+  standalone?: boolean;
+}
+
+export interface PWAContextValue {
+  isStandalone: boolean;
+  canInstallPrompt: boolean;
+  isIOS: boolean;
+  installGuideOpen: boolean;
+  setInstallGuideOpen: (open: boolean) => void;
+  promptInstall: () => Promise<void>;
+  isOnline: boolean;
+  serverUnreachable: boolean;
+  retryingConnection: boolean;
+  retryConnection: () => Promise<void>;
+  updateReady: boolean;
+  applyUpdate: () => void;
+}
+
 export interface AppContextValue
   extends AuthContextValue,
     MeshContextValue,
@@ -163,6 +190,13 @@ const SSEContext = React.createContext<SSEContextValue | null>(null);
 const UploadActionsContext = React.createContext<UploadActionsValue | null>(null);
 const UploadContext = React.createContext<UploadContextValue | null>(null);
 const SecurityUXContext = React.createContext<SecurityUXContextValue | null>(null);
+const PWAContext = React.createContext<PWAContextValue | null>(null);
+
+export function usePWA(): PWAContextValue {
+  const ctx = React.useContext(PWAContext);
+  if (!ctx) throw new Error("usePWA must be used inside <Providers>");
+  return ctx;
+}
 
 export function useDevices(): DevicesContextValue {
   const ctx = React.useContext(DevicesContext);
@@ -357,6 +391,158 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   const [lastEvent, setLastEvent] = React.useState<SSEMessage | null>(null);
   const [uploads, setUploads] = React.useState<QueuedUploadItem[]>([]);
   const [selfDeviceId, setSelfDeviceId] = React.useState<string>("");
+
+  // PWA install, SW update, offline recovery & hidden-tab badge state
+  const [isStandalone, setIsStandalone] = React.useState(false);
+  const [canInstallPrompt, setCanInstallPrompt] = React.useState(false);
+  const [isIOS, setIsIOS] = React.useState(false);
+  const [installGuideOpen, setInstallGuideOpen] = React.useState(false);
+  const [isOnline, setIsOnline] = React.useState(true);
+  const [serverUnreachable, setServerUnreachable] = React.useState(false);
+  const [retryingConnection, setRetryingConnection] = React.useState(false);
+  const [updateReady, setUpdateReady] = React.useState(false);
+
+  const deferredInstallPromptRef = React.useRef<BeforeInstallPromptEvent | null>(null);
+  const waitingWorkerRef = React.useRef<ServiceWorker | null>(null);
+  const reloadingForSWRef = React.useRef(false);
+  const hiddenBadgeCountRef = React.useRef(0);
+
+  const bumpHiddenAppBadge = React.useCallback(() => {
+    if (typeof document === "undefined" || typeof navigator === "undefined") return;
+    if (!document.hidden) return;
+    const nav = navigator as NavigatorWithBadge;
+    if (typeof nav.setAppBadge !== "function") return;
+    hiddenBadgeCountRef.current += 1;
+    void nav.setAppBadge(hiddenBadgeCountRef.current).catch(() => {});
+  }, []);
+
+  const clearHiddenAppBadge = React.useCallback(() => {
+    if (typeof navigator === "undefined") return;
+    hiddenBadgeCountRef.current = 0;
+    const nav = navigator as NavigatorWithBadge;
+    if (typeof nav.clearAppBadge === "function") {
+      void nav.clearAppBadge().catch(() => {});
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const nav = navigator as NavigatorWithBadge;
+    const standaloneMQ =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(display-mode: standalone)")
+        : null;
+    const updateStandalone = () => {
+      const next = Boolean(standaloneMQ?.matches || nav.standalone === true);
+      setIsStandalone(next);
+      if (next) {
+        deferredInstallPromptRef.current = null;
+        setCanInstallPrompt(false);
+        setInstallGuideOpen(false);
+      }
+    };
+    updateStandalone();
+
+    const ua = navigator.userAgent || "";
+    const iosDetected =
+      /iPad|iPhone|iPod/i.test(ua) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    setIsIOS(iosDetected);
+
+    const onBeforeInstallPrompt = (e: Event) => {
+      e.preventDefault();
+      deferredInstallPromptRef.current = e as BeforeInstallPromptEvent;
+      setCanInstallPrompt(true);
+    };
+    const onAppInstalled = () => {
+      deferredInstallPromptRef.current = null;
+      setCanInstallPrompt(false);
+      setIsStandalone(true);
+      setInstallGuideOpen(false);
+    };
+
+    window.addEventListener("beforeinstallprompt", onBeforeInstallPrompt);
+    window.addEventListener("appinstalled", onAppInstalled);
+    standaloneMQ?.addEventListener("change", updateStandalone);
+
+    return () => {
+      window.removeEventListener("beforeinstallprompt", onBeforeInstallPrompt);
+      window.removeEventListener("appinstalled", onAppInstalled);
+      standaloneMQ?.removeEventListener("change", updateStandalone);
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onFocusOrVisible = () => {
+      if (!document.hidden) {
+        clearHiddenAppBadge();
+      }
+    };
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    return () => {
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+    };
+  }, [clearHiddenAppBadge]);
+
+  const promptInstall = React.useCallback(async () => {
+    const prompt = deferredInstallPromptRef.current;
+    if (prompt) {
+      try {
+        await prompt.prompt();
+        const choice = await prompt.userChoice;
+        if (choice.outcome === "accepted") {
+          deferredInstallPromptRef.current = null;
+          setCanInstallPrompt(false);
+        }
+      } catch {
+        // user dismissed or browser blocked duplicate prompt
+      }
+      return;
+    }
+    if (!isStandalone) {
+      setInstallGuideOpen(true);
+    }
+  }, [isStandalone]);
+
+  const applyUpdate = React.useCallback(() => {
+    const waiting = waitingWorkerRef.current;
+    if (waiting) {
+      waiting.postMessage({ type: "SKIP_WAITING" });
+    } else if (typeof window !== "undefined") {
+      window.location.reload();
+    }
+  }, []);
+
+  const probeServerHealth = React.useCallback(async (): Promise<boolean> => {
+    if (typeof window === "undefined") return true;
+    if (!navigator.onLine) {
+      setIsOnline(false);
+      setServerUnreachable(true);
+      return false;
+    }
+    setIsOnline(true);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 5000);
+    try {
+      const resp = await fetch("/api/v1/mesh/self", {
+        cache: "no-store",
+        credentials: "same-origin",
+        signal: controller.signal,
+      });
+      // HTTP 404 on guest-funnel still means the host is reachable.
+      const ok = resp.ok || resp.status === 404 || resp.status < 500;
+      setServerUnreachable(!ok);
+      return ok;
+    } catch {
+      setServerUnreachable(true);
+      return false;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }, []);
 
   React.useEffect(() => {
     if (typeof window !== "undefined") {
@@ -561,6 +747,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   }, [sudoExpiresAt, clearSudo]);
 
   // Register air-gapped Service Worker (skip on standalone plain-HTTP /quick and public /s/* links)
+  // and prompt calmly when a newer shell version is ready to activate.
   React.useEffect(() => {
     if (typeof window === "undefined" || !("serviceWorker" in navigator)) return;
     if (
@@ -571,8 +758,85 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     ) {
       return;
     }
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
+
+    const notifyUpdateReady = (worker: ServiceWorker) => {
+      waitingWorkerRef.current = worker;
+      setUpdateReady(true);
+      toast("Update ready", {
+        id: "goshare-sw-update",
+        description: "A newer version of Go-Share is ready on this device.",
+        duration: Infinity,
+        action: {
+          label: "Reload",
+          onClick: () => {
+            waitingWorkerRef.current?.postMessage({ type: "SKIP_WAITING" });
+          },
+        },
+      });
+    };
+
+    const onControllerChange = () => {
+      if (reloadingForSWRef.current) return;
+      reloadingForSWRef.current = true;
+      window.location.reload();
+    };
+
+    navigator.serviceWorker.addEventListener("controllerchange", onControllerChange);
+
+    let cleanupReg: (() => void) | undefined;
+    navigator.serviceWorker
+      .register("/sw.js")
+      .then((reg) => {
+        if (reg.waiting && navigator.serviceWorker.controller) {
+          notifyUpdateReady(reg.waiting);
+        }
+        const onUpdateFound = () => {
+          const installing = reg.installing;
+          if (!installing) return;
+          const onStateChange = () => {
+            if (installing.state === "installed" && navigator.serviceWorker.controller) {
+              notifyUpdateReady(installing);
+            }
+          };
+          installing.addEventListener("statechange", onStateChange);
+        };
+        reg.addEventListener("updatefound", onUpdateFound);
+        cleanupReg = () => reg.removeEventListener("updatefound", onUpdateFound);
+      })
+      .catch(() => {});
+
+    return () => {
+      cleanupReg?.();
+      navigator.serviceWorker.removeEventListener("controllerchange", onControllerChange);
+    };
   }, [isQuickRoute, isShareRoute]);
+
+  // Monitor browser online/offline state and auto-recover silently on wake.
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    setIsOnline(navigator.onLine);
+    const onOnline = () => {
+      setIsOnline(true);
+      void probeServerHealth();
+    };
+    const onOffline = () => {
+      setIsOnline(false);
+      setServerUnreachable(true);
+    };
+    const onVisible = () => {
+      if (!document.hidden) {
+        void probeServerHealth();
+      }
+    };
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [probeServerHealth]);
 
   const refreshSetupStatus = React.useCallback(async (): Promise<SetupStatus | null> => {
     const res = await api.probeSetupStatus();
@@ -863,6 +1127,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
 
       if (msg.type === "localsend.completed") {
         bumpEvent("file.created");
+        bumpHiddenAppBadge();
         const sessionId = typeof msg.data?.session_id === "string" ? msg.data.session_id : "";
         if (sessionId) {
           toast.dismiss(`localsend-incoming-${sessionId}`);
@@ -955,6 +1220,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
           { id: toastId, duration }
         );
       } else if (msg.type === "drop.received") {
+        bumpHiddenAppBadge();
         const name =
           typeof msg.data?.file_name === "string"
             ? msg.data.file_name
@@ -1025,6 +1291,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         if (targetDeviceId && myDeviceId && targetDeviceId !== myDeviceId) {
           return;
         }
+        bumpHiddenAppBadge();
         const fileName =
           typeof msg.data?.file_name === "string"
             ? msg.data.file_name
@@ -1107,7 +1374,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         }
       }
     },
-    [bumpEvent, refreshPeers, refreshConnectedDevices]
+    [bumpEvent, bumpHiddenAppBadge, refreshPeers, refreshConnectedDevices]
   );
 
   const sseStatus = useEventStream(user ? token : "", handleSSE);
@@ -1116,9 +1383,39 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   // phones that joined during a reload or brief network blip appear right away.
   React.useEffect(() => {
     if (user && sseStatus === "connected") {
+      setServerUnreachable(false);
       void refreshConnectedDevices();
     }
   }, [user, sseStatus, refreshConnectedDevices]);
+
+  // If authenticated SSE stays disconnected past a brief grace window, probe host health.
+  React.useEffect(() => {
+    if (!user || sseStatus === "connected") return;
+    if (!isOnline) {
+      setServerUnreachable(true);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void probeServerHealth();
+    }, 3500);
+    return () => window.clearTimeout(timer);
+  }, [user, sseStatus, isOnline, probeServerHealth]);
+
+  const retryConnection = React.useCallback(async () => {
+    setRetryingConnection(true);
+    try {
+      const ok = await probeServerHealth();
+      if (ok && typeof window !== "undefined") {
+        window.dispatchEvent(new Event("online"));
+        if (user) {
+          void refreshPeers();
+          void refreshConnectedDevices();
+        }
+      }
+    } finally {
+      setRetryingConnection(false);
+    }
+  }, [probeServerHealth, user, refreshPeers, refreshConnectedDevices]);
 
   // Refresh LAN peer & connected device status immediately when returning to the tab or waking from sleep.
   React.useEffect(() => {
@@ -1464,28 +1761,60 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     ]
   );
 
+  const pwaValue = React.useMemo<PWAContextValue>(
+    () => ({
+      isStandalone,
+      canInstallPrompt,
+      isIOS,
+      installGuideOpen,
+      setInstallGuideOpen,
+      promptInstall,
+      isOnline,
+      serverUnreachable,
+      retryingConnection,
+      retryConnection,
+      updateReady,
+      applyUpdate,
+    }),
+    [
+      isStandalone,
+      canInstallPrompt,
+      isIOS,
+      installGuideOpen,
+      promptInstall,
+      isOnline,
+      serverUnreachable,
+      retryingConnection,
+      retryConnection,
+      updateReady,
+      applyUpdate,
+    ]
+  );
+
   return (
-    <AuthContext.Provider value={authValue}>
-      <DevicesContext.Provider value={devicesValue}>
-        <MeshContext.Provider value={meshValue}>
-          <SSEContext.Provider value={sseValue}>
-            <SecurityUXContext.Provider value={securityUXValue}>
-              <UploadActionsContext.Provider value={uploadActionsValue}>
-                <UploadContext.Provider value={uploadValue}>
-                  {children}
-                  <SudoConfirmDialog
-                    state={sudoPrompt}
-                    userEmail={user?.email}
-                    onVerify={handleSudoVerify}
-                    onCancel={handleSudoCancel}
-                  />
-                </UploadContext.Provider>
-              </UploadActionsContext.Provider>
-            </SecurityUXContext.Provider>
-          </SSEContext.Provider>
-        </MeshContext.Provider>
-      </DevicesContext.Provider>
-    </AuthContext.Provider>
+    <PWAContext.Provider value={pwaValue}>
+      <AuthContext.Provider value={authValue}>
+        <DevicesContext.Provider value={devicesValue}>
+          <MeshContext.Provider value={meshValue}>
+            <SSEContext.Provider value={sseValue}>
+              <SecurityUXContext.Provider value={securityUXValue}>
+                <UploadActionsContext.Provider value={uploadActionsValue}>
+                  <UploadContext.Provider value={uploadValue}>
+                    {children}
+                    <SudoConfirmDialog
+                      state={sudoPrompt}
+                      userEmail={user?.email}
+                      onVerify={handleSudoVerify}
+                      onCancel={handleSudoCancel}
+                    />
+                  </UploadContext.Provider>
+                </UploadActionsContext.Provider>
+              </SecurityUXContext.Provider>
+            </SSEContext.Provider>
+          </MeshContext.Provider>
+        </DevicesContext.Provider>
+      </AuthContext.Provider>
+    </PWAContext.Provider>
   );
 }
 
