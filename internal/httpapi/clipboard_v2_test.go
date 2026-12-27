@@ -1,11 +1,33 @@
 package httpapi_test
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"go-share/internal/auth"
+	"go-share/internal/clipbridge"
+	"go-share/internal/clipboard"
+	"go-share/internal/crypto"
+	"go-share/internal/domain"
+	"go-share/internal/events"
+	"go-share/internal/httpapi"
+	"go-share/internal/lan"
+	"go-share/internal/repository/memory"
+	"go-share/internal/service"
+	"go-share/internal/storage"
 )
 
 func TestClipboardV2HistoryImagesPinAndDelete(t *testing.T) {
@@ -227,4 +249,359 @@ func TestClipboardShortcutTokenScopeAndRevocation(t *testing.T) {
 	if afterResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 after revoking shortcut token, got %d", afterResp.StatusCode)
 	}
+}
+
+type mockOSAdapter struct {
+	mu      sync.Mutex
+	seq     uint32
+	payload *clipbridge.Payload
+	writes  []clipbridge.Payload
+}
+
+func (m *mockOSAdapter) Name() string { return "Mock OS Adapter" }
+func (m *mockOSAdapter) SequenceNumber() (uint32, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.seq, true
+}
+func (m *mockOSAdapter) Read(context.Context) (*clipbridge.Payload, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.payload == nil {
+		return nil, clipbridge.ErrEmpty
+	}
+	cp := *m.payload
+	cp.SHA256 = ""
+	return &cp, nil
+}
+func (m *mockOSAdapter) Write(_ context.Context, p clipbridge.Payload) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := p
+	m.payload = &cp
+	m.seq++
+	m.writes = append(m.writes, p)
+	return nil
+}
+func (m *mockOSAdapter) setLocal(text string) {
+	m.mu.Lock()
+	m.payload = &clipbridge.Payload{Kind: clipboard.KindText, Text: text}
+	m.seq++
+	m.mu.Unlock()
+}
+func (m *mockOSAdapter) writeCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.writes)
+}
+func (m *mockOSAdapter) lastWrittenText() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.writes) == 0 {
+		return ""
+	}
+	return m.writes[len(m.writes)-1].Text
+}
+
+func TestClipboardBridgeTelemetryPersistPrefAndSSEEvent(t *testing.T) {
+	mem := memory.NewStore()
+	localStore, err := storage.NewLocalStorage(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	tokens, err := auth.NewTokenManager([]byte("0123456789abcdef0123456789abcdef"), "go-share-test", time.Hour, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	authSvc := service.NewAuthService(mem.Users(), crypto.NewPasswordHasher(1000), tokens)
+	authSvc.SetRegistrationMode(service.RegistrationModeOpen)
+	clipStore, err := clipboard.NewStore()
+	if err != nil {
+		t.Fatalf("clipboard.NewStore: %v", err)
+	}
+	broker := events.NewBroker()
+
+	prefPath := filepath.Join(t.TempDir(), clipbridge.SyncPrefFilename)
+	prefStore := clipbridge.NewPrefStore(prefPath)
+	adapter := &mockOSAdapter{seq: 1}
+	bridge := clipbridge.NewBridge(adapter, 20*time.Millisecond, nil)
+	bridge.SetPrefStore(prefStore)
+	bridge.SetPaused(false) // Default ON!
+
+	handler := httpapi.NewHandler(httpapi.Dependencies{
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Tokens:          tokens,
+		AuthService:     authSvc,
+		FileService:     service.NewFileService(mem.Files(), mem.Shares(), localStore, nil),
+		DBHealth:        mem,
+		Storage:         localStore,
+		MaxUploadBytes:  5 << 20,
+		AllowedCIDRs:    lan.DefaultPrivateCIDRs(),
+		EventBroker:     broker,
+		Clipboard:       clipStore,
+		ClipboardBridge: bridge,
+	})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	adminReg, err := authSvc.Register(t.Context(), service.RegisterInput{
+		Email: "admin@lan.local", Name: "Admin", Password: "StrongPassword#123",
+	})
+	if err != nil {
+		t.Fatalf("register admin: %v", err)
+	}
+	bridge.SetOwner(adminReg.User.ID)
+
+	memberReg, err := authSvc.Register(t.Context(), service.RegisterInput{
+		Email: "member@lan.local", Name: "Member", Password: "StrongPassword#123",
+	})
+	if err != nil {
+		t.Fatalf("register member: %v", err)
+	}
+
+	// Connect SSE stream as admin to verify clipboard.bridge_updated events on toggle.
+	sseCtx, sseCancel := context.WithCancel(t.Context())
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, srv.URL+"/api/v1/events", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+adminReg.Tokens.AccessToken)
+	sseResp, err := srv.Client().Do(sseReq)
+	if err != nil {
+		t.Fatalf("SSE connect: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	lineCh := make(chan string, 64)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		for sc.Scan() {
+			lineCh <- sc.Text()
+		}
+		close(lineCh)
+	}()
+	waitLine := func(substr string) {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case l, ok := <-lineCh:
+				if !ok {
+					t.Fatalf("SSE closed before %q", substr)
+				}
+				if strings.Contains(l, substr) {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for SSE %q", substr)
+			}
+		}
+	}
+	waitLine("event: connected")
+
+	// 1. GET /api/v1/clipboard/bridge returns rich telemetry for admin.
+	getReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/clipboard/bridge", nil)
+	getReq.Header.Set("Authorization", "Bearer "+adminReg.Tokens.AccessToken)
+	getResp, err := srv.Client().Do(getReq)
+	if err != nil {
+		t.Fatalf("GET bridge: %v", err)
+	}
+	var st map[string]any
+	_ = json.NewDecoder(getResp.Body).Decode(&st)
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK || st["enabled"] != true || st["paused"] != false || st["bound"] != true || st["available"] != true {
+		t.Fatalf("unexpected initial bridge telemetry: status=%d body=%v", getResp.StatusCode, st)
+	}
+	for _, field := range []string{"adapter", "pushed_count", "applied_count", "skipped_concealed"} {
+		if _, ok := st[field]; !ok {
+			t.Fatalf("missing telemetry field %q in %v", field, st)
+		}
+	}
+
+	// 2. Non-admin POST is strictly 403 Forbidden.
+	memPost, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/clipboard/bridge", bytes.NewReader([]byte(`{"enabled":false}`)))
+	memPost.Header.Set("Content-Type", "application/json")
+	memPost.Header.Set("Authorization", "Bearer "+memberReg.Tokens.AccessToken)
+	memResp, err := srv.Client().Do(memPost)
+	if err != nil {
+		t.Fatalf("member POST bridge: %v", err)
+	}
+	memResp.Body.Close()
+	if memResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for member POST bridge, got %d", memResp.StatusCode)
+	}
+
+	// 3. Admin pauses via POST -> persists to clipboard-sync-pref.json (0600) AND emits clipboard.bridge_updated SSE!
+	pauseReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/clipboard/bridge", bytes.NewReader([]byte(`{"enabled":false}`)))
+	pauseReq.Header.Set("Content-Type", "application/json")
+	pauseReq.Header.Set("Authorization", "Bearer "+adminReg.Tokens.AccessToken)
+	pauseResp, err := srv.Client().Do(pauseReq)
+	if err != nil {
+		t.Fatalf("admin pause bridge: %v", err)
+	}
+	var pausedSt map[string]any
+	_ = json.NewDecoder(pauseResp.Body).Decode(&pausedSt)
+	pauseResp.Body.Close()
+	if pauseResp.StatusCode != http.StatusOK || pausedSt["paused"] != true || pausedSt["enabled"] != false {
+		t.Fatalf("expected paused=true enabled=false, got status=%d body=%v", pauseResp.StatusCode, pausedSt)
+	}
+	waitLine("event: clipboard.bridge_updated")
+
+	pref, found, err := prefStore.Load()
+	if err != nil || !found || pref.Enabled != false || pref.OwnerID != adminReg.User.ID {
+		t.Fatalf("expected persisted paused pref, got pref=%+v found=%v err=%v", pref, found, err)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Lstat(prefPath)
+		if err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 on %s, got err=%v mode=%v", prefPath, err, fi.Mode())
+		}
+	}
+}
+
+func TestClipboardParallelGossipAndHistoryRecopyPromotion(t *testing.T) {
+	nodeA := newTestEnvWithJWTAlg(t, 0, 0, auth.AlgMLDSA87)
+	nodeB := newTestEnvWithJWTAlg(t, 0, 0, auth.AlgMLDSA87)
+
+	// Attach a live mock OS bridge on Node B so we verify history re-copies apply to Node B's OS clipboard!
+	adapterB := &mockOSAdapter{seq: 1}
+	bridgeB := clipbridge.NewBridge(adapterB, 20*time.Millisecond, nil)
+	bridgeB.SetPaused(false)
+	// Replace Node B's handler with one wired with bridgeB (reuse same memStore/pairing/clipboard).
+	nodeBHandler := httpapi.NewHandler(httpapi.Dependencies{
+		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Tokens:           mustTokenManagerFromEnv(t, nodeB),
+		AuthService:      nil,
+		FileService:      nodeB.fileSvc,
+		ShareService:     nodeB.shareSvc,
+		DropService:      nodeB.dropSvc,
+		DBHealth:         nodeB.memStore,
+		Storage:          mustLocalStorage(t, nodeB.storageDir),
+		MaxUploadBytes:   10 << 20,
+		AllowedCIDRs:     lan.DefaultPrivateCIDRs(),
+		PQCSigner:        nodeB.pqcSigner,
+		MeshRegistry:     nodeB.meshReg,
+		MeshPairing:      nodeB.meshPair,
+		MeshIdentitySync: nodeB.meshIDSync,
+		MeshCatalog:      nodeB.meshCatalog,
+		MeshTransfers:    nodeB.meshTransfers,
+		EventBroker:      nodeB.eventBroker,
+		Clipboard:        nodeB.clipboard,
+		ClipboardBridge:  bridgeB,
+	})
+	nodeB.server.Config.Handler = nodeBHandler
+
+	aliceID, aliceTokenA, _ := nodeA.registerUser(t, "alice-gossip@lan.local", "Alice", "Password123!")
+	bridgeB.SetOwner(aliceID)
+
+	// Pair Node A -> Node B directly in peer repo AND add a slow hanging peer that sleeps 2.5s!
+	slowDone := make(chan struct{})
+	defer close(slowDone)
+	slowPeerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(2500 * time.Millisecond):
+		case <-r.Context().Done():
+		case <-slowDone:
+		}
+		w.WriteHeader(http.StatusGatewayTimeout)
+	}))
+	defer slowPeerSrv.Close()
+
+	// Insert slowPeer FIRST (so serial gossip would stall for 2.5s before reaching Node B!) and Node B SECOND.
+	now := time.Now().UTC()
+	slowSigner, _ := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	_ = nodeA.memStore.TrustedPeers().Upsert(t.Context(), &domain.TrustedPeer{
+		NodeID:            "peer-slow-offline",
+		Name:              "Slow Offline Peer",
+		BaseURLs:          []string{slowPeerSrv.URL},
+		SigningAlgorithm:  string(slowSigner.Algorithm()),
+		SigningPublicKey:  slowSigner.PublicKeyBytes(),
+		FingerprintSHA384: crypto.PublicKeyRecordFromSigner(slowSigner).FingerprintSHA384,
+		PairedAt:          now,
+	})
+	_ = nodeA.memStore.TrustedPeers().Upsert(t.Context(), &domain.TrustedPeer{
+		NodeID:            nodeB.meshReg.Self().NodeID,
+		Name:              "Fast Peer B",
+		BaseURLs:          []string{nodeB.server.URL},
+		SigningAlgorithm:  string(nodeB.pqcSigner.Algorithm()),
+		SigningPublicKey:  nodeB.pqcSigner.PublicKeyBytes(),
+		FingerprintSHA384: crypto.PublicKeyRecordFromSigner(nodeB.pqcSigner).FingerprintSHA384,
+		PairedAt:          now,
+	})
+	// Trust Node A on Node B so PeerAuthMiddleware accepts signed gossip from Node A.
+	_ = nodeB.memStore.TrustedPeers().Upsert(t.Context(), &domain.TrustedPeer{
+		NodeID:            nodeA.meshReg.Self().NodeID,
+		Name:              "Node A",
+		BaseURLs:          []string{nodeA.server.URL},
+		SigningAlgorithm:  string(nodeA.pqcSigner.Algorithm()),
+		SigningPublicKey:  nodeA.pqcSigner.PublicKeyBytes(),
+		FingerprintSHA384: crypto.PublicKeyRecordFromSigner(nodeA.pqcSigner).FingerprintSHA384,
+		PairedAt:          now,
+	})
+
+	postClip := func(txt string) {
+		t.Helper()
+		resp := nodeA.doJSON(t, http.MethodPost, "/api/v1/clipboard", aliceTokenA, map[string]any{
+			"text":   txt,
+			"gossip": true,
+		}, nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("POST clipboard %q status=%d", txt, resp.StatusCode)
+		}
+	}
+
+	waitNodeBOS := func(want string, maxWait time.Duration) {
+		t.Helper()
+		deadline := time.Now().Add(maxWait)
+		for time.Now().Before(deadline) {
+			if adapterB.lastWrittenText() == want {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("Node B OS bridge did not receive %q within %v (last=%q writes=%d)", want, maxWait, adapterB.lastWrittenText(), adapterB.writeCount())
+	}
+
+	// 1. Parallel gossip: Node B must receive "item-A" well before slowPeerSrv's 2.5s delay!
+	start := time.Now()
+	postClip("item-A")
+	waitNodeBOS("item-A", 1200*time.Millisecond)
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("parallel gossip stalled behind slow peer (%v)", elapsed)
+	}
+
+	// 2. Copy "item-B" -> Node B OS updates to "item-B".
+	postClip("item-B")
+	waitNodeBOS("item-B", 1200*time.Millisecond)
+
+	// 3. Re-copy "item-A" (already in history ring!) -> MUST promote and update Node B's OS clipboard back to "item-A"!
+	postClip("item-A")
+	waitNodeBOS("item-A", 1200*time.Millisecond)
+	if adapterB.writeCount() < 3 {
+		t.Fatalf("expected at least 3 OS clipboard writes (A -> B -> A), got %d", adapterB.writeCount())
+	}
+}
+
+func mustTokenManagerFromEnv(t *testing.T, env *testEnv) *auth.TokenManager {
+	t.Helper()
+	tm, err := auth.NewTokenManagerWithOptions(auth.TokenManagerOptions{
+		Algorithm:  auth.AlgMLDSA87,
+		Secret:     []byte("integration-test-jwt-secret-key-at-least-32-bytes"),
+		Signer:     env.pqcSigner,
+		Issuer:     "go-share-test",
+		AccessTTL:  15 * time.Minute,
+		RefreshTTL: 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewTokenManagerWithOptions: %v", err)
+	}
+	return tm
+}
+
+func mustLocalStorage(t *testing.T, dir string) *storage.LocalStorage {
+	t.Helper()
+	st, err := storage.NewLocalStorage(dir)
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	return st
 }

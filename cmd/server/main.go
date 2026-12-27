@@ -784,7 +784,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 	fs.BoolVar(&verbose, "verbose", false, "Show detailed startup logs and technical QR metadata in the terminal")
 	fs.BoolVar(&noQR, "no-qr", false, "Suppress startup terminal QR code")
 	fs.BoolVar(&noBanner, "no-banner", false, "Suppress startup ASCII brand banner")
-	fs.BoolVar(&clipSync, "clip-sync", strings.EqualFold(strings.TrimSpace(os.Getenv("CLIPBOARD_SYNC")), "true"), "Enable live native OS clipboard sync in-process (can also be toggled in Web UI)")
+	fs.BoolVar(&clipSync, "clip-sync", true, "Enable live native OS clipboard sync in-process (default true; pass --clip-sync=false to disable)")
 	fs.StringVar(&logFileOverride, "log-file", "", "Override rotating JSONL log file path (use 'off' to disable)")
 	fs.StringVar(&wanFlag, "wan", "", "WAN exposure mode: off (pure-LAN default), overlay (Tailscale/Headscale/NetBird), tsnet (embedded -tags tsnet), or guest-funnel (public /s & /drop only)")
 	fs.StringVar(&compatFlag, "compat", "", "Opt-in LAN compatibility bridges (comma-separated, e.g. localsend)")
@@ -805,9 +805,13 @@ func runServe(args []string, out, errOut io.Writer) error {
 	}
 
 	autoInitExplicit := false
+	clipSyncExplicit := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "auto-init" {
 			autoInitExplicit = true
+		}
+		if f.Name == "clip-sync" {
+			clipSyncExplicit = true
 		}
 	})
 	if noAutoInit {
@@ -816,7 +820,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 	}
 
 	if detach && !isDetachedChild() {
-		return spawnDetachedServe(configPath, dataDir, autoInit, autoInitExplicit, insecureHTTP, logFileOverride, wanFlag, noQR, noBanner, quiet, out, errOut)
+		return spawnDetachedServe(configPath, dataDir, autoInit, autoInitExplicit, insecureHTTP, logFileOverride, wanFlag, clipSync, clipSyncExplicit, noQR, noBanner, quiet, out, errOut)
 	}
 
 	// Capture BEFORE config.Load(...) loads go-share.env into the process environment
@@ -1434,15 +1438,27 @@ func runServe(args []string, out, errOut io.Writer) error {
 	meshTransfers := mesh.NewTransferQueue(transferRepo, meshCatalog, meshPairing, meshRegistry, fileRepo, logger)
 	meshTransfers.Start(ctx)
 
-	// Built-in native OS clipboard bridge (0% CPU while paused; toggleable live from Web UI or --clip-sync).
+	// Built-in native OS clipboard bridge: enabled by default on fresh installs, while respecting
+	// explicit CLI (--clip-sync), env (CLIPBOARD_SYNC), or persisted WebUI pause/resume preference.
+	var clipPrefStore *clipbridge.PrefStore
+	if cfg.DBDriver == "local" && strings.TrimSpace(cfg.DBLocalDir) != "" {
+		clipPrefStore = clipbridge.NewPrefStore(filepath.Join(cfg.DBLocalDir, clipbridge.SyncPrefFilename))
+	}
+	effectiveClipSync, preferredOwnerID := resolveInitialClipboardSync(clipSync, clipSyncExplicit, cfg.ClipboardSync, cfg.ClipboardSyncExplicit, clipPrefStore, logger)
+
 	clipBridge := clipbridge.NewBridge(nil, 0, nil)
-	clipBridge.SetPaused(!clipSync)
-	if users, err := userRepo.ListAll(ctx); err == nil && len(users) == 1 && users[0].IsAdmin() {
-		clipBridge.SetOwner(users[0].ID)
-		if clipSync {
-			logger.Info("enabled built-in native OS clipboard bridge", "adapter", clipBridge.Status().Adapter, "owner", users[0].Email)
+	clipBridge.SetPrefStore(clipPrefStore)
+	clipBridge.SetPaused(!effectiveClipSync)
+	if users, err := userRepo.ListAll(ctx); err == nil {
+		if primaryAdmin, ok := selectPrimaryClipboardAdmin(users, preferredOwnerID); ok {
+			clipBridge.SetOwner(primaryAdmin.ID)
+			if effectiveClipSync {
+				logger.Info("enabled built-in native OS clipboard bridge", "adapter", clipBridge.Status().Adapter, "owner", primaryAdmin.Email)
+			}
+		} else if effectiveClipSync {
+			logger.Info("built-in native OS clipboard bridge ready (will auto-bind on first admin signup or toggle in Web UI /clipboard)", "adapter", clipBridge.Status().Adapter)
 		}
-	} else if clipSync {
+	} else if effectiveClipSync {
 		logger.Info("built-in native OS clipboard bridge ready (will auto-bind on first admin signup or toggle in Web UI /clipboard)", "adapter", clipBridge.Status().Adapter)
 	}
 	go func() {
@@ -2442,5 +2458,67 @@ func selectMDNSIPs(endpoints []lan.Endpoint, listenAddr string, opts lan.Adverti
 		out = append(out, ep.Addr)
 	}
 	return out
+}
+
+// resolveInitialClipboardSync determines whether the native OS clipboard bridge starts active,
+// following strict precedence:
+//  1. Explicit CLI flag (--clip-sync=true/false)
+//  2. Explicit environment variable (CLIPBOARD_SYNC=true/false)
+//  3. Persisted WebUI pause/resume preference (clipboard-sync-pref.json)
+//  4. Fresh-install default: true (enabled out-of-the-box)
+func resolveInitialClipboardSync(
+	cliVal, cliExplicit bool,
+	envVal, envExplicit bool,
+	prefStore *clipbridge.PrefStore,
+	logger *slog.Logger,
+) (enabled bool, preferredOwnerID string) {
+	var (
+		hasPref bool
+		pref    clipbridge.SyncPref
+	)
+	if prefStore != nil {
+		var err error
+		pref, hasPref, err = prefStore.Load()
+		if err != nil && logger != nil {
+			logger.Warn("failed to read persisted clipboard sync preference; using default", "path", prefStore.Path(), "error", err)
+		}
+		if hasPref {
+			preferredOwnerID = strings.TrimSpace(pref.OwnerID)
+		}
+	}
+	if cliExplicit {
+		return cliVal, preferredOwnerID
+	}
+	if envExplicit {
+		return envVal, preferredOwnerID
+	}
+	if hasPref {
+		return pref.Enabled, preferredOwnerID
+	}
+	return true, preferredOwnerID
+}
+
+// selectPrimaryClipboardAdmin selects the active administrator user to bind to the host OS
+// clipboard bridge on boot. If preferredOwnerID matches an active admin, it wins; otherwise
+// the earliest-created admin user is selected so adding additional users never breaks auto-sync.
+func selectPrimaryClipboardAdmin(users []domain.User, preferredOwnerID string) (domain.User, bool) {
+	preferredOwnerID = strings.TrimSpace(preferredOwnerID)
+	var (
+		chosen    domain.User
+		hasChosen bool
+	)
+	for _, u := range users {
+		if !u.IsAdmin() {
+			continue
+		}
+		if preferredOwnerID != "" && u.ID == preferredOwnerID {
+			return u, true
+		}
+		if !hasChosen || u.CreatedAt.Before(chosen.CreatedAt) || (u.CreatedAt.Equal(chosen.CreatedAt) && u.ID < chosen.ID) {
+			chosen = u
+			hasChosen = true
+		}
+	}
+	return chosen, hasChosen
 }
 

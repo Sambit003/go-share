@@ -428,3 +428,36 @@ func TestCORSDefaultSameOriginAndExplicitOverride(t *testing.T) {
 		t.Fatalf("unexpected explicit CORSAllowedOrigins: %v", cfgExplicit.CORSAllowedOrigins)
 	}
 }
+
+func TestClipboardSyncDefaultsOnAndTracksExplicitEnv(t *testing.T) {
+	for _, k := range []string{"APP_ENV", "JWT_ALG", "JWT_SECRET", "CLIPBOARD_SYNC"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+
+	cfgDefault, err := Load()
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if !cfgDefault.ClipboardSync || cfgDefault.ClipboardSyncExplicit {
+		t.Fatalf("expected ClipboardSync=true ClipboardSyncExplicit=false by default, got sync=%v explicit=%v", cfgDefault.ClipboardSync, cfgDefault.ClipboardSyncExplicit)
+	}
+
+	t.Setenv("CLIPBOARD_SYNC", "false")
+	cfgOff, err := Load()
+	if err != nil {
+		t.Fatalf("Load CLIPBOARD_SYNC=false: %v", err)
+	}
+	if cfgOff.ClipboardSync || !cfgOff.ClipboardSyncExplicit {
+		t.Fatalf("expected ClipboardSync=false ClipboardSyncExplicit=true, got sync=%v explicit=%v", cfgOff.ClipboardSync, cfgOff.ClipboardSyncExplicit)
+	}
+
+	t.Setenv("CLIPBOARD_SYNC", "true")
+	cfgOn, err := Load()
+	if err != nil {
+		t.Fatalf("Load CLIPBOARD_SYNC=true: %v", err)
+	}
+	if !cfgOn.ClipboardSync || !cfgOn.ClipboardSyncExplicit {
+		t.Fatalf("expected ClipboardSync=true ClipboardSyncExplicit=true, got sync=%v explicit=%v", cfgOn.ClipboardSync, cfgOn.ClipboardSyncExplicit)
+	}
+}

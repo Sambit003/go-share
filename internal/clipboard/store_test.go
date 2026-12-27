@@ -228,3 +228,48 @@ func TestFinding11_ShortcutTokenStoreAtomicPersistIgnoresPredictableTmpSymlink(t
 		}
 	}
 }
+
+func TestClipboardStoreCanonicalizesCRLFAndAdvancesSeqOnPromotion(t *testing.T) {
+	st, err := NewStore()
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	st.SetClock(func() time.Time { return now })
+
+	s1, dedup1, err := st.SetItem("u1", SetInput{
+		Kind:         KindText,
+		Text:         "alpha\nline2",
+		OriginNodeID: "node-linux",
+	})
+	if err != nil || dedup1 {
+		t.Fatalf("initial SetItem: err=%v dedup=%v", err, dedup1)
+	}
+
+	// Second distinct item pushes alpha to index 1.
+	if _, _, err := st.SetItem("u1", SetInput{Kind: KindText, Text: "beta", OriginNodeID: "node-linux"}); err != nil {
+		t.Fatalf("SetItem beta: %v", err)
+	}
+
+	// Windows CRLF copy of the same text must deduplicate, promote to index 0, and advance Seq!
+	now = now.Add(5 * time.Second)
+	s2, dedup2, err := st.SetItem("u1", SetInput{
+		Kind:         KindText,
+		Text:         "alpha\r\nline2",
+		OriginNodeID: "node-win",
+		UpdatedAtMs:  now.UnixMilli(),
+	})
+	if err != nil || !dedup2 {
+		t.Fatalf("expected CRLF==LF dedup, got err=%v dedup=%v", err, dedup2)
+	}
+	if s2.ID != s1.ID || s2.SHA256 != s1.SHA256 {
+		t.Fatalf("expected same item promoted: s1=%+v s2=%+v", s1, s2)
+	}
+	if s2.Seq <= s1.Seq {
+		t.Fatalf("expected Seq advanced on promotion: old=%d new=%d", s1.Seq, s2.Seq)
+	}
+	items, err := st.List("u1")
+	if err != nil || len(items) != 2 || items[0].ID != s1.ID {
+		t.Fatalf("expected 2 items with promoted alpha at index 0, got %+v (err=%v)", items, err)
+	}
+}

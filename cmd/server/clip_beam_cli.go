@@ -33,16 +33,22 @@ type osClipboardAdapter struct {
 	readPayload  func(ctx context.Context) (*clipbridge.Payload, error)
 	writePayload func(ctx context.Context, p clipbridge.Payload) error
 	seqNum       func() (uint32, bool)
+	closeFn      func() error
 	name         string
 }
 
 func defaultOSClipboard() osClipboardAdapter {
 	native := clipbridge.DefaultAdapter()
+	var closeFn func() error
+	if closer, ok := native.(io.Closer); ok {
+		closeFn = closer.Close
+	}
 	return osClipboardAdapter{
 		name:         native.Name(),
 		seqNum:       native.SequenceNumber,
 		readPayload:  native.Read,
 		writePayload: native.Write,
+		closeFn:      closeFn,
 		read: func(ctx context.Context) (string, error) {
 			p, err := native.Read(ctx)
 			if err != nil || p == nil {
@@ -346,12 +352,22 @@ func runClipboardBridgeWithUI(
 	if errUI == nil {
 		errUI = termui.NewPlain(io.Discard)
 	}
+	if adapter.closeFn != nil {
+		defer func() {
+			_ = adapter.closeFn()
+		}()
+	}
 	var (
-		mu       sync.Mutex
-		outMu    sync.Mutex
-		lastHash string
-		lastSeq  uint32
-		hasSeq   bool
+		ioMu              sync.Mutex
+		mu                sync.Mutex
+		outMu             sync.Mutex
+		lastHash          string
+		lastSeq           uint32
+		hasSeq            bool
+		writeGen          uint64
+		lastConcealedSeq  uint32
+		hasConcealedSeq   bool
+		lastReadConcealed bool
 	)
 	logOut := func(format string, args ...any) {
 		outMu.Lock()
@@ -414,25 +430,37 @@ func runClipboardBridgeWithUI(
 			return
 		}
 		h := p.ComputeHash()
+		ioMu.Lock()
+		defer ioMu.Unlock()
+
 		mu.Lock()
 		if h == lastHash {
 			mu.Unlock()
 			return
 		}
-		lastHash = h
 		mu.Unlock()
+
 		if err := writeOS(ctx, *p); err != nil {
 			warnErr("clip sync write", err)
 			return
 		}
+		// Record hash & seq strictly AFTER writeOS succeeds so transient errors never poison dedup.
+		var (
+			seq   uint32
+			okSeq bool
+		)
 		if adapter.seqNum != nil {
-			if seq, ok := adapter.seqNum(); ok {
-				mu.Lock()
-				lastSeq = seq
-				hasSeq = true
-				mu.Unlock()
-			}
+			seq, okSeq = adapter.seqNum()
 		}
+		mu.Lock()
+		lastHash = h
+		lastReadConcealed = false
+		writeGen++
+		if okSeq {
+			lastSeq = seq
+			hasSeq = true
+		}
+		mu.Unlock()
 		if p.Kind == clipboard.KindImage {
 			mime := termui.Sanitize(p.MimeType)
 			logOut("  %s %s  %s\n", ui.Signal(pullGlyph), ui.Bold("Pulled image"), ui.Muted(termui.FormatBytes(int64(len(p.Data)))+sep+mime))
@@ -508,50 +536,113 @@ func runClipboardBridgeWithUI(
 		case <-refreshTicker.C:
 			_, _ = sess.Refresh(ctx)
 		case <-ticker.C:
+			if !ioMu.TryLock() {
+				continue
+			}
+			var (
+				seq        uint32
+				okSeq      bool
+				prevSeq    uint32
+				prevHasSeq bool
+			)
+			mu.Lock()
+			prevSeq = lastSeq
+			prevHasSeq = hasSeq
+			mu.Unlock()
+
 			if adapter.seqNum != nil {
-				if seq, ok := adapter.seqNum(); ok {
-					mu.Lock()
-					unchanged := hasSeq && seq == lastSeq
-					if !unchanged {
-						lastSeq = seq
-						hasSeq = true
-					}
-					mu.Unlock()
-					if unchanged {
-						continue
-					}
+				seq, okSeq = adapter.seqNum()
+				if okSeq && prevHasSeq && seq == prevSeq {
+					ioMu.Unlock()
+					continue
 				}
 			}
 			p, err := readOS(ctx)
 			if err != nil {
+				shouldLogConcealed := false
+				mu.Lock()
+				if okSeq {
+					lastSeq = seq
+					hasSeq = true
+				}
 				if errors.Is(err, clipbridge.ErrConcealed) {
+					if okSeq {
+						if !hasConcealedSeq || seq != lastConcealedSeq {
+							shouldLogConcealed = true
+							lastConcealedSeq = seq
+							hasConcealedSeq = true
+						}
+					} else if !lastReadConcealed {
+						shouldLogConcealed = true
+					}
+					lastReadConcealed = true
+				} else if errors.Is(err, clipbridge.ErrEmpty) {
+					lastReadConcealed = false
+				}
+				mu.Unlock()
+				ioMu.Unlock()
+				if shouldLogConcealed {
 					logOut("  %s %s\n", ui.Muted(skipGlyph), ui.Muted("Skipped concealed password-manager clipboard entry"))
 				}
 				continue
 			}
 			if p == nil {
+				ioMu.Unlock()
 				continue
 			}
 			if p.Kind == clipboard.KindText && (p.Text == "" || len(p.Text) > maxClipboardSyncBytes) {
+				mu.Lock()
+				lastReadConcealed = false
+				if okSeq {
+					lastSeq = seq
+					hasSeq = true
+				}
+				mu.Unlock()
+				ioMu.Unlock()
 				continue
 			}
 			if p.Kind == clipboard.KindImage && (len(p.Data) == 0 || len(p.Data) > clipboard.MaxImageBytes) {
+				mu.Lock()
+				lastReadConcealed = false
+				if okSeq {
+					lastSeq = seq
+					hasSeq = true
+				}
+				mu.Unlock()
+				ioMu.Unlock()
 				continue
 			}
 			h := p.ComputeHash()
 			mu.Lock()
-			changed := h != lastHash
-			if changed {
-				lastHash = h
+			lastReadConcealed = false
+			if okSeq {
+				lastSeq = seq
+				hasSeq = true
 			}
+			changed := h != lastHash
+			gen := writeGen
 			mu.Unlock()
+			ioMu.Unlock()
+
 			if !changed {
 				continue
 			}
+			// Record lastHash strictly AFTER push succeeds so transient network errors never poison dedup.
 			if err := pushRemoteClipboardPayloadWithSession(ctx, client, baseURL, sess, *p, ttlSeconds, true); err != nil {
+				mu.Lock()
+				if writeGen == gen {
+					lastSeq = prevSeq
+					hasSeq = prevHasSeq
+				}
+				mu.Unlock()
 				warnErr("clip sync push", err)
 				continue
 			}
+			mu.Lock()
+			if writeGen == gen {
+				lastHash = h
+			}
+			mu.Unlock()
 			if p.Kind == clipboard.KindImage {
 				mime := termui.Sanitize(p.MimeType)
 				logOut("  %s %s  %s\n", ui.Signal(pushGlyph), ui.Bold("Pushed image"), ui.Muted(termui.FormatBytes(int64(len(p.Data)))+sep+mime))

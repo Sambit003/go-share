@@ -25,6 +25,7 @@ import (
 const (
 	cfUnicodeText = 13
 	cfDIB         = 8
+	cfHDrop       = 15
 	gmemMoveable  = 0x0002
 )
 
@@ -48,11 +49,13 @@ var (
 )
 
 type windowsAdapter struct {
-	mu               sync.Mutex
-	fmtOnce          sync.Once
-	fmtExcludeMon    uint32
-	fmtCanHist       uint32
-	fmtPNG           uint32
+	mu            sync.Mutex
+	fmtOnce       sync.Once
+	fmtExcludeMon uint32
+	fmtCanHist    uint32
+	fmtCanCloud   uint32
+	fmtPNG        uint32
+	fmtRTF        uint32
 }
 
 // DefaultAdapter returns the native zero-subprocess Windows user32.dll clipboard adapter.
@@ -64,7 +67,9 @@ func (a *windowsAdapter) initFormats() {
 	a.fmtOnce.Do(func() {
 		a.fmtExcludeMon = registerFormat("ExcludeClipboardContentFromMonitorProcessing")
 		a.fmtCanHist = registerFormat("CanIncludeInClipboardHistory")
+		a.fmtCanCloud = registerFormat("CanUploadToCloudClipboard")
 		a.fmtPNG = registerFormat("PNG")
+		a.fmtRTF = registerFormat("Rich Text Format")
 	})
 }
 
@@ -79,6 +84,14 @@ func registerFormat(name string) uint32 {
 
 func (a *windowsAdapter) Name() string {
 	return "Windows native (user32.dll)"
+}
+
+func (a *windowsAdapter) Available() bool {
+	return true
+}
+
+func (a *windowsAdapter) SafetyStatus() (passwordSafe bool, warning string, reason string) {
+	return true, "", ""
 }
 
 func (a *windowsAdapter) SequenceNumber() (uint32, bool) {
@@ -121,7 +134,7 @@ func readHandleBytes(format uint32, maxBytes int) ([]byte, bool) {
 	if sz == 0 {
 		return nil, false
 	}
-	if maxBytes > 0 && int(sz) > maxBytes {
+	if maxBytes > 0 && uint64(sz) > uint64(maxBytes) {
 		return nil, false
 	}
 	ptr, _, _ := procGlobalLock.Call(h)
@@ -132,6 +145,17 @@ func readHandleBytes(format uint32, maxBytes int) ([]byte, bool) {
 	cp := make([]byte, int(sz))
 	procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&cp[0])), ptr, uintptr(len(cp)))
 	return cp, true
+}
+
+func isZeroDWORDFormat(format uint32) bool {
+	if !isFormatAvailable(format) {
+		return false
+	}
+	raw, ok := readHandleBytes(format, 64)
+	if !ok || len(raw) < 4 {
+		return false
+	}
+	return binary.LittleEndian.Uint32(raw[:4]) == 0
 }
 
 func (a *windowsAdapter) Read(ctx context.Context) (*Payload, error) {
@@ -145,18 +169,34 @@ func (a *windowsAdapter) Read(ctx context.Context) (*Payload, error) {
 	defer procCloseClipboard.Call()
 
 	// Honor password-manager concealment flags (1Password, Bitwarden, KeePassXC, Windows Cloud Clipboard).
-	if isFormatAvailable(a.fmtExcludeMon) {
+	if isFormatAvailable(a.fmtExcludeMon) || isZeroDWORDFormat(a.fmtCanHist) || isZeroDWORDFormat(a.fmtCanCloud) {
 		return nil, ErrConcealed
 	}
-	if isFormatAvailable(a.fmtCanHist) {
-		if raw, ok := readHandleBytes(a.fmtCanHist, 64); ok && len(raw) >= 4 {
-			if binary.LittleEndian.Uint32(raw[:4]) == 0 {
-				return nil, ErrConcealed
+
+	// Ignore Windows Explorer file drops (CF_HDROP) so copying files does not sync file paths/icons.
+	if isFormatAvailable(cfHDrop) {
+		return nil, ErrEmpty
+	}
+
+	hasRTF := isFormatAvailable(a.fmtRTF)
+
+	// 1. Prefer native PNG format over CF_UNICODETEXT when both exist (e.g. Chrome/Edge/Firefox Copy Image,
+	// Electron, Snipping Tool), while keeping rich-text spreadsheet/document selections as text.
+	if !hasRTF && isFormatAvailable(a.fmtPNG) {
+		if raw, ok := readHandleBytes(a.fmtPNG, clipboard.MaxImageBytes); ok && len(raw) > 8 {
+			if mime, valid := clipboard.DetectImageMIME(raw); valid {
+				p := &Payload{
+					Kind:     clipboard.KindImage,
+					MimeType: mime,
+					Data:     raw,
+				}
+				p.ComputeHash()
+				return p, nil
 			}
 		}
 	}
 
-	// 1. Prefer UTF-16 text when present.
+	// 2. UTF-16 text.
 	if isFormatAvailable(cfUnicodeText) {
 		if raw, ok := readHandleBytes(cfUnicodeText, (clipboard.MaxSnippetBytes+1)*4); ok && len(raw) >= 2 {
 			u16 := make([]uint16, len(raw)/2)
@@ -172,21 +212,6 @@ func (a *windowsAdapter) Read(ctx context.Context) (*Payload, error) {
 					Kind:     clipboard.KindText,
 					MimeType: "text/plain; charset=utf-8",
 					Text:     text,
-				}
-				p.ComputeHash()
-				return p, nil
-			}
-		}
-	}
-
-	// 2. Native PNG format (e.g. modern browsers, Electron, Snipping Tool).
-	if isFormatAvailable(a.fmtPNG) {
-		if raw, ok := readHandleBytes(a.fmtPNG, clipboard.MaxImageBytes); ok && len(raw) > 8 {
-			if mime, valid := clipboard.DetectImageMIME(raw); valid {
-				p := &Payload{
-					Kind:     clipboard.KindImage,
-					MimeType: mime,
-					Data:     raw,
 				}
 				p.ComputeHash()
 				return p, nil
@@ -255,16 +280,38 @@ func (a *windowsAdapter) Write(ctx context.Context, p Payload) error {
 		if err != nil {
 			return err
 		}
+		var (
+			pngErr   error
+			dibErr   error
+			wroteAny bool
+		)
 		if a.fmtPNG != 0 && len(pngBytes) > 0 {
-			_ = setGlobalBytes(a.fmtPNG, pngBytes)
+			if err := setGlobalBytes(a.fmtPNG, pngBytes); err != nil {
+				pngErr = err
+			} else {
+				wroteAny = true
+			}
 		}
 		if len(dibBytes) > 0 {
-			return setGlobalBytes(cfDIB, dibBytes)
+			if err := setGlobalBytes(cfDIB, dibBytes); err != nil {
+				dibErr = err
+			} else {
+				wroteAny = true
+			}
 		}
-		return errors.New("failed to encode clipboard image")
+		if !wroteAny {
+			if dibErr != nil {
+				return dibErr
+			}
+			if pngErr != nil {
+				return pngErr
+			}
+			return errors.New("failed to encode clipboard image")
+		}
+		return nil
 	}
 
-	// Normalize LF to CRLF? Preserve exact UTF-16 code units with null terminator.
+	// Preserve exact UTF-16 code units with null terminator.
 	u16 := utf16.Encode([]rune(p.Text))
 	buf := make([]byte, (len(u16)+1)*2)
 	for i, v := range u16 {

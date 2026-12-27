@@ -94,11 +94,13 @@ type Config struct {
 	BootstrapAdminEmail    string
 	BootstrapAdminPassword string
 
-	NodeName         string
-	MDNSEnabled      bool
-	MDNSHostname     string
-	MDNSInstanceName string
-	StartupQR        bool
+	NodeName              string
+	MDNSEnabled           bool
+	MDNSHostname          string
+	MDNSInstanceName      string
+	StartupQR             bool
+	ClipboardSync         bool
+	ClipboardSyncExplicit bool
 
 	CompatLocalSend       bool
 	LocalSendPort         int
@@ -330,6 +332,14 @@ func Load(envFiles ...string) (Config, error) {
 	}
 	if cfg.StartupQR, err = getEnvBool("STARTUP_QR", true); err != nil {
 		return Config{}, err
+	}
+	if strings.TrimSpace(os.Getenv("CLIPBOARD_SYNC")) != "" {
+		cfg.ClipboardSyncExplicit = true
+		if cfg.ClipboardSync, err = getEnvBool("CLIPBOARD_SYNC", true); err != nil {
+			return Config{}, err
+		}
+	} else {
+		cfg.ClipboardSync = true
 	}
 	if cfg.CompatLocalSend, err = getEnvBool("COMPAT_LOCALSEND", false); err != nil {
 		return Config{}, err

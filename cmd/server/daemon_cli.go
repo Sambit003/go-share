@@ -269,10 +269,14 @@ func resolveDaemonPaths(configPath string) (cfgFile string, cfg config.Config, h
 }
 
 func buildDetachedServeArgs(cfgFile, dataDir string, autoInit, autoInitExplicit, insecureHTTP bool, logFile string) []string {
-	return buildDetachedServeArgsWithWAN(cfgFile, dataDir, autoInit, autoInitExplicit, insecureHTTP, logFile, "")
+	return buildDetachedServeArgsWithOptions(cfgFile, dataDir, autoInit, autoInitExplicit, insecureHTTP, logFile, "", true, false)
 }
 
 func buildDetachedServeArgsWithWAN(cfgFile, dataDir string, autoInit, autoInitExplicit, insecureHTTP bool, logFile, wanMode string) []string {
+	return buildDetachedServeArgsWithOptions(cfgFile, dataDir, autoInit, autoInitExplicit, insecureHTTP, logFile, wanMode, true, false)
+}
+
+func buildDetachedServeArgsWithOptions(cfgFile, dataDir string, autoInit, autoInitExplicit, insecureHTTP bool, logFile, wanMode string, clipSync, clipSyncExplicit bool) []string {
 	childArgs := []string{"serve"}
 	if cfgFile != "" {
 		childArgs = append(childArgs, "--config", cfgFile)
@@ -294,10 +298,17 @@ func buildDetachedServeArgsWithWAN(cfgFile, dataDir string, autoInit, autoInitEx
 	if w := strings.TrimSpace(wanMode); w != "" {
 		childArgs = append(childArgs, "--wan", w)
 	}
+	if clipSyncExplicit {
+		if clipSync {
+			childArgs = append(childArgs, "--clip-sync=true")
+		} else {
+			childArgs = append(childArgs, "--clip-sync=false")
+		}
+	}
 	return childArgs
 }
 
-func spawnDetachedServe(configPath, dataDir string, autoInit, autoInitExplicit, insecureHTTP bool, logFileOverride, wanMode string, noQR, noBanner, quiet bool, out, errOut io.Writer) error {
+func spawnDetachedServe(configPath, dataDir string, autoInit, autoInitExplicit, insecureHTTP bool, logFileOverride, wanMode string, clipSync, clipSyncExplicit, noQR, noBanner, quiet bool, out, errOut io.Writer) error {
 	cfgFile, _, err := prepareServeConfigWithOptions(configPath, dataDir, autoInit, autoInitExplicit, insecureHTTP)
 	if err != nil {
 		return err
@@ -331,7 +342,7 @@ func spawnDetachedServe(configPath, dataDir string, autoInit, autoInitExplicit, 
 	if err != nil {
 		return fmt.Errorf("resolve executable path: %w", err)
 	}
-	childArgs := buildDetachedServeArgsWithWAN(cfgFile, dataDir, autoInit, autoInitExplicit, insecureHTTP, logFile, wanMode)
+	childArgs := buildDetachedServeArgsWithOptions(cfgFile, dataDir, autoInit, autoInitExplicit, insecureHTTP, logFile, wanMode, clipSync, clipSyncExplicit)
 
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {

@@ -301,7 +301,17 @@ func (s *Store) SetItem(ownerID string, in SetInput) (*Snippet, bool, error) {
 		ttl = MaxTTL
 	}
 
-	sum := sha256.Sum256(plain)
+	var hashBytes []byte
+	if kind == KindText {
+		canonical := in.Text
+		if strings.ContainsRune(canonical, '\r') {
+			canonical = strings.ReplaceAll(strings.ReplaceAll(canonical, "\r\n", "\n"), "\r", "\n")
+		}
+		hashBytes = []byte(canonical)
+	} else {
+		hashBytes = plain
+	}
+	sum := sha256.Sum256(hashBytes)
 	hashHex := hex.EncodeToString(sum[:])
 
 	id := strings.TrimSpace(in.ID)
@@ -358,6 +368,9 @@ func (s *Store) SetItem(ownerID string, in SetInput) (*Snippet, bool, error) {
 			}
 			if updatedMs > existing.updatedAtMs {
 				existing.updatedAtMs = updatedMs
+				if in.OriginNodeID != "" {
+					existing.originNodeID = in.OriginNodeID
+				}
 				if dn := strings.TrimSpace(in.OriginDeviceName); dn != "" {
 					existing.originDeviceName = dn
 				}
@@ -366,6 +379,12 @@ func (s *Store) SetItem(ownerID string, in SetInput) (*Snippet, bool, error) {
 					existing.originDeviceName = dn
 				}
 			}
+			if in.Seq > bucket.seq {
+				bucket.seq = in.Seq + 1
+			} else {
+				bucket.seq++
+			}
+			existing.seq = bucket.seq
 			newExp := now.Add(ttl)
 			if newExp.After(existing.expiresAt) {
 				existing.expiresAt = newExp

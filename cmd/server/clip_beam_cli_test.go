@@ -267,3 +267,110 @@ func TestBeamWithUISpinnerSuccessAndPartialFailure(t *testing.T) {
 		t.Fatalf("non-TTY beam emitted ANSI or CR: %q", plainBuf.String())
 	}
 }
+
+func TestClipSyncFailedPushDoesNotPoisonHashAndRetries(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		failOnce   = true
+		pushedText []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/clipboard":
+			if r.Method == http.MethodPost {
+				mu.Lock()
+				if failOnce {
+					failOnce = false
+					mu.Unlock()
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				var in struct {
+					Text string `json:"text"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&in)
+				pushedText = append(pushedText, in.Text)
+				mu.Unlock()
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"id":"1"}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case "/api/v1/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			<-r.Context().Done()
+		}
+	}))
+	defer srv.Close()
+
+	var (
+		osMu   sync.Mutex
+		osClip = "initial"
+		seq    = uint32(1)
+		closed bool
+	)
+	adapter := osClipboardAdapter{
+		seqNum: func() (uint32, bool) {
+			osMu.Lock()
+			defer osMu.Unlock()
+			return seq, true
+		},
+		read: func(context.Context) (string, error) {
+			osMu.Lock()
+			defer osMu.Unlock()
+			return osClip, nil
+		},
+		write: func(_ context.Context, text string) error {
+			osMu.Lock()
+			osClip = text
+			seq++
+			osMu.Unlock()
+			return nil
+		},
+		closeFn: func() error {
+			osMu.Lock()
+			closed = true
+			osMu.Unlock()
+			return nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	var out, errOut bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- runClipboardBridge(ctx, srv.Client(), srv.URL, "jwt", 30*time.Millisecond, 600, adapter, &out, &errOut)
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+	osMu.Lock()
+	osClip = "must-retry-after-500"
+	seq++
+	osMu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(pushedText)
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(pushedText) != 1 || pushedText[0] != "must-retry-after-500" {
+		t.Fatalf("expected failed push to retry and succeed once, got %v", pushedText)
+	}
+	osMu.Lock()
+	wasClosed := closed
+	osMu.Unlock()
+	if !wasClosed {
+		t.Fatal("expected osClipboardAdapter.closeFn called on exit")
+	}
+}

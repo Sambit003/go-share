@@ -648,6 +648,8 @@ func renderEnvFile(opts InitOptions, paths Paths, jwtSecret, masterKeyHex string
 		fmt.Fprintf(&b, "S3_SECRET_KEY=change-me\n")
 		fmt.Fprintf(&b, "S3_USE_PATH_STYLE=true\n")
 	}
+	fmt.Fprintf(&b, "\n# Native OS clipboard auto-sync (enabled by default; set to false to disable at startup)\n")
+	fmt.Fprintf(&b, "# CLIPBOARD_SYNC=true\n")
 	return b.String()
 }
 

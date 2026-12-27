@@ -343,6 +343,9 @@ func TestInitConfigCORSDefaultEmptyAndAdjustedRedirectPort(t *testing.T) {
 	if !strings.Contains(text, "HTTP_REDIRECT_ADDR=:18080\n") {
 		t.Fatalf("expected adjusted HTTP_REDIRECT_ADDR=:18080 for --http-addr :18443:\n%s", text)
 	}
+	if !strings.Contains(text, "# CLIPBOARD_SYNC=true\n") {
+		t.Fatalf("expected commented default # CLIPBOARD_SYNC=true in generated env:\n%s", text)
+	}
 
 	// Verify deriveInitRedirectAddr edge cases.
 	for in, want := range map[string]string{

@@ -433,3 +433,164 @@ func formatInt64(v int64) string {
 	}
 	return string(digits[i:])
 }
+
+func TestReadDarwinFailClosedOnOsascriptErrorOrMissing(t *testing.T) {
+	origHasCmd := darwinHasCmd
+	origExecOutput := darwinExecOutput
+	t.Cleanup(func() {
+		darwinHasCmd = origHasCmd
+		darwinExecOutput = origExecOutput
+	})
+
+	// 1. If osascript fails, readDarwin MUST fail closed and NEVER invoke pbpaste!
+	darwinHasCmd = func(name string) bool { return true }
+	darwinExecOutput = func(_ context.Context, name string, _ ...string) ([]byte, error) {
+		if name == "osascript" {
+			return nil, errors.New("osascript TCC timeout")
+		}
+		if name == "pbpaste" {
+			t.Fatal("SECURITY FAILURE: pbpaste was called after osascript failed!")
+		}
+		return nil, errors.New("unexpected")
+	}
+	if _, err := readDarwin(context.Background()); err == nil {
+		t.Fatal("expected error when osascript fails (fail-closed)")
+	}
+
+	// 2. If osascript is missing, readDarwin MUST fail closed and NEVER invoke pbpaste!
+	darwinHasCmd = func(name string) bool { return name == "pbpaste" }
+	darwinExecOutput = func(_ context.Context, name string, _ ...string) ([]byte, error) {
+		t.Fatalf("SECURITY FAILURE: %s invoked when osascript missing!", name)
+		return nil, nil
+	}
+	if _, err := readDarwin(context.Background()); err == nil {
+		t.Fatal("expected error when osascript missing (fail-closed)")
+	}
+
+	// 3. If image read fails, readDarwin MUST NOT fall through to pbpaste!
+	darwinHasCmd = func(name string) bool { return true }
+	darwinExecOutput = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "osascript" && len(args) >= 4 {
+			if args[3] == darwinListTypesScript {
+				return []byte("public.png\npublic.utf8-plain-text\n"), nil
+			}
+			return nil, errors.New("image data read error")
+		}
+		if name == "pbpaste" {
+			t.Fatal("pbpaste must not be called when PNG read fails")
+		}
+		return nil, errors.New("unexpected")
+	}
+	if _, err := readDarwin(context.Background()); err == nil {
+		t.Fatal("expected error when PNG read fails")
+	}
+
+	// 4. de.petermaurer.TransientPasteboardType is classified as concealed.
+	if got := classifyDarwinTypes("public.utf8-plain-text\nde.petermaurer.TransientPasteboardType\n"); got != darwinActionConcealed {
+		t.Fatalf("expected TransientPasteboardType concealed, got %v", got)
+	}
+}
+
+func TestLinuxClassifyPrioritizesBrowserImagesSkipsFileURIsAndAllowlistsMIME(t *testing.T) {
+	// Browser image copy advertises image/png alongside text/plain + text/html + UTF8_STRING.
+	act, mime := classifyLinuxTypes("text/html\nimage/png\nUTF8_STRING\nSTRING\ntext/plain\n")
+	if act != linuxActionImage || mime != "image/png" {
+		t.Fatalf("expected browser image/png prioritized over text/plain, got act=%v mime=%q", act, mime)
+	}
+
+	// JPEG & WebP prioritized when PNG absent.
+	if a, m := classifyLinuxTypes("text/plain\nimage/jpeg\n"); a != linuxActionImage || m != "image/jpeg" {
+		t.Fatalf("expected image/jpeg, got act=%v mime=%q", a, m)
+	}
+	if a, m := classifyLinuxTypes("text/plain\nimage/webp\n"); a != linuxActionImage || m != "image/webp" {
+		t.Fatalf("expected image/webp, got act=%v mime=%q", a, m)
+	}
+
+	// File manager copies (text/uri-list, gnome-copied-files) ignored.
+	for _, types := range []string{
+		"text/uri-list\ntext/plain\nimage/png\n",
+		"x-special/gnome-copied-files\nUTF8_STRING\n",
+	} {
+		if a, _ := classifyLinuxTypes(types); a != linuxActionIgnore {
+			t.Fatalf("expected file URI copy ignored for %q, got %v", types, a)
+		}
+	}
+
+	// Password manager hint checked first.
+	if a, _ := classifyLinuxTypes("text/plain\nx-kde-passwordManagerHint\n"); a != linuxActionCheckPasswordHint {
+		t.Fatalf("expected password hint check, got %v", a)
+	}
+
+	// MIME allowlist rejects arbitrary/injected MIME strings.
+	for in, want := range map[string]string{
+		"image/png":            "image/png",
+		"image/jpeg":           "image/jpeg",
+		"image/webp":           "image/webp",
+		"image/svg+xml":        "image/png",
+		"text/html; --evil":    "image/png",
+		"":                     "image/png",
+	} {
+		if got := sanitizeLinuxImageMIME(in); got != want {
+			t.Fatalf("sanitizeLinuxImageMIME(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	// Verify writeLinux enforces MIME allowlist when invoking wl-copy/xclip.
+	origDetect := linuxDetectBackendOverride
+	origHasCmd := linuxHasCmd
+	origExecRun := linuxExecRun
+	t.Cleanup(func() {
+		linuxDetectBackendOverride = origDetect
+		linuxHasCmd = origHasCmd
+		linuxExecRun = origExecRun
+	})
+
+	linuxDetectBackendOverride = func() linuxClipBackend { return linuxClipWayland }
+	linuxHasCmd = func(name string) bool { return name == "wl-copy" }
+	var gotArgs []string
+	linuxExecRun = func(_ context.Context, _ io.Reader, name string, args ...string) error {
+		gotArgs = append([]string{name}, args...)
+		return nil
+	}
+	if err := writeLinux(context.Background(), Payload{
+		Kind:     clipboard.KindImage,
+		MimeType: "image/svg+xml --bad-flag",
+		Data:     []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'},
+	}); err != nil {
+		t.Fatalf("writeLinux: %v", err)
+	}
+	if len(gotArgs) != 3 || gotArgs[0] != "wl-copy" || gotArgs[1] != "--type" || gotArgs[2] != "image/png" {
+		t.Fatalf("expected allowlisted image/png passed to wl-copy, got %v", gotArgs)
+	}
+}
+
+func TestLinuxClipNoneReportsAvailableFalseAndXselReportsUnsafe(t *testing.T) {
+	origDetect := linuxDetectBackendOverride
+	t.Cleanup(func() {
+		linuxDetectBackendOverride = origDetect
+	})
+
+	adapter := &unixAdapter{}
+
+	linuxDetectBackendOverride = func() linuxClipBackend { return linuxClipNone }
+	if adapter.Available() {
+		t.Fatal("expected Available() == false when linuxClipNone")
+	}
+	safe, _, reason := adapter.SafetyStatus()
+	if safe || reason == "" {
+		t.Fatalf("expected passwordSafe=false and helpful reason on linuxClipNone, got safe=%v reason=%q", safe, reason)
+	}
+	bridge := NewBridge(adapter, 50*time.Millisecond, nil)
+	if st := bridge.Status(); st.Available {
+		t.Fatalf("expected Bridge.Status().Available == false on linuxClipNone, got %+v", st)
+	}
+
+	linuxDetectBackendOverride = func() linuxClipBackend { return linuxClipXsel }
+	if !adapter.Available() {
+		t.Fatal("expected Available() == true for xsel")
+	}
+	safe, warn, _ := adapter.SafetyStatus()
+	if safe || warn == "" {
+		t.Fatalf("expected passwordSafe=false and warning for xsel, got safe=%v warn=%q", safe, warn)
+	}
+}
