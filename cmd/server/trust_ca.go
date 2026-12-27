@@ -34,6 +34,7 @@ type httpRedirectOptions struct {
 	HTTPSPort     string
 	NodeName      string
 	GetCA         func() ([]byte, *tlsutil.CertInfo)
+	GetMDNSURL    func() string
 	OnExported    func()
 	QuickActive   func() bool
 	QuickDropPath func() string
@@ -115,9 +116,14 @@ func newHTTPRedirectHandlerWithOptions(opts httpRedirectOptions) http.Handler {
 			if quickActive && opts.QuickDropPath != nil {
 				quickDropURL = opts.QuickDropPath()
 			}
+			mdnsURL := ""
+			if opts.GetMDNSURL != nil {
+				mdnsURL = opts.GetMDNSURL()
+			}
 			tlsutil.WriteTrustOnboardingResponseWithOptions(w, r, tlsutil.TrustOnboardingOptions{
 				NodeName:     opts.NodeName,
 				HTTPSURL:     httpsURL,
+				MDNSURL:      mdnsURL,
 				TrustURL:     trustURL,
 				QuickDropURL: quickDropURL,
 				UserAgent:    r.UserAgent(),

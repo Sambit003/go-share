@@ -1857,6 +1857,12 @@ func runServe(args []string, out, errOut io.Writer) error {
 					}
 					return caCertPEM, tlsCertInfo
 				},
+				GetMDNSURL: func() string {
+					if mdnsAdv != nil && mdnsAdv.Status().MDNSActive {
+						return mdnsURL
+					}
+					return ""
+				},
 				OnExported: onCAExported,
 				QuickActive: func() bool {
 					return quickSvc != nil && !quickSvc.IsExpired()

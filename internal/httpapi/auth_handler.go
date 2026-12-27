@@ -18,6 +18,7 @@ import (
 	"go-share/internal/audit"
 	"go-share/internal/auth"
 	"go-share/internal/clipbridge"
+	"go-share/internal/discovery/mdns"
 	"go-share/internal/domain"
 	"go-share/internal/lan"
 	"go-share/internal/qr"
@@ -68,6 +69,7 @@ type authHandler struct {
 	trustedProxies     []netip.Prefix
 	publicBaseURL      string
 	reachableURLs      func() []string
+	discoveryStatus    func() mdns.DiscoveryStatus
 	tlsMode            tlsutil.Mode
 	wanMode            string
 	guestFunnel        *wan.GuestFunnelController
@@ -697,8 +699,10 @@ func (h *authHandler) setupStatus(w http.ResponseWriter, r *http.Request) {
 		tlsMode = string(tlsutil.ModeOff)
 	}
 	wanMode, _ := effectiveRuntimeWANMode(h.wanMode, h.guestFunnel)
-	baseURL := preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies)
+	urls := currentURLs(h.reachableURLs)
+	baseURL := preferredShareBaseURL(r, urls, h.publicBaseURL, h.trustedProxies)
 	httpBase := derivePlainHTTPBaseURL(baseURL, h.httpRedirectAddr)
+	mdnsURL := advertisedMDNSBaseURL(urls, h.discoveryStatus)
 
 	trustURL := ""
 	if h.tlsMode == tlsutil.ModeAuto {
@@ -727,6 +731,7 @@ func (h *authHandler) setupStatus(w http.ResponseWriter, r *http.Request) {
 		"tls_mode":          tlsMode,
 		"wan_mode":          wanMode,
 		"trust_url":         trustURL,
+		"mdns_url":          mdnsURL,
 		"quick_drop_url":    quickDropURL,
 	})
 }
@@ -758,15 +763,25 @@ func (h *authHandler) createMobileQR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	baseURL := preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies)
-	claimURL := baseURL + "/?mobile_login=1#t=" + handoff.Token
+	urls := currentURLs(h.reachableURLs)
+	baseURL := preferredShareBaseURL(r, urls, h.publicBaseURL, h.trustedProxies)
+	// Smart IP default: if the caller accessed the WebUI over .local (and no explicit
+	// PUBLIC_BASE_URL overrides it), keep the Smart trust QR on the reliable LAN IP so
+	// 100% of phones open /trust immediately and auto-upgrade to .local when supported.
+	smartBaseURL := baseURL
+	if strings.TrimSpace(h.publicBaseURL) == "" && isMDNSURL(smartBaseURL) {
+		if lanIPBase := firstDirectLANURL(urls); lanIPBase != "" {
+			smartBaseURL = lanIPBase
+		}
+	}
+	claimURL := smartBaseURL + "/?mobile_login=1#t=" + handoff.Token
 
 	trustClaimURL := claimURL
 	if h.tlsMode == tlsutil.ModeAuto {
-		if httpBase := derivePlainHTTPBaseURL(baseURL, h.httpRedirectAddr); httpBase != "" {
+		if httpBase := derivePlainHTTPBaseURL(smartBaseURL, h.httpRedirectAddr); httpBase != "" {
 			trustClaimURL = httpBase + "/trust?next=mobile_login#t=" + handoff.Token
 		} else {
-			trustClaimURL = baseURL + "/trust?next=mobile_login#t=" + handoff.Token
+			trustClaimURL = smartBaseURL + "/trust?next=mobile_login#t=" + handoff.Token
 		}
 	}
 
@@ -781,8 +796,7 @@ func (h *authHandler) createMobileQR(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusCreated, map[string]any{
+	resp := map[string]any{
 		"handoff_id":      handoff.HandoffID,
 		"claim_url":       claimURL,
 		"trust_claim_url": trustClaimURL,
@@ -790,7 +804,31 @@ func (h *authHandler) createMobileQR(w http.ResponseWriter, r *http.Request) {
 		"trust_qr_svg":    trustQRSVG,
 		"expires_at":      handoff.ExpiresAt,
 		"ttl_seconds":     int(ttl.Seconds()),
-	})
+	}
+
+	// Optional Direct .local QR handoff fields strictly derived from the node's own
+	// advertised mDNS origin (never from r.Host or forwarded headers).
+	if mdnsBase := advertisedMDNSBaseURL(urls, h.discoveryStatus); mdnsBase != "" {
+		mdnsClaimURL := mdnsBase + "/?mobile_login=1#t=" + handoff.Token
+		mdnsTrustURL := mdnsClaimURL
+		if h.tlsMode == tlsutil.ModeAuto {
+			if mdnsHTTPBase := derivePlainHTTPBaseURL(mdnsBase, h.httpRedirectAddr); mdnsHTTPBase != "" {
+				mdnsTrustURL = mdnsHTTPBase + "/trust?next=mobile_login#t=" + handoff.Token
+			} else {
+				mdnsTrustURL = mdnsBase + "/trust?next=mobile_login#t=" + handoff.Token
+			}
+		}
+		mdnsQRSVG := ""
+		if sym, qErr := qr.Encode(mdnsClaimURL, qr.Medium); qErr == nil {
+			mdnsQRSVG = sym.RenderSVG(6, 3)
+		}
+		resp["mdns_url"] = mdnsClaimURL
+		resp["mdns_trust_url"] = mdnsTrustURL
+		resp["mdns_qr_svg"] = mdnsQRSVG
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 // mobileClaim serves POST /api/v1/auth/mobile-claim (unauthenticated, rate-limited 5/min/IP),
@@ -1014,4 +1052,78 @@ func derivePlainHTTPBaseURL(portalURL, redirectAddr string) string {
 		return fmt.Sprintf("http://%s", host)
 	}
 	return fmt.Sprintf("http://%s", net.JoinHostPort(host, port))
+}
+
+// advertisedMDNSBaseURL returns the node's own validated advertised HTTPS .local origin
+// (e.g. "https://goshare-studio.local:8443") strictly from server-owned ReachableURLs
+// and DiscoveryStatusProvider. It never inspects r.Host or untrusted request headers.
+func advertisedMDNSBaseURL(reachableURLs []string, discoveryFn func() mdns.DiscoveryStatus) string {
+	if discoveryFn != nil {
+		st := discoveryFn()
+		if !st.MDNSActive {
+			return ""
+		}
+		for _, raw := range reachableURLs {
+			if clean := tlsutil.SanitizeMDNSURL(raw); clean != "" {
+				return clean
+			}
+		}
+		host := strings.TrimSuffix(strings.TrimSpace(st.Hostname), ".")
+		if host == "" {
+			return ""
+		}
+		if !strings.HasSuffix(strings.ToLower(host), ".local") {
+			host += ".local"
+		}
+		cand := "https://" + host
+		if port := httpsPortFromReachableURLs(reachableURLs); port != "" && port != "443" {
+			cand = "https://" + net.JoinHostPort(host, port)
+		}
+		return tlsutil.SanitizeMDNSURL(cand)
+	}
+	for _, raw := range reachableURLs {
+		if clean := tlsutil.SanitizeMDNSURL(raw); clean != "" {
+			return clean
+		}
+	}
+	return ""
+}
+
+func httpsPortFromReachableURLs(reachableURLs []string) string {
+	for _, raw := range reachableURLs {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil || !strings.EqualFold(u.Scheme, "https") {
+			continue
+		}
+		if p := u.Port(); p != "" {
+			return p
+		}
+		return "443"
+	}
+	return ""
+}
+
+func isMDNSURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	return strings.HasSuffix(strings.ToLower(strings.TrimSuffix(u.Hostname(), ".")), ".local")
+}
+
+func firstDirectLANURL(reachableURLs []string) string {
+	for _, raw := range reachableURLs {
+		u := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u == "" || isMDNSURL(u) {
+			continue
+		}
+		parsed, err := url.Parse(u)
+		if err != nil || parsed.Host == "" {
+			continue
+		}
+		if !isMobileUnresolvableHost(parsed.Host) {
+			return u
+		}
+	}
+	return ""
 }

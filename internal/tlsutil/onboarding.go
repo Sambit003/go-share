@@ -12,8 +12,11 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"go-share/internal/qr"
@@ -41,6 +44,10 @@ type TrustOnboardingOptions struct {
 	// HTTPSURL is the target HTTPS portal base URL (e.g. "https://192.168.1.50:8443/" or "/").
 	HTTPSURL string
 
+	// MDNSURL is an optional advertised mDNS HTTPS origin (e.g. "https://goshare-studio.local:8443").
+	// Strictly validated to https://<safe-hostname>.local(:<port>)?; invalid or non-.local values are ignored.
+	MDNSURL string
+
 	// TrustURL is an optional plain-HTTP /trust URL encoded as a scannable QR SVG on desktop cards.
 	// When empty and HTTPSURL starts with https://, the desktop QR falls back to HTTPSURL.
 	TrustURL string
@@ -54,8 +61,9 @@ type TrustOnboardingOptions struct {
 	UserAgent string
 
 	// Next controls post-verification redirect behavior:
-	//   - "mobile_login": redirects to "<httpsURL>/?mobile_login=1<window.location.hash>"
-	//   - "portal" (or ""): redirects to "<httpsURL>/"
+	//   - "mobile_login": redirects to "<origin>/?mobile_login=1<window.location.hash>"
+	//   - "portal" (or ""): redirects to "<origin>/<window.location.hash>"
+	//   - "/safe/relative/path": redirects to "<origin>/safe/relative/path<window.location.hash>"
 	Next string
 
 	// CertInfo provides Root CA SHA-256 / SHA-384 fingerprints for out-of-band verification.
@@ -69,6 +77,7 @@ const trustOnboardingScript = `(function(){
 var app=document.getElementById("trust-app");
 if(!app){return;}
 var httpsUrl=app.getAttribute("data-https-url")||"/";
+var rawMdns=app.getAttribute("data-mdns-url")||"";
 var nextMode=app.getAttribute("data-next")||"";
 if(!nextMode&&window.location&&window.location.search){
   try{nextMode=new URLSearchParams(window.location.search).get("next")||"";}catch(_e){}
@@ -139,23 +148,61 @@ for(var c=0;c<copyCmdBtns.length;c++){
     btn.addEventListener("click",function(){copyText(btn.getAttribute("data-copy-text")||"",btn,"\u2713 Copied");});
   })(copyCmdBtns[c]);
 }
-function basePortal(){
+var mdnsRe=/^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.local(?::[0-9]{1,5})?$/i;
+var mdnsOrigin=mdnsRe.test(rawMdns)?rawMdns.replace(/\/+$/,""):"";
+function httpsOrigin(){
   if(!httpsUrl||httpsUrl==="/"){return "";}
   return httpsUrl.replace(/\/+$/,"");
 }
-function probeUrl(){
-  return basePortal()+"/healthz";
-}
-function redirectUrl(){
-  var b=basePortal();
-  if(nextMode==="mobile_login"){
-    return b+"/?mobile_login=1"+(window.location.hash||"");
+function safeNextPath(raw){
+  if(!raw||raw==="portal"){return "/";}
+  if(raw==="mobile_login"){return "/?mobile_login=1";}
+  if(raw.charAt(0)==="/"&&raw.charAt(1)!=="/"&&raw.charAt(1)!=="\\"&&raw.indexOf("\\")===-1&&raw.indexOf("#")===-1&&!/[\r\n\t\x00-\x1f]/.test(raw)){
+    return raw;
   }
-  return b+"/";
+  return "/";
 }
+function safeHash(){
+  var h=(window.location&&window.location.hash)||"";
+  return h.charAt(0)==="#"?h:"";
+}
+function destFor(origin){
+  return (origin||"")+safeNextPath(nextMode)+safeHash();
+}
+function probeOrigin(origin,timeoutMs){
+  var target=(origin||"")+"/api/v1/health";
+  var sameOrigin=!origin||(window.location&&window.location.origin===origin);
+  var opts=sameOrigin?{cache:"no-store"}:{mode:"no-cors",cache:"no-store"};
+  var ctrl=typeof AbortController==="function"?new AbortController():null;
+  var timer=null;
+  if(ctrl){
+    opts.signal=ctrl.signal;
+    timer=setTimeout(function(){try{ctrl.abort();}catch(_e){}},timeoutMs);
+  }
+  return fetch(target,opts).then(function(resp){
+    if(timer){clearTimeout(timer);}
+    if(sameOrigin&&!resp.ok){throw new Error("http_"+resp.status);}
+    return origin;
+  },function(err){
+    if(timer){clearTimeout(timer);}
+    throw err;
+  });
+}
+var ipOrigin=httpsOrigin();
+var hasMdns=Boolean(mdnsOrigin&&mdnsOrigin!==ipOrigin);
 var directLink=document.getElementById("open-direct-link");
-if(directLink&&nextMode==="mobile_login"){
-  directLink.setAttribute("href",redirectUrl());
+if(directLink){
+  directLink.setAttribute("href",destFor(ipOrigin));
+  if(hasMdns){
+    directLink.addEventListener("click",function(ev){
+      ev.preventDefault();
+      probeOrigin(mdnsOrigin,700).then(function(){
+        window.location.assign(destFor(mdnsOrigin));
+      },function(){
+        window.location.assign(destFor(ipOrigin));
+      });
+    });
+  }
 }
 var verifyBtn=document.getElementById("verify-btn");
 var statusEl=document.getElementById("probe-status");
@@ -174,6 +221,11 @@ function failHint(){
   }
   return "Not trusted yet \u2014 run go-share trust-ca in your terminal (restart your browser if needed), then tap Verify again.";
 }
+function onTrusted(origin,manual){
+  setStatus("ok","\u2713 Trusted! Opening Go-Share\u2026");
+  var dest=destFor(origin);
+  setTimeout(function(){window.location.assign(dest);},manual?420:240);
+}
 function runProbe(manual){
   if(probing){return;}
   probing=true;
@@ -181,14 +233,11 @@ function runProbe(manual){
     if(verifyBtn){verifyBtn.disabled=true;}
     setStatus("pending","Checking HTTPS trust\u2026");
   }
-  var target=probeUrl();
-  var sameOrigin=target.charAt(0)==="/";
-  var opts=sameOrigin?{cache:"no-store"}:{mode:"no-cors",cache:"no-store"};
-  fetch(target,opts).then(function(resp){
-    if(sameOrigin&&!resp.ok){throw new Error("http_"+resp.status);}
-    setStatus("ok","\u2713 Trusted! Opening Go-Share\u2026");
-    var dest=redirectUrl();
-    setTimeout(function(){window.location.assign(dest);},manual?420:240);
+  var p=hasMdns
+    ? probeOrigin(mdnsOrigin,700).catch(function(){return probeOrigin(ipOrigin,700);})
+    : probeOrigin(ipOrigin,700);
+  p.then(function(winner){
+    onTrusted(winner,manual);
   }).catch(function(){
     probing=false;
     if(verifyBtn){verifyBtn.disabled=false;}
@@ -198,7 +247,7 @@ function runProbe(manual){
 if(verifyBtn){
   verifyBtn.addEventListener("click",function(){runProbe(true);});
 }
-if(httpsUrl.indexOf("https://")===0){
+if(httpsUrl.indexOf("https://")===0||nextMode!==""){
   runProbe(false);
   document.addEventListener("visibilitychange",function(){
     if(document.visibilityState==="visible"){runProbe(false);}
@@ -213,17 +262,35 @@ func TrustProbeScriptSHA256() string {
 	return "sha256-" + base64.StdEncoding.EncodeToString(sum[:])
 }
 
-func buildTrustPageCSP() string {
+// BuildTrustPageCSP builds the strict Content-Security-Policy applied to /trust onboarding HTML.
+// It pins the exact SHA-256 hash of the inline verification probe script (no 'unsafe-inline'
+// for scripts) and restricts connect-src strictly to 'self' plus the validated httpsOrigin
+// and mdnsOrigin (never wildcards or arbitrary hosts).
+func BuildTrustPageCSP(httpsURL, mdnsURL string) string {
+	connectSrc := []string{"'self'"}
+	seen := map[string]struct{}{"'self'": {}}
+	addOrigin := func(origin string) {
+		if origin == "" {
+			return
+		}
+		if _, dup := seen[origin]; dup {
+			return
+		}
+		seen[origin] = struct{}{}
+		connectSrc = append(connectSrc, origin)
+	}
+	addOrigin(extractHTTPSOrigin(httpsURL))
+	addOrigin(SanitizeMDNSURL(mdnsURL))
 	return fmt.Sprintf(
-		"default-src 'none'; script-src '%s'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https:; frame-ancestors 'none'",
+		"default-src 'none'; script-src '%s'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src %s; frame-ancestors 'none'",
 		TrustProbeScriptSHA256(),
+		strings.Join(connectSrc, " "),
 	)
 }
 
-// TrustPageCSP is the strict Content-Security-Policy applied to /trust onboarding HTML.
-// It pins the exact SHA-256 hash of the inline verification probe script (no 'unsafe-inline'
-// for scripts) and permits HTTPS trust-verification probes via connect-src.
-var TrustPageCSP = buildTrustPageCSP()
+// TrustPageCSP is the baseline strict Content-Security-Policy applied to same-origin /trust
+// onboarding HTML when no cross-origin HTTPS or mDNS probe targets are configured.
+var TrustPageCSP = BuildTrustPageCSP("", "")
 
 // DetectTrustPlatform classifies a client User-Agent into iOS Safari, iOS non-Safari
 // (Chrome/Firefox/Edge/in-app WebView), Android, macOS, Windows, Linux, or generic Desktop.
@@ -316,15 +383,145 @@ func sanitizeSafeLinkURL(raw string) string {
 	return ""
 }
 
+func isSafeDNSLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' {
+			return false
+		}
+		if (i == 0 || i == len(label)-1) && !isAlphaNum {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidDNSName(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if !isSafeDNSLabel(label) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseValidPort(portStr string) (string, bool) {
+	if portStr == "" {
+		return "", true
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p < 1 || p > 65535 || strconv.Itoa(p) != portStr {
+		return "", false
+	}
+	return portStr, true
+}
+
+// SanitizeMDNSURL strictly validates raw as an HTTPS mDNS origin ("https://<safe-hostname>.local(:port)?").
+// It rejects non-HTTPS schemes, non-.local hosts, userinfo, paths, queries, fragments, wildcards,
+// and malformed hostnames or ports to prevent open redirects and CSP injection.
+func SanitizeMDNSURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n;'\",*\\") {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	if u.Path != "" && u.Path != "/" {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if !strings.HasSuffix(host, ".local") || len(host) <= len(".local") {
+		return ""
+	}
+	if !isValidDNSName(host) {
+		return ""
+	}
+	port, ok := parseValidPort(u.Port())
+	if !ok {
+		return ""
+	}
+	if port != "" && port != "443" {
+		return "https://" + net.JoinHostPort(host, port)
+	}
+	return "https://" + host
+}
+
+func extractHTTPSOrigin(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") || strings.ContainsAny(trimmed, " \t\r\n;'\",*\\") {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || u.Host == "" {
+		return ""
+	}
+	host := u.Hostname()
+	if host == "" {
+		return ""
+	}
+	port, ok := parseValidPort(u.Port())
+	if !ok {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" {
+			return ""
+		}
+		canonIP := addr.String()
+		if port != "" && port != "443" {
+			return "https://" + net.JoinHostPort(canonIP, port)
+		}
+		if addr.Is6() {
+			return "https://[" + canonIP + "]"
+		}
+		return "https://" + canonIP
+	}
+	lowerHost := strings.ToLower(strings.TrimSuffix(host, "."))
+	if !isValidDNSName(lowerHost) {
+		return ""
+	}
+	if port != "" && port != "443" {
+		return "https://" + net.JoinHostPort(lowerHost, port)
+	}
+	return "https://" + lowerHost
+}
+
 func sanitizeNextParam(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 2048 {
+		return ""
+	}
+	switch strings.ToLower(trimmed) {
 	case "mobile_login":
 		return "mobile_login"
 	case "portal":
 		return "portal"
-	default:
+	}
+	if !strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/\\") {
 		return ""
 	}
+	if strings.ContainsAny(trimmed, "\\#\r\n\t") {
+		return ""
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return ""
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.Opaque != "" || u.Fragment != "" {
+		return ""
+	}
+	return trimmed
 }
 
 func renderDesktopQRBlock(trustURL, httpsURL string) string {
@@ -375,6 +572,7 @@ func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
 	if httpsURL == "" {
 		httpsURL = "/"
 	}
+	mdnsURL := SanitizeMDNSURL(opts.MDNSURL)
 	nextMode := sanitizeNextParam(opts.Next)
 	platform := DetectTrustPlatform(opts.UserAgent)
 	activeTab := platformTabID(platform)
@@ -392,12 +590,29 @@ func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
 
 	escName := html.EscapeString(cleanName)
 	escHTTPS := html.EscapeString(httpsURL)
+	escMDNS := html.EscapeString(mdnsURL)
 	escNext := html.EscapeString(nextMode)
 	escPlatform := html.EscapeString(string(platform))
 	escActiveTab := html.EscapeString(activeTab)
 	escSHA256 := html.EscapeString(sha256FP)
 	escShortFP := html.EscapeString(shortFP)
 	escSHA384 := html.EscapeString(sha384FP)
+
+	mdnsNote := ""
+	if mdnsURL != "" {
+		if parsedMDNS, err := url.Parse(mdnsURL); err == nil && parsedMDNS.Hostname() != "" {
+			mdnsNote = fmt.Sprintf(`<p class="mdns-note">Permanent address: <code>%s</code> &middot; auto-used when supported by your phone</p>`, html.EscapeString(parsedMDNS.Hostname()))
+		}
+	}
+
+	directHref := httpsURL
+	switch {
+	case nextMode == "mobile_login":
+		directHref = strings.TrimRight(httpsURL, "/") + "/?mobile_login=1"
+	case strings.HasPrefix(nextMode, "/"):
+		directHref = strings.TrimRight(httpsURL, "/") + nextMode
+	}
+	escDirectHref := html.EscapeString(directHref)
 
 	verifyBanner := ""
 	if escShortFP != "" {
@@ -533,6 +748,8 @@ func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
   .verify-btn{background:var(--btn-bg);color:var(--btn-fg);border:1px solid transparent;font-weight:600}
   .verify-btn:disabled{opacity:.65;cursor:wait}
   .verify-hint{margin:8px 0 0;text-align:center;font-size:11.5px;color:var(--muted)}
+  .mdns-note{margin:6px 0 0;text-align:center;font-size:11.5px;color:var(--muted);line-height:1.45}
+  .mdns-note code{color:var(--fg);font-size:11px}
   .probe-status{margin-top:10px;font-size:12.5px;border-radius:9px;padding:0;transition:opacity 150ms cubic-bezier(0.23,1,0.32,1),background-color 150ms ease,border-color 150ms ease}
   .probe-status.pending{padding:9px 12px;background:var(--soft);border:1px solid var(--bd);color:var(--muted)}
   .probe-status.ok{padding:10px 12px;background:var(--ok-bg);border:1px solid var(--ok-bd);color:var(--ok-fg);font-weight:600}
@@ -568,7 +785,7 @@ func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
 </style>
 </head>
 <body>
-<main id="trust-app" class="wrap" data-https-url="%s" data-next="%s" data-platform="%s" data-active-tab="%s">
+<main id="trust-app" class="wrap" data-https-url="%s" data-mdns-url="%s" data-next="%s" data-platform="%s" data-active-tab="%s">
   <div class="brand">
     <div class="brand-left">
       <svg width="24" height="24" viewBox="0 0 32 32" fill="none" aria-label="Go-Share"><rect width="32" height="32" rx="8" fill="#09090b"/><rect x="0.75" y="0.75" width="30.5" height="30.5" rx="7.25" stroke="#27272a" stroke-width="1.2"/><path d="M11.5 11.5H20.5V20.5" stroke="#fafafa" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M20.5 11.5L11.5 20.5" stroke="#fafafa" stroke-width="2.5" stroke-linecap="round"/><circle cx="11.5" cy="20.5" r="2.2" fill="#10b981"/></svg>
@@ -724,6 +941,7 @@ func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
       <div class="step-head"><span id="verify-step-num" class="num">%d</span>Verify Trust &amp; Open Go-Share</div>
       <button id="verify-btn" type="button" class="btn verify-btn">Verify Padlock &amp; Open Go-Share &rarr;</button>
       <p class="verify-hint">Checks your connection privately on your Wi-Fi &mdash; nothing leaves your room.</p>
+      %s
       <div id="probe-status" class="probe-status" role="status" aria-live="polite"></div>
       <a id="open-direct-link" class="direct-link" href="%s">Open Go-Share directly &rarr;</a>
     </div>
@@ -742,7 +960,7 @@ func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
 </body>
 </html>`,
 		escName,
-		escHTTPS, escNext, escPlatform, escActiveTab,
+		escHTTPS, escMDNS, escNext, escPlatform, escActiveTab,
 		escName,
 		tabAttr("ios"), tabAttr("android"), tabAttr("macos"), tabAttr("windows"), tabAttr("linux"),
 		iosNonSafariBanner,
@@ -753,7 +971,8 @@ func RenderTrustOnboardingHTMLWithOptions(opts TrustOnboardingOptions) string {
 		panelAttr("windows"), qrBlock,
 		panelAttr("linux"), qrBlock,
 		verifyStep,
-		escHTTPS,
+		mdnsNote,
+		escDirectHref,
 		escSHA256, sha384Row,
 		quickHatch,
 		trustOnboardingScript,
@@ -873,7 +1092,7 @@ func WriteTrustOnboardingResponseWithOptions(w http.ResponseWriter, r *http.Requ
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Content-Security-Policy", TrustPageCSP)
+	w.Header().Set("Content-Security-Policy", BuildTrustPageCSP(opts.HTTPSURL, opts.MDNSURL))
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, RenderTrustOnboardingHTMLWithOptions(opts))
 }

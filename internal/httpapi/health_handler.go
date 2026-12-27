@@ -222,8 +222,10 @@ func (h *healthHandler) trustPage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "not_found", "local Root CA onboarding is only available in TLS_MODE=auto", "")
 		return
 	}
-	baseURL := preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies)
+	urls := currentURLs(h.reachableURLs)
+	baseURL := preferredShareBaseURL(r, urls, h.publicBaseURL, h.trustedProxies)
 	httpBase := derivePlainHTTPBaseURL(baseURL, h.httpRedirectAddr)
+	mdnsURL := advertisedMDNSBaseURL(urls, h.discoveryStatus)
 	trustURL := ""
 	if httpBase != "" {
 		trustURL = httpBase + "/trust"
@@ -241,6 +243,7 @@ func (h *healthHandler) trustPage(w http.ResponseWriter, r *http.Request) {
 	tlsutil.WriteTrustOnboardingResponseWithOptions(w, r, tlsutil.TrustOnboardingOptions{
 		NodeName:     h.nodeName,
 		HTTPSURL:     "/",
+		MDNSURL:      mdnsURL,
 		TrustURL:     trustURL,
 		QuickDropURL: quickDropURL,
 		UserAgent:    r.UserAgent(),

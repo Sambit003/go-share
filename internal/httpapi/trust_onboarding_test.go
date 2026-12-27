@@ -1,13 +1,22 @@
 package httpapi
 
 import (
+	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"go-share/internal/auth"
+	"go-share/internal/crypto"
+	"go-share/internal/discovery/mdns"
+	"go-share/internal/repository/memory"
+	"go-share/internal/service"
 	"go-share/internal/tlsutil"
 )
 
@@ -124,5 +133,212 @@ func TestShouldEmitHSTS(t *testing.T) {
 	mw.ServeHTTP(recPub, reqPub)
 	if hsts := recPub.Header().Get("Strict-Transport-Security"); !strings.Contains(hsts, "max-age=31536000") {
 		t.Fatalf("expected HSTS on public FQDN, got %q", hsts)
+	}
+}
+
+func TestTrustMDNSWiringSetupStatusAndMobileQR(t *testing.T) {
+	mgr, err := tlsutil.NewManager(tlsutil.ManagerOptions{
+		CertsDir:  t.TempDir(),
+		Hostnames: []string{"localhost", "goshare-studio.local"},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	info := mgr.Info()
+
+	mem := memory.NewStore()
+	hasher := crypto.NewPasswordHasher(1000)
+	tokens, err := auth.NewTokenManager(bytes.Repeat([]byte("k"), 32), "go-share-test", 15*time.Minute, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	authSvc := service.NewAuthService(mem.Users(), hasher, tokens)
+	regRes, err := authSvc.Register(context.Background(), service.RegisterInput{
+		Email:    "owner@lan.local",
+		Name:     "Owner",
+		Password: "StrongPassword123!",
+	})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	mdnsActive := true
+	h := NewHandler(Dependencies{
+		Tokens:           tokens,
+		AuthService:      authSvc,
+		MobileQR:         service.NewMobileQRService(),
+		TLSMode:          tlsutil.ModeAuto,
+		HTTPRedirectAddr: ":8080",
+		CACertPEM:        mgr.CACertPEM(),
+		TLSCertInfo:      &info,
+		NodeName:         "STUDIO-MAC",
+		ReachableURLs: []string{
+			"https://192.168.1.50:8443",
+			"https://goshare-studio.local:8443",
+			"https://127.0.0.1:8443",
+		},
+		DiscoveryStatusProvider: func() mdns.DiscoveryStatus {
+			return mdns.DiscoveryStatus{
+				MDNSActive: mdnsActive,
+				Backend:    "multicast",
+				Hostname:   "goshare-studio.local",
+			}
+		},
+	})
+
+	// 1. GET /api/v1/health responds 200 OK (unauthenticated probe endpoint used by /trust).
+	recHealth := httptest.NewRecorder()
+	h.ServeHTTP(recHealth, httptest.NewRequest(http.MethodGet, "https://goshare-studio.local:8443/api/v1/health", nil))
+	if recHealth.Code != http.StatusOK || !strings.Contains(recHealth.Body.String(), `"status":"ok"`) {
+		t.Fatalf("expected 200 ok from /api/v1/health, got %d %q", recHealth.Code, recHealth.Body.String())
+	}
+
+	// 2. GET /trust wires advertised MDNSURL into data-mdns-url, calm note, and strict connect-src CSP.
+	reqTrust := httptest.NewRequest(http.MethodGet, "https://192.168.1.50:8443/trust?next=//evil.example.com", nil)
+	reqTrust.Host = "evil.example.com:8443"
+	reqTrust.TLS = &tls.ConnectionState{}
+	recTrust := httptest.NewRecorder()
+	h.ServeHTTP(recTrust, reqTrust)
+	if recTrust.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /trust, got %d", recTrust.Code)
+	}
+	wantCSP := tlsutil.BuildTrustPageCSP("/", "https://goshare-studio.local:8443")
+	if gotCSP := recTrust.Header().Get("Content-Security-Policy"); gotCSP != wantCSP {
+		t.Fatalf("unexpected /trust CSP:\ngot:  %q\nwant: %q", gotCSP, wantCSP)
+	}
+	trustBody := recTrust.Body.String()
+	if !strings.Contains(trustBody, `data-mdns-url="https://goshare-studio.local:8443"`) {
+		t.Fatal("expected advertised data-mdns-url on /trust")
+	}
+	if !strings.Contains(trustBody, `Permanent address: <code>goshare-studio.local</code>`) {
+		t.Fatal("expected calm permanent address note on /trust")
+	}
+	if !strings.Contains(trustBody, `data-next=""`) || strings.Contains(trustBody, "evil.example.com") {
+		t.Fatal("SECURITY FAILURE: spoofed Host or unsafe ?next= leaked into /trust HTML")
+	}
+
+	// 3. GET /api/v1/auth/setup-status includes mdns_url alongside trust_url when mDNS is active.
+	recSetup := httptest.NewRecorder()
+	reqSetup := httptest.NewRequest(http.MethodGet, "https://192.168.1.50:8443/api/v1/auth/setup-status", nil)
+	reqSetup.Host = "evil.attacker.org:8443"
+	reqSetup.TLS = &tls.ConnectionState{}
+	h.ServeHTTP(recSetup, reqSetup)
+	if recSetup.Code != http.StatusOK {
+		t.Fatalf("setup-status expected 200, got %d", recSetup.Code)
+	}
+	var setupPayload map[string]any
+	if err := json.NewDecoder(recSetup.Body).Decode(&setupPayload); err != nil {
+		t.Fatalf("decode setup-status: %v", err)
+	}
+	if setupPayload["trust_url"] != "http://192.168.1.50:8080/trust" {
+		t.Fatalf("unexpected trust_url: %v", setupPayload["trust_url"])
+	}
+	if setupPayload["mdns_url"] != "https://goshare-studio.local:8443" {
+		t.Fatalf("unexpected mdns_url: %v", setupPayload["mdns_url"])
+	}
+
+	// 4. POST /api/v1/auth/mobile-qr keeps Smart IP default on trust_claim_url/trust_qr_svg,
+	// returns mdns_url/mdns_trust_url/mdns_qr_svg from advertised mDNS, and NEVER reflects spoofed Host.
+	for _, reqHost := range []string{"evil.attacker.org:8443", "goshare-studio.local:8443", "192.168.1.50:8443"} {
+		reqQR := httptest.NewRequest(http.MethodPost, "https://"+reqHost+"/api/v1/auth/mobile-qr", strings.NewReader(`{"for_trust_onboarding":true}`))
+		reqQR.Host = reqHost
+		reqQR.TLS = &tls.ConnectionState{}
+		reqQR.Header.Set("Authorization", "Bearer "+regRes.Tokens.AccessToken)
+		reqQR.Header.Set("Content-Type", "application/json")
+		recQR := httptest.NewRecorder()
+		h.ServeHTTP(recQR, reqQR)
+		if recQR.Code != http.StatusCreated {
+			t.Fatalf("mobile-qr (host=%s) expected 201, got %d: %s", reqHost, recQR.Code, recQR.Body.String())
+		}
+		if strings.Contains(recQR.Body.String(), "evil.attacker.org") {
+			t.Fatalf("SECURITY FAILURE: spoofed Host leaked into mobile-qr response: %s", recQR.Body.String())
+		}
+		var qrPayload map[string]any
+		if err := json.NewDecoder(recQR.Body).Decode(&qrPayload); err != nil {
+			t.Fatalf("decode mobile-qr: %v", err)
+		}
+		trustClaimURL, _ := qrPayload["trust_claim_url"].(string)
+		claimURL, _ := qrPayload["claim_url"].(string)
+		mdnsURL, _ := qrPayload["mdns_url"].(string)
+		mdnsTrustURL, _ := qrPayload["mdns_trust_url"].(string)
+		mdnsSVG, _ := qrPayload["mdns_qr_svg"].(string)
+		if !strings.HasPrefix(trustClaimURL, "http://192.168.1.50:8080/trust?next=mobile_login#t=") {
+			t.Fatalf("host=%s: expected reliable LAN IP Smart trust_claim_url, got %q", reqHost, trustClaimURL)
+		}
+		if !strings.HasPrefix(claimURL, "https://192.168.1.50:8443/?mobile_login=1#t=") {
+			t.Fatalf("host=%s: expected LAN IP claim_url, got %q", reqHost, claimURL)
+		}
+		if !strings.HasPrefix(mdnsURL, "https://goshare-studio.local:8443/?mobile_login=1#t=") {
+			t.Fatalf("host=%s: expected advertised mdns_url, got %q", reqHost, mdnsURL)
+		}
+		if !strings.HasPrefix(mdnsTrustURL, "http://goshare-studio.local:8080/trust?next=mobile_login#t=") {
+			t.Fatalf("host=%s: expected advertised mdns_trust_url, got %q", reqHost, mdnsTrustURL)
+		}
+		if !strings.Contains(mdnsSVG, "<svg") {
+			t.Fatalf("host=%s: expected rendered mdns_qr_svg", reqHost)
+		}
+		// Token in claim_url, trust_claim_url, mdns_url, and mdns_trust_url must match identically.
+		tokIP := strings.SplitN(claimURL, "#t=", 2)[1]
+		tokTrust := strings.SplitN(trustClaimURL, "#t=", 2)[1]
+		tokMDNS := strings.SplitN(mdnsURL, "#t=", 2)[1]
+		tokMDNSTrust := strings.SplitN(mdnsTrustURL, "#t=", 2)[1]
+		if tokIP == "" || tokIP != tokTrust || tokIP != tokMDNS || tokIP != tokMDNSTrust {
+			t.Fatalf("token mismatch across mobile-qr URLs")
+		}
+
+		// Verify token redeems cleanly on BOTH the .local origin and the LAN IP origin.
+		claimHost := "goshare-studio.local:8443"
+		if reqHost == "192.168.1.50:8443" {
+			claimHost = "192.168.1.50:8443"
+		}
+		claimBody, _ := json.Marshal(map[string]string{
+			"token":       tokMDNS,
+			"device_id":   "phone-" + claimHost,
+			"device_name": "Test Phone",
+			"platform":    "ios",
+		})
+		reqClaim := httptest.NewRequest(http.MethodPost, "https://"+claimHost+"/api/v1/auth/mobile-claim", bytes.NewReader(claimBody))
+		reqClaim.Host = claimHost
+		reqClaim.TLS = &tls.ConnectionState{}
+		reqClaim.Header.Set("Content-Type", "application/json")
+		recClaim := httptest.NewRecorder()
+		h.ServeHTTP(recClaim, reqClaim)
+		if recClaim.Code != http.StatusOK {
+			t.Fatalf("mobile-claim on %s failed (%d): %s", claimHost, recClaim.Code, recClaim.Body.String())
+		}
+	}
+
+	// 5. When mDNS is inactive, setup-status returns empty mdns_url, mobile-qr omits mdns_* fields,
+	// and /trust omits data-mdns-url and keeps CSP connect-src strictly to 'self'.
+	mdnsActive = false
+	recSetupOff := httptest.NewRecorder()
+	h.ServeHTTP(recSetupOff, httptest.NewRequest(http.MethodGet, "https://192.168.1.50:8443/api/v1/auth/setup-status", nil))
+	var setupOff map[string]any
+	_ = json.NewDecoder(recSetupOff.Body).Decode(&setupOff)
+	if setupOff["mdns_url"] != "" {
+		t.Fatalf("expected empty mdns_url when mDNS inactive, got %v", setupOff["mdns_url"])
+	}
+
+	reqQROff := httptest.NewRequest(http.MethodPost, "https://192.168.1.50:8443/api/v1/auth/mobile-qr", strings.NewReader(`{}`))
+	reqQROff.TLS = &tls.ConnectionState{}
+	reqQROff.Header.Set("Authorization", "Bearer "+regRes.Tokens.AccessToken)
+	reqQROff.Header.Set("Content-Type", "application/json")
+	recQROff := httptest.NewRecorder()
+	h.ServeHTTP(recQROff, reqQROff)
+	var qrOff map[string]any
+	_ = json.NewDecoder(recQROff.Body).Decode(&qrOff)
+	for _, field := range []string{"mdns_url", "mdns_qr_svg", "mdns_trust_url"} {
+		if _, present := qrOff[field]; present {
+			t.Fatalf("expected %s to be omitted when mDNS is inactive, got %v", field, qrOff[field])
+		}
+	}
+
+	recTrustOff := httptest.NewRecorder()
+	h.ServeHTTP(recTrustOff, httptest.NewRequest(http.MethodGet, "https://192.168.1.50:8443/trust", nil))
+	if recTrustOff.Header().Get("Content-Security-Policy") != tlsutil.TrustPageCSP {
+		t.Fatalf("expected baseline TrustPageCSP when mDNS inactive, got %q", recTrustOff.Header().Get("Content-Security-Policy"))
+	}
+	if !strings.Contains(recTrustOff.Body.String(), `data-mdns-url=""`) {
+		t.Fatal("expected empty data-mdns-url when mDNS inactive")
 	}
 }

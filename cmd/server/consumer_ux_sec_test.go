@@ -63,7 +63,8 @@ func TestConsumerStartupCardVerboseAndTruthfulTLS(t *testing.T) {
 	defStr := defBuf.String()
 	for _, want := range []string{
 		"Go-Share Smart Connect",
-		"Scan with your phone camera to connect",
+		"Scan with phone",
+		"auto-upgrades to .local when supported",
 		"QR URL",
 		"http://192.168.0.129:8080/trust?next=portal",
 		"Portal",

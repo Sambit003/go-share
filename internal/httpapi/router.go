@@ -284,6 +284,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		trustedProxies:    deps.TrustedProxies,
 		publicBaseURL:     deps.PublicBaseURL,
 		reachableURLs:     urlProvider,
+		discoveryStatus:   deps.DiscoveryStatusProvider,
 		tlsMode:           deps.TLSMode,
 		wanMode:           deps.WANMode,
 		guestFunnel:       deps.GuestFunnel,
@@ -505,6 +506,7 @@ func NewHandler(deps Dependencies) http.Handler {
 
 	// Health & OpenAPI docs (unauthenticated, unthrottled)
 	rt.handle(http.MethodGet, "/healthz", http.HandlerFunc(healthH.liveness))
+	rt.handle(http.MethodGet, "/api/v1/health", http.HandlerFunc(healthH.liveness))
 	rt.handle(http.MethodGet, "/readyz", http.HandlerFunc(healthH.readiness))
 	rt.handle(http.MethodGet, "/openapi.yaml", http.HandlerFunc(healthH.openAPI))
 	rt.handle(http.MethodGet, "/ca.crt", limitMW(http.HandlerFunc(healthH.caCert)))

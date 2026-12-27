@@ -419,11 +419,6 @@ func buildConnectionInfoLinesWithVerbose(ui *termui.Renderer, title, qrURL strin
 		dash = "-"
 	}
 
-	subtitle := "Scan with your phone camera to connect"
-	if d.QuickPIN != "" {
-		subtitle = "Scan with any phone " + dash + " no certificate install needed"
-	}
-
 	cleanTitle := termui.Sanitize(title)
 	if cleanTitle == "" {
 		cleanTitle = "Go-Share Smart Connect"
@@ -433,6 +428,13 @@ func buildConnectionInfoLinesWithVerbose(ui *termui.Renderer, title, qrURL strin
 	cleanMDNS := termui.Sanitize(d.MDNSURL)
 	cleanLocal := termui.Sanitize(d.LocalURL)
 	cleanTrust := termui.Sanitize(d.TrustURL)
+
+	subtitle := "Scan with your phone camera to connect"
+	if d.QuickPIN != "" {
+		subtitle = "Scan with any phone " + dash + " no certificate install needed"
+	} else if cleanMDNS != "" && strings.Contains(cleanQRURL, "/trust") {
+		subtitle = "Scan with phone" + sep + "auto-upgrades to .local when supported"
+	}
 	cleanName := ""
 	cleanNodeID := ""
 	if d.Info != nil {
