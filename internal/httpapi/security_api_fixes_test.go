@@ -1330,6 +1330,49 @@ func TestDeviceModelClientHintsAndOwnerScopedRename(t *testing.T) {
 		t.Fatalf("SSE after mobile-claim did not inherit RMX3851: %+v", realmeEv)
 	}
 
+	type nearbyClientDev struct {
+		ID          string `json:"id"`
+		Kind        string `json:"kind"`
+		Name        string `json:"name"`
+		DeviceModel string `json:"device_model"`
+	}
+	fetchNearbyClientDevices := func(tok string) map[string]nearbyClientDev {
+		t.Helper()
+		resp := env.doJSON(t, http.MethodGet, "/api/v1/nearby", tok, nil, nil)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/v1/nearby status = %d, want 200", resp.StatusCode)
+		}
+		var out struct {
+			Devices []nearbyClientDev `json:"devices"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode GET /api/v1/nearby: %v", err)
+		}
+		byID := make(map[string]nearbyClientDev, len(out.Devices))
+		for _, d := range out.Devices {
+			if d.Kind == "client_device" {
+				byID[d.ID] = d
+			}
+		}
+		return byID
+	}
+
+	// Verify GET /api/v1/nearby populates device_model for client_device entries BEFORE rename.
+	nearbyBefore := fetchNearbyClientDevices(aliceTok)
+	if got, ok := nearbyBefore["pixel-phone-1"]; !ok || got.Name != "Pixel 9 Pro" || got.DeviceModel != "Pixel 9 Pro" {
+		t.Fatalf("GET /api/v1/nearby before PATCH pixel-phone-1 = %+v (present=%v)", got, ok)
+	}
+	if got, ok := nearbyBefore["realme-claim-1"]; !ok || got.Name != "RMX3851" || got.DeviceModel != "RMX3851" {
+		t.Fatalf("GET /api/v1/nearby before PATCH realme-claim-1 = %+v (present=%v)", got, ok)
+	}
+	if got, ok := nearbyBefore["reduced-k-phone"]; !ok || got.Name != "Android · Chrome" || got.DeviceModel != "" {
+		t.Fatalf("GET /api/v1/nearby reduced-k-phone = %+v (present=%v)", got, ok)
+	}
+	if got, ok := nearbyBefore["xss-phone"]; !ok || got.Name != "Android · Chrome" || got.DeviceModel != "" {
+		t.Fatalf("GET /api/v1/nearby xss-phone = %+v (present=%v)", got, ok)
+	}
+
 	// 6. Owner-scoped PATCH /api/v1/devices/{id}: Alice renames her Pixel -> 200 + device.updated SSE.
 	renameResp := env.doJSON(t, http.MethodPatch, "/api/v1/devices/pixel-phone-1", aliceTok, map[string]string{
 		"device_name": "Sambit's Phone",
@@ -1375,6 +1418,15 @@ func TestDeviceModelClientHintsAndOwnerScopedRename(t *testing.T) {
 	}
 	if !foundPixel {
 		t.Fatalf("pixel-phone-1 missing from GET /api/v1/devices: %+v", listOut.Devices)
+	}
+
+	// Verify GET /api/v1/nearby preserves device_model alongside renamed name AFTER PATCH /api/v1/devices/{id}.
+	nearbyAfter := fetchNearbyClientDevices(aliceTok)
+	if got, ok := nearbyAfter["pixel-phone-1"]; !ok || got.Name != "Sambit's Phone" || got.DeviceModel != "Pixel 9 Pro" {
+		t.Fatalf("GET /api/v1/nearby after PATCH pixel-phone-1 = %+v (present=%v), want Name=%q DeviceModel=%q", got, ok, "Sambit's Phone", "Pixel 9 Pro")
+	}
+	if got, ok := nearbyAfter["realme-claim-1"]; !ok || got.Name != "RMX3851" || got.DeviceModel != "RMX3851" {
+		t.Fatalf("GET /api/v1/nearby after PATCH realme-claim-1 = %+v (present=%v)", got, ok)
 	}
 
 	// 7. PATCH validation & sanitization: empty/control-only -> 400; HTML/control chars stripped; length capped to 64 runes.

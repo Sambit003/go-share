@@ -58,6 +58,17 @@ function formatBackendLabel(backend?: string): string {
   return backend || "mDNS";
 }
 
+function formatNearbyTargetLabel(dev: NearbyDevice, privacyMode: boolean): string {
+  if (privacyMode) {
+    return "device";
+  }
+  return getDeviceDisplayMeta({
+    device_name: dev.name,
+    device_model: dev.device_model,
+    platform: dev.platform || dev.os || dev.kind,
+  }).title;
+}
+
 export function DiscoveryStatusPill({
   discovery,
 }: {
@@ -773,6 +784,7 @@ export function NearbyDevicesStrip({
       fileId: string,
       initialPin?: string
     ): Promise<{ sent: boolean; pinUsed?: string }> => {
+      const targetLabel = formatNearbyTargetLabel(dev, privacyMode);
       let currentPin = initialPin;
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
@@ -782,10 +794,10 @@ export function NearbyDevicesStrip({
           const isPinRequired = err instanceof APIError && err.code === "pin_required";
           if (!isPinRequired) throw err;
           const entered = await requestLocalSendPin(
-            dev.name,
+            targetLabel,
             currentPin
               ? "Incorrect PIN — please enter the PIN shown in the LocalSend app."
-              : `${dev.name} requires a PIN to receive files over LocalSend.`
+              : `${targetLabel} requires a PIN to receive files over LocalSend.`
           );
           if (entered === null) {
             return { sent: false };
@@ -793,9 +805,9 @@ export function NearbyDevicesStrip({
           currentPin = entered;
         }
       }
-      throw new Error(`PIN rejected by ${dev.name}`);
+      throw new Error(`PIN rejected by ${targetLabel}`);
     },
-    [requestLocalSendPin]
+    [privacyMode, requestLocalSendPin]
   );
 
   const loadNearby = React.useCallback(async (signal?: AbortSignal) => {
@@ -854,10 +866,14 @@ export function NearbyDevicesStrip({
   const sendFilesToDevice = React.useCallback(
     async (dev: NearbyDevice, files: File[]) => {
       if (files.length === 0) return;
+      const targetLabel = formatNearbyTargetLabel(dev, privacyMode);
+      const displayTitle = formatNearbyTargetLabel(dev, false);
+      const initialItemLabel =
+        files.length === 1 ? (privacyMode ? "file" : `"${files[0].name}"`) : `${files.length} files`;
       const totalBytes = files.reduce((acc, f) => acc + f.size, 0) || 1;
       let completedBytes = 0;
       setProgressById((p) => ({ ...p, [dev.id]: 5 }));
-      const toastId = toast.loading(`Sending ${files.length} file${files.length > 1 ? "s" : ""} to ${dev.name}…`);
+      const toastId = toast.loading(`Sending ${initialItemLabel} to ${targetLabel}…`);
       let sent = 0;
       let batchPin: string | undefined;
       let cancelledByUser = false;
@@ -875,7 +891,7 @@ export function NearbyDevicesStrip({
                   : dev.kind === "localsend_device"
                   ? "LocalSend Outbox"
                   : "",
-              description: `Sent to ${dev.name}`,
+              description: `Sent to ${displayTitle}`,
               encryptionMode: "managed",
               passphrase: "",
               syncPolicy: "local",
@@ -909,24 +925,26 @@ export function NearbyDevicesStrip({
           }
           sent++;
         }
+        const sentItemLabel =
+          sent === 1 ? (privacyMode ? "file" : `"${files[0].name}"`) : `${sent} file${sent === 1 ? "" : "s"}`;
         if (cancelledByUser) {
           toast.info(
             sent > 0
-              ? `Sent ${sent} file${sent === 1 ? "" : "s"} to ${dev.name}; remaining cancelled`
-              : `Cancelled sending to ${dev.name}`,
+              ? `Sent ${sentItemLabel} to ${targetLabel}; remaining cancelled`
+              : `Cancelled sending to ${targetLabel}`,
             { id: toastId }
           );
         } else {
           setProgressById((p) => ({ ...p, [dev.id]: 100 }));
           toast.success(
             dev.kind === "localsend_device"
-              ? `Sent ${sent} file${sent === 1 ? "" : "s"} to ${dev.name} via LocalSend`
-              : `Sent ${sent} file${sent === 1 ? "" : "s"} to ${dev.name}`,
+              ? `Sent ${sentItemLabel} to ${targetLabel} via LocalSend`
+              : `Sent ${sentItemLabel} to ${targetLabel}`,
             { id: toastId }
           );
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : `Failed to send to ${dev.name}`, { id: toastId });
+        toast.error(err instanceof Error ? err.message : `Failed to send to ${targetLabel}`, { id: toastId });
       } finally {
         window.setTimeout(() => {
           setProgressById((p) => {
@@ -937,23 +955,25 @@ export function NearbyDevicesStrip({
         }, 800);
       }
     },
-    [sendToLocalSendWithPinRetry]
+    [privacyMode, sendToLocalSendWithPinRetry]
   );
 
   const handleSendVaultFileToLocalSend = React.useCallback(
     async (dev: NearbyDevice, fileId: string, fileName: string) => {
+      const targetLabel = formatNearbyTargetLabel(dev, privacyMode);
+      const fileLabel = privacyMode ? "file" : `"${fileName}"`;
       setProgressById((p) => ({ ...p, [dev.id]: 40 }));
-      const toastId = toast.loading(`Sending "${fileName}" to ${dev.name} via LocalSend…`);
+      const toastId = toast.loading(`Sending ${fileLabel} to ${targetLabel} via LocalSend…`);
       try {
         const res = await sendToLocalSendWithPinRetry(dev, fileId);
         if (!res.sent) {
-          toast.info(`Cancelled sending "${fileName}" to ${dev.name}`, { id: toastId });
+          toast.info(`Cancelled sending ${fileLabel} to ${targetLabel}`, { id: toastId });
           return;
         }
         setProgressById((p) => ({ ...p, [dev.id]: 100 }));
-        toast.success(`Sent "${fileName}" to ${dev.name} via LocalSend`, { id: toastId });
+        toast.success(`Sent ${fileLabel} to ${targetLabel} via LocalSend`, { id: toastId });
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : `Send to ${dev.name} failed`, { id: toastId });
+        toast.error(err instanceof Error ? err.message : `Send to ${targetLabel} failed`, { id: toastId });
       } finally {
         window.setTimeout(() => {
           setProgressById((p) => {
@@ -964,7 +984,7 @@ export function NearbyDevicesStrip({
         }, 700);
       }
     },
-    [sendToLocalSendWithPinRetry]
+    [privacyMode, sendToLocalSendWithPinRetry]
   );
 
   const handleDropOnTile = React.useCallback(
@@ -981,22 +1001,24 @@ export function NearbyDevicesStrip({
           await handleSendVaultFileToLocalSend(dev, vaultFileId, vaultFileName);
           return;
         }
+        const targetLabel = formatNearbyTargetLabel(dev, privacyMode);
+        const fileLabel = privacyMode ? "file" : `"${vaultFileName}"`;
         setProgressById((p) => ({ ...p, [dev.id]: 40 }));
-        const toastId = toast.loading(`Sending "${vaultFileName}" to ${dev.name}…`);
+        const toastId = toast.loading(`Sending ${fileLabel} to ${targetLabel}…`);
         try {
           if (dev.kind === "client_device") {
             await api.beamFileToDevice(dev.id, vaultFileId);
-            toast.success(`Sent "${vaultFileName}" to ${dev.name}`, { id: toastId });
+            toast.success(`Sent ${fileLabel} to ${targetLabel}`, { id: toastId });
           } else if (dev.kind === "mesh_node") {
             const res = await api.pushFile(vaultFileId, dev.id);
             toast.success(
-              res.queued ? `Queued "${vaultFileName}" for ${dev.name}` : `Sent "${vaultFileName}" to ${dev.name}`,
+              res.queued ? `Queued ${fileLabel} for ${targetLabel}` : `Sent ${fileLabel} to ${targetLabel}`,
               { id: toastId }
             );
           }
           setProgressById((p) => ({ ...p, [dev.id]: 100 }));
         } catch (err) {
-          toast.error(err instanceof Error ? err.message : `Send to ${dev.name} failed`, { id: toastId });
+          toast.error(err instanceof Error ? err.message : `Send to ${targetLabel} failed`, { id: toastId });
         } finally {
           window.setTimeout(() => {
             setProgressById((p) => {
@@ -1020,7 +1042,7 @@ export function NearbyDevicesStrip({
         }
       }
     },
-    [sendFilesToDevice, handleSendVaultFileToLocalSend]
+    [handleSendVaultFileToLocalSend, privacyMode, sendFilesToDevice]
   );
 
   const handlePairNode = React.useCallback(
@@ -1081,7 +1103,7 @@ export function NearbyDevicesStrip({
 
   const handleDisconnectDevice = React.useCallback(
     async (dev: NearbyDevice) => {
-      const label = privacyMode ? "device" : dev.name;
+      const label = formatNearbyTargetLabel(dev, privacyMode);
       try {
         await api.disconnectDevice(dev.id);
         toast.success(`Signed out ${label}`);
@@ -1093,19 +1115,23 @@ export function NearbyDevicesStrip({
     [loadNearby, privacyMode, refreshConnectedDevices]
   );
 
-  const handleBeamUrl = React.useCallback(async (dev: NearbyDevice, raw: string) => {
-    try {
-      const isUrl = isSafeHTTPURL(raw);
-      await api.beamToNodes({
-        url: isUrl ? raw : undefined,
-        note: isUrl ? undefined : raw,
-        target_node_id: dev.id,
-      });
-      toast.success(`Sent to ${dev.name}`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not send message");
-    }
-  }, []);
+  const handleBeamUrl = React.useCallback(
+    async (dev: NearbyDevice, raw: string) => {
+      const targetLabel = formatNearbyTargetLabel(dev, privacyMode);
+      try {
+        const isUrl = isSafeHTTPURL(raw);
+        await api.beamToNodes({
+          url: isUrl ? raw : undefined,
+          note: isUrl ? undefined : raw,
+          target_node_id: dev.id,
+        });
+        toast.success(`Sent to ${targetLabel}`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not send message");
+      }
+    },
+    [privacyMode]
+  );
 
   const selfLANURL = React.useMemo(() => {
     const urls = selfNode?.urls || [];
