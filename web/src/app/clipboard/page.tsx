@@ -91,12 +91,17 @@ function hasOpenDialog(): boolean {
   return Boolean(document.querySelector('[role="dialog"], [role="alertdialog"]'));
 }
 
-function formatRelativeAge(iso: string | undefined, nowMs: number): string {
+function formatRelativeAge(iso: string | undefined, nowMs: number, showSeconds = false): string {
   if (!iso) return "";
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return "";
   const diffSec = Math.max(0, Math.floor((nowMs - ms) / 1000));
-  if (diffSec < 45) return "just now";
+  if (showSeconds) {
+    if (diffSec < 10) return "just now";
+    if (diffSec < 60) return `${diffSec}s ago`;
+  } else if (diffSec < 45) {
+    return "just now";
+  }
   if (diffSec < 3600) return `${Math.max(1, Math.round(diffSec / 60))}m ago`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
   return `${Math.floor(diffSec / 86400)}d ago`;
@@ -643,8 +648,8 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
 function ClipboardWorkspace() {
   const { user, setupStatus } = useAuth();
   const isAdmin = user?.role === "admin";
-  const { peers, peerDisplayName } = useMesh();
-  const { eventTick } = useSSE();
+  const { selfNode, peers, peerDisplayName } = useMesh();
+  const { eventTick, sseStatus } = useSSE();
   const { privacyMode } = useSecurityUX();
   const { enqueueUploads } = useUploadActions();
 
@@ -705,7 +710,7 @@ function ClipboardWorkspace() {
         // ignore storage errors
       }
     }
-    const tickId = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    const tickId = window.setInterval(() => setNowMs(Date.now()), 15_000);
     const arrivalTimers = arrivalTimersRef.current;
     return () => {
       window.clearInterval(tickId);
@@ -810,6 +815,7 @@ function ClipboardWorkspace() {
   );
 
   const clipTick = eventTick["clipboard.updated"] || 0;
+  const bridgeTick = eventTick["clipboard.bridge_updated"] || 0;
   React.useEffect(() => {
     const controller = new AbortController();
     void loadHistory(controller.signal);
@@ -820,6 +826,50 @@ function ClipboardWorkspace() {
     }
     return () => controller.abort();
   }, [loadHistory, loadBridge, isAdmin, clipTick]);
+
+  // Instant bridge refresh on clipboard.bridge_updated SSE events
+  React.useEffect(() => {
+    if (!isAdmin || bridgeTick === 0) return;
+    const controller = new AbortController();
+    void loadBridge(controller.signal);
+    return () => controller.abort();
+  }, [isAdmin, bridgeTick, loadBridge]);
+
+  // Re-sync history & bridge status on SSE reconnect, tab wake, window focus, and network online
+  React.useEffect(() => {
+    if (sseStatus === "connected") {
+      const controller = new AbortController();
+      void loadHistory(controller.signal);
+      if (isAdmin) {
+        void loadBridge(controller.signal);
+      }
+      return () => controller.abort();
+    }
+  }, [sseStatus, isAdmin, loadHistory, loadBridge]);
+
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onWake = () => {
+      if (document.hidden) return;
+      setNowMs(Date.now());
+      void loadHistory();
+      if (isAdmin) void loadBridge();
+    };
+    window.addEventListener("focus", onWake);
+    window.addEventListener("online", onWake);
+    document.addEventListener("visibilitychange", onWake);
+    const bridgePollId = isAdmin
+      ? window.setInterval(() => {
+          if (!document.hidden) void loadBridge();
+        }, 15_000)
+      : null;
+    return () => {
+      window.removeEventListener("focus", onWake);
+      window.removeEventListener("online", onWake);
+      document.removeEventListener("visibilitychange", onWake);
+      if (bridgePollId !== null) window.clearInterval(bridgePollId);
+    };
+  }, [isAdmin, loadHistory, loadBridge]);
 
   const nextExpiryMs = React.useMemo(() => {
     let soonest = Number.POSITIVE_INFINITY;
@@ -1264,7 +1314,47 @@ function ClipboardWorkspace() {
     }
   };
 
-  const bridgeActive = Boolean(bridge?.available && bridge.running && !bridge.paused && bridge.owner_id);
+  const bridgeBound = bridge ? (bridge.bound ?? Boolean(bridge.owner_id)) : false;
+  const bridgeEnabled = bridge ? (bridge.enabled ?? !bridge.paused) : false;
+  const bridgeActive = Boolean(bridge?.available && bridge.running && !bridge.paused && bridgeEnabled && bridgeBound);
+  const bridgeSyncedOut = bridge?.pushed_count ?? bridge?.synced_out ?? 0;
+  const bridgeSyncedIn = bridge?.applied_count ?? bridge?.synced_in ?? 0;
+  const bridgeLastSyncIso = bridge?.last_synced_at || bridge?.last_sync_at;
+  const bridgeHostName = selfNode?.name?.trim() || "";
+  const bridgeTitle = !isLocalHost && bridgeHostName && !privacyMode
+    ? `Auto-sync · ${bridgeHostName}`
+    : "Computer Clipboard Sync";
+
+  const bridgeTelemetryLine = React.useMemo(() => {
+    if (!bridge) return "";
+    if (!bridge.available) {
+      return (
+        bridge.state_reason ||
+        "Available on desktop hosts with macOS, Windows, Wayland (wl-clipboard), or X11 (xclip)."
+      );
+    }
+    if (bridgeLastSyncIso) {
+      const age = formatRelativeAge(bridgeLastSyncIso, nowMs, true);
+      const rawPeer = (bridge.last_peer || "").trim();
+      const direction = bridge.last_direction || "";
+      const maskedPeer = privacyMode
+        ? direction === "applied" || rawPeer
+          ? "another device"
+          : "this computer"
+        : rawPeer || (direction === "applied" ? "another device" : "this computer");
+      if (direction === "applied") {
+        return `Synced from ${maskedPeer} · ${age}`;
+      }
+      if (direction === "pushed") {
+        return `Synced from ${maskedPeer} · ${age}`;
+      }
+      return `Last synced · ${age}`;
+    }
+    if (bridgeActive) {
+      return `${copyKey} / ${screenshotKey} syncs automatically (${bridgeSyncedOut} out · ${bridgeSyncedIn} in)`;
+    }
+    return "Paused — turn on to auto-sync copies from this computer";
+  }, [bridge, bridgeActive, bridgeLastSyncIso, bridgeSyncedIn, bridgeSyncedOut, copyKey, nowMs, privacyMode, screenshotKey]);
 
   return (
     <div
@@ -1331,29 +1421,61 @@ function ClipboardWorkspace() {
         />
       )}
 
-      {/* Desktop-only Computer Clipboard Sync Strip (hidden on phones/iPhones & remote hosts) */}
-      {!isMobileClient && isLocalHost && isAdmin && bridge?.available ? (
+      {/* Desktop-only Auto-Sync Strip (shown on localhost, .local, and LAN IPs; hidden on phones/touch devices) */}
+      {!isMobileClient && isAdmin && bridge !== null && (
         <div className="space-y-2 rounded-xl border border-border/80 bg-card px-4 py-3">
           <div className="flex items-start justify-between gap-3">
             <div className="flex min-w-0 flex-1 items-start gap-2.5">
               <Monitor className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-medium text-foreground">
-                  <span className="min-w-0 max-w-full truncate" title={`Adapter: ${bridge.adapter}`}>
-                    Computer Clipboard Sync
+                  <span
+                    className="min-w-0 max-w-full truncate"
+                    title={bridge.adapter ? `Adapter: ${bridge.adapter}` : undefined}
+                  >
+                    {bridgeTitle}
                   </span>
-                  {bridgeActive && (
+                  {bridge.available ? (
+                    bridgeActive ? (
+                      <Badge variant="success" className="shrink-0 text-[10px] font-medium">
+                        Auto-sync on
+                      </Badge>
+                    ) : (
+                      <Badge variant="outline" className="shrink-0 text-[10px] font-normal">
+                        Paused
+                      </Badge>
+                    )
+                  ) : (
+                    <Badge variant="outline" className="shrink-0 text-[10px] font-normal">
+                      Desktop only
+                    </Badge>
+                  )}
+                  {bridgeActive && bridge.password_safe === false && (
                     <Tooltip>
                       <TooltipTrigger asChild>
                         <Badge
-                          variant={bridge.skipped_concealed > 0 ? "outline" : "success"}
-                          className="shrink-0 cursor-default gap-1 text-[10px] font-normal tabular-nums"
-                          title="Concealed entries from 1Password, Bitwarden, KeePassXC, and macOS Keychain are automatically ignored and never synced."
+                          variant="outline"
+                          className="shrink-0 cursor-default gap-1 text-[10px] font-normal"
                         >
-                          <ShieldCheck className="h-2.5 w-2.5 shrink-0" />
-                          {bridge.skipped_concealed > 0
-                            ? `${bridge.skipped_concealed} password-manager skip${bridge.skipped_concealed === 1 ? "" : "s"}`
-                            : "Password-manager safe"}
+                          <ShieldAlert className="h-2.5 w-2.5 shrink-0" />
+                          Limited secret filter
+                        </Badge>
+                      </TooltipTrigger>
+                      <TooltipContent className="max-w-xs text-balance">
+                        {bridge.warning ||
+                          "This clipboard backend cannot inspect password-manager concealed hints. Install wl-clipboard or xclip for full protection."}
+                      </TooltipContent>
+                    </Tooltip>
+                  )}
+                  {bridgeActive && bridge.password_safe !== false && (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Badge
+                          variant="outline"
+                          className="shrink-0 cursor-default gap-1 text-[10px] font-normal"
+                        >
+                          <ShieldCheck className="h-2.5 w-2.5 shrink-0 text-signal-ink" />
+                          Password-manager safe
                         </Badge>
                       </TooltipTrigger>
                       <TooltipContent className="max-w-xs text-balance">
@@ -1364,39 +1486,49 @@ function ClipboardWorkspace() {
                   )}
                 </div>
                 <p className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
-                  {bridgeActive
-                    ? `${copyKey} / ${screenshotKey} syncs automatically (${bridge.synced_out} out · ${bridge.synced_in} in)`
-                    : "Paused — turn on to auto-sync copies from this computer"}
+                  {bridgeTelemetryLine}
                 </p>
+                {bridgeActive && bridge.skipped_concealed > 0 && (
+                  <p className="mt-1 flex items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
+                    <ShieldCheck className="h-3 w-3 shrink-0 text-signal-ink" />
+                    <span>
+                      Skipped {bridge.skipped_concealed} password-manager item
+                      {bridge.skipped_concealed === 1 ? "" : "s"} for your safety
+                    </span>
+                  </p>
+                )}
               </div>
             </div>
-            <Switch
-              className="mt-0.5 shrink-0"
-              checked={bridgeActive}
-              disabled={bridgeBusy}
-              onCheckedChange={(on) => void handleToggleBridge(on)}
-              aria-label="Toggle computer clipboard sync"
-            />
+            {bridge.available && (
+              <div className="mt-0.5 flex shrink-0 items-center gap-2">
+                {bridgeBusy && (
+                  <span className="text-[11px] text-muted-foreground" aria-live="polite">
+                    Saving…
+                  </span>
+                )}
+                <Switch
+                  checked={bridgeActive}
+                  disabled={bridgeBusy}
+                  onCheckedChange={(on) => void handleToggleBridge(on)}
+                  aria-label="Toggle computer clipboard sync"
+                />
+              </div>
+            )}
           </div>
           {bridge.last_error && (
-            <details className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+            <details className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-[11px] text-destructive">
               <summary className="flex cursor-pointer list-none items-center gap-2 font-medium">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 <span>Couldn&apos;t sync with your computer&apos;s clipboard</span>
               </summary>
-              <p className="mt-1.5 break-words pl-5 font-mono text-[10px] opacity-90">{bridge.last_error}</p>
+              <div className="mt-1.5 space-y-1 pl-5 font-mono text-[10px] opacity-90">
+                {bridge.adapter && <p>Adapter: {bridge.adapter}</p>}
+                <p className="break-words">{bridge.last_error}</p>
+              </div>
             </details>
           )}
         </div>
-      ) : !isMobileClient && isLocalHost && isAdmin && bridge?.last_error ? (
-        <details className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-300">
-          <summary className="flex cursor-pointer list-none items-center gap-2.5 font-semibold">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>Couldn&apos;t sync with your computer&apos;s clipboard</span>
-          </summary>
-          <p className="mt-1.5 break-words pl-6 font-mono text-[11px] opacity-90">{bridge.last_error}</p>
-        </details>
-      ) : null}
+      )}
 
       {/* 1-Tap Mobile / Quick Action Bar */}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">

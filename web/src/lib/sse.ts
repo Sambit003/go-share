@@ -29,6 +29,7 @@ const KNOWN_EVENTS = [
   "mesh.transfer_progress",
   "mesh.beam",
   "clipboard.updated",
+  "clipboard.bridge_updated",
   "device.connected",
   "device.disconnected",
   "device.updated",

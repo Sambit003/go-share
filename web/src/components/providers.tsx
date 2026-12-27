@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { ThemeProvider, useTheme } from "next-themes";
 import { Toaster, toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
@@ -52,6 +52,11 @@ function isPublicSharePathname(pathname: string | null | undefined): boolean {
 function isDropPathname(pathname: string | null | undefined): boolean {
   if (!pathname) return false;
   return pathname === "/drop" || pathname === "/drop/" || pathname === "/drop.html";
+}
+
+function isClipboardPathname(pathname: string | null | undefined): boolean {
+  if (!pathname) return false;
+  return pathname === "/clipboard" || pathname.startsWith("/clipboard/") || pathname === "/clipboard.html";
 }
 
 function isGuestPinDropLocation(): boolean {
@@ -322,6 +327,12 @@ function LocalSendIncomingToast({
 
 function AppStateProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const router = useRouter();
+  const pathnameRef = React.useRef<string | null>(pathname);
+  pathnameRef.current = pathname;
+  const routerRef = React.useRef(router);
+  routerRef.current = router;
+  const lastLocalClipboardWriteAtRef = React.useRef<number>(0);
   const isQuickRoute = isQuickPathname(pathname);
   const isShareRoute = isPublicSharePathname(pathname);
   const isDropRoute = isDropPathname(pathname);
@@ -763,6 +774,18 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     };
   }, [isQuickRoute, isShareRoute, isDropRoute, pathname, refreshPeers, refreshConnectedDevices, refreshSetupStatus]);
 
+  // Track local WebUI clipboard writes to suppress redundant self-toasts across tabs/events
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onLocalClipWrite = () => {
+      lastLocalClipboardWriteAtRef.current = Date.now();
+    };
+    window.addEventListener("goshare:clipboard-local-write", onLocalClipWrite);
+    return () => {
+      window.removeEventListener("goshare:clipboard-local-write", onLocalClipWrite);
+    };
+  }, []);
+
   // Keep in-memory token React state aligned whenever silent cookie refresh rotates tokens
   React.useEffect(() => {
     if (typeof window === "undefined") return;
@@ -834,7 +857,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      if (msg.type === "localsend.peers_updated") {
+      if (msg.type === "localsend.peers_updated" || msg.type === "clipboard.bridge_updated") {
         return;
       }
 
@@ -945,7 +968,57 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         toast.info(`${name} is nearby`);
         void refreshPeers();
       } else if (msg.type === "clipboard.updated") {
-        toast.info("Shared Clipboard updated", { id: "clipboard-updated", duration: 2500 });
+        const data = msg.data || {};
+        if (typeof data.deleted_id === "string" && data.deleted_id) {
+          return;
+        }
+        const currentPath =
+          pathnameRef.current || (typeof window !== "undefined" ? window.location.pathname : "");
+        if (isClipboardPathname(currentPath)) {
+          return;
+        }
+        const recentlyWrittenLocally = Date.now() - lastLocalClipboardWriteAtRef.current < 2500;
+        const source = typeof data.source === "string" ? data.source : "";
+        const originDeviceName =
+          typeof data.origin_device_name === "string" ? data.origin_device_name.trim() : "";
+        const myDeviceName =
+          typeof window !== "undefined" ? getOrCreateClientDeviceInfo().deviceName : "";
+        if (recentlyWrittenLocally || (source === "api" && originDeviceName && originDeviceName === myDeviceName)) {
+          return;
+        }
+        if (data.cleared === true) {
+          toast.info("Shared Clipboard cleared", { id: "clipboard-updated", duration: 2500 });
+          return;
+        }
+        const kind = typeof data.kind === "string" ? data.kind : "text";
+        const isSensitive = data.sensitive === true || data.category === "secret";
+        const title = isPrivate
+          ? "Clipboard updated"
+          : originDeviceName
+          ? kind === "image"
+            ? `Screenshot from ${originDeviceName}`
+            : `Clipboard from ${originDeviceName}`
+          : kind === "image"
+          ? "Screenshot received"
+          : "Shared Clipboard updated";
+        const description = isPrivate
+          ? "Content hidden in Privacy Mode"
+          : isSensitive
+          ? "Sensitive item masked — open to view or copy"
+          : kind === "image"
+          ? "Ready to view or copy on your clipboard"
+          : "Ready to copy on your clipboard";
+        toast(title, {
+          id: "clipboard-updated",
+          description,
+          duration: 5000,
+          action: {
+            label: "Open",
+            onClick: () => {
+              routerRef.current.push("/clipboard");
+            },
+          },
+        });
       } else if (msg.type === "device.file_offer") {
         const targetDeviceId = typeof msg.data?.device_id === "string" ? msg.data.device_id : "";
         const myDeviceId = typeof window !== "undefined" ? getOrCreateClientDeviceInfo().deviceId : "";

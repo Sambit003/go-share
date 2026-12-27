@@ -349,13 +349,24 @@ export interface ClipboardBridgeStatus {
   available: boolean;
   running: boolean;
   paused: boolean;
+  enabled?: boolean;
+  bound?: boolean;
+  default_on?: boolean;
   adapter: string;
   owner_id?: string;
   synced_out: number;
   synced_in: number;
+  pushed_count?: number;
+  applied_count?: number;
   skipped_concealed: number;
   last_sync_at?: string;
+  last_synced_at?: string;
+  last_direction?: "pushed" | "applied" | "";
+  last_peer?: string;
   last_error?: string;
+  password_safe?: boolean;
+  warning?: string;
+  state_reason?: string;
 }
 
 export interface ClipboardShortcutToken {
@@ -624,6 +635,12 @@ export function isAccessTokenExpiringSoon(token: string, leewaySeconds = 30): bo
     return Date.now() >= (payload.exp - leewaySeconds) * 1000;
   } catch {
     return false;
+  }
+}
+
+function notifyLocalClipboardWrite(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("goshare:clipboard-local-write"));
   }
 }
 
@@ -1292,8 +1309,10 @@ export const api = {
   },
   listClipboardHistory: (signal?: AbortSignal) =>
     apiJSON<{ items: ClipboardSnippet[]; max_items: number; max_ram_bytes: number }>("/api/v1/clipboard/history", { signal }),
-  setClipboard: (text: string, ttl_seconds: number, gossip: boolean, target_node_id?: string) =>
-    apiJSON<ClipboardSnippet>("/api/v1/clipboard", {
+  setClipboard: (text: string, ttl_seconds: number, gossip: boolean, target_node_id?: string) => {
+    notifyLocalClipboardWrite();
+    const deviceName = getOrCreateClientDeviceInfo().deviceName;
+    return apiJSON<ClipboardSnippet>("/api/v1/clipboard", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1301,19 +1320,24 @@ export const api = {
         ttl_seconds,
         gossip,
         target_node_id: target_node_id || undefined,
+        origin_device_name: deviceName,
       }),
-    }),
+    });
+  },
   setClipboardImage: async (
     blob: Blob,
     ttl_seconds: number,
     gossip: boolean,
     target_node_id?: string
   ): Promise<ClipboardSnippet> => {
+    notifyLocalClipboardWrite();
+    const deviceName = getOrCreateClientDeviceInfo().deviceName;
     const fd = new FormData();
     const ext = blob.type === "image/jpeg" ? "jpg" : blob.type === "image/webp" ? "webp" : "png";
     fd.append("image", blob, `clipboard.${ext}`);
     fd.append("ttl_seconds", String(ttl_seconds));
     fd.append("gossip", String(gossip));
+    fd.append("origin_device_name", deviceName);
     if (target_node_id) fd.append("target_node_id", target_node_id);
     const resp = await apiFetch("/api/v1/clipboard/image", { method: "POST", body: fd });
     const data = await resp.json().catch(() => ({}));
@@ -1334,9 +1358,14 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ pinned }),
     }),
-  deleteClipboardItem: (id: string) =>
-    apiJSON<void>(`/api/v1/clipboard/items/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  deleteClipboard: () => apiJSON<void>("/api/v1/clipboard", { method: "DELETE" }),
+  deleteClipboardItem: (id: string) => {
+    notifyLocalClipboardWrite();
+    return apiJSON<void>(`/api/v1/clipboard/items/${encodeURIComponent(id)}`, { method: "DELETE" });
+  },
+  deleteClipboard: () => {
+    notifyLocalClipboardWrite();
+    return apiJSON<void>("/api/v1/clipboard", { method: "DELETE" });
+  },
   getClipboardBridge: (signal?: AbortSignal) =>
     apiJSON<ClipboardBridgeStatus>("/api/v1/clipboard/bridge", { signal }),
   toggleClipboardBridge: (enabled: boolean) =>
