@@ -822,9 +822,16 @@ func (h *authHandler) createMobileQR(w http.ResponseWriter, r *http.Request) {
 		if sym, qErr := qr.Encode(mdnsClaimURL, qr.Medium); qErr == nil {
 			mdnsQRSVG = sym.RenderSVG(6, 3)
 		}
+		mdnsTrustQRSVG := mdnsQRSVG
+		if mdnsTrustURL != mdnsClaimURL {
+			if sym, qErr := qr.Encode(mdnsTrustURL, qr.Medium); qErr == nil {
+				mdnsTrustQRSVG = sym.RenderSVG(6, 3)
+			}
+		}
 		resp["mdns_url"] = mdnsClaimURL
 		resp["mdns_trust_url"] = mdnsTrustURL
 		resp["mdns_qr_svg"] = mdnsQRSVG
+		resp["mdns_trust_qr_svg"] = mdnsTrustQRSVG
 	}
 
 	w.Header().Set("Cache-Control", "no-store")

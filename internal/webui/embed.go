@@ -130,7 +130,7 @@ func ServeServiceWorker(w http.ResponseWriter, r *http.Request) {
 	serveEmbeddedFile(w, "dist/sw.js", "application/javascript; charset=utf-8", "no-cache")
 }
 
-// ServeAsset serves top-level static assets (/logo.svg, /icon.svg, /app/assets/icon.svg, etc.).
+// ServeAsset serves top-level static assets (/logo.svg, /icon.svg, /apple-touch-icon.png, etc.).
 func ServeAsset(w http.ResponseWriter, r *http.Request, name string) {
 	clean := strings.TrimPrefix(path.Clean("/"+strings.TrimSpace(name)), "/")
 	if clean == "" || strings.Contains(clean, "/") {
@@ -143,6 +143,24 @@ func ServeAsset(w http.ResponseWriter, r *http.Request, name string) {
 		return
 	}
 	serveEmbeddedFile(w, "dist/"+clean, ct, "public, max-age=3600")
+}
+
+// ServeIcon serves embedded PWA PNG icons under /icons/{name}, strictly validating a
+// single-segment *.png basename (no "/", "\", or "..") and rejecting invalid names with 404.
+func ServeIcon(w http.ResponseWriter, r *http.Request, name string) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" ||
+		trimmed == ".png" ||
+		strings.Contains(trimmed, "/") ||
+		strings.Contains(trimmed, `\`) ||
+		strings.Contains(trimmed, "..") ||
+		strings.ContainsRune(trimmed, 0) ||
+		path.Base(trimmed) != trimmed ||
+		!strings.HasSuffix(trimmed, ".png") {
+		http.NotFound(w, r)
+		return
+	}
+	serveEmbeddedFile(w, "dist/icons/"+trimmed, "image/png", "public, max-age=3600")
 }
 
 // ServeNextAsset serves hashed immutable Next.js static chunks under /_next/*.

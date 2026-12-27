@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -147,6 +148,12 @@ func NewGuestFunnelRouter(deps GuestRouterDeps) http.Handler {
 	mux.Handle("GET /drop.txt", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServeAsset(w, r, "drop.txt") }))
 	mux.Handle("GET /icon.svg", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServeAsset(w, r, "icon.svg") }))
 	mux.Handle("GET /logo.svg", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServeAsset(w, r, "logo.svg") }))
+	mux.Handle("GET /apple-touch-icon.png", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webui.ServeAsset(w, r, "apple-touch-icon.png")
+	}))
+	mux.Handle("GET /icons/{name}", withMuxPathParams(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webui.ServeIcon(w, r, PathParam(r, "name"))
+	}), "name"))
 	mux.Handle("GET /manifest.webmanifest", http.HandlerFunc(webui.ServeManifest))
 
 	// 2. Public share link pages & API
@@ -219,13 +226,47 @@ func NewGuestFunnelRouter(deps GuestRouterDeps) http.Handler {
 			guestAuditedDropCall(w, r, dropH.dropText, deps.AuditLog, deps.TrustedProxies, "text_drop")
 		}), "pin"))))
 
+	guardedMux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hasDotOrBackslashPath(r.URL) {
+			writeError(w, r, http.StatusNotFound, "not_found", "endpoint not found", "")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+
 	return chain(
-		mux,
+		guardedMux,
 		RequestIDMiddleware,
 		RecoveryMiddleware(deps.Logger),
 		SecurityHeadersMiddleware,
 		LoggingMiddleware(deps.Logger, deps.TrustedProxies),
 	)
+}
+
+func hasDotOrBackslashPath(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	if strings.Contains(u.Path, `\`) {
+		return true
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	if u.RawPath != "" {
+		lower := strings.ToLower(u.RawPath)
+		if strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") {
+			return true
+		}
+		for _, seg := range strings.Split(lower, "/") {
+			if seg == "." || seg == ".." || seg == "%2e" || seg == "%2e%2e" || seg == ".%2e" || seg == "%2e." {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func withMuxPathParams(next http.Handler, names ...string) http.Handler {

@@ -15,6 +15,7 @@ import (
 	"go-share/internal/auth"
 	"go-share/internal/crypto"
 	"go-share/internal/discovery/mdns"
+	"go-share/internal/qr"
 	"go-share/internal/repository/memory"
 	"go-share/internal/service"
 	"go-share/internal/tlsutil"
@@ -262,6 +263,7 @@ func TestTrustMDNSWiringSetupStatusAndMobileQR(t *testing.T) {
 		mdnsURL, _ := qrPayload["mdns_url"].(string)
 		mdnsTrustURL, _ := qrPayload["mdns_trust_url"].(string)
 		mdnsSVG, _ := qrPayload["mdns_qr_svg"].(string)
+		mdnsTrustSVG, _ := qrPayload["mdns_trust_qr_svg"].(string)
 		if !strings.HasPrefix(trustClaimURL, "http://192.168.1.50:8080/trust?next=mobile_login#t=") {
 			t.Fatalf("host=%s: expected reliable LAN IP Smart trust_claim_url, got %q", reqHost, trustClaimURL)
 		}
@@ -276,6 +278,16 @@ func TestTrustMDNSWiringSetupStatusAndMobileQR(t *testing.T) {
 		}
 		if !strings.Contains(mdnsSVG, "<svg") {
 			t.Fatalf("host=%s: expected rendered mdns_qr_svg", reqHost)
+		}
+		if !strings.Contains(mdnsTrustSVG, "<svg") || mdnsTrustSVG == mdnsSVG {
+			t.Fatalf("host=%s: expected distinct rendered mdns_trust_qr_svg for HTTP /trust onboarding", reqHost)
+		}
+		wantTrustSym, qErr := qr.Encode(mdnsTrustURL, qr.Medium)
+		if qErr != nil {
+			t.Fatalf("qr.Encode(mdnsTrustURL): %v", qErr)
+		}
+		if mdnsTrustSVG != wantTrustSym.RenderSVG(6, 3) {
+			t.Fatalf("host=%s: mdns_trust_qr_svg did not encode mdns_trust_url", reqHost)
 		}
 		// Token in claim_url, trust_claim_url, mdns_url, and mdns_trust_url must match identically.
 		tokIP := strings.SplitN(claimURL, "#t=", 2)[1]
@@ -327,7 +339,7 @@ func TestTrustMDNSWiringSetupStatusAndMobileQR(t *testing.T) {
 	h.ServeHTTP(recQROff, reqQROff)
 	var qrOff map[string]any
 	_ = json.NewDecoder(recQROff.Body).Decode(&qrOff)
-	for _, field := range []string{"mdns_url", "mdns_qr_svg", "mdns_trust_url"} {
+	for _, field := range []string{"mdns_url", "mdns_qr_svg", "mdns_trust_url", "mdns_trust_qr_svg"} {
 		if _, present := qrOff[field]; present {
 			t.Fatalf("expected %s to be omitted when mDNS is inactive, got %v", field, qrOff[field])
 		}
@@ -340,5 +352,66 @@ func TestTrustMDNSWiringSetupStatusAndMobileQR(t *testing.T) {
 	}
 	if !strings.Contains(recTrustOff.Body.String(), `data-mdns-url=""`) {
 		t.Fatal("expected empty data-mdns-url when mDNS inactive")
+	}
+}
+
+func TestPWAPNGIconRoutesAndTraversalOnPrimaryAndGuestRouters(t *testing.T) {
+	pngMagic := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+
+	routers := []struct {
+		name    string
+		handler http.Handler
+	}{
+		{name: "primary", handler: NewHandler(Dependencies{})},
+		{name: "guest_funnel", handler: NewGuestFunnelRouter(GuestRouterDeps{})},
+	}
+
+	validIcons := []string{
+		"/apple-touch-icon.png",
+		"/icons/icon-192.png",
+		"/icons/icon-512.png",
+		"/icons/icon-maskable-512.png",
+	}
+	rejectedPaths := []string{
+		"/icons/..",
+		"/icons/.",
+		"/icons/../manifest.webmanifest",
+		"/icons/..%2fmanifest.webmanifest",
+		"/icons/..png",
+		"/icons/.png",
+		"/icons/icon.svg",
+		"/icons/sub%5cicon-192.png",
+		"/icons/does-not-exist.png",
+	}
+
+	for _, rt := range routers {
+		for _, iconPath := range validIcons {
+			req := httptest.NewRequest(http.MethodGet, "https://localhost:8443"+iconPath, nil)
+			req.RemoteAddr = "192.168.1.25:50000"
+			rec := httptest.NewRecorder()
+			rt.handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("[%s] GET %s status = %d, want 200", rt.name, iconPath, rec.Code)
+			}
+			if ct := rec.Header().Get("Content-Type"); ct != "image/png" {
+				t.Fatalf("[%s] GET %s Content-Type = %q, want image/png", rt.name, iconPath, ct)
+			}
+			if cc := rec.Header().Get("Cache-Control"); cc != "public, max-age=3600" {
+				t.Fatalf("[%s] GET %s Cache-Control = %q, want public, max-age=3600", rt.name, iconPath, cc)
+			}
+			if !bytes.HasPrefix(rec.Body.Bytes(), pngMagic) {
+				t.Fatalf("[%s] GET %s body missing PNG signature (len=%d)", rt.name, iconPath, rec.Body.Len())
+			}
+		}
+
+		for _, badPath := range rejectedPaths {
+			req := httptest.NewRequest(http.MethodGet, "https://localhost:8443"+badPath, nil)
+			req.RemoteAddr = "192.168.1.25:50001"
+			rec := httptest.NewRecorder()
+			rt.handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("[%s] GET %s status = %d, want 404", rt.name, badPath, rec.Code)
+			}
+		}
 	}
 }

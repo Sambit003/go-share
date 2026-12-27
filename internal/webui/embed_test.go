@@ -1,12 +1,70 @@
 package webui
 
 import (
+	"bytes"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strings"
 	"testing"
 )
+
+var pngSignature = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+
+func TestServeIconValidationAndPNGAssets(t *testing.T) {
+	invalidNames := []string{
+		"",
+		" ",
+		".",
+		"..",
+		".png",
+		"..png",
+		"icon..192.png",
+		"../manifest.webmanifest",
+		"../apple-touch-icon.png",
+		"sub/icon-192.png",
+		"/icon-192.png",
+		`sub\icon-192.png`,
+		`..\icon-192.png`,
+		"icon.svg",
+		"ICON-192.PNG",
+		"icon-192.png\x00",
+		"does-not-exist.png",
+	}
+	for _, bad := range invalidNames {
+		rec := httptest.NewRecorder()
+		ServeIcon(rec, httptest.NewRequest(http.MethodGet, "/icons/test", nil), bad)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("ServeIcon(%q) = %d, want 404", bad, rec.Code)
+		}
+	}
+
+	if _, err := fs.Stat(distFS, "dist/index.html"); err != nil {
+		return
+	}
+
+	appleRec := httptest.NewRecorder()
+	ServeAsset(appleRec, httptest.NewRequest(http.MethodGet, "/apple-touch-icon.png", nil), "apple-touch-icon.png")
+	if appleRec.Code != http.StatusOK || appleRec.Header().Get("Content-Type") != "image/png" ||
+		appleRec.Header().Get("Cache-Control") != "public, max-age=3600" ||
+		!bytes.HasPrefix(appleRec.Body.Bytes(), pngSignature) {
+		t.Fatalf("unexpected /apple-touch-icon.png response: status=%d ct=%q cc=%q len=%d",
+			appleRec.Code, appleRec.Header().Get("Content-Type"), appleRec.Header().Get("Cache-Control"), appleRec.Body.Len())
+	}
+
+	for _, iconName := range []string{"icon-192.png", "icon-512.png", "icon-maskable-512.png"} {
+		rec := httptest.NewRecorder()
+		ServeIcon(rec, httptest.NewRequest(http.MethodGet, "/icons/"+iconName, nil), iconName)
+		if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/png" ||
+			rec.Header().Get("Cache-Control") != "public, max-age=3600" ||
+			rec.Header().Get("Content-Security-Policy") != CSPHeader ||
+			!bytes.HasPrefix(rec.Body.Bytes(), pngSignature) {
+			t.Fatalf("unexpected ServeIcon(%q): status=%d ct=%q cc=%q len=%d",
+				iconName, rec.Code, rec.Header().Get("Content-Type"), rec.Header().Get("Cache-Control"), rec.Body.Len())
+		}
+	}
+}
 
 func TestEmbeddedNextJSExportAndStrictSHA256CSP(t *testing.T) {
 	// 1. CSP must enforce strict air-gapped self-origin and never allow 'unsafe-inline' scripts.

@@ -484,6 +484,12 @@ func NewHandler(deps Dependencies) http.Handler {
 	}))
 	rt.handle(http.MethodGet, "/logo.svg", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServeAsset(w, r, "logo.svg") }))
 	rt.handle(http.MethodGet, "/icon.svg", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { webui.ServeAsset(w, r, "icon.svg") }))
+	rt.handle(http.MethodGet, "/apple-touch-icon.png", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webui.ServeAsset(w, r, "apple-touch-icon.png")
+	}))
+	rt.handle(http.MethodGet, "/icons/{name}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webui.ServeIcon(w, r, PathParam(r, "name"))
+	}))
 	// Next.js App Router static RSC prefetch payloads for zero-reload client navigation
 	for _, rscFile := range []string{"index.txt", "nodes.txt", "clipboard.txt", "drop.txt", "quick.txt", "security.txt", "share-target.txt", "s.txt", "room.txt"} {
 		name := rscFile

@@ -139,7 +139,7 @@ export function ConnectPhonePanel({
     onConnectedRef.current?.(info);
   }, [active, lastDeviceConnected, selfDeviceId]);
 
-  const hasMdnsQR = Boolean(handoff?.mdns_qr_svg);
+  const hasMdnsQR = Boolean(handoff?.mdns_qr_svg || handoff?.mdns_trust_qr_svg);
   const useMdns = qrMode === "mdns" && hasMdnsQR;
   const activeURL = useMdns
     ? firstTimePhone && handoff?.mdns_trust_url
@@ -149,7 +149,9 @@ export function ConnectPhonePanel({
     ? handoff.trust_claim_url
     : handoff?.claim_url || "";
   const activeSVG = useMdns
-    ? handoff?.mdns_qr_svg || ""
+    ? firstTimePhone && handoff?.mdns_trust_qr_svg
+      ? handoff.mdns_trust_qr_svg
+      : handoff?.mdns_qr_svg || ""
     : firstTimePhone && handoff?.trust_qr_svg
     ? handoff.trust_qr_svg
     : handoff?.qr_svg || "";

@@ -1,5 +1,5 @@
 // Go-Share air-gapped Service Worker (zero external dependencies)
-const CACHE_NAME = "goshare-shell-v6";
+const CACHE_NAME = "goshare-shell-v7";
 const SHARE_CACHE = "goshare-share-staging-v1";
 const MAX_SHARE_FILES = 25;
 const MAX_SHARE_TOTAL_BYTES = 250 * 1024 * 1024; // 250 MiB safety cap
@@ -152,18 +152,17 @@ self.addEventListener("fetch", (event) => {
 
   if (isNavigation) {
     // Network-first for HTML/navigation so app upgrades never serve stale markup.
+    // Only cache known shell route pathnames — never persist capability URLs (/s/*, /room/*) or query strings.
     event.respondWith(
       fetch(event.request)
         .then((resp) => {
-          if (resp.ok && resp.type === "basic") {
+          if (resp.ok && resp.type === "basic" && SHELL_ASSETS.includes(url.pathname)) {
             const clone = resp.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone)).catch(() => {});
+            caches.open(CACHE_NAME).then((cache) => cache.put(url.pathname, clone)).catch(() => {});
           }
           return resp;
         })
         .catch(async () => {
-          const cached = await caches.match(event.request);
-          if (cached) return cached;
           const pathMatch = await caches.match(url.pathname);
           if (pathMatch) return pathMatch;
           const shell = await caches.match("/");
@@ -180,15 +179,16 @@ self.addEventListener("fetch", (event) => {
         if (
           resp.ok &&
           resp.type === "basic" &&
+          !url.search &&
           (url.pathname.startsWith("/_next/") ||
             url.pathname.startsWith("/icons/") ||
             SHELL_ASSETS.includes(url.pathname))
         ) {
           const clone = resp.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone)).catch(() => {});
+          caches.open(CACHE_NAME).then((cache) => cache.put(url.pathname, clone)).catch(() => {});
         }
         return resp;
       })
-      .catch(() => caches.match(event.request))
+      .catch(() => caches.match(url.pathname))
   );
 });

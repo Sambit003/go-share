@@ -129,6 +129,7 @@ export interface MobileQRHandoff {
   mdns_url?: string;
   mdns_qr_svg?: string;
   mdns_trust_url?: string;
+  mdns_trust_qr_svg?: string;
   expires_at: string;
   ttl_seconds?: number;
 }

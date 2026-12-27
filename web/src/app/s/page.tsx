@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { BrandWordmark } from "@/components/brand-logo";
+import { useSecurityUX } from "@/components/providers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -134,6 +135,7 @@ function classifyShareError(err: unknown): ShareErrorState {
 }
 
 export default function PublicSharePage() {
+  const { privacyMode } = useSecurityUX();
   const [token, setToken] = React.useState("");
   const [preview, setPreview] = React.useState<PublicLinkPreview | null>(null);
   const [manifest, setManifest] = React.useState<FileManifest | null>(null);
@@ -416,7 +418,10 @@ export default function PublicSharePage() {
     if (!shareURL) return;
     if (canNativeShare) {
       try {
-        await navigator.share({ title: preview?.file_name || "Go-Share File", url: shareURL });
+        await navigator.share({
+          title: privacyMode ? "Go-Share File" : preview?.file_name || "Go-Share File",
+          url: shareURL,
+        });
         return;
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return;
