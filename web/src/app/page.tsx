@@ -102,7 +102,7 @@ const PhotoBackupDialog = dynamic(
 
 function FilesWorkspace() {
   const { user } = useAuth();
-  const { connectedDevices, selfDeviceId } = useDevices();
+  const { otherDevices } = useDevices();
   const { selfNode, peers, peerDisplayName } = useMesh();
   const { eventTick } = useSSE();
   const { enqueueUploads } = useUploadActions();
@@ -150,10 +150,10 @@ function FilesWorkspace() {
   const [downloadingPassphrase, setDownloadingPassphrase] = React.useState(false);
 
   // Default NearbyDevicesStrip collapsed when 0 remote devices so Empty Vault & File List sit above the fold.
-  const remoteDeviceCount = React.useMemo(() => {
-    const remoteClients = connectedDevices.filter((d) => d.device_id !== selfDeviceId).length;
-    return remoteClients + peers.length;
-  }, [connectedDevices, selfDeviceId, peers.length]);
+  const remoteDeviceCount = React.useMemo(
+    () => otherDevices.length + peers.length,
+    [otherDevices.length, peers.length]
+  );
   const [nearbyExpanded, setNearbyExpanded] = React.useState(false);
   const prevRemoteCountRef = React.useRef(0);
 

@@ -186,6 +186,10 @@ export function extractSelfHostIPs(selfNodeURLs?: string[]): Set<string> {
   return ips;
 }
 
+function isLoopbackHost(host: string): boolean {
+  return host === "localhost" || host === "::1" || host === "127.0.0.1" || host.startsWith("127.");
+}
+
 /**
  * Reports whether the current browser tab is running on the same desktop host
  * as the Go-Share server itself. Mobile/tablet viewers always return false so a
@@ -212,11 +216,16 @@ export function isViewerOnSelfHost(
 
   if (typeof window !== "undefined") {
     const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
-    if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) {
+    const isTouchMac =
+      /Macintosh/i.test(ua) && typeof navigator !== "undefined" && navigator.maxTouchPoints > 1;
+    if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua) || isTouchMac) {
       return false;
     }
+    // Only a loopback URL hostname proves from window.location alone that the viewer
+    // is running on the server's own host; non-loopback LAN/mDNS origins wait for
+    // server-observed selfDev.ip so remote laptops are never misclassified.
     const locHost = normalizeHostIP(window.location.hostname);
-    return locHost !== "" && selfHostIPs.has(locHost);
+    return locHost !== "" && isLoopbackHost(locHost);
   }
 
   return false;
