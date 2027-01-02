@@ -679,6 +679,211 @@ func TestEncryptStreamWithHashesRoundTripAndErrors(t *testing.T) {
 	})
 }
 
+type simultaneousEOFReader struct {
+	data []byte
+	pos  int
+}
+
+func (r *simultaneousEOFReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.pos:])
+	r.pos += n
+	if r.pos >= len(r.data) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestH1_UnexpectedEOFRejectedInEncryptStreams(t *testing.T) {
+	key, err := GenerateDEK()
+	if err != nil {
+		t.Fatalf("GenerateDEK: %v", err)
+	}
+
+	const truncatedSize = (1 << 20) + (512 << 10) // 1.5 MiB
+	plain := make([]byte, 2<<20)
+	if _, err := rand.Read(plain); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+
+	// Test both 1 MiB (multi-chunk: 1 MiB + 0.5 MiB + ErrUnexpectedEOF)
+	// and 2 MiB (single-chunk slot0: 1.5 MiB + ErrUnexpectedEOF).
+	for _, chunkSize := range []int{HighThroughputChunkSize, 2 << 20, DefaultChunkSize} {
+		opts := StreamOptions{Suite: SuiteAES256GCM_HKDFSHA384, ChunkSize: chunkSize}
+
+		var outOpts bytes.Buffer
+		src1 := &failAfterReader{data: plain, limit: truncatedSize, err: io.ErrUnexpectedEOF}
+		_, err := EncryptStreamWithOptions(&outOpts, src1, key, opts)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("EncryptStreamWithOptions(cs=%d) expected io.ErrUnexpectedEOF, got %v", chunkSize, err)
+		}
+		if outOpts.Len() > 0 {
+			dr, derr := NewDecryptReader(bytes.NewReader(outOpts.Bytes()), key)
+			if derr == nil {
+				if _, rerr := io.ReadAll(dr); rerr == nil {
+					t.Fatalf("SECURITY FAILURE: partial stream from EncryptStreamWithOptions(cs=%d) authenticated as complete", chunkSize)
+				}
+			}
+		}
+
+		var outHash bytes.Buffer
+		src2 := &failAfterReader{data: plain, limit: truncatedSize, err: io.ErrUnexpectedEOF}
+		_, h256, h384, err := EncryptStreamWithHashes(&outHash, src2, key, opts)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("EncryptStreamWithHashes(cs=%d) expected io.ErrUnexpectedEOF, got %v", chunkSize, err)
+		}
+		if h256 != "" || h384 != "" {
+			t.Fatalf("expected empty hashes on ErrUnexpectedEOF, got sha256=%q sha384=%q", h256, h384)
+		}
+		if outHash.Len() > 0 {
+			dr, derr := NewDecryptReader(bytes.NewReader(outHash.Bytes()), key)
+			if derr == nil {
+				if _, rerr := io.ReadAll(dr); rerr == nil {
+					t.Fatalf("SECURITY FAILURE: partial stream from EncryptStreamWithHashes(cs=%d) authenticated as complete", chunkSize)
+				}
+			}
+		}
+	}
+
+	// Verify exact-chunk-boundary simultaneous (chunkSize, io.EOF) readers still produce
+	// canonical GSHR wire framing readable by both NewDecryptReader and NewDecryptReadSeeker.
+	exactPlain := plain[:HighThroughputChunkSize]
+	opts := StreamOptions{Suite: SuiteAES256GCM_HKDFSHA384, ChunkSize: HighThroughputChunkSize}
+	var enc1, enc2 bytes.Buffer
+	if _, err := EncryptStreamWithOptions(&enc1, &simultaneousEOFReader{data: exactPlain}, key, opts); err != nil {
+		t.Fatalf("EncryptStreamWithOptions(simultaneousEOF): %v", err)
+	}
+	if _, _, _, err := EncryptStreamWithHashes(&enc2, &simultaneousEOFReader{data: exactPlain}, key, opts); err != nil {
+		t.Fatalf("EncryptStreamWithHashes(simultaneousEOF): %v", err)
+	}
+	assertSameWireStructure(t, enc1.Bytes(), enc2.Bytes())
+	rs, err := NewDecryptReadSeeker(bytes.NewReader(enc2.Bytes()), key, int64(len(exactPlain)))
+	if err != nil {
+		t.Fatalf("NewDecryptReadSeeker(simultaneousEOF): %v", err)
+	}
+	got, err := io.ReadAll(rs)
+	if err != nil || !bytes.Equal(got, exactPlain) {
+		t.Fatalf("DecryptReadSeeker(simultaneousEOF) mismatch: err=%v len=%d", err, len(got))
+	}
+}
+
+func assertAllZeroBytes(t *testing.T, label string, b []byte) {
+	t.Helper()
+	for i, v := range b {
+		if v != 0 {
+			t.Fatalf("%s not zeroed at byte %d: got 0x%02x", label, i, v)
+		}
+	}
+}
+
+func TestH2_PooledBuffersAndDecryptReadersScrubPlaintext(t *testing.T) {
+	// 1. putPooledBuf zeroes full backing capacity across all pool tiers + oversized buffers.
+	for _, sz := range []int{DefaultChunkSize, 200 << 10, HighThroughputChunkSize, 2 << 20} {
+		bp := getPooledBuf(sz)
+		full := (*bp)[:cap(*bp)]
+		for i := range full {
+			full[i] = 0xA5
+		}
+		// Slice shorter before returning to confirm putPooledBuf scrubs up to cap(*bp).
+		*bp = (*bp)[:17]
+		putPooledBuf(bp)
+		assertAllZeroBytes(t, "putPooledBuf", full)
+	}
+
+	key, err := GenerateDEK()
+	if err != nil {
+		t.Fatalf("GenerateDEK: %v", err)
+	}
+	plain := bytes.Repeat([]byte("SECRET-ZERO-KNOWLEDGE-PLAINTEXT!"), 4096) // 128 KiB (2 x 64 KiB chunks)
+	var ct bytes.Buffer
+	if _, err := EncryptStreamWithOptions(&ct, bytes.NewReader(plain), key, StreamOptions{
+		Suite:     SuiteAES256GCM_HKDFSHA384,
+		ChunkSize: DefaultChunkSize,
+	}); err != nil {
+		t.Fatalf("EncryptStreamWithOptions: %v", err)
+	}
+
+	// 2. decryptStreamReader.Close() after partial Read scrubs pooled chunk buffer and rejects further reads.
+	dr, err := NewDecryptReader(bytes.NewReader(ct.Bytes()), key)
+	if err != nil {
+		t.Fatalf("NewDecryptReader: %v", err)
+	}
+	dsr := dr.(*decryptStreamReader)
+	backingRead := (*dsr.chunkBufPtr)[:cap(*dsr.chunkBufPtr)]
+
+	prefix := make([]byte, 32)
+	if _, err := io.ReadFull(dr, prefix); err != nil {
+		t.Fatalf("partial Read: %v", err)
+	}
+	if !bytes.Equal(prefix, plain[:32]) {
+		t.Fatal("partial Read plaintext mismatch")
+	}
+	if !bytes.Contains(backingRead, []byte("SECRET-ZERO-KNOWLEDGE-PLAINTEXT!")) {
+		t.Fatal("expected decrypted plaintext in chunkBuf before Close")
+	}
+	if err := dsr.Close(); err != nil {
+		t.Fatalf("decryptStreamReader.Close: %v", err)
+	}
+	if dsr.chunkBufPtr != nil || dsr.chunkBuf != nil || dsr.br != nil || dsr.buf != nil {
+		t.Fatal("expected decryptStreamReader buffers released on Close")
+	}
+	assertAllZeroBytes(t, "decryptStreamReader.Close chunkBuf", backingRead)
+	if _, err := dr.Read(prefix); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("expected io.ErrClosedPipe after Close, got %v", err)
+	}
+
+	// 3. decryptStreamReader.WriteTo() scrubs and releases buffers immediately on downstream Write error.
+	dr2, err := NewDecryptReader(bytes.NewReader(ct.Bytes()), key)
+	if err != nil {
+		t.Fatalf("NewDecryptReader 2: %v", err)
+	}
+	dsr2 := dr2.(*decryptStreamReader)
+	backingWriteTo := (*dsr2.chunkBufPtr)[:cap(*dsr2.chunkBufPtr)]
+	disconnectErr := errors.New("client disconnected mid-download")
+	_, wErr := dsr2.WriteTo(&failAfterWriter{limit: 64, err: disconnectErr})
+	if !errors.Is(wErr, disconnectErr) {
+		t.Fatalf("expected disconnect error, got %v", wErr)
+	}
+	if dsr2.chunkBufPtr != nil || dsr2.chunkBuf != nil || dsr2.br != nil || dsr2.buf != nil {
+		t.Fatal("expected decryptStreamReader buffers released on WriteTo error")
+	}
+	assertAllZeroBytes(t, "decryptStreamReader.WriteTo error chunkBuf", backingWriteTo)
+
+	// 4. decryptReadSeeker.Close() zeroes plainBuf[:cap(plainBuf)], cipherBuf, nonce, and aad.
+	rs, err := NewDecryptReadSeeker(bytes.NewReader(ct.Bytes()), key, int64(len(plain)))
+	if err != nil {
+		t.Fatalf("NewDecryptReadSeeker: %v", err)
+	}
+	drs := rs.(*decryptReadSeeker)
+	plainBacking := drs.plainBuf[:cap(drs.plainBuf)]
+	cipherBacking := drs.cipherBuf
+
+	if _, err := io.ReadFull(rs, prefix); err != nil {
+		t.Fatalf("decryptReadSeeker partial Read: %v", err)
+	}
+	if !bytes.Contains(plainBacking, []byte("SECRET-ZERO-KNOWLEDGE-PLAINTEXT!")) {
+		t.Fatal("expected decrypted plaintext in plainBuf before Close")
+	}
+	if err := drs.Close(); err != nil {
+		t.Fatalf("decryptReadSeeker.Close: %v", err)
+	}
+	assertAllZeroBytes(t, "decryptReadSeeker.Close plainBuf", plainBacking)
+	assertAllZeroBytes(t, "decryptReadSeeker.Close cipherBuf", cipherBacking)
+	assertAllZeroBytes(t, "decryptReadSeeker.Close nonce", drs.nonce[:])
+	assertAllZeroBytes(t, "decryptReadSeeker.Close aad", drs.aad[:])
+	if drs.cachedPlain != nil || drs.cachedChunkIdx != -1 {
+		t.Fatal("expected decryptReadSeeker cache cleared on Close")
+	}
+	if _, err := rs.Read(prefix); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("expected io.ErrClosedPipe on Read after Close, got %v", err)
+	}
+	if _, err := rs.Seek(0, io.SeekStart); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("expected io.ErrClosedPipe on Seek after Close, got %v", err)
+	}
+}
+
 const benchPayloadSize = 16 << 20 // 16 MiB (matches baseline #277)
 
 func makeBenchPayload(b *testing.B) ([]byte, []byte) {

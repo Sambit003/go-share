@@ -104,14 +104,51 @@ func putPooledBuf(bp *[]byte) {
 	switch cap(*bp) {
 	case poolCap64K:
 		*bp = (*bp)[:poolCap64K]
+		clear(*bp)
 		bufPool64K.Put(bp)
 	case poolCap256K:
 		*bp = (*bp)[:poolCap256K]
+		clear(*bp)
 		bufPool256K.Put(bp)
 	case poolCap1M:
 		*bp = (*bp)[:poolCap1M]
+		clear(*bp)
 		bufPool1M.Put(bp)
+	default:
+		*bp = (*bp)[:cap(*bp)]
+		clear(*bp)
 	}
+}
+
+// readFullUntilEOF fills buf from src until len(buf) bytes have been read or src
+// reaches a genuine io.EOF. Unlike io.ReadFull, it sets eof=true ONLY on io.EOF
+// and propagates io.ErrUnexpectedEOF (and any other non-EOF error) as err != nil
+// so truncated streams are never sealed as complete.
+func readFullUntilEOF(src io.Reader, buf []byte) (n int, eof bool, err error) {
+	const maxEmptyReads = 100
+	emptyReads := 0
+	for n < len(buf) {
+		nn, rerr := src.Read(buf[n:])
+		n += nn
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				if n == len(buf) {
+					return n, false, nil
+				}
+				return n, true, nil
+			}
+			return n, false, rerr
+		}
+		if nn == 0 {
+			emptyReads++
+			if emptyReads > maxEmptyReads {
+				return n, false, io.ErrNoProgress
+			}
+		} else {
+			emptyReads = 0
+		}
+	}
+	return n, false, nil
 }
 
 type bwPoolKind uint8
@@ -404,15 +441,13 @@ func EncryptStreamWithOptions(dst io.Writer, src io.Reader, key []byte, opts Str
 			return totalPlain, ErrStreamTooLarge
 		}
 
-		n, readErr := io.ReadFull(src, plainBuf)
+		n, eof, readErr := readFullUntilEOF(src, plainBuf)
+		if readErr != nil {
+			return totalPlain + int64(n), fmt.Errorf("read plaintext chunk: %w", readErr)
+		}
 		var finalByte byte
-		switch {
-		case readErr == nil:
-			finalByte = 0
-		case errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF):
+		if eof {
 			finalByte = 1
-		default:
-			return totalPlain, fmt.Errorf("read plaintext chunk: %w", readErr)
 		}
 
 		totalPlain += int64(n)
@@ -670,16 +705,14 @@ func EncryptStreamWithHashes(dst io.Writer, src io.Reader, key []byte, opts Stre
 	slot0Ptr := getPooledBuf(chunkSize)
 	slot0Buf := (*slot0Ptr)[:chunkSize]
 
-	n0, readErr0 := io.ReadFull(src, slot0Buf)
-	var final0 byte
-	switch {
-	case readErr0 == nil:
-		final0 = 0
-	case errors.Is(readErr0, io.EOF) || errors.Is(readErr0, io.ErrUnexpectedEOF):
-		final0 = 1
-	default:
+	n0, eof0, readErr0 := readFullUntilEOF(src, slot0Buf)
+	if readErr0 != nil {
 		putPooledBuf(slot0Ptr)
-		return 0, "", "", fmt.Errorf("read plaintext chunk: %w", readErr0)
+		return int64(n0), "", "", fmt.Errorf("read plaintext chunk: %w", readErr0)
+	}
+	var final0 byte
+	if eof0 {
+		final0 = 1
 	}
 
 	if final0 == 1 {
@@ -799,16 +832,14 @@ func EncryptStreamWithHashes(dst io.Writer, src io.Reader, key []byte, opts Stre
 		<-s.done256
 		<-s.done384
 
-		n, readErr := io.ReadFull(src, s.buf)
-		var finalByte byte
-		switch {
-		case readErr == nil:
-			finalByte = 0
-		case errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF):
-			finalByte = 1
-		default:
+		n, eof, readErr := readFullUntilEOF(src, s.buf)
+		if readErr != nil {
 			stopWorkersAndRelease()
-			return totalPlain, "", "", fmt.Errorf("read plaintext chunk: %w", readErr)
+			return totalPlain + int64(n), "", "", fmt.Errorf("read plaintext chunk: %w", readErr)
+		}
+		var finalByte byte
+		if eof {
+			finalByte = 1
 		}
 
 		totalPlain += int64(n)
@@ -927,9 +958,13 @@ func (r *decryptStreamReader) WriteTo(w io.Writer) (int64, error) {
 			total += int64(n)
 			r.buf = r.buf[n:]
 			if err != nil {
+				r.releaseBuffers()
+				r.err = err
 				return total, err
 			}
 			if len(r.buf) > 0 {
+				r.releaseBuffers()
+				r.err = io.ErrShortWrite
 				return total, io.ErrShortWrite
 			}
 		}
@@ -950,6 +985,15 @@ func (r *decryptStreamReader) WriteTo(w io.Writer) (int64, error) {
 			return total, err
 		}
 	}
+}
+
+// Close scrubs and releases pooled plaintext buffers held by the decrypt reader.
+func (r *decryptStreamReader) Close() error {
+	r.releaseBuffers()
+	if r.err == nil {
+		r.err = io.ErrClosedPipe
+	}
+	return nil
 }
 
 func (r *decryptStreamReader) readNextChunk() error {
@@ -1001,6 +1045,7 @@ func (r *decryptStreamReader) readNextChunk() error {
 }
 
 func (r *decryptStreamReader) releaseBuffers() {
+	r.buf = nil
 	if r.br != nil {
 		putPooledBufReader(r.br)
 		r.br = nil

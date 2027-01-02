@@ -414,3 +414,269 @@ func TestUploadSessionLiveSinglePassManagedAndNone(t *testing.T) {
 		}
 	}
 }
+
+func TestH1_UnexpectedEOFRejectedInUploadAndAppendChunk(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	storageDir := t.TempDir()
+	localStore, err := storage.NewLocalStorage(storageDir)
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	env, err := crypto.NewEnvelopeCipher(bytes.Repeat([]byte{0x6B}, 32), 1000)
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher: %v", err)
+	}
+	fileSvc := NewFileService(mem.Files(), mem.Shares(), localStore, env)
+
+	stageDir := filepath.Join(t.TempDir(), "h1-staging")
+	mgr, err := NewUploadSessionManager(stageDir, fileSvc, 32<<20, time.Hour)
+	if err != nil {
+		t.Fatalf("NewUploadSessionManager: %v", err)
+	}
+	t.Cleanup(func() {
+		if mgr.root != nil {
+			_ = mgr.root.Close()
+		}
+	})
+
+	ownerID := "44444444-4444-4444-8444-444444444444"
+	const truncatedLen = (1 << 20) + (512 << 10) // 1.5 MiB
+	payload := make([]byte, truncatedLen)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+
+	assertZeroCommittedFiles := func(step string) {
+		t.Helper()
+		files, err := mem.Files().ListAll(ctx)
+		if err != nil {
+			t.Fatalf("%s ListAll: %v", step, err)
+		}
+		if len(files) != 0 {
+			t.Fatalf("SECURITY FAILURE (%s): expected 0 committed files, got %d", step, len(files))
+		}
+		entries, _ := os.ReadDir(filepath.Join(storageDir, ownerID))
+		for _, e := range entries {
+			if !strings.HasSuffix(e.Name(), ".tmp") {
+				t.Fatalf("SECURITY FAILURE (%s): unexpected committed blob %s on disk", step, e.Name())
+			}
+		}
+	}
+
+	// 1. FileService.Upload (both EncryptionNone and EncryptionManaged) with 1.5 MiB + io.ErrUnexpectedEOF
+	for _, mode := range []domain.EncryptionMode{domain.EncryptionNone, domain.EncryptionManaged} {
+		_, upErr := fileSvc.Upload(ctx, UploadInput{
+			OwnerID:        ownerID,
+			FileName:       "truncated-" + string(mode) + ".bin",
+			EncryptionMode: mode,
+			Content:        &failingTailReader{data: payload, err: io.ErrUnexpectedEOF},
+		})
+		if !errors.Is(upErr, io.ErrUnexpectedEOF) {
+			t.Fatalf("FileService.Upload(%s) expected io.ErrUnexpectedEOF, got %v", mode, upErr)
+		}
+		assertZeroCommittedFiles("FileService.Upload/" + string(mode))
+		entries, _ := os.ReadDir(filepath.Join(storageDir, ownerID))
+		if len(entries) != 0 {
+			t.Fatalf("FileService.Upload(%s) left %d temp files in storageDir", mode, len(entries))
+		}
+	}
+
+	// 2. UploadSessionManager.AppendChunk (live-stream managed & none, plus staged passphrase) with 1.5 MiB + io.ErrUnexpectedEOF
+	for _, mode := range []domain.EncryptionMode{domain.EncryptionManaged, domain.EncryptionNone, domain.EncryptionPassphrase} {
+		sess, err := mgr.Create(ctx, ownerID, CreateUploadRequest{
+			FileName:       "patch-trunc-" + string(mode) + ".bin",
+			EncryptionMode: mode,
+			TotalSize:      3 << 20, // 3 MiB expected, severed at 1.5 MiB
+		})
+		if err != nil {
+			t.Fatalf("Create(%s): %v", mode, err)
+		}
+		_, appErr := mgr.AppendChunk(ctx, ownerID, sess.ID, 0, &failingTailReader{
+			data: payload,
+			err:  io.ErrUnexpectedEOF,
+		})
+		if !errors.Is(appErr, io.ErrUnexpectedEOF) {
+			t.Fatalf("AppendChunk(%s, 3MiB) expected io.ErrUnexpectedEOF, got %v", mode, appErr)
+		}
+		if _, compErr := mgr.Complete(ctx, ownerID, sess.ID, "StrongPassphrase123!"); compErr == nil {
+			t.Fatalf("SECURITY FAILURE: Complete(%s) succeeded after truncated AppendChunk", mode)
+		}
+		if err := mgr.Abort(ctx, ownerID, sess.ID); err != nil {
+			t.Fatalf("Abort(%s): %v", mode, err)
+		}
+		assertZeroCommittedFiles("AppendChunk-3MiB/" + string(mode))
+
+		// Also test severed chunked stream right at TotalSize (1.5 MiB data + io.ErrUnexpectedEOF before clean EOF).
+		exactSess, err := mgr.Create(ctx, ownerID, CreateUploadRequest{
+			FileName:       "exact-trunc-" + string(mode) + ".bin",
+			EncryptionMode: mode,
+			TotalSize:      truncatedLen,
+		})
+		if err != nil {
+			t.Fatalf("Create exact(%s): %v", mode, err)
+		}
+		_, exactErr := mgr.AppendChunk(ctx, ownerID, exactSess.ID, 0, &failingTailReader{
+			data: payload,
+			err:  io.ErrUnexpectedEOF,
+		})
+		if !errors.Is(exactErr, io.ErrUnexpectedEOF) {
+			t.Fatalf("AppendChunk(%s, exact TotalSize) expected io.ErrUnexpectedEOF, got %v", mode, exactErr)
+		}
+		if _, compErr := mgr.Complete(ctx, ownerID, exactSess.ID, "StrongPassphrase123!"); compErr == nil {
+			t.Fatalf("SECURITY FAILURE: Complete(%s, exact TotalSize) succeeded on stream ending with ErrUnexpectedEOF", mode)
+		}
+		if err := mgr.Abort(ctx, ownerID, exactSess.ID); err != nil {
+			t.Fatalf("Abort exact(%s): %v", mode, err)
+		}
+		assertZeroCommittedFiles("AppendChunk-Exact/" + string(mode))
+	}
+
+	entries, _ := os.ReadDir(filepath.Join(storageDir, ownerID))
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 files/temps in storageDir after aborted truncated sessions, got %d", len(entries))
+	}
+}
+
+func TestH2_FileCopyPoolScrubAndDownloadCloseForwardsToInnerDecryptor(t *testing.T) {
+	bp := getFileCopyBuf()
+	full := (*bp)[:cap(*bp)]
+	for i := range full {
+		full[i] = 0x7E
+	}
+	*bp = (*bp)[:33]
+	putFileCopyBuf(bp)
+	for i, b := range full {
+		if b != 0 {
+			t.Fatalf("putFileCopyBuf failed to zero byte %d (got 0x%02x)", i, b)
+		}
+	}
+
+	ctx := context.Background()
+	fileSvc, _ := newTestUploadFileService(t)
+	ownerID := "55555555-5555-4555-8555-555555555555"
+	secret := "ZeroKnowledgePass123!"
+	plain := bytes.Repeat([]byte("CONFIDENTIAL-VAULT-BLOCK-DATA!!"), 4096) // 124 KiB
+
+	uploaded, err := fileSvc.Upload(ctx, UploadInput{
+		OwnerID:        ownerID,
+		FileName:       "secret.bin",
+		EncryptionMode: domain.EncryptionPassphrase,
+		Passphrase:     secret,
+		Content:        bytes.NewReader(plain),
+	})
+	if err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+
+	// Sequential stream (readCloserWrap -> decryptStreamReader): early Close invokes inner Close.
+	seqRes, err := fileSvc.DownloadSequential(ctx, ownerID, uploaded.ID, secret)
+	if err != nil {
+		t.Fatalf("DownloadSequential: %v", err)
+	}
+	buf := make([]byte, 32)
+	if _, err := io.ReadFull(seqRes.Reader, buf); err != nil {
+		t.Fatalf("DownloadSequential partial Read: %v", err)
+	}
+	if err := seqRes.Reader.Close(); err != nil {
+		t.Fatalf("DownloadSequential Close: %v", err)
+	}
+	if _, err := seqRes.Reader.Read(buf); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("expected io.ErrClosedPipe from closed decryptStreamReader, got %v", err)
+	}
+
+	// Seekable stream (readSeekCloserWrap -> decryptReadSeeker): early Close invokes inner Close.
+	seekRes, err := fileSvc.Download(ctx, ownerID, uploaded.ID, secret)
+	if err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if _, err := io.ReadFull(seekRes.Reader, buf); err != nil {
+		t.Fatalf("Download partial Read: %v", err)
+	}
+	if err := seekRes.Reader.Close(); err != nil {
+		t.Fatalf("Download Close: %v", err)
+	}
+	if _, err := seekRes.Reader.Read(buf); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("expected io.ErrClosedPipe from closed decryptReadSeeker, got %v", err)
+	}
+}
+
+func TestL1_CompleteCleansUpZombieSessionOnFinalizeNewFileError(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	storageDir := t.TempDir()
+	localStore, err := storage.NewLocalStorage(storageDir)
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	env, err := crypto.NewEnvelopeCipher(bytes.Repeat([]byte{0x3C}, 32), 1000)
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher: %v", err)
+	}
+	fileSvc := NewFileService(mem.Files(), mem.Shares(), localStore, env)
+	fileSvc.SetQuotas(3<<20, 0) // 3 MiB per-user quota
+
+	stageDir := filepath.Join(t.TempDir(), "l1-staging")
+	mgr, err := NewUploadSessionManager(stageDir, fileSvc, 32<<20, time.Hour)
+	if err != nil {
+		t.Fatalf("NewUploadSessionManager: %v", err)
+	}
+	t.Cleanup(func() {
+		if mgr.root != nil {
+			_ = mgr.root.Close()
+		}
+	})
+
+	ownerID := "66666666-6666-4666-8666-666666666666"
+	twoMiB := bytes.Repeat([]byte("Q"), 2<<20)
+
+	// 1. Start a 2 MiB live-stream session while 0 / 3 MiB quota is used, and stream all 2 MiB.
+	sess, err := mgr.Create(ctx, ownerID, CreateUploadRequest{
+		FileName:       "live-quota-race.bin",
+		EncryptionMode: domain.EncryptionManaged,
+		TotalSize:      int64(len(twoMiB)),
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := mgr.AppendChunk(ctx, ownerID, sess.ID, 0, bytes.NewReader(twoMiB)); err != nil {
+		t.Fatalf("AppendChunk: %v", err)
+	}
+
+	// 2. Concurrent upload consumes 2 MiB of the 3 MiB quota before Complete() runs.
+	otherFile, err := fileSvc.Upload(ctx, UploadInput{
+		OwnerID:        ownerID,
+		FileName:       "concurrent.bin",
+		EncryptionMode: domain.EncryptionManaged,
+		Content:        bytes.NewReader(twoMiB),
+	})
+	if err != nil {
+		t.Fatalf("concurrent Upload: %v", err)
+	}
+
+	// 3. Complete() commits temp blob then fails inside finalizeNewFile with ErrQuotaExceeded.
+	if _, err := mgr.Complete(ctx, ownerID, sess.ID, ""); !errors.Is(err, domain.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded from Complete, got %v", err)
+	}
+
+	// 4. Session and metadata file MUST be cleaned up (zero zombie session in memory or on disk).
+	if _, err := mgr.Status(ctx, ownerID, sess.ID); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected zombie session to be removed (ErrNotFound), got %v", err)
+	}
+	stageEntries, err := os.ReadDir(stageDir)
+	if err != nil {
+		t.Fatalf("ReadDir(stageDir): %v", err)
+	}
+	if len(stageEntries) != 0 {
+		t.Fatalf("expected 0 staging files after failed Complete, found %d", len(stageEntries))
+	}
+
+	// 5. Storage directory contains ONLY the concurrent valid upload (no leaked blob or .tmp).
+	ownerBlobs, err := os.ReadDir(filepath.Join(storageDir, ownerID))
+	if err != nil {
+		t.Fatalf("ReadDir(storageDir/owner): %v", err)
+	}
+	if len(ownerBlobs) != 1 || ownerBlobs[0].Name() != otherFile.ID {
+		t.Fatalf("unexpected blobs in storageDir: %+v (want only %s)", ownerBlobs, otherFile.ID)
+	}
+}

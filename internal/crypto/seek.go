@@ -30,6 +30,7 @@ type decryptReadSeeker struct {
 	rawPos         int64 // tracked byte offset in src (-1 when unknown)
 	cachedChunkIdx int64
 	cachedPlain    []byte
+	closed         bool
 }
 
 // NewDecryptReadSeeker returns an io.ReadSeeker over a GSHR v1 or v2 encrypted stream
@@ -81,6 +82,9 @@ func NewDecryptReadSeeker(src io.ReadSeeker, key []byte, plaintextSize int64) (i
 }
 
 func (r *decryptReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	if r.closed {
+		return 0, io.ErrClosedPipe
+	}
 	var target int64
 	switch whence {
 	case io.SeekStart:
@@ -100,6 +104,9 @@ func (r *decryptReadSeeker) Seek(offset int64, whence int) (int64, error) {
 }
 
 func (r *decryptReadSeeker) Read(p []byte) (int, error) {
+	if r.closed {
+		return 0, io.ErrClosedPipe
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -126,6 +133,9 @@ func (r *decryptReadSeeker) Read(p []byte) (int, error) {
 // WriteTo implements io.WriterTo so io.Copy streams full decrypted chunks directly
 // from the current seek position to w with zero intermediate copy buffers.
 func (r *decryptReadSeeker) WriteTo(w io.Writer) (int64, error) {
+	if r.closed {
+		return 0, io.ErrClosedPipe
+	}
 	var total int64
 	for r.pos < r.plaintextSize {
 		chunkIdx := r.pos / r.chunkSize
@@ -207,13 +217,30 @@ func (r *decryptReadSeeker) loadChunk(chunkIdx int64) error {
 
 	plain, err := r.gcm.Open(r.plainBuf[:0], r.nonce[:], frame[frameHeaderSize:frameLen], r.aad[:r.aadLen])
 	if err != nil {
-		// gcm.Open may have clobbered plainBuf's backing array; invalidate cache.
+		// gcm.Open may have clobbered plainBuf's backing array; scrub and invalidate cache.
+		clear(r.plainBuf[:cap(r.plainBuf)])
 		r.cachedChunkIdx = -1
 		r.cachedPlain = nil
 		return fmt.Errorf("%w: %v", ErrAuthentication, err)
 	}
 	r.cachedChunkIdx = chunkIdx
 	r.cachedPlain = plain
+	return nil
+}
+
+// Close zeroes cached plaintext, ciphertext, nonce, and AAD scratch buffers.
+func (r *decryptReadSeeker) Close() error {
+	if r.plainBuf != nil {
+		clear(r.plainBuf[:cap(r.plainBuf)])
+	}
+	if r.cipherBuf != nil {
+		clear(r.cipherBuf)
+	}
+	clear(r.nonce[:])
+	clear(r.aad[:])
+	r.cachedPlain = nil
+	r.cachedChunkIdx = -1
+	r.closed = true
 	return nil
 }
 

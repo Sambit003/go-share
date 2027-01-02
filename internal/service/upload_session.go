@@ -123,18 +123,12 @@ func (ls *liveUploadStream) appendStreamChunk(ctx context.Context, r io.Reader, 
 
 	lim := io.LimitReader(r, maxBytes)
 
-	slot0Ptr := fileCopyBufPool.Get().(*[]byte)
+	slot0Ptr := getFileCopyBuf()
 	slot0Buf := *slot0Ptr
-	n0, rerr0 := io.ReadFull(lim, slot0Buf)
-	var done0 bool
-	switch {
-	case rerr0 == nil:
-		done0 = false
-	case errors.Is(rerr0, io.EOF) || errors.Is(rerr0, io.ErrUnexpectedEOF):
-		done0 = true
-	default:
-		defer fileCopyBufPool.Put(slot0Ptr)
-		if n0 > 0 {
+	n0, done0, rerr0 := readFullUntilEOF(lim, slot0Buf)
+	if rerr0 != nil {
+		defer putFileCopyBuf(slot0Ptr)
+		if n0 > 0 && int64(n0) < maxBytes {
 			data := slot0Buf[:n0]
 			_, _ = ls.h256.Write(data)
 			_, _ = ls.h384.Write(data)
@@ -152,7 +146,7 @@ func (ls *liveUploadStream) appendStreamChunk(ctx context.Context, r io.Reader, 
 	}
 
 	if done0 {
-		defer fileCopyBufPool.Put(slot0Ptr)
+		defer putFileCopyBuf(slot0Ptr)
 		if n0 > 0 {
 			data := slot0Buf[:n0]
 			if n0 > 64<<10 {
@@ -218,7 +212,7 @@ func (ls *liveUploadStream) appendStreamChunk(ctx context.Context, r io.Reader, 
 		done384: make(chan struct{}, 1),
 	}
 	for i := 1; i < numSlots; i++ {
-		p := fileCopyBufPool.Get().(*[]byte)
+		p := getFileCopyBuf()
 		slots[i] = slot{
 			ptr:     p,
 			buf:     *p,
@@ -254,7 +248,7 @@ func (ls *liveUploadStream) appendStreamChunk(ctx context.Context, r io.Reader, 
 		workersWG.Wait()
 		for i := range slots {
 			if slots[i].ptr != nil {
-				fileCopyBufPool.Put(slots[i].ptr)
+				putFileCopyBuf(slots[i].ptr)
 				slots[i].ptr = nil
 				slots[i].buf = nil
 			}
@@ -283,15 +277,9 @@ func (ls *liveUploadStream) appendStreamChunk(ctx context.Context, r io.Reader, 
 		<-s.done256
 		<-s.done384
 
-		n, rerr := io.ReadFull(lim, s.buf)
-		var isFinal bool
-		switch {
-		case rerr == nil:
-			isFinal = false
-		case errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF):
-			isFinal = true
-		default:
-			if n > 0 {
+		n, isFinal, rerr := readFullUntilEOF(lim, s.buf)
+		if rerr != nil {
+			if n > 0 && written+int64(n) < maxBytes {
 				h256Ch <- plainHashTask{data: s.buf[:n], done: s.done256}
 				h384Ch <- plainHashTask{data: s.buf[:n], done: s.done384}
 				wn, werr := dst.Write(s.buf[:n])
@@ -995,6 +983,12 @@ func (m *UploadSessionManager) AppendChunk(ctx context.Context, ownerID, session
 			return nil, fmt.Errorf("write upload chunk: %w", writeErr)
 		}
 		if readErr != nil {
+			if startOffset+written >= cur.TotalSize {
+				ls.abort()
+				delete(m.liveStreams, sessionID)
+				cur.Offset = 0
+				return nil, fmt.Errorf("write upload chunk: %w", readErr)
+			}
 			// Keep all contiguous bytes already fed into the live stream so client can resume via HEAD.
 			cur.Offset = startOffset + written
 			return nil, fmt.Errorf("write upload chunk: %w", readErr)
@@ -1033,8 +1027,8 @@ func (m *UploadSessionManager) AppendChunk(ctx context.Context, ownerID, session
 
 		// Read at most remaining+1 bytes to detect overflow cleanly without exceeding TotalSize.
 		limited := io.LimitReader(r, remaining+1)
-		bp := fileCopyBufPool.Get().(*[]byte)
-		defer fileCopyBufPool.Put(bp)
+		bp := getFileCopyBuf()
+		defer putFileCopyBuf(bp)
 		written, copyErr = io.CopyBuffer(f, limited, *bp)
 		if written > remaining {
 			// Truncate back to previous offset so session stays clean and resumable.
@@ -1043,6 +1037,11 @@ func (m *UploadSessionManager) AppendChunk(ctx context.Context, ownerID, session
 			return
 		}
 		if copyErr != nil {
+			if written >= remaining {
+				_ = f.Truncate(startOffset)
+				flushedSize = startOffset
+				return
+			}
 			// Keep whatever contiguous bytes were actually flushed to disk so client can resume via HEAD.
 			if fi, statErr := f.Stat(); statErr == nil {
 				flushedSize = fi.Size()
@@ -1119,15 +1118,24 @@ func (m *UploadSessionManager) Complete(ctx context.Context, ownerID, sessionID,
 	if ls != nil {
 		defer ls.abort()
 		if ls.written != snap.TotalSize {
+			m.mu.Lock()
+			m.cleanupSessionLocked(sessionID)
+			m.mu.Unlock()
 			return nil, domain.NewValidationError("upload", fmt.Sprintf("staged upload size mismatch: expected %d bytes, found %d", snap.TotalSize, ls.written))
 		}
 		if ls.encW != nil {
 			if err := ls.encW.Close(); err != nil {
+				m.mu.Lock()
+				m.cleanupSessionLocked(sessionID)
+				m.mu.Unlock()
 				return nil, fmt.Errorf("finalize encrypted upload stream: %w", err)
 			}
 			ls.encW = nil
 		}
 		if err := ls.tw.Commit(); err != nil {
+			m.mu.Lock()
+			m.cleanupSessionLocked(sessionID)
+			m.mu.Unlock()
 			return nil, fmt.Errorf("commit live upload blob: %w", err)
 		}
 
@@ -1162,11 +1170,13 @@ func (m *UploadSessionManager) Complete(ctx context.Context, ownerID, sessionID,
 		}
 		uploaded, finErr := m.fileSvc.finalizeNewFile(ctx, file, nil)
 		if finErr != nil {
+			m.mu.Lock()
+			m.cleanupSessionLocked(sessionID)
+			m.mu.Unlock()
 			return nil, finErr
 		}
 		m.mu.Lock()
-		delete(m.sessions, sessionID)
-		m.removeFiles(sessionID)
+		m.cleanupSessionLocked(sessionID)
 		m.mu.Unlock()
 		return uploaded, nil
 	}

@@ -22,6 +22,15 @@ var localCopyBufPool = sync.Pool{
 	},
 }
 
+func putLocalCopyBuf(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	*bp = (*bp)[:cap(*bp)]
+	clear(*bp)
+	localCopyBufPool.Put(bp)
+}
+
 // LocalStorage stores blobs on the local filesystem with path-containment guards and atomic writes.
 type LocalStorage struct {
 	basePath string
@@ -314,7 +323,7 @@ func (l *LocalStorage) Ping(ctx context.Context) error {
 
 func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
 	bp := localCopyBufPool.Get().(*[]byte)
-	defer localCopyBufPool.Put(bp)
+	defer putLocalCopyBuf(bp)
 	buf := *bp
 
 	var total int64

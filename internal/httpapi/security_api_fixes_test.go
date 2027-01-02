@@ -5,12 +5,19 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/hex"
 	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -1493,4 +1500,222 @@ func TestDeviceModelClientHintsAndOwnerScopedRename(t *testing.T) {
 	if missingPatch.StatusCode != http.StatusNotFound {
 		t.Fatalf("PATCH unknown device status = %d, want 404", missingPatch.StatusCode)
 	}
+}
+
+func TestC1_H1_StreamingMultipartLargeUploadOrderingFailClosedAndTruncation(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, 0, 0)
+	aliceID, aliceTok, _ := env.registerUser(t, "c1-multipart@lan.local", "Alice", "StrongPassword123!")
+
+	// > 4 MiB payload so fileHandler.upload takes the streaming r.MultipartReader() path.
+	const largeSize = (4 << 20) + (256 << 10) + 73
+	payload := make([]byte, largeSize)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	sum256 := sha256.Sum256(payload)
+	want256 := hex.EncodeToString(sum256[:])
+	sum384 := sha512.Sum384(payload)
+	want384 := hex.EncodeToString(sum384[:])
+
+	type formField struct {
+		key string
+		val string
+	}
+	buildMultipart := func(before []formField, fileName string, fileData []byte, after []formField) ([]byte, string) {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		for _, kv := range before {
+			if err := mw.WriteField(kv.key, kv.val); err != nil {
+				t.Fatalf("WriteField(%s): %v", kv.key, err)
+			}
+		}
+		part, err := mw.CreateFormFile("file", fileName)
+		if err != nil {
+			t.Fatalf("CreateFormFile: %v", err)
+		}
+		if _, err := part.Write(fileData); err != nil {
+			t.Fatalf("Write file part: %v", err)
+		}
+		for _, kv := range after {
+			if err := mw.WriteField(kv.key, kv.val); err != nil {
+				t.Fatalf("WriteField(%s): %v", kv.key, err)
+			}
+		}
+		if err := mw.Close(); err != nil {
+			t.Fatalf("Close multipart: %v", err)
+		}
+		return body.Bytes(), mw.FormDataContentType()
+	}
+
+	assertVaultCompletelyEmpty := func(label string) {
+		t.Helper()
+		allFiles, err := env.memStore.Files().ListAll(ctx)
+		if err != nil {
+			t.Fatalf("%s ListAll: %v", label, err)
+		}
+		if len(allFiles) != 0 {
+			t.Fatalf("SECURITY FAILURE (%s): expected 0 files in repository, got %d (%+v)", label, len(allFiles), allFiles[0])
+		}
+		entries, err := os.ReadDir(filepath.Join(env.storageDir, aliceID))
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatalf("%s ReadDir: %v", label, err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("SECURITY FAILURE (%s): expected 0 blobs/temp files on disk, found %d (%s)", label, len(entries), entries[0].Name())
+		}
+	}
+
+	// 1. Metadata BEFORE > 4 MiB file (matching fixed web/src/lib/uploader.ts): 201 Created
+	// with exact encryption_mode=passphrase, sync_policy=replicate, folder_path, and description.
+	passphrase := "ZeroKnowledgeVaultPass99!"
+	goodRaw, goodCT := buildMultipart(
+		[]formField{
+			{"encryption_mode", "passphrase"},
+			{"sync_policy", "replicate"},
+			{"folder_path", "trips/tokyo"},
+			{"description", "4K clip"},
+		},
+		"tokyo-clip.mp4",
+		payload,
+		nil,
+	)
+	goodReq, err := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/files", bytes.NewReader(goodRaw))
+	if err != nil {
+		t.Fatalf("NewRequest good: %v", err)
+	}
+	goodReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	goodReq.Header.Set("Content-Type", goodCT)
+	goodReq.Header.Set("X-File-Passphrase", passphrase)
+	goodResp, err := env.server.Client().Do(goodReq)
+	if err != nil {
+		t.Fatalf("Do good upload: %v", err)
+	}
+	if goodResp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(goodResp.Body)
+		goodResp.Body.Close()
+		t.Fatalf("metadata-before-file (>4MiB) status = %d, want 201: %s", goodResp.StatusCode, b)
+	}
+	var uploaded domain.File
+	if err := json.NewDecoder(goodResp.Body).Decode(&uploaded); err != nil {
+		goodResp.Body.Close()
+		t.Fatalf("decode uploaded: %v", err)
+	}
+	goodResp.Body.Close()
+
+	if uploaded.EncryptionMode != domain.EncryptionPassphrase {
+		t.Fatalf("EncryptionMode = %q, want %q", uploaded.EncryptionMode, domain.EncryptionPassphrase)
+	}
+	if uploaded.SyncPolicy != domain.SyncPolicyReplicate {
+		t.Fatalf("SyncPolicy = %q, want %q", uploaded.SyncPolicy, domain.SyncPolicyReplicate)
+	}
+	if uploaded.FolderPath != "trips/tokyo" {
+		t.Fatalf("FolderPath = %q, want %q", uploaded.FolderPath, "trips/tokyo")
+	}
+	if uploaded.Description != "4K clip" {
+		t.Fatalf("Description = %q, want %q", uploaded.Description, "4K clip")
+	}
+	if uploaded.Size != largeSize || uploaded.SHA256 != want256 || uploaded.SHA384 != want384 {
+		t.Fatalf("digest/size mismatch: size=%d sha256=%s sha384=%s", uploaded.Size, uploaded.SHA256, uploaded.SHA384)
+	}
+
+	// Verify file truly requires passphrase (not downgraded to managed/none) and decrypts intact.
+	noPassDL := env.doJSON(t, http.MethodGet, "/api/v1/files/"+uploaded.ID+"/download", aliceTok, nil, nil)
+	noPassDL.Body.Close()
+	if noPassDL.StatusCode == http.StatusOK {
+		t.Fatal("SECURITY FAILURE: passphrase-encrypted >4MiB upload downloaded without passphrase")
+	}
+	okDL := env.doJSON(t, http.MethodGet, "/api/v1/files/"+uploaded.ID+"/download", aliceTok, nil, map[string]string{
+		"X-File-Passphrase": passphrase,
+	})
+	gotBytes, rErr := io.ReadAll(okDL.Body)
+	okDL.Body.Close()
+	if okDL.StatusCode != http.StatusOK || rErr != nil || !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("passphrase download failed: status=%d err=%v len=%d", okDL.StatusCode, rErr, len(gotBytes))
+	}
+
+	// Delete the valid upload so subsequent fail-closed checks assert an empty vault & disk.
+	delResp := env.doJSON(t, http.MethodDelete, "/api/v1/files/"+uploaded.ID, aliceTok, nil, nil)
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete status = %d, want 204", delResp.StatusCode)
+	}
+	assertVaultCompletelyEmpty("after-delete-baseline")
+
+	// 2. Trailing security/routing fields AFTER > 4 MiB file MUST fail closed (400 Bad Request)
+	// and immediately purge the already-streamed file & blob!
+	trailingCases := []struct {
+		name    string
+		after   []formField
+		headers map[string]string
+	}{
+		{
+			name:  "trailing_encryption_mode_passphrase",
+			after: []formField{{"encryption_mode", "passphrase"}, {"passphrase", passphrase}},
+		},
+		{
+			name:    "trailing_encryption_mode_passphrase_with_header",
+			after:   []formField{{"encryption_mode", "passphrase"}},
+			headers: map[string]string{"X-File-Passphrase": passphrase},
+		},
+		{
+			name:  "trailing_passphrase_without_header",
+			after: []formField{{"passphrase", passphrase}},
+		},
+		{
+			name:  "trailing_sync_policy_replicate",
+			after: []formField{{"sync_policy", "replicate"}},
+		},
+		{
+			name:  "trailing_folder_path",
+			after: []formField{{"folder_path", "trips/tokyo"}},
+		},
+	}
+
+	for _, tc := range trailingCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rawBody, ct := buildMultipart(nil, "trailing.bin", payload, tc.after)
+			req, err := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/files", bytes.NewReader(rawBody))
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			req.Header.Set("Authorization", "Bearer "+aliceTok)
+			req.Header.Set("Content-Type", ct)
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			resp, err := env.server.Client().Do(req)
+			if err != nil {
+				t.Fatalf("Do: %v", err)
+			}
+			respBytes, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("SECURITY FAILURE (%s): expected 400 Bad Request, got %d: %s", tc.name, resp.StatusCode, respBytes)
+			}
+			assertVaultCompletelyEmpty(tc.name)
+		})
+	}
+
+	// 3. H1 end-to-end HTTP check: severed chunked multipart upload cut at 1.5 MiB mid-file
+	// MUST return 400/error (never 201 Created) and commit zero file/blob!
+	truncatedRaw := goodRaw[:(1<<20)+(512<<10)]
+	truncReq, err := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/files", io.NopCloser(bytes.NewReader(truncatedRaw)))
+	if err != nil {
+		t.Fatalf("NewRequest truncated: %v", err)
+	}
+	truncReq.ContentLength = -1 // force HTTP chunked streaming -> r.MultipartReader() path
+	truncReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	truncReq.Header.Set("Content-Type", goodCT)
+	truncReq.Header.Set("X-File-Passphrase", passphrase)
+	truncResp, err := env.server.Client().Do(truncReq)
+	if err != nil {
+		t.Fatalf("Do truncated: %v", err)
+	}
+	_, _ = io.ReadAll(truncResp.Body)
+	truncResp.Body.Close()
+	if truncResp.StatusCode == http.StatusCreated || truncResp.StatusCode == http.StatusOK {
+		t.Fatalf("SECURITY FAILURE (H1): severed multipart upload returned %d instead of failing", truncResp.StatusCode)
+	}
+	assertVaultCompletelyEmpty("severed_multipart_mid_file")
 }

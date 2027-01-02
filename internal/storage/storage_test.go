@@ -365,3 +365,18 @@ func TestS3StorageSigV4AndOperations(t *testing.T) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
 }
+
+func TestH2_PutLocalCopyBufScrubsBytes(t *testing.T) {
+	bp := localCopyBufPool.Get().(*[]byte)
+	full := (*bp)[:cap(*bp)]
+	for i := range full {
+		full[i] = 0xD3
+	}
+	*bp = (*bp)[:19]
+	putLocalCopyBuf(bp)
+	for i, b := range full {
+		if b != 0 {
+			t.Fatalf("putLocalCopyBuf failed to zero byte %d (got 0x%02x)", i, b)
+		}
+	}
+}

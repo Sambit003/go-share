@@ -80,3 +80,18 @@ func TestSafeProxyResponseWriterDefenseInDepth(t *testing.T) {
 		t.Fatalf("expected passive 206 video/mp4 inline with sandbox CSP, got %+v", okRec.Header())
 	}
 }
+
+func TestH2_PutDownloadCopyBufScrubsBytes(t *testing.T) {
+	bp := downloadCopyBufPool.Get().(*[]byte)
+	full := (*bp)[:cap(*bp)]
+	for i := range full {
+		full[i] = 0xE7
+	}
+	*bp = (*bp)[:41]
+	putDownloadCopyBuf(bp)
+	for i, b := range full {
+		if b != 0 {
+			t.Fatalf("putDownloadCopyBuf failed to zero byte %d (got 0x%02x)", i, b)
+		}
+	}
+}

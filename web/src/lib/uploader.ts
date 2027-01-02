@@ -130,11 +130,12 @@ export async function runResumableUpload(
       return null;
     }
     const fd = new FormData();
-    fd.append("file", fileObj, fileObj.name);
+    // Append metadata BEFORE file so Go's streaming MultipartReader captures it before reading the file stream.
     fd.append("encryption_mode", item.encryptionMode);
     fd.append("sync_policy", "replicate");
     if (item.folderPath) fd.append("folder_path", item.folderPath);
     if (item.description) fd.append("description", item.description);
+    fd.append("file", fileObj, fileObj.name);
     const headers: Record<string, string> = {};
     if (item.passphrase) headers["X-File-Passphrase"] = item.passphrase;
 

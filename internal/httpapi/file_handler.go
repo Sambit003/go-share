@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"archive/zip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -38,6 +39,15 @@ var downloadCopyBufPool = sync.Pool{
 		b := make([]byte, downloadCopyBufferSize)
 		return &b
 	},
+}
+
+func putDownloadCopyBuf(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	*bp = (*bp)[:cap(*bp)]
+	clear(*bp)
+	downloadCopyBufPool.Put(bp)
 }
 
 type downloadReaderOnly struct{ io.Reader }
@@ -124,6 +134,14 @@ func (h *fileHandler) upload(w http.ResponseWriter, r *http.Request) {
 	var metaBytes int64
 	var uploaded *domain.File
 	ownerID := UserIDFromContext(r.Context())
+	headerPassphrase := r.Header.Get("X-File-Passphrase")
+
+	cleanupUploaded := func() {
+		if uploaded != nil {
+			_ = h.svc.Delete(context.Background(), ownerID, uploaded.ID)
+			uploaded = nil
+		}
+	}
 
 	for {
 		part, pErr := mr.NextPart()
@@ -131,6 +149,7 @@ func (h *fileHandler) upload(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if pErr != nil {
+			cleanupUploaded()
 			var maxErr *http.MaxBytesError
 			if errors.As(pErr, &maxErr) {
 				writeDomainError(w, r, h.logger, pErr)
@@ -141,8 +160,14 @@ func (h *fileHandler) upload(w http.ResponseWriter, r *http.Request) {
 		}
 
 		formName := part.FormName()
-		if formName == "file" && uploaded == nil {
-			passphrase := r.Header.Get("X-File-Passphrase")
+		if formName == "file" {
+			if uploaded != nil {
+				_ = part.Close()
+				cleanupUploaded()
+				writeError(w, r, http.StatusBadRequest, "validation_error", "multiple file parts are not supported in a single upload", "file")
+				return
+			}
+			passphrase := headerPassphrase
 			if passphrase == "" {
 				passphrase = fields["passphrase"]
 			}
@@ -170,12 +195,15 @@ func (h *fileHandler) upload(w http.ResponseWriter, r *http.Request) {
 		remainingMeta := maxMultipartMetadataBytes - metaBytes
 		if remainingMeta <= 0 {
 			_ = part.Close()
+			cleanupUploaded()
 			writeError(w, r, http.StatusBadRequest, "validation_error", "multipart form metadata exceeds limit", formName)
 			return
 		}
 		valBytes, rErr := io.ReadAll(io.LimitReader(part, remainingMeta+1))
 		_ = part.Close()
 		if rErr != nil {
+			clear(valBytes)
+			cleanupUploaded()
 			var maxErr *http.MaxBytesError
 			if errors.As(rErr, &maxErr) {
 				writeDomainError(w, r, h.logger, rErr)
@@ -185,18 +213,60 @@ func (h *fileHandler) upload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if int64(len(valBytes)) > remainingMeta {
+			clear(valBytes)
+			cleanupUploaded()
 			writeError(w, r, http.StatusBadRequest, "validation_error", "multipart form metadata exceeds limit", formName)
 			return
 		}
 		metaBytes += int64(len(valBytes))
 		val := string(valBytes)
+		clear(valBytes)
 
 		if uploaded == nil {
 			fields[formName] = val
-		} else if formName == "description" && fields["description"] == "" && strings.TrimSpace(val) != "" {
-			desc := val
-			if updated, uErr := h.svc.UpdateMetadata(r.Context(), ownerID, uploaded.ID, service.UpdateFileInput{Description: &desc}); uErr == nil && updated != nil {
-				uploaded = updated
+			continue
+		}
+
+		// Fail closed if any security or routing field arrives after the streamed file
+		// and differs from what was stored on uploaded.
+		switch formName {
+		case "encryption_mode":
+			trailingMode := domain.EncryptionMode(strings.ToLower(strings.TrimSpace(val)))
+			if (trailingMode != "" && trailingMode != uploaded.EncryptionMode) ||
+				(trailingMode == "" && strings.TrimSpace(fields["encryption_mode"]) != "") {
+				cleanupUploaded()
+				writeError(w, r, http.StatusBadRequest, "validation_error", "place metadata fields before file in multipart uploads (or pass headers)", "encryption_mode")
+				return
+			}
+		case "passphrase":
+			if headerPassphrase == "" && val != fields["passphrase"] {
+				cleanupUploaded()
+				writeError(w, r, http.StatusBadRequest, "validation_error", "place passphrase before file in multipart uploads or pass the X-File-Passphrase header", "passphrase")
+				return
+			}
+		case "sync_policy":
+			trailingPolicy := domain.SyncPolicy(strings.ToLower(strings.TrimSpace(val)))
+			if trailingPolicy == "" {
+				trailingPolicy = domain.SyncPolicyLocal
+			}
+			if trailingPolicy != uploaded.SyncPolicy {
+				cleanupUploaded()
+				writeError(w, r, http.StatusBadRequest, "validation_error", "place metadata fields before file in multipart uploads", "sync_policy")
+				return
+			}
+		case "folder_path":
+			sanitizedFolder, fErr := domain.SanitizeFolderPath(val)
+			if fErr != nil || sanitizedFolder != uploaded.FolderPath {
+				cleanupUploaded()
+				writeError(w, r, http.StatusBadRequest, "validation_error", "place metadata fields before file in multipart uploads", "folder_path")
+				return
+			}
+		case "description":
+			if fields["description"] == "" && strings.TrimSpace(val) != "" {
+				desc := val
+				if updated, uErr := h.svc.UpdateMetadata(r.Context(), ownerID, uploaded.ID, service.UpdateFileInput{Description: &desc}); uErr == nil && updated != nil {
+					uploaded = updated
+				}
 			}
 		}
 	}
@@ -399,12 +469,12 @@ func streamDownloadFast(w http.ResponseWriter, r *http.Request, logger *slog.Log
 			_, copyErr = wt.WriteTo(w)
 		} else {
 			bp := downloadCopyBufPool.Get().(*[]byte)
-			defer downloadCopyBufPool.Put(bp)
+			defer putDownloadCopyBuf(bp)
 			_, copyErr = io.CopyBuffer(downloadWriterOnly{w}, downloadReaderOnly{res.Reader}, *bp)
 		}
 	} else {
 		bp := downloadCopyBufPool.Get().(*[]byte)
-		defer downloadCopyBufPool.Put(bp)
+		defer putDownloadCopyBuf(bp)
 		_, copyErr = io.CopyBuffer(downloadWriterOnly{w}, downloadReaderOnly{res.Reader}, *bp)
 	}
 	if copyErr != nil && logger != nil {

@@ -28,6 +28,50 @@ var fileCopyBufPool = sync.Pool{
 	},
 }
 
+func getFileCopyBuf() *[]byte {
+	return fileCopyBufPool.Get().(*[]byte)
+}
+
+func putFileCopyBuf(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	*bp = (*bp)[:cap(*bp)]
+	clear(*bp)
+	fileCopyBufPool.Put(bp)
+}
+
+// readFullUntilEOF fills buf from src until len(buf) bytes have been read or src
+// reaches a genuine io.EOF. Unlike io.ReadFull, it sets eof=true ONLY on io.EOF
+// and propagates io.ErrUnexpectedEOF (and any other non-EOF error) as err != nil
+// so truncated multipart/HTTP uploads are never committed as complete files.
+func readFullUntilEOF(src io.Reader, buf []byte) (n int, eof bool, err error) {
+	const maxEmptyReads = 100
+	emptyReads := 0
+	for n < len(buf) {
+		nn, rerr := src.Read(buf[n:])
+		n += nn
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				if n == len(buf) {
+					return n, false, nil
+				}
+				return n, true, nil
+			}
+			return n, false, rerr
+		}
+		if nn == 0 {
+			emptyReads++
+			if emptyReads > maxEmptyReads {
+				return n, false, io.ErrNoProgress
+			}
+		} else {
+			emptyReads = 0
+		}
+	}
+	return n, false, nil
+}
+
 type contextReader struct {
 	ctx context.Context
 	r   io.Reader
@@ -56,23 +100,17 @@ func copyPlainWithConcurrentHashes(ctx context.Context, dst io.Writer, src io.Re
 	h256 := sha256.New()
 	h384 := sha512.New384()
 
-	slot0Ptr := fileCopyBufPool.Get().(*[]byte)
+	slot0Ptr := getFileCopyBuf()
 	slot0Buf := *slot0Ptr
 
-	n0, readErr0 := io.ReadFull(src, slot0Buf)
-	var isFinal0 bool
-	switch {
-	case readErr0 == nil:
-		isFinal0 = false
-	case errors.Is(readErr0, io.EOF) || errors.Is(readErr0, io.ErrUnexpectedEOF):
-		isFinal0 = true
-	default:
-		fileCopyBufPool.Put(slot0Ptr)
+	n0, isFinal0, readErr0 := readFullUntilEOF(src, slot0Buf)
+	if readErr0 != nil {
+		putFileCopyBuf(slot0Ptr)
 		return 0, "", "", readErr0
 	}
 
 	if isFinal0 {
-		defer fileCopyBufPool.Put(slot0Ptr)
+		defer putFileCopyBuf(slot0Ptr)
 		data := slot0Buf[:n0]
 		if n0 > 64<<10 {
 			var wg sync.WaitGroup
@@ -122,7 +160,7 @@ func copyPlainWithConcurrentHashes(ctx context.Context, dst io.Writer, src io.Re
 		done384: make(chan struct{}, 1),
 	}
 	for i := 1; i < numSlots; i++ {
-		p := fileCopyBufPool.Get().(*[]byte)
+		p := getFileCopyBuf()
 		slots[i] = slot{
 			ptr:     p,
 			buf:     *p,
@@ -158,7 +196,7 @@ func copyPlainWithConcurrentHashes(ctx context.Context, dst io.Writer, src io.Re
 		workersWG.Wait()
 		for i := range slots {
 			if slots[i].ptr != nil {
-				fileCopyBufPool.Put(slots[i].ptr)
+				putFileCopyBuf(slots[i].ptr)
 				slots[i].ptr = nil
 				slots[i].buf = nil
 			}
@@ -185,14 +223,8 @@ func copyPlainWithConcurrentHashes(ctx context.Context, dst io.Writer, src io.Re
 		<-s.done256
 		<-s.done384
 
-		n, rerr := io.ReadFull(src, s.buf)
-		var isFinal bool
-		switch {
-		case rerr == nil:
-			isFinal = false
-		case errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF):
-			isFinal = true
-		default:
+		n, isFinal, rerr := readFullUntilEOF(src, s.buf)
+		if rerr != nil {
 			stopAndRelease()
 			return total, "", "", rerr
 		}
@@ -976,7 +1008,15 @@ type readCloserWrap struct {
 }
 
 func (w *readCloserWrap) Close() error {
-	return w.closer.Close()
+	var innerErr error
+	if c, ok := w.Reader.(io.Closer); ok && c != w.closer {
+		innerErr = c.Close()
+	}
+	closeErr := w.closer.Close()
+	if closeErr != nil {
+		return closeErr
+	}
+	return innerErr
 }
 
 func (w *readCloserWrap) WriteTo(dst io.Writer) (int64, error) {
@@ -992,7 +1032,15 @@ type readSeekCloserWrap struct {
 }
 
 func (w *readSeekCloserWrap) Close() error {
-	return w.closer.Close()
+	var innerErr error
+	if c, ok := w.ReadSeeker.(io.Closer); ok && c != w.closer {
+		innerErr = c.Close()
+	}
+	closeErr := w.closer.Close()
+	if closeErr != nil {
+		return closeErr
+	}
+	return innerErr
 }
 
 func (w *readSeekCloserWrap) WriteTo(dst io.Writer) (int64, error) {
