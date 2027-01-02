@@ -1,6 +1,8 @@
 # Go-Share verified installer for Windows (PowerShell 5.1+ and PowerShell 7+).
 #
 # Usage:
+#   irm https://go-share.sambitchakraborty.com/install.ps1 | iex
+#   # or directly from GitHub:
 #   irm https://raw.githubusercontent.com/Sambit003/go-share/main/scripts/install.ps1 | iex
 #
 # Optional environment variables / parameters:
@@ -43,6 +45,18 @@ function Test-SafeUrl {
         return
     }
     throw "Refusing insecure non-HTTPS URL: $Url"
+}
+
+function Test-SafeRepo {
+    param([Parameter(Mandatory = $true)][string]$RepoSlug)
+
+    if ([string]::IsNullOrWhiteSpace($RepoSlug) -or $RepoSlug.Contains("..") -or $RepoSlug -cnotmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\z') {
+        throw "Invalid GOSHARE_REPO format (expected owner/repo): $RepoSlug"
+    }
+    $parts = $RepoSlug -split '/', 2
+    if ($parts[0] -eq '.' -or $parts[1] -eq '.') {
+        throw "Invalid GOSHARE_REPO format (expected owner/repo): $RepoSlug"
+    }
 }
 
 function Get-GoShareArch {
@@ -101,17 +115,21 @@ function Resolve-GoShareVersion {
     return $tag
 }
 
-function Get-ExpectedSha256 {
+function Get-ExpectedDigest {
     param(
         [Parameter(Mandatory = $true)][string]$SumsPath,
-        [Parameter(Mandatory = $true)][string]$AssetName
+        [Parameter(Mandatory = $true)][string]$AssetName,
+        [Parameter(Mandatory = $true)][string]$AlgorithmLabel,
+        [Parameter(Mandatory = $true)][int]$ExpectedLength,
+        [Parameter(Mandatory = $true)][string]$SumsFileName
     )
 
+    $digestPattern = "^[0-9a-f]{$ExpectedLength}\z"
     foreach ($rawLine in (Get-Content -Path $SumsPath)) {
-        $line = $rawLine.Trim()
-        if ([string]::IsNullOrEmpty($line)) {
+        if ([string]::IsNullOrWhiteSpace($rawLine)) {
             continue
         }
+        $line = $rawLine.Trim()
         $parts = $line -split '\s+', 2
         if ($parts.Length -lt 2) {
             continue
@@ -120,13 +138,13 @@ function Get-ExpectedSha256 {
         $name = $parts[1].Trim().TrimStart('*')
         $baseName = [System.IO.Path]::GetFileName($name.Replace('\', '/'))
         if ($baseName -eq $AssetName) {
-            if ($digest -notmatch '^[0-9a-f]{64}$') {
-                throw "Invalid SHA-256 digest in SHA256SUMS.txt for ${AssetName}: $digest"
+            if ($digest -cnotmatch $digestPattern) {
+                throw "Invalid $AlgorithmLabel digest in $SumsFileName for ${AssetName}: $digest"
             }
             return $digest
         }
     }
-    throw "SHA256SUMS.txt does not contain an entry for '$AssetName'; aborting unverified install."
+    throw "$SumsFileName does not contain an entry for '$AssetName'; aborting unverified install."
 }
 
 function Add-ToUserPathIdempotent {
@@ -169,23 +187,27 @@ function Add-ToUserPathIdempotent {
     }
 }
 
+Test-SafeRepo -RepoSlug $Repo
 $arch = Get-GoShareArch
 $resolvedVersion = Resolve-GoShareVersion -RequestedVersion $Version -ApiBaseUrl $ApiBase -RepoSlug $Repo
 
 $archiveName = "go-share_${resolvedVersion}_windows_${arch}.zip"
 $baseReleaseUrl = "$($DownloadBase.TrimEnd('/'))/$Repo/releases/download/$resolvedVersion"
 $archiveUrl = "$baseReleaseUrl/$archiveName"
-$sumsUrl = "$baseReleaseUrl/SHA256SUMS.txt"
+$sums384Url = "$baseReleaseUrl/SHA384SUMS.txt"
+$sums256Url = "$baseReleaseUrl/SHA256SUMS.txt"
 
 Test-SafeUrl -Url $archiveUrl
-Test-SafeUrl -Url $sumsUrl
+Test-SafeUrl -Url $sums384Url
+Test-SafeUrl -Url $sums256Url
 
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("go-share-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
 try {
     $archivePath = Join-Path $tempDir $archiveName
-    $sumsPath = Join-Path $tempDir "SHA256SUMS.txt"
+    $sums384Path = Join-Path $tempDir "SHA384SUMS.txt"
+    $sums256Path = Join-Path $tempDir "SHA256SUMS.txt"
     $extractDir = Join-Path $tempDir "extract"
     $downloadHeaders = @{ "User-Agent" = "go-share-installer" }
 
@@ -193,15 +215,36 @@ try {
     Write-Host "Downloading $archiveName..."
     Invoke-WebRequest -Uri $archiveUrl -OutFile $archivePath -Headers $downloadHeaders -UseBasicParsing
 
-    Write-Host "Downloading SHA256SUMS.txt..."
-    Invoke-WebRequest -Uri $sumsUrl -OutFile $sumsPath -Headers $downloadHeaders -UseBasicParsing
-
-    $expectedHash = Get-ExpectedSha256 -SumsPath $sumsPath -AssetName $archiveName
-    $actualHash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actualHash -ne $expectedHash) {
-        throw "SHA-256 checksum verification FAILED for ${archiveName}!`n  expected: $expectedHash`n  actual:   $actualHash"
+    $downloaded384 = $false
+    Write-Host "Downloading SHA384SUMS.txt..."
+    try {
+        Invoke-WebRequest -Uri $sums384Url -OutFile $sums384Path -Headers $downloadHeaders -UseBasicParsing
+        $downloaded384 = $true
+    } catch {
+        if (Test-Path -LiteralPath $sums384Path) {
+            Remove-Item -LiteralPath $sums384Path -Force -ErrorAction SilentlyContinue
+        }
+        Write-Warning "SHA384SUMS.txt unavailable for $resolvedVersion ($($_.Exception.Message)); falling back to SHA256SUMS.txt."
     }
-    Write-Host "SHA-256 verified: $actualHash"
+
+    if ($downloaded384) {
+        $expectedHash = Get-ExpectedDigest -SumsPath $sums384Path -AssetName $archiveName -AlgorithmLabel "SHA-384" -ExpectedLength 96 -SumsFileName "SHA384SUMS.txt"
+        $actualHash = (Get-FileHash -Path $archivePath -Algorithm SHA384).Hash.ToLowerInvariant()
+        if ($actualHash -ne $expectedHash) {
+            throw "SHA-384 checksum verification FAILED for ${archiveName}!`n  expected: $expectedHash`n  actual:   $actualHash"
+        }
+        Write-Host "SHA-384 verified: $actualHash"
+    } else {
+        Write-Host "Downloading SHA256SUMS.txt..."
+        Invoke-WebRequest -Uri $sums256Url -OutFile $sums256Path -Headers $downloadHeaders -UseBasicParsing
+
+        $expectedHash = Get-ExpectedDigest -SumsPath $sums256Path -AssetName $archiveName -AlgorithmLabel "SHA-256" -ExpectedLength 64 -SumsFileName "SHA256SUMS.txt"
+        $actualHash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualHash -ne $expectedHash) {
+            throw "SHA-256 checksum verification FAILED for ${archiveName}!`n  expected: $expectedHash`n  actual:   $actualHash"
+        }
+        Write-Host "SHA-256 verified: $actualHash"
+    }
 
     Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force
 
@@ -277,9 +320,9 @@ try {
 
     Write-Host ""
     Write-Host "Next steps:"
-    Write-Host "  Instant zero-CA LAN Quick Drop:  go-share serve --quick"
-    Write-Host "  Full encrypted vault + WebDAV:   go-share"
-    Write-Host "  Trust local Root CA on desktop:  go-share trust-ca"
+    Write-Host "  Guided first-time setup:        go-share setup"
+    Write-Host "  Start in background + QR:       go-share start"
+    Write-Host "  Check status or updates:        go-share status  |  go-share update"
 } finally {
     if (Test-Path -LiteralPath $tempDir) {
         Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
