@@ -147,24 +147,123 @@ function deviceSortRank(dev: ConnectedDevice): number {
   return 2;
 }
 
+function normalizeHostIP(raw?: string): string {
+  let v = (raw || "").trim().toLowerCase();
+  if (!v) return "";
+  if (v.startsWith("[") && v.endsWith("]")) {
+    v = v.slice(1, -1);
+  }
+  const zoneIdx = v.indexOf("%");
+  if (zoneIdx >= 0) {
+    v = v.slice(0, zoneIdx);
+  }
+  if (v.startsWith("::ffff:")) {
+    v = v.slice("::ffff:".length);
+  }
+  return v;
+}
+
 /**
- * Returns connected devices excluding ONLY the current browser's own deviceId,
- * deduplicated by device_id, and sorted with phones first, tablets second,
- * and other desktop browsers after.
+ * Collects all normalized IP/localhost addresses belonging to the local Go-Share server
+ * (loopback plus every advertised LAN IP in selfNode.urls) so multiple browser origins
+ * on the same computer (e.g. 127.0.0.1:8443 vs 192.168.0.105:8443 vs .local:8443)
+ * are recognized as the same host.
+ */
+export function extractSelfHostIPs(selfNodeURLs?: string[]): Set<string> {
+  const ips = new Set<string>(["127.0.0.1", "::1", "localhost"]);
+  if (Array.isArray(selfNodeURLs)) {
+    for (const raw of selfNodeURLs) {
+      if (!raw || typeof raw !== "string") continue;
+      try {
+        const parsed = new URL(raw);
+        const host = normalizeHostIP(parsed.hostname);
+        if (host) ips.add(host);
+      } catch {
+        // ignore unparseable URL
+      }
+    }
+  }
+  return ips;
+}
+
+/**
+ * Reports whether the current browser tab is running on the same desktop host
+ * as the Go-Share server itself. Mobile/tablet viewers always return false so a
+ * phone connected over Wi-Fi can still see and send files to the host computer's browser.
+ */
+export function isViewerOnSelfHost(
+  devices: ConnectedDevice[],
+  selfDeviceId: string,
+  selfHostIPs: Set<string>
+): boolean {
+  const selfDev = selfDeviceId
+    ? devices.find((d) => (d.device_id || d.id || "") === selfDeviceId)
+    : undefined;
+
+  if (selfDev) {
+    if (getDeviceKind(selfDev) !== "desktop") {
+      return false;
+    }
+    const selfIP = normalizeHostIP(selfDev.ip);
+    if (selfIP) {
+      return selfHostIPs.has(selfIP);
+    }
+  }
+
+  if (typeof window !== "undefined") {
+    const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
+    if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) {
+      return false;
+    }
+    const locHost = normalizeHostIP(window.location.hostname);
+    return locHost !== "" && selfHostIPs.has(locHost);
+  }
+
+  return false;
+}
+
+/**
+ * Reports whether a connected browser session belongs to the same desktop computer
+ * currently viewing the page (for example, a second tab opened at 192.168.0.x:8443
+ * while viewing 127.0.0.1:8443, which gets a separate per-origin localStorage device_id).
+ */
+export function isSameHostDesktopDevice(
+  dev: Pick<ConnectedDevice, "platform" | "device_name" | "device_model" | "user_agent" | "ip">,
+  viewerOnSelfHost: boolean,
+  selfHostIPs: Set<string>
+): boolean {
+  if (!viewerOnSelfHost) return false;
+  if (getDeviceKind(dev) !== "desktop") return false;
+  const devIP = normalizeHostIP(dev.ip);
+  return devIP !== "" && selfHostIPs.has(devIP);
+}
+
+/**
+ * Returns connected devices excluding the current browser's own deviceId and any
+ * other desktop browser tabs running on the exact same host computer, deduplicated
+ * by device_id, and sorted with phones first, tablets second, and other desktop
+ * browsers after.
  */
 export function filterAndSortOtherDevices(
   devices: ConnectedDevice[],
-  selfDeviceId: string
+  selfDeviceId: string,
+  selfNodeURLs?: string[]
 ): ConnectedDevice[] {
   if (!selfDeviceId || devices.length === 0) {
     return [];
   }
+
+  const selfHostIPs = extractSelfHostIPs(selfNodeURLs);
+  const viewerLocal = isViewerOnSelfHost(devices, selfDeviceId, selfHostIPs);
 
   const seen = new Set<string>();
   const filtered: ConnectedDevice[] = [];
   for (const dev of devices) {
     const id = dev.device_id || dev.id || "";
     if (!id || id === selfDeviceId || seen.has(id)) {
+      continue;
+    }
+    if (isSameHostDesktopDevice(dev, viewerLocal, selfHostIPs)) {
       continue;
     }
     seen.add(id);

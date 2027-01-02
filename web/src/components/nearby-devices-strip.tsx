@@ -41,7 +41,12 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { api, APIError, DiscoveryTelemetry, FileRecord, NearbyDevice } from "@/lib/api";
 import { setCustomDeviceName } from "@/lib/device-identity";
-import { getDeviceDisplayMeta } from "@/lib/devices";
+import {
+  extractSelfHostIPs,
+  getDeviceDisplayMeta,
+  isSameHostDesktopDevice,
+  isViewerOnSelfHost,
+} from "@/lib/devices";
 import { isSafeHTTPURL, safeCopyText } from "@/lib/preview";
 import { extractDroppedFiles, runResumableUpload } from "@/lib/uploader";
 import { cn, formatBytes } from "@/lib/utils";
@@ -658,7 +663,7 @@ export function NearbyDevicesStrip({
 }) {
   const { isAdmin } = useAuth();
   const { selfNode, peers, refreshPeers } = useMesh();
-  const { selfDeviceId, refreshConnectedDevices, patchConnectedDevice } = useDevices();
+  const { connectedDevices, selfDeviceId, refreshConnectedDevices, patchConnectedDevice } = useDevices();
   const { privacyMode } = useSecurityUX();
   const { eventTick } = useSSE();
   const router = useRouter();
@@ -789,10 +794,24 @@ export function NearbyDevicesStrip({
     }
   }, [selfNode?.discovery, discovery]);
 
-  const visibleDevices = React.useMemo(
-    () => devices.filter((d) => !(d.kind === "client_device" && d.id === selfDeviceId)),
-    [devices, selfDeviceId]
-  );
+  const visibleDevices = React.useMemo(() => {
+    const selfHostIPs = extractSelfHostIPs(selfNode?.urls);
+    const viewerLocal = isViewerOnSelfHost(connectedDevices, selfDeviceId, selfHostIPs);
+    return devices.filter((d) => {
+      if (d.kind !== "client_device") return true;
+      if (d.id === selfDeviceId) return false;
+      return !isSameHostDesktopDevice(
+        {
+          device_name: d.name,
+          device_model: d.device_model,
+          platform: d.platform || d.os || "web",
+          ip: d.ip,
+        },
+        viewerLocal,
+        selfHostIPs
+      );
+    });
+  }, [devices, connectedDevices, selfDeviceId, selfNode?.urls]);
 
   const handleScanNow = async () => {
     setScanning(true);

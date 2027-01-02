@@ -26,8 +26,11 @@ import {
 } from "@/lib/api";
 import { resolveClientDeviceIdentity } from "@/lib/device-identity";
 import {
+  extractSelfHostIPs,
   filterAndSortOtherDevices,
   getDeviceDisplayMeta,
+  isSameHostDesktopDevice,
+  isViewerOnSelfHost,
   parseDeviceEventPayload,
 } from "@/lib/devices";
 import { formatFolderDisplay } from "@/lib/folder-labels";
@@ -386,8 +389,12 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   const [guestOnlyOrigin, setGuestOnlyOrigin] = React.useState(false);
   const [mobileClaimError, setMobileClaimError] = React.useState<string>("");
   const [selfNode, setSelfNode] = React.useState<NodeInfo | null>(null);
+  const selfNodeRef = React.useRef<NodeInfo | null>(null);
+  selfNodeRef.current = selfNode;
   const [peers, setPeers] = React.useState<NodeInfo[]>([]);
   const [connectedDevices, setConnectedDevices] = React.useState<ConnectedDevice[]>([]);
+  const connectedDevicesRef = React.useRef<ConnectedDevice[]>([]);
+  connectedDevicesRef.current = connectedDevices;
   const [lastDeviceConnected, setLastDeviceConnected] = React.useState<{
     device_id?: string;
     device_name?: string;
@@ -1153,8 +1160,15 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
           const dName = parsedDev ? getDeviceDisplayMeta(parsedDev).title : "Device";
           const dPlat = parsedDev?.platform || "web";
           const myId = typeof window !== "undefined" ? getOrCreateClientDeviceInfo().deviceId : "";
-          setLastDeviceConnected({ device_id: dId, device_name: dName, platform: dPlat, at: Date.now() });
-          if (!vaultLockedRef.current && (!dId || dId !== myId)) {
+          const selfHostIPs = extractSelfHostIPs(selfNodeRef.current?.urls);
+          const viewerLocal = isViewerOnSelfHost(connectedDevicesRef.current, myId, selfHostIPs);
+          const isSameHostTab = Boolean(
+            parsedDev && isSameHostDesktopDevice(parsedDev, viewerLocal, selfHostIPs)
+          );
+          if (!isSameHostTab) {
+            setLastDeviceConnected({ device_id: dId, device_name: dName, platform: dPlat, at: Date.now() });
+          }
+          if (!vaultLockedRef.current && !isSameHostTab && (!dId || dId !== myId)) {
             toast.success(privacyModeRef.current ? "Device connected" : `${dName} connected`, {
               description: "Ready to send files & share your clipboard",
             });
@@ -1803,8 +1817,8 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   );
 
   const otherDevices = React.useMemo(
-    () => filterAndSortOtherDevices(connectedDevices, selfDeviceId),
-    [connectedDevices, selfDeviceId]
+    () => filterAndSortOtherDevices(connectedDevices, selfDeviceId, selfNode?.urls),
+    [connectedDevices, selfDeviceId, selfNode?.urls]
   );
 
   const devicesValue = React.useMemo<DevicesContextValue>(
