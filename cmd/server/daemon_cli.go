@@ -65,6 +65,14 @@ type cliLocalSessionResponse struct {
 	User        cliLocalSessionUser `json:"user"`
 }
 
+type cliWebClaimResponse struct {
+	Token      string              `json:"token"`
+	HandoffID  string              `json:"handoff_id,omitempty"`
+	ExpiresAt  time.Time           `json:"expires_at"`
+	TTLSeconds int                 `json:"ttl_seconds,omitempty"`
+	User       cliLocalSessionUser `json:"user"`
+}
+
 type cliLocalSessionError struct {
 	Code  string `json:"code,omitempty"`
 	Error string `json:"error"`
@@ -80,9 +88,10 @@ func (e *controlAPIError) Error() string {
 }
 
 type loopbackControlCallbacks struct {
-	OnShutdown      func()
-	UpdateStatus    func() any
-	IssueCLISession func(context.Context) (*cliLocalSessionResponse, int, error)
+	OnShutdown       func()
+	UpdateStatus     func() any
+	IssueCLISession  func(context.Context) (*cliLocalSessionResponse, int, error)
+	IssueCLIWebClaim func(context.Context) (*cliWebClaimResponse, int, error)
 }
 
 func isDetachedChild() bool {
@@ -386,6 +395,56 @@ func startLoopbackControlServerWithCallbacks(cb loopbackControlCallbacks) (addr,
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(cliLocalSessionError{
 				Error: "failed to issue CLI session token",
+			})
+			return
+		}
+		if status <= 0 {
+			status = http.StatusOK
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(res)
+	})
+	mux.HandleFunc("/cli-web-claim", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !checkAuth(w, r) {
+			return
+		}
+		if cb.IssueCLIWebClaim == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(cliLocalSessionError{
+				Code:  "cli_local_auth_disabled",
+				Error: "local CLI auto-auth is disabled (CLI_LOCAL_AUTH=false)",
+			})
+			return
+		}
+		res, status, err := cb.IssueCLIWebClaim(r.Context())
+		if err != nil {
+			if status < 400 || status > 599 {
+				status = http.StatusInternalServerError
+			}
+			payload := cliLocalSessionError{Error: err.Error()}
+			var apiErr *controlAPIError
+			if errors.As(err, &apiErr) {
+				payload.Code = apiErr.Code
+				payload.Error = apiErr.Message
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(payload)
+			return
+		}
+		if res == nil || strings.TrimSpace(res.Token) == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(cliLocalSessionError{
+				Error: "failed to issue CLI web claim token",
 			})
 			return
 		}

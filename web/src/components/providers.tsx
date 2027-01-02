@@ -930,10 +930,80 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Hydrate auth on mount: skip on standalone /quick and public /s/* routes, handle 1-scan Mobile QR handoff
-  // (?mobile_login=1#t=<token>) first, check setup-status before attempting HttpOnly cookie refresh
-  // (silently tolerating 404 on --wan=guest-funnel where /api/v1/auth/* & /api/v1/mesh/* are unmounted),
-  // and skip unsolicited refresh on guest /drop routes without an auth hint.
+  // Hydrate auth on mount: skip on standalone /quick and public /s/* routes, handle 1-scan Mobile QR
+  // (?mobile_login=1#t=<token>) or local CLI (#src=cli&t=<token>) handoff first, check setup-status
+  // before attempting HttpOnly cookie refresh (silently tolerating 404 on --wan=guest-funnel where
+  // /api/v1/auth/* & /api/v1/mesh/* are unmounted), and skip unsolicited refresh on guest /drop routes
+  // without an auth hint.
+  const redeemFragmentClaim = React.useCallback(
+    async (claimToken: string, isCLIClaim: boolean, isActive: () => boolean, alreadySignedIn: boolean): Promise<boolean> => {
+      // Immediately scrub secret token from address bar before network round-trip.
+      try {
+        window.history.replaceState(null, "", "/");
+      } catch {
+        // ignore
+      }
+      const dev = await resolveClientDeviceIdentity(250);
+      if (!isActive()) return false;
+      try {
+        const res = await api.claimMobileQR({
+          token: claimToken,
+          device_id: dev.deviceId,
+          device_name: dev.deviceName,
+          device_model: dev.deviceModel,
+          platform: dev.platform,
+        });
+        if (!isActive()) return false;
+        saveTokens(res.tokens);
+        setAuthHint(true);
+        authHydratedRef.current = true;
+        clearSudo();
+        setToken(res.tokens.access_token);
+        setUser(res.user);
+        setMobileClaimError("");
+        setVaultLockedState(false);
+        lastActivityRef.current = Date.now();
+        try {
+          sessionStorage.removeItem(VAULT_LOCKED_KEY);
+        } catch {
+          // ignore
+        }
+        toast.success(privacyModeRef.current ? "Signed in" : `Signed in as ${res.user.email}`, {
+          id: "auth-signin",
+          duration: 3000,
+        });
+        void refreshPeers();
+        void refreshConnectedDevices();
+        void refreshSetupStatus();
+        setAuthLoading(false);
+        return true;
+      } catch (err) {
+        if (!isActive()) return false;
+        const expiredMsg = isCLIClaim
+          ? "Sign-in link expired or already used — run go-share open again"
+          : "QR code expired or already used — scan a fresh code on your laptop";
+        const isExpiredStatus =
+          err instanceof APIError && (err.status === 401 || err.status === 404 || err.status === 410);
+        const rawMsg = err instanceof Error && err.message ? err.message : "";
+        const lower = rawMsg.toLowerCase();
+        const isExpiredText =
+          !rawMsg ||
+          lower.includes("authentication") ||
+          lower.includes("expired") ||
+          lower.includes("invalid") ||
+          lower.includes("used");
+        const msg = isExpiredStatus || isExpiredText ? expiredMsg : rawMsg;
+        if (!alreadySignedIn) {
+          setMobileClaimError(msg);
+        } else {
+          toast.error(msg, { id: "auth-signin", duration: 4000 });
+        }
+        return false;
+      }
+    },
+    [clearSudo, refreshPeers, refreshConnectedDevices, refreshSetupStatus]
+  );
+
   React.useEffect(() => {
     if (
       isQuickRoute ||
@@ -953,60 +1023,12 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         const hash = window.location.hash || "";
         const hashParams = new URLSearchParams(hash.startsWith("#") ? hash.slice(1) : hash);
         const claimToken = hashParams.get("t") || "";
+        const isCLIClaim = hashParams.get("src") === "cli";
         const isMobileLogin = params.get("mobile_login") === "1" || Boolean(claimToken);
 
         if (isMobileLogin && claimToken) {
-          // Immediately scrub secret token from address bar before network round-trip.
-          try {
-            window.history.replaceState(null, "", "/");
-          } catch {
-            // ignore
-          }
-          const dev = await resolveClientDeviceIdentity(250);
-          if (!active) return;
-          try {
-            const res = await api.claimMobileQR({
-              token: claimToken,
-              device_id: dev.deviceId,
-              device_name: dev.deviceName,
-              device_model: dev.deviceModel,
-              platform: dev.platform,
-            });
-            if (!active) return;
-            saveTokens(res.tokens);
-            setAuthHint(true);
-            authHydratedRef.current = true;
-            setToken(res.tokens.access_token);
-            setUser(res.user);
-            setMobileClaimError("");
-            setVaultLockedState(false);
-            lastActivityRef.current = Date.now();
-            try {
-              sessionStorage.removeItem(VAULT_LOCKED_KEY);
-            } catch {
-              // ignore
-            }
-            toast.success(`Signed in as ${res.user.email}`, { id: "auth-signin", duration: 3000 });
-            void refreshPeers();
-            void refreshConnectedDevices();
-            void refreshSetupStatus();
-            setAuthLoading(false);
-            return;
-          } catch (err) {
-            if (!active) return;
-            const expiredMsg = "QR code expired or already used — scan a fresh code on your laptop";
-            const isExpiredStatus =
-              err instanceof APIError && (err.status === 401 || err.status === 404 || err.status === 410);
-            const rawMsg = err instanceof Error && err.message ? err.message : "";
-            const lower = rawMsg.toLowerCase();
-            const isExpiredText =
-              !rawMsg ||
-              lower.includes("authentication") ||
-              lower.includes("expired") ||
-              lower.includes("invalid") ||
-              lower.includes("used");
-            setMobileClaimError(isExpiredStatus || isExpiredText ? expiredMsg : rawMsg);
-          }
+          const claimed = await redeemFragmentClaim(claimToken, isCLIClaim, () => active, false);
+          if (claimed || !active) return;
         }
       }
 
@@ -1060,6 +1082,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         if (!active) return;
         setAuthHint(true);
         setUser(u);
+        setMobileClaimError("");
         setToken(getAccessToken());
         void refreshPeers();
         void refreshConnectedDevices();
@@ -1076,7 +1099,31 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, [isQuickRoute, isShareRoute, isDropRoute, pathname, refreshPeers, refreshConnectedDevices, refreshSetupStatus]);
+  }, [isQuickRoute, isShareRoute, isDropRoute, pathname, redeemFragmentClaim, refreshPeers, refreshConnectedDevices]);
+
+  // Handle #src=cli&t=<token> (or QR #t=<token>) arriving via hashchange in an already-hydrated tab
+  // (e.g. when the browser/PWA reuses an existing tab on `go-share open`). Raw visits without #t= are untouched.
+  React.useEffect(() => {
+    if (typeof window === "undefined" || isQuickRoute || isShareRoute) return;
+    let active = true;
+    const onHashChange = () => {
+      if (!authHydratedRef.current) return;
+      if (isQuickPathname(window.location.pathname) || isPublicSharePathname(window.location.pathname)) {
+        return;
+      }
+      const hash = window.location.hash || "";
+      const hashParams = new URLSearchParams(hash.startsWith("#") ? hash.slice(1) : hash);
+      const claimToken = hashParams.get("t") || "";
+      if (!claimToken) return;
+      const isCLIClaim = hashParams.get("src") === "cli";
+      void redeemFragmentClaim(claimToken, isCLIClaim, () => active, Boolean(user));
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => {
+      active = false;
+      window.removeEventListener("hashchange", onHashChange);
+    };
+  }, [isQuickRoute, isShareRoute, redeemFragmentClaim, user]);
 
   // Track local WebUI clipboard writes to suppress redundant self-toasts across tabs/events
   React.useEffect(() => {

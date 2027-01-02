@@ -122,7 +122,7 @@ Once set up, these commands turn Go-Share on and off or check on it:
 go-share start       # Run quietly in the background
 go-share status      # Check if it is running and view your address
 go-share status --qr # Reprint the QR code for your phone
-go-share open        # Open the Go-Share web page in your browser
+go-share open        # Open the Go-Share web page in your browser (auto-signs in locally; pass --no-login to skip)
 go-share stop        # Stop the server
 go-share restart     # Restart the server
 ```
@@ -389,7 +389,7 @@ All 32 top-level commands (excluding `help` and internal `__update-restart`), ve
 | `restart` | Drain and restart server (`--config`, `--data-dir`, `--log-file`, `--foreground=false`, `--force=false`, `--no-qr=false`, `--no-banner=false`, `--timeout=10s`) |
 | `status` | Check health, node ID, reachable URLs, peers (`--url`, `--config`, `--interface`, `--timeout=3s`, `--qr=false`, `--trust=false`, `--mdns=false`, `--style`, `--no-color=false`, `--verbose=false`) |
 | `qr` | Render terminal QR & connection card; defaults to `.local` (`--url`, `--config`, `--interface`, `--trust=false`, `--mdns=false`, `--portal=false`, `--ip=false`, `--style`, `--no-color=false`, `--no-banner=false`, `--verbose=false`, `--timeout=3s`) |
-| `open` | Open Web Portal in default browser (`--url`, `--config`) |
+| `open` | Open Web Portal in default browser with zero-prompt one-time local sign-in via the `0600` loopback control socket (`--url`, `--config`, `--no-login=false`; disable auto-auth with `CLI_LOCAL_AUTH=false`) |
 | `logs` | View or live-tail logs (`--config`, `--file`, `--url`, `-f`/`--follow=false`, `-n`/`--lines=100`, `--level=debug`, `--grep`, `--since`, `--json=false`, `--no-color=false`, `--path=false`, `--clear=false`, `--token`, `--email`, `--password`) |
 
 #### Setup, Diagnostics & Backup

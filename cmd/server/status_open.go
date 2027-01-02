@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -240,6 +241,8 @@ func runStatus(args []string, out, errOut io.Writer) error {
 	return nil
 }
 
+var openBrowserFn = openBrowser
+
 func runOpen(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("open", flag.ContinueOnError)
 	fs.SetOutput(errOut)
@@ -247,9 +250,11 @@ func runOpen(args []string, out, errOut io.Writer) error {
 	var (
 		baseURL    string
 		configPath string
+		noLogin    bool
 	)
 	fs.StringVar(&baseURL, "url", "", "Target server base URL (auto-detected from config if omitted)")
 	fs.StringVar(&configPath, "config", "", "Path to configuration file")
+	fs.BoolVar(&noLogin, "no-login", false, "Open the portal without automatic local browser sign-in")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -258,9 +263,112 @@ func runOpen(args []string, out, errOut io.Writer) error {
 	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
 		return errors.New("url must start with http:// or https://")
 	}
+
+	launchURL := targetURL
+	autoSignedIn := false
+	if !noLogin && isLoopbackServerURL(targetURL) {
+		if tok, err := tryLocalDaemonWebClaim(context.Background(), targetURL, configPath); err == nil && tok != "" {
+			launchURL = strings.TrimRight(targetURL, "/") + "/#src=cli&t=" + url.QueryEscape(tok)
+			autoSignedIn = true
+		}
+	}
+
 	ui := termui.New(out)
-	fmt.Fprintf(out, "  %s Opening %s\n", ui.BrandMark(), ui.Bold(termui.Sanitize(targetURL)))
-	return openBrowser(targetURL)
+	if autoSignedIn {
+		fmt.Fprintf(out, "  %s Opening %s %s\n", ui.BrandMark(), ui.Bold(termui.Sanitize(targetURL)), ui.Muted("(signed in automatically)"))
+	} else {
+		fmt.Fprintf(out, "  %s Opening %s\n", ui.BrandMark(), ui.Bold(termui.Sanitize(targetURL)))
+	}
+	return openBrowserFn(launchURL)
+}
+
+// tryLocalDaemonWebClaim requests a single-use, 30-second, loopback-only web sign-in claim
+// token from the local daemon's 0600 loopback control socket (POST /cli-web-claim) when
+// serverURL targets the same local loopback host and listening port as the running daemon.
+func tryLocalDaemonWebClaim(ctx context.Context, serverURL, configPath string) (string, error) {
+	if !isLoopbackServerURL(serverURL) {
+		return "", errLocalAuthNotLoopback
+	}
+	targetPort, ok := extractEffectiveURLPort(serverURL)
+	if !ok {
+		return "", errLocalAuthPortMismatch
+	}
+	pidFile := resolvePIDFileForLocalAuth(configPath)
+	st, err := readDaemonStateSecure(pidFile)
+	if err != nil {
+		return "", err
+	}
+	if st.PID <= 0 || !processAlive(st.PID) {
+		return "", fmt.Errorf("local daemon pid %d is not running", st.PID)
+	}
+	daemonPort, ok := daemonStateListenPort(st)
+	if !ok || daemonPort != targetPort {
+		return "", errLocalAuthPortMismatch
+	}
+
+	ctrlHost, ctrlPort, err := net.SplitHostPort(strings.TrimSpace(st.ControlAddr))
+	if err != nil {
+		return "", fmt.Errorf("invalid control_addr %q: %w", st.ControlAddr, err)
+	}
+	ctrlIP, err := netip.ParseAddr(ctrlHost)
+	if err != nil || !ctrlIP.Unmap().IsLoopback() {
+		return "", fmt.Errorf("non-loopback control_addr %q", st.ControlAddr)
+	}
+	endpoint := fmt.Sprintf("http://%s/cli-web-claim", net.JoinHostPort(ctrlIP.Unmap().String(), ctrlPort))
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{Proxy: nil},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set(controlTokenHeader, st.ControlToken)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return "", err
+	}
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var parsed cliWebClaimResponse
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return "", fmt.Errorf("decode cli-web-claim response: %w", err)
+		}
+		tok := strings.TrimSpace(parsed.Token)
+		if tok == "" {
+			return "", errors.New("cli-web-claim response missing token")
+		}
+		return tok, nil
+	case http.StatusConflict:
+		var apiErr cliLocalSessionError
+		_ = json.Unmarshal(body, &apiErr)
+		if apiErr.Code == "" || apiErr.Code == "setup_required" {
+			return "", errLocalSetupRequired
+		}
+		return "", fmt.Errorf("local daemon cli-web-claim conflict (%s): %s", apiErr.Code, apiErr.Error)
+	case http.StatusForbidden:
+		return "", errLocalAuthDisabled
+	default:
+		return "", fmt.Errorf("local daemon cli-web-claim returned HTTP %d", resp.StatusCode)
+	}
 }
 
 func resolveLocalServerURL(explicitURL, configPath string) (string, string) {

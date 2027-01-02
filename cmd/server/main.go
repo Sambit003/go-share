@@ -205,7 +205,7 @@ func printUsage(w io.Writer) {
 				{"restart", "Restart the background server"},
 				{"status", "Check if Go-Share is running (--qr, --verbose)"},
 				{"qr", "Show phone QR code (--ip, --trust, --portal, --verbose)"},
-				{"open", "Open Go-Share in your web browser"},
+				{"open", "Open Go-Share in your web browser (--no-login)"},
 				{"logs", "View live activity logs (-f, --json)"},
 			},
 		},
@@ -2058,11 +2058,13 @@ func runServe(args []string, out, errOut io.Writer) error {
 
 	// Start loopback-only authenticated control listener so `go-share stop` / `restart`
 	// can trigger graceful shutdown on Windows, Linux, and macOS, and local CLI commands
-	// can obtain a short-lived access token when CLI_LOCAL_AUTH=true.
+	// can obtain a short-lived access token or one-time local web claim when CLI_LOCAL_AUTH=true.
 	pidFile := livePIDFile
 	var issueCLISessionFn func(context.Context) (*cliLocalSessionResponse, int, error)
+	var issueCLIWebClaimFn func(context.Context) (*cliWebClaimResponse, int, error)
 	if cfg.CLILocalAuth {
 		issueCLISessionFn = newCLILocalSessionIssuer(userRepo, tokens, auditLog)
+		issueCLIWebClaimFn = newCLIWebClaimIssuer(userRepo, mobileQRSvc, auditLog)
 	}
 	ctrlAddr, ctrlToken, closeCtrl, ctrlErr := startLoopbackControlServerWithCallbacks(loopbackControlCallbacks{
 		OnShutdown: cancelRun,
@@ -2072,7 +2074,8 @@ func runServe(args []string, out, errOut io.Writer) error {
 			}
 			return updateOrch.Status()
 		},
-		IssueCLISession: issueCLISessionFn,
+		IssueCLISession:  issueCLISessionFn,
+		IssueCLIWebClaim: issueCLIWebClaimFn,
 	})
 	if ctrlErr != nil {
 		logger.Warn("loopback daemon control listener unavailable", "error", ctrlErr)
@@ -2749,6 +2752,60 @@ func newCLILocalSessionIssuer(
 		return &cliLocalSessionResponse{
 			AccessToken: pair.AccessToken,
 			ExpiresIn:   pair.ExpiresIn,
+			User: cliLocalSessionUser{
+				ID:    admin.ID,
+				Email: admin.Email,
+				Role:  admin.Role,
+			},
+		}, http.StatusOK, nil
+	}
+}
+
+// newCLIWebClaimIssuer builds the loopback control server callback for POST /cli-web-claim.
+// It selects the earliest active administrator (deterministic tie-break by ID), mints a
+// single-use, 30-second, strictly loopback-only web sign-in claim token in MobileQRService,
+// and records an audit event as auth.cli_web_claim_issued.
+func newCLIWebClaimIssuer(
+	userRepo repository.UserRepository,
+	mobileQR *service.MobileQRService,
+	auditLog *audit.Logger,
+) func(context.Context) (*cliWebClaimResponse, int, error) {
+	return func(ctx context.Context) (*cliWebClaimResponse, int, error) {
+		if userRepo == nil || mobileQR == nil {
+			return nil, http.StatusServiceUnavailable, &controlAPIError{
+				Code:    "unavailable",
+				Message: "authentication service unavailable",
+			}
+		}
+		users, err := userRepo.ListAll(ctx)
+		if err != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("list users: %w", err)
+		}
+		admin, ok := selectPrimaryClipboardAdmin(users, "")
+		if !ok {
+			return nil, http.StatusConflict, &controlAPIError{
+				Code:    "setup_required",
+				Message: "no account created yet",
+			}
+		}
+		handoff, err := mobileQR.CreateLocalClaim(admin.ID, service.DefaultLocalClaimTTL)
+		if err != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("create local web claim: %w", err)
+		}
+		if auditLog != nil {
+			_, _ = auditLog.Record(audit.RecordInput{
+				ActorID:  admin.ID,
+				Action:   "auth.cli_web_claim_issued",
+				TargetID: handoff.HandoffID,
+				RemoteIP: "127.0.0.1",
+				Detail:   admin.Email,
+			})
+		}
+		return &cliWebClaimResponse{
+			Token:      handoff.Token,
+			HandoffID:  handoff.HandoffID,
+			ExpiresAt:  handoff.ExpiresAt,
+			TTLSeconds: int(service.DefaultLocalClaimTTL.Seconds()),
 			User: cliLocalSessionUser{
 				ID:    admin.ID,
 				Email: admin.Email,

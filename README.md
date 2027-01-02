@@ -203,7 +203,8 @@ On Windows builds prior to Authenticode provisioning, verify `SHA256SUMS.txt` or
 ```text
 Setup & Lifecycle     go-share setup [--status | --reset] | init | doctor
                       go-share [serve] [--quick] [--wan off|overlay|tsnet|guest-funnel] [--compat localsend] [--insecure-http] [--clip-sync=false] [-d]
-                      go-share start | stop | restart | status [--qr] | open | logs -f
+                      go-share start | stop | restart | status [--qr] | open [--no-login] | logs -f
+                      # Local CLI commands & `go-share open` auto-sign-in over the 0600 loopback control socket (disable with CLI_LOCAL_AUTH=false)
 
 TLS & LAN Mesh        go-share trust-ca [--system] | tls enable | tls rotate-root [--overlay] | qr [--ip] [--trust] [--portal]
                       go-share login | logout | discover | devices [list|rename] | mesh <status|peers|pair|rename|unpair|rotate-root|update>

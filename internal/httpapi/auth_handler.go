@@ -839,9 +839,27 @@ func (h *authHandler) createMobileQR(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, resp)
 }
 
+// isDirectLoopbackPeer returns true iff the direct TCP socket peer in r.RemoteAddr
+// is a loopback address (127.0.0.0/8 or ::1). It NEVER inspects X-Forwarded-For or
+// trustedProxies so a spoofed forwarded header can never satisfy LoopbackOnly handoffs.
+func isDirectLoopbackPeer(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil {
+		return false
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
+}
+
 // mobileClaim serves POST /api/v1/auth/mobile-claim (unauthenticated, rate-limited 5/min/IP),
-// atomically burning the single-use QR handoff token and minting device-bound JWT tokens
-// without granting sudo step-up privileges.
+// atomically burning the single-use QR or local CLI handoff token and minting device-bound JWT
+// tokens without granting sudo step-up privileges.
 func (h *authHandler) mobileClaim(w http.ResponseWriter, r *http.Request) {
 	if h.mobileQR == nil {
 		writeError(w, r, http.StatusNotImplemented, "mobile_qr_unavailable", "mobile QR sign-in is not configured", "")
@@ -859,7 +877,8 @@ func (h *authHandler) mobileClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clientIP := lan.ClientIPString(r, h.trustedProxies)
-	userID, handoffID, err := h.mobileQR.Claim(clientIP, in.Token)
+	directLoopback := isDirectLoopbackPeer(r)
+	userID, handoffID, loopbackOnly, err := h.mobileQR.ClaimFromPeer(clientIP, in.Token, directLoopback)
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return
@@ -892,13 +911,17 @@ func (h *authHandler) mobileClaim(w http.ResponseWriter, r *http.Request) {
 		h.rememberDeviceHint(userID, deviceID, resolvedName, resolvedModel, resolvedPlatform)
 	}
 	if h.auditLog != nil {
+		action := "auth.mobile_qr_login"
+		if loopbackOnly {
+			action = "auth.cli_web_login"
+		}
 		detail := fmt.Sprintf("handoff=%s device=%s platform=%s", handoffID, resolvedName, resolvedPlatform)
 		if resolvedModel != "" {
 			detail += " model=" + resolvedModel
 		}
 		_, _ = h.auditLog.Record(audit.RecordInput{
 			ActorID:  userID,
-			Action:   "auth.mobile_qr_login",
+			Action:   action,
 			TargetID: deviceID,
 			RemoteIP: clientIP,
 			Detail:   detail,
