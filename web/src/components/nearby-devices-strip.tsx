@@ -23,10 +23,10 @@ import {
   Send,
   Smartphone,
   Wifi,
-  X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { useDevices, useMesh, useSecurityUX, useSSE } from "@/components/providers";
+import { useAuth, useDevices, useMesh, useSecurityUX, useSSE } from "@/components/providers";
+import { RenameDeviceDialog } from "@/components/rename-device-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -40,11 +40,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { api, APIError, DiscoveryTelemetry, FileRecord, NearbyDevice } from "@/lib/api";
-import {
-  MAX_DEVICE_LABEL_LENGTH,
-  sanitizeDeviceLabel,
-  setCustomDeviceName,
-} from "@/lib/device-identity";
+import { setCustomDeviceName } from "@/lib/device-identity";
 import { getDeviceDisplayMeta } from "@/lib/devices";
 import { isSafeHTTPURL, safeCopyText } from "@/lib/preview";
 import { extractDroppedFiles, runResumableUpload } from "@/lib/uploader";
@@ -157,6 +153,7 @@ function CircularProgressRing({ pct }: { pct: number }) {
 
 function DeviceTile({
   device,
+  canRename,
   dragTarget,
   progressPct,
   onDragOverTile,
@@ -165,13 +162,14 @@ function DeviceTile({
   onSendPickedFiles,
   onSendVaultFileToLocalSend,
   onPairNode,
-  onRenameDevice,
+  onOpenRename,
   onDisconnectDevice,
   onOpenClipboard,
   onBeamUrl,
   privacyMode,
 }: {
   device: NearbyDevice;
+  canRename: boolean;
   dragTarget: boolean;
   progressPct: number | null;
   onDragOverTile: (e: React.DragEvent<HTMLButtonElement>) => void;
@@ -180,7 +178,7 @@ function DeviceTile({
   onSendPickedFiles: (dev: NearbyDevice, files: File[]) => void;
   onSendVaultFileToLocalSend: (dev: NearbyDevice, fileId: string, fileName: string) => Promise<void>;
   onPairNode: (dev: NearbyDevice, code: string) => Promise<void>;
-  onRenameDevice: (dev: NearbyDevice, newName: string) => Promise<void>;
+  onOpenRename: (dev: NearbyDevice) => void;
   onDisconnectDevice: (dev: NearbyDevice) => Promise<void>;
   onOpenClipboard: () => void;
   onBeamUrl: (dev: NearbyDevice, url: string) => Promise<void>;
@@ -195,9 +193,6 @@ function DeviceTile({
   const [vaultFiles, setVaultFiles] = React.useState<FileRecord[]>([]);
   const [loadingVaultFiles, setLoadingVaultFiles] = React.useState(false);
   const [copiedFqdn, setCopiedFqdn] = React.useState(false);
-  const [editingName, setEditingName] = React.useState(false);
-  const [draftName, setDraftName] = React.useState("");
-  const [renaming, setRenaming] = React.useState(false);
   const inputRef = React.useRef<HTMLInputElement | null>(null);
 
   const display = getDeviceDisplayMeta({
@@ -262,30 +257,8 @@ function DeviceTile({
   React.useEffect(() => {
     if (!open) {
       setVaultPickerOpen(false);
-      setEditingName(false);
-      setDraftName("");
     }
   }, [open]);
-
-  const handleRenameSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleaned = sanitizeDeviceLabel(draftName);
-    if (!cleaned) {
-      toast.error("Enter a name for this device");
-      return;
-    }
-    if (cleaned === display.title) {
-      setEditingName(false);
-      return;
-    }
-    setRenaming(true);
-    try {
-      await onRenameDevice(device, cleaned);
-      setEditingName(false);
-    } finally {
-      setRenaming(false);
-    }
-  };
 
   const handleOpenVaultPicker = async () => {
     if (vaultPickerOpen) {
@@ -351,53 +324,71 @@ function DeviceTile({
       />
 
       <Popover open={open} onOpenChange={setOpen}>
-        <PopoverTrigger asChild>
-          <button
-            type="button"
-            data-drag-over={dragTarget ? "true" : undefined}
-            onDragOver={canDrop ? onDragOverTile : undefined}
-            onDragLeave={canDrop ? onDragLeaveTile : undefined}
-            onDrop={canDrop ? (e) => onDropFiles(e, device) : undefined}
-            className={cn(
-              "group gs-interactive-card gs-stagger-item flex h-[116px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border px-2.5 py-3 text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              dragTarget
-                ? "scale-[1.03] border-signal bg-signal/10 ring-1 ring-signal/40"
-                : device.online
-                ? "border-border/80 bg-card hover:bg-secondary/35"
-                : "border-border/60 bg-card/60 opacity-60 hover:opacity-85"
-            )}
-          >
-            <span className="gs-nudge-scale relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-border/80 bg-secondary/70 text-foreground">
-              {progressPct !== null && <CircularProgressRing pct={progressPct} />}
-              {isPhone ? <Smartphone className="h-5 w-5" /> : <Laptop className="h-5 w-5" />}
-            </span>
+        <div className="group/tile relative shrink-0 snap-start">
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              data-drag-over={dragTarget ? "true" : undefined}
+              onDragOver={canDrop ? onDragOverTile : undefined}
+              onDragLeave={canDrop ? onDragLeaveTile : undefined}
+              onDrop={canDrop ? (e) => onDropFiles(e, device) : undefined}
+              className={cn(
+                "group gs-interactive-card gs-stagger-item flex h-[116px] w-[112px] flex-col items-center justify-between rounded-xl border px-2.5 py-3 text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                dragTarget
+                  ? "scale-[1.03] border-signal bg-signal/10 ring-1 ring-signal/40"
+                  : device.online
+                  ? "border-border/80 bg-card hover:bg-secondary/35"
+                  : "border-border/60 bg-card/60 opacity-60 hover:opacity-85"
+              )}
+            >
+              <span className="gs-nudge-scale relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-border/80 bg-secondary/70 text-foreground">
+                {progressPct !== null && <CircularProgressRing pct={progressPct} />}
+                {isPhone ? <Smartphone className="h-5 w-5" /> : <Laptop className="h-5 w-5" />}
+              </span>
 
-            <span className="flex w-full min-w-0 flex-col items-center gap-0.5">
-              <span
-                className={cn(
-                  "block w-full truncate text-xs font-medium text-foreground",
-                  privacyMode && isClientDevice && "select-none blur-[4px]"
-                )}
-                title={privacyMode && isClientDevice ? undefined : display.title}
-              >
-                {display.title}
+              <span className="flex w-full min-w-0 flex-col items-center gap-0.5">
+                <span
+                  className={cn(
+                    "block w-full truncate text-xs font-medium text-foreground",
+                    privacyMode && isClientDevice && "select-none blur-[4px]"
+                  )}
+                  title={privacyMode && isClientDevice ? undefined : display.title}
+                >
+                  {display.title}
+                </span>
+                <span
+                  className={cn(
+                    "block w-full truncate font-mono text-[10px] leading-tight",
+                    dragTarget || progressPct !== null ? "font-medium text-signal-ink" : "text-muted-foreground",
+                    privacyMode && isClientDevice && !dragTarget && progressPct === null && "select-none blur-[4px]"
+                  )}
+                >
+                  {dragTarget || progressPct !== null
+                    ? tileSubtitle
+                    : isClientDevice && display.subtitle
+                    ? display.subtitle
+                    : tileSubtitle}
+                </span>
               </span>
-              <span
-                className={cn(
-                  "block w-full truncate font-mono text-[10px] leading-tight",
-                  dragTarget || progressPct !== null ? "font-medium text-signal-ink" : "text-muted-foreground",
-                  privacyMode && isClientDevice && !dragTarget && progressPct === null && "select-none blur-[4px]"
-                )}
-              >
-                {dragTarget || progressPct !== null
-                  ? tileSubtitle
-                  : isClientDevice && display.subtitle
-                  ? display.subtitle
-                  : tileSubtitle}
-              </span>
-            </span>
-          </button>
-        </PopoverTrigger>
+            </button>
+          </PopoverTrigger>
+
+          {canRename && (
+            <button
+              type="button"
+              title="Rename device"
+              aria-label={privacyMode && isClientDevice ? "Rename device" : `Rename ${display.title}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setOpen(false);
+                onOpenRename(device);
+              }}
+              className="absolute right-1.5 top-1.5 z-10 inline-flex h-6 w-6 items-center justify-center rounded-md border border-border/70 bg-background/90 text-muted-foreground opacity-0 transition-[opacity,background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring active:scale-[0.95] group-hover/tile:opacity-100 group-focus-within/tile:opacity-100 [@media(hover:none)]:opacity-100"
+            >
+              <Pencil className="h-3 w-3" />
+            </button>
+          )}
+        </div>
 
         <PopoverContent
           align="start"
@@ -406,95 +397,47 @@ function DeviceTile({
         >
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0 flex-1">
-              {isClientDevice && editingName ? (
-                <form onSubmit={(e) => void handleRenameSubmit(e)} className="flex items-center gap-1">
-                  <input
-                    type="text"
-                    autoFocus
-                    maxLength={MAX_DEVICE_LABEL_LENGTH}
-                    enterKeyHint="done"
-                    disabled={renaming}
-                    aria-label="Device name"
-                    placeholder="e.g. Sambit's Phone"
-                    value={draftName}
-                    onChange={(e) => setDraftName(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") {
-                        e.preventDefault();
-                        setEditingName(false);
-                      }
-                    }}
-                    className="h-9 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-base font-medium text-foreground outline-none transition-[border-color] duration-150 focus:border-foreground/40 sm:h-7 sm:text-xs"
-                  />
-                  <button
-                    type="submit"
-                    disabled={renaming || !draftName.trim()}
-                    aria-label="Save device name"
-                    className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-signal text-signal-foreground transition-[opacity,transform] duration-150 ease-out-quint hover:bg-signal/90 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 sm:h-7 sm:w-7"
-                  >
-                    {renaming ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
-                    ) : (
-                      <Check className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={renaming}
-                    aria-label="Cancel rename"
-                    onClick={() => setEditingName(false)}
-                    className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border/70 bg-background text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary hover:text-foreground active:scale-[0.97] sm:h-7 sm:w-7"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </form>
-              ) : (
-                <>
-                  <p
-                    className={cn(
-                      "truncate text-xs font-semibold text-foreground",
-                      privacyMode && isClientDevice && "select-none blur-[4px]"
-                    )}
-                    title={privacyMode && isClientDevice ? undefined : display.title}
-                  >
-                    {display.title}
-                  </p>
-                  <p
-                    className={cn(
-                      "truncate font-mono text-[11px] text-muted-foreground",
-                      privacyMode && isClientDevice && "select-none blur-[4px]"
-                    )}
-                  >
-                    {display.subtitle}
-                    {device.ip ? ` · ${device.ip}` : ""}
-                  </p>
-                </>
-              )}
-            </div>
-            {!editingName && (
-              <div className="flex shrink-0 items-center gap-1">
-                {isClientDevice && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    title="Rename device"
-                    aria-label={privacyMode ? "Rename device" : `Rename ${display.title}`}
-                    onClick={() => {
-                      setDraftName(display.title);
-                      setEditingName(true);
-                    }}
-                    className="h-8 w-8 px-0 text-muted-foreground hover:bg-secondary hover:text-foreground sm:h-6 sm:w-6"
-                  >
-                    <Pencil className="h-3 w-3" />
-                  </Button>
+              <p
+                className={cn(
+                  "truncate text-xs font-semibold text-foreground",
+                  privacyMode && isClientDevice && "select-none blur-[4px]"
                 )}
-                <Badge variant={device.online ? "default" : "secondary"} className="shrink-0 font-mono text-[10px]">
-                  {transportKind === "overlay" && <Globe className="h-2.5 w-2.5 shrink-0" />}
-                  {conciseStatus}
-                </Badge>
-              </div>
-            )}
+                title={privacyMode && isClientDevice ? undefined : display.title}
+              >
+                {display.title}
+              </p>
+              <p
+                className={cn(
+                  "truncate font-mono text-[11px] text-muted-foreground",
+                  privacyMode && isClientDevice && "select-none blur-[4px]"
+                )}
+              >
+                {display.subtitle}
+                {device.ip ? ` · ${device.ip}` : ""}
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {canRename && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  title="Rename device"
+                  aria-label={privacyMode && isClientDevice ? "Rename device" : `Rename ${display.title}`}
+                  onClick={() => {
+                    setOpen(false);
+                    onOpenRename(device);
+                  }}
+                  className="h-8 w-8 px-0 text-muted-foreground hover:bg-secondary hover:text-foreground sm:h-6 sm:w-6"
+                >
+                  <Pencil className="h-3 w-3" />
+                </Button>
+              )}
+              <Badge variant={device.online ? "default" : "secondary"} className="shrink-0 font-mono text-[10px]">
+                {transportKind === "overlay" && <Globe className="h-2.5 w-2.5 shrink-0" />}
+                {conciseStatus}
+              </Badge>
+            </div>
           </div>
 
           {device.kind === "mesh_node" && device.overlay_fqdn && (
@@ -713,7 +656,8 @@ export function NearbyDevicesStrip({
   onConnectPhone?: () => void;
   className?: string;
 }) {
-  const { selfNode, refreshPeers } = useMesh();
+  const { isAdmin } = useAuth();
+  const { selfNode, peers, refreshPeers } = useMesh();
   const { selfDeviceId, refreshConnectedDevices, patchConnectedDevice } = useDevices();
   const { privacyMode } = useSecurityUX();
   const { eventTick } = useSSE();
@@ -727,6 +671,7 @@ export function NearbyDevicesStrip({
   const [progressById, setProgressById] = React.useState<Record<string, number>>({});
   const [copiedLAN, setCopiedLAN] = React.useState(false);
   const [macChecklistOpen, setMacChecklistOpen] = React.useState(false);
+  const [renameTarget, setRenameTarget] = React.useState<NearbyDevice | null>(null);
 
   // PIN prompt state for remote LocalSend peers returning 401 PIN required
   const [pinPrompt, setPinPrompt] = React.useState<{
@@ -1065,43 +1010,72 @@ export function NearbyDevicesStrip({
     [loadNearby, refreshPeers]
   );
 
-  const handleRenameDevice = React.useCallback(
-    async (dev: NearbyDevice, newName: string) => {
-      try {
-        const updated = await api.renameDevice(dev.id, newName);
+  const handleRenameSave = React.useCallback(
+    async (newName: string) => {
+      const dev = renameTarget;
+      if (!dev) return;
+
+      if (dev.kind === "mesh_node") {
+        const updated = await api.renameMeshPeer(dev.id, newName, false);
+        const resolvedName = updated?.name || newName;
         setDevices((prev) =>
           prev.map((d) =>
-            d.kind === "client_device" && d.id === dev.id
-              ? {
-                  ...d,
-                  name: updated?.device_name || newName,
-                  device_model: updated?.device_model || d.device_model,
-                }
+            d.kind === "mesh_node" && d.id === dev.id
+              ? { ...d, name: resolvedName, custom_name: updated?.custom_name ?? newName }
               : d
           )
         );
-        patchConnectedDevice(
-          updated?.device_id
-            ? updated
-            : {
-                device_id: dev.id,
-                device_name: newName,
-                device_model: dev.device_model,
-                platform: dev.platform || dev.os || "web",
-              }
-        );
-        if (dev.id === selfDeviceId) {
-          setCustomDeviceName(newName);
-        }
-        toast.success(privacyMode ? "Device renamed" : `Renamed to "${newName}"`);
-        void refreshConnectedDevices();
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Could not rename device");
-        throw err;
+        toast.success(privacyMode ? "Device renamed" : `Renamed to "${resolvedName}"`);
+        await Promise.all([refreshPeers(), loadNearby()]);
+        return;
       }
+
+      const updated = await api.renameDevice(dev.id, newName);
+      setDevices((prev) =>
+        prev.map((d) =>
+          d.kind === "client_device" && d.id === dev.id
+            ? {
+                ...d,
+                name: updated?.device_name || newName,
+                device_model: updated?.device_model || d.device_model,
+              }
+            : d
+        )
+      );
+      patchConnectedDevice(
+        updated?.device_id
+          ? updated
+          : {
+              device_id: dev.id,
+              device_name: newName,
+              device_model: dev.device_model,
+              platform: dev.platform || dev.os || "web",
+            }
+      );
+      if (dev.id === selfDeviceId) {
+        setCustomDeviceName(newName);
+      }
+      toast.success(privacyMode ? "Device renamed" : `Renamed to "${newName}"`);
+      void refreshConnectedDevices();
     },
-    [patchConnectedDevice, privacyMode, refreshConnectedDevices, selfDeviceId]
+    [loadNearby, patchConnectedDevice, privacyMode, refreshConnectedDevices, refreshPeers, renameTarget, selfDeviceId]
   );
+
+  const handleRenameReset = React.useCallback(async () => {
+    const dev = renameTarget;
+    if (!dev || dev.kind !== "mesh_node") return;
+    const updated = await api.renameMeshPeer(dev.id, "", true);
+    const resolvedName = updated?.name || dev.name;
+    setDevices((prev) =>
+      prev.map((d) =>
+        d.kind === "mesh_node" && d.id === dev.id
+          ? { ...d, name: resolvedName, custom_name: undefined }
+          : d
+      )
+    );
+    toast.success(privacyMode ? "Device name reset" : `Reset to "${resolvedName}"`);
+    await Promise.all([refreshPeers(), loadNearby()]);
+  }, [loadNearby, privacyMode, refreshPeers, renameTarget]);
 
   const handleDisconnectDevice = React.useCallback(
     async (dev: NearbyDevice) => {
@@ -1235,33 +1209,39 @@ export function NearbyDevicesStrip({
         <div className="mt-3 space-y-3">
           <div className="relative">
             <div className="no-scrollbar -mx-1 -my-1.5 flex snap-x snap-mandatory scroll-px-1 items-stretch gap-2.5 overflow-x-auto overscroll-x-contain px-1 py-1.5 pr-7">
-              {visibleDevices.map((dev) => (
-                <DeviceTile
-                  key={`${dev.kind}:${dev.id}`}
-                  device={dev}
-                  dragTarget={dragTargetId === dev.id}
-                  progressPct={typeof progressById[dev.id] === "number" ? progressById[dev.id] : null}
-                  onDragOverTile={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (dragTargetId !== dev.id) setDragTargetId(dev.id);
-                  }}
-                  onDragLeaveTile={(e) => {
-                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-                      if (dragTargetId === dev.id) setDragTargetId(null);
-                    }
-                  }}
-                  onDropFiles={(e, d) => void handleDropOnTile(e, d)}
-                  onSendPickedFiles={(d, picked) => void sendFilesToDevice(d, picked)}
-                  onSendVaultFileToLocalSend={handleSendVaultFileToLocalSend}
-                  onPairNode={handlePairNode}
-                  onRenameDevice={handleRenameDevice}
-                  onDisconnectDevice={handleDisconnectDevice}
-                  onOpenClipboard={() => router.push("/clipboard")}
-                  onBeamUrl={handleBeamUrl}
-                  privacyMode={privacyMode}
-                />
-              ))}
+              {visibleDevices.map((dev) => {
+                const canRename =
+                  dev.kind === "client_device" ||
+                  (dev.kind === "mesh_node" && Boolean(dev.paired) && isAdmin);
+                return (
+                  <DeviceTile
+                    key={`${dev.kind}:${dev.id}`}
+                    device={dev}
+                    canRename={canRename}
+                    dragTarget={dragTargetId === dev.id}
+                    progressPct={typeof progressById[dev.id] === "number" ? progressById[dev.id] : null}
+                    onDragOverTile={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (dragTargetId !== dev.id) setDragTargetId(dev.id);
+                    }}
+                    onDragLeaveTile={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                        if (dragTargetId === dev.id) setDragTargetId(null);
+                      }
+                    }}
+                    onDropFiles={(e, d) => void handleDropOnTile(e, d)}
+                    onSendPickedFiles={(d, picked) => void sendFilesToDevice(d, picked)}
+                    onSendVaultFileToLocalSend={handleSendVaultFileToLocalSend}
+                    onPairNode={handlePairNode}
+                    onOpenRename={setRenameTarget}
+                    onDisconnectDevice={handleDisconnectDevice}
+                    onOpenClipboard={() => router.push("/clipboard")}
+                    onBeamUrl={handleBeamUrl}
+                    privacyMode={privacyMode}
+                  />
+                );
+              })}
 
               {/* + Connect Phone chip (matched 116px height & slot alignment) */}
               <button
@@ -1398,6 +1378,37 @@ export function NearbyDevicesStrip({
           </form>
         </DialogContent>
       </Dialog>
+      <RenameDeviceDialog
+        open={Boolean(renameTarget)}
+        onOpenChange={(open) => {
+          if (!open) setRenameTarget(null);
+        }}
+        title="Rename device"
+        description={
+          renameTarget?.kind === "mesh_node"
+            ? "Give this computer a friendly name so it's easy to spot when sending files."
+            : "Give this device a friendly name so it's easy to spot when sending files."
+        }
+        currentName={
+          renameTarget
+            ? getDeviceDisplayMeta({
+                device_name: renameTarget.name,
+                device_model: renameTarget.device_model,
+                platform: renameTarget.platform || renameTarget.os || renameTarget.kind,
+              }).title
+            : ""
+        }
+        placeholder={
+          renameTarget?.kind === "mesh_node" ? "e.g. Studio MacBook" : "e.g. Everyday Phone"
+        }
+        canReset={Boolean(
+          renameTarget?.kind === "mesh_node" &&
+            (renameTarget.custom_name ||
+              peers.find((p) => p.node_id === renameTarget.id)?.custom_name)
+        )}
+        onSave={handleRenameSave}
+        onReset={renameTarget?.kind === "mesh_node" ? handleRenameReset : undefined}
+      />
     </section>
   );
 }

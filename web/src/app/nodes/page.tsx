@@ -12,6 +12,7 @@ import {
   Globe,
   KeyRound,
   Link2Off,
+  Pencil,
   RefreshCw,
   Send,
   XCircle,
@@ -19,6 +20,7 @@ import {
 import { toast } from "sonner";
 import { DiscoveryStatusPill } from "@/components/nearby-devices-strip";
 import { useAuth, useMesh, useSecurityUX, useSSE } from "@/components/providers";
+import { RenameDeviceDialog } from "@/components/rename-device-dialog";
 import { SoftwareUpdatesCard } from "@/components/software-updates-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -26,7 +28,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { HoldButton } from "@/components/ui/hold-button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { api, DiscoveryTelemetry, MeshPKIStatus, MeshTransferJob, NearbyDevice, PairingOffer } from "@/lib/api";
+import { api, DiscoveryTelemetry, MeshPKIStatus, MeshTransferJob, NearbyDevice, NodeInfo, PairingOffer } from "@/lib/api";
 import { isSafeHTTPURL, safeCopyText } from "@/lib/preview";
 import { cn, formatDateTime, truncateHash } from "@/lib/utils";
 
@@ -53,7 +55,7 @@ function normalizeTransport(raw?: string): "lan" | "overlay" | null {
 }
 
 function MeshNodesWorkspace() {
-  const { setupStatus } = useAuth();
+  const { isAdmin, setupStatus } = useAuth();
   const { selfNode, peers, refreshPeers, peerDisplayName } = useMesh();
   const { eventTick } = useSSE();
   const { privacyMode, requestSudo } = useSecurityUX();
@@ -79,6 +81,7 @@ function MeshNodesWorkspace() {
   const [beamURL, setBeamURL] = React.useState("");
   const [beamNote, setBeamNote] = React.useState("");
   const [beamBusy, setBeamBusy] = React.useState(false);
+  const [renameTarget, setRenameTarget] = React.useState<NodeInfo | null>(null);
   const copyTimerRef = React.useRef<number | null>(null);
 
   React.useEffect(() => {
@@ -312,6 +315,23 @@ function MeshNodesWorkspace() {
     }
     toast.error("Unrecognized pairing QR code");
   }, []);
+
+  const handleRenameSave = async (name: string) => {
+    const target = renameTarget;
+    if (!target) return;
+    const updated = await api.renameMeshPeer(target.node_id, name, false);
+    toast.success(privacyMode ? "Device renamed" : `Renamed to "${updated?.name || name}"`);
+    await refreshPeers();
+  };
+
+  const handleRenameReset = async () => {
+    const target = renameTarget;
+    if (!target) return;
+    const updated = await api.renameMeshPeer(target.node_id, "", true);
+    const fallbackLabel = updated?.name || target.hostname || target.node_id;
+    toast.success(privacyMode ? "Device name reset" : `Reset to "${fallbackLabel}"`);
+    await refreshPeers();
+  };
 
   const handleUnpair = React.useCallback(
     async (nodeId: string, name: string) => {
@@ -584,6 +604,16 @@ function MeshNodesWorkspace() {
                     </div>
 
                     <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      {isAdmin && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setRenameTarget(p)}
+                          title={privacyMode ? "Rename device" : `Rename ${peerLabel}`}
+                        >
+                          <Pencil className="h-3.5 w-3.5" /> Rename
+                        </Button>
+                      )}
                       <Button
                         size="sm"
                         variant="outline"
@@ -1133,6 +1163,21 @@ function MeshNodesWorkspace() {
           </form>
         </DialogContent>
       </Dialog>
+      <RenameDeviceDialog
+        open={Boolean(renameTarget)}
+        onOpenChange={(open) => {
+          if (!open) setRenameTarget(null);
+        }}
+        title="Rename device"
+        description="Give this computer a friendly name so it's easy to spot when sending files."
+        currentName={
+          renameTarget ? renameTarget.name || renameTarget.hostname || renameTarget.node_id : ""
+        }
+        placeholder={renameTarget?.hostname || "e.g. Studio MacBook"}
+        canReset={Boolean(renameTarget?.custom_name)}
+        onSave={handleRenameSave}
+        onReset={handleRenameReset}
+      />
     </div>
   );
 }

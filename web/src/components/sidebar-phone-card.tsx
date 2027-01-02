@@ -14,17 +14,13 @@ import {
   Smartphone,
   Tablet,
   UploadCloud,
-  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useDevices, useSecurityUX } from "@/components/providers";
+import { RenameDeviceDialog } from "@/components/rename-device-dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, ConnectedDevice } from "@/lib/api";
-import {
-  MAX_DEVICE_LABEL_LENGTH,
-  sanitizeDeviceLabel,
-  setCustomDeviceName,
-} from "@/lib/device-identity";
+import { setCustomDeviceName } from "@/lib/device-identity";
 import { getDeviceDisplayMeta, getDeviceKind } from "@/lib/devices";
 import { extractDroppedFiles, runResumableUpload } from "@/lib/uploader";
 import { cn } from "@/lib/utils";
@@ -61,8 +57,10 @@ function isSupportedDrag(e: React.DragEvent): boolean {
  */
 export function SidebarPhoneSection({
   onConnectPhone,
+  onDeviceUpdated,
 }: {
   onConnectPhone: () => void;
+  onDeviceUpdated?: (device: ConnectedDevice) => void;
 }) {
   const { otherDevices, selfDeviceId, refreshConnectedDevices, patchConnectedDevice } = useDevices();
   const { privacyMode } = useSecurityUX();
@@ -71,9 +69,7 @@ export function SidebarPhoneSection({
   const [dragOverId, setDragOverId] = React.useState<string | null>(null);
   const [transfers, setTransfers] = React.useState<Record<string, CardTransferState>>({});
   const [revokingId, setRevokingId] = React.useState<string | null>(null);
-  const [editingId, setEditingId] = React.useState<string | null>(null);
-  const [draftName, setDraftName] = React.useState<string>("");
-  const [renamingId, setRenamingId] = React.useState<string | null>(null);
+  const [renameTarget, setRenameTarget] = React.useState<ConnectedDevice | null>(null);
 
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const targetDeviceRef = React.useRef<ConnectedDevice | null>(null);
@@ -283,49 +279,22 @@ export function SidebarPhoneSection({
     }
   };
 
-  const startRename = (dev: ConnectedDevice) => {
+  const handleRenameSave = async (cleaned: string) => {
+    const dev = renameTarget;
+    if (!dev) return;
     const devId = dev.device_id || dev.id || "";
     if (!devId) return;
-    setEditingId(devId);
-    setDraftName(getDeviceDisplayMeta(dev).title);
-  };
-
-  const cancelRename = () => {
-    setEditingId(null);
-    setDraftName("");
-  };
-
-  const submitRename = async (e: React.FormEvent, dev: ConnectedDevice) => {
-    e.preventDefault();
-    const devId = dev.device_id || dev.id || "";
-    if (!devId) return;
-    const cleaned = sanitizeDeviceLabel(draftName);
-    if (!cleaned) {
-      toast.error("Enter a name for this device");
-      return;
+    const updated = await api.renameDevice(devId, cleaned);
+    const nextDevice: ConnectedDevice = updated?.device_id
+      ? updated
+      : { ...dev, device_id: devId, device_name: cleaned };
+    patchConnectedDevice(nextDevice);
+    onDeviceUpdated?.(nextDevice);
+    if (devId === selfDeviceId) {
+      setCustomDeviceName(cleaned);
     }
-    const currentTitle = getDeviceDisplayMeta(dev).title;
-    if (cleaned === currentTitle) {
-      cancelRename();
-      return;
-    }
-    setRenamingId(devId);
-    try {
-      const updated = await api.renameDevice(devId, cleaned);
-      patchConnectedDevice(
-        updated?.device_id ? updated : { ...dev, device_id: devId, device_name: cleaned }
-      );
-      if (devId === selfDeviceId) {
-        setCustomDeviceName(cleaned);
-      }
-      toast.success(privacyMode ? "Device renamed" : `Renamed to "${cleaned}"`);
-      cancelRename();
-      void refreshConnectedDevices();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not rename device");
-    } finally {
-      setRenamingId(null);
-    }
+    toast.success(privacyMode ? "Device renamed" : `Renamed to "${cleaned}"`);
+    void refreshConnectedDevices();
   };
 
   if (otherDevices.length === 0) {
@@ -379,11 +348,9 @@ export function SidebarPhoneSection({
         {otherDevices.map((dev) => {
           const devId = dev.device_id || dev.id || "";
           const display = getDeviceDisplayMeta(dev);
-          const isEditing = editingId === devId;
-          const isRenaming = renamingId === devId;
           const isDragOver = dragOverId === devId;
           const transfer = transfers[devId];
-          const isBusy = Boolean(transfer && !transfer.done) || revokingId === devId || isRenaming;
+          const isBusy = Boolean(transfer && !transfer.done) || revokingId === devId;
 
           return (
             <div
@@ -416,108 +383,62 @@ export function SidebarPhoneSection({
                   : "border-border/80"
               )}
             >
-              {/* Identity Row: Icon + Name + Model + Inline Rename */}
+              {/* Identity Row: Icon + Name + Model + Rename */}
               <div className="flex items-start gap-2.5">
                 <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-secondary/70 text-foreground">
                   <DeviceGlyph device={dev} className="h-4 w-4" />
                 </div>
                 <div className="min-w-0 flex-1">
-                  {isEditing ? (
-                    <form
-                      onSubmit={(e) => void submitRename(e, dev)}
-                      className="flex items-center gap-1"
-                    >
-                      <input
-                        type="text"
-                        autoFocus
-                        maxLength={MAX_DEVICE_LABEL_LENGTH}
-                        enterKeyHint="done"
-                        disabled={isRenaming}
-                        aria-label="Device name"
-                        placeholder="e.g. Sambit's Phone"
-                        value={draftName}
-                        onChange={(e) => setDraftName(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Escape") {
-                            e.preventDefault();
-                            cancelRename();
-                          }
-                        }}
-                        className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-base font-medium text-foreground outline-none transition-[border-color] duration-150 focus:border-foreground/40 sm:text-xs"
-                      />
-                      <button
-                        type="submit"
-                        disabled={isRenaming || !draftName.trim()}
-                        aria-label="Save device name"
-                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-signal text-signal-foreground transition-[opacity,transform] duration-150 ease-out-quint hover:bg-signal/90 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50"
-                      >
-                        {isRenaming ? (
-                          <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none" />
-                        ) : (
-                          <Check className="h-3.5 w-3.5" />
+                  <div className="flex items-start justify-between gap-1">
+                    <div className="min-w-0 flex-1">
+                      <p
+                        className={cn(
+                          "truncate text-xs font-semibold leading-tight text-foreground",
+                          privacyMode && "select-none blur-[4px]"
                         )}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isRenaming}
-                        aria-label="Cancel rename"
-                        onClick={cancelRename}
-                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border/70 bg-background text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary hover:text-foreground active:scale-[0.97]"
+                        title={privacyMode ? undefined : display.title}
                       >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </form>
-                  ) : (
-                    <div className="flex items-start justify-between gap-1">
-                      <div className="min-w-0 flex-1">
-                        <p
+                        {display.title}
+                      </p>
+                      <p className="mt-0.5 flex items-center gap-1 truncate font-mono text-[10px] leading-tight text-muted-foreground">
+                        <span
                           className={cn(
-                            "truncate text-xs font-semibold leading-tight text-foreground",
+                            "truncate text-foreground/80",
                             privacyMode && "select-none blur-[4px]"
                           )}
-                          title={privacyMode ? undefined : display.title}
+                          title={privacyMode ? undefined : display.subtitle}
                         >
-                          {display.title}
-                        </p>
-                        <p className="mt-0.5 flex items-center gap-1 truncate font-mono text-[10px] leading-tight text-muted-foreground">
+                          {display.subtitle}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        {dev.ip ? (
                           <span
-                            className={cn(
-                              "truncate text-foreground/80",
-                              privacyMode && "select-none blur-[4px]"
-                            )}
-                            title={privacyMode ? undefined : display.subtitle}
+                            className={cn("shrink-0", privacyMode && "select-none blur-[4px]")}
+                            title={privacyMode ? undefined : dev.ip}
                           >
-                            {display.subtitle}
+                            {dev.ip}
                           </span>
-                          <span aria-hidden="true">·</span>
-                          {dev.ip ? (
-                            <span
-                              className={cn("shrink-0", privacyMode && "select-none blur-[4px]")}
-                              title={privacyMode ? undefined : dev.ip}
-                            >
-                              {dev.ip}
-                            </span>
-                          ) : (
-                            <span className="shrink-0">Connected</span>
-                          )}
-                        </p>
-                      </div>
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => startRename(dev)}
-                            aria-label={privacyMode ? "Rename device" : `Rename ${display.title}`}
-                            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/70 transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary hover:text-foreground active:scale-[0.95] disabled:pointer-events-none disabled:opacity-40"
-                          >
-                            <Pencil className="h-3 w-3" />
-                          </button>
-                        </TooltipTrigger>
-                        <TooltipContent side="top">Rename device</TooltipContent>
-                      </Tooltip>
+                        ) : (
+                          <span className="shrink-0">Connected</span>
+                        )}
+                      </p>
                     </div>
-                  )}
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => setRenameTarget(dev)}
+                          title="Rename device"
+                          aria-label={privacyMode ? "Rename device" : `Rename ${display.title}`}
+                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/70 transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring active:scale-[0.95] disabled:pointer-events-none disabled:opacity-40"
+                        >
+                          <Pencil className="h-3 w-3" />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="top">Rename device</TooltipContent>
+                    </Tooltip>
+                  </div>
                 </div>
               </div>
 
@@ -628,6 +549,18 @@ export function SidebarPhoneSection({
         <Plus className="h-3.5 w-3.5" />
         <span>Connect another phone</span>
       </button>
+
+      <RenameDeviceDialog
+        open={Boolean(renameTarget)}
+        onOpenChange={(open) => {
+          if (!open) setRenameTarget(null);
+        }}
+        title="Rename device"
+        description="Give this device a friendly name so it's easy to spot when sending files."
+        currentName={renameTarget ? getDeviceDisplayMeta(renameTarget).title : ""}
+        placeholder="e.g. Everyday Phone"
+        onSave={handleRenameSave}
+      />
     </div>
   );
 }

@@ -71,6 +71,7 @@ export interface NearbyDevice {
   id: string;
   kind: "mesh_node" | "client_device" | "localsend_device";
   name: string;
+  custom_name?: string;
   device_model?: string;
   platform?: string;
   os?: string;
@@ -294,6 +295,7 @@ export interface Page<T> {
 export interface NodeInfo {
   node_id: string;
   name: string;
+  custom_name?: string;
   hostname: string;
   os: string;
   arch: string;
@@ -306,6 +308,8 @@ export interface NodeInfo {
   last_seen_at?: string;
   discovery?: DiscoveryTelemetry;
 }
+
+export type MeshNodeInfo = NodeInfo;
 
 export interface PairingOffer {
   node_id: string;
@@ -1254,6 +1258,12 @@ export const api = {
       headers,
     });
   },
+  renameMeshPeer: (nodeId: string, name: string, reset = false) =>
+    apiJSON<MeshNodeInfo>(`/api/v1/mesh/peers/${encodeURIComponent(nodeId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, reset }),
+    }),
   unpairPeer: (nodeId: string, sudoToken?: string) => {
     const headers: Record<string, string> = {};
     if (sudoToken) headers["X-GoShare-Sudo"] = sudoToken;
