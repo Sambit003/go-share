@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -14,6 +15,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,9 +45,44 @@ type daemonState struct {
 	StartedAt    time.Time `json:"started_at"`
 	ConfigPath   string    `json:"config_path,omitempty"`
 	URL          string    `json:"url,omitempty"`
+	ListenPort   int       `json:"listen_port,omitempty"`
 	LogFile      string    `json:"log_file,omitempty"`
 	ControlAddr  string    `json:"control_addr,omitempty"`
 	ControlToken string    `json:"control_token,omitempty"`
+}
+
+const maxDaemonPIDFileBytes = 64 << 10
+
+type cliLocalSessionUser struct {
+	ID    string `json:"id"`
+	Email string `json:"email"`
+	Role  string `json:"role"`
+}
+
+type cliLocalSessionResponse struct {
+	AccessToken string              `json:"access_token"`
+	ExpiresIn   int64               `json:"expires_in,omitempty"`
+	User        cliLocalSessionUser `json:"user"`
+}
+
+type cliLocalSessionError struct {
+	Code  string `json:"code,omitempty"`
+	Error string `json:"error"`
+}
+
+type controlAPIError struct {
+	Code    string
+	Message string
+}
+
+func (e *controlAPIError) Error() string {
+	return e.Message
+}
+
+type loopbackControlCallbacks struct {
+	OnShutdown      func()
+	UpdateStatus    func() any
+	IssueCLISession func(context.Context) (*cliLocalSessionResponse, int, error)
 }
 
 func isDetachedChild() bool {
@@ -115,6 +153,123 @@ func readDaemonState(pidFile string) (*daemonState, error) {
 	return &st, nil
 }
 
+// isLoopbackControlAddr verifies addr is a valid loopback IP:port literal (127.0.0.1 or ::1).
+func isLoopbackControlAddr(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	host, portStr, err := net.SplitHostPort(raw)
+	if err != nil || host == "" || portStr == "" {
+		return false
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p < 1 || p > 65535 {
+		return false
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return ip.Unmap().IsLoopback()
+}
+
+// extractEffectiveURLPort extracts the explicit or scheme-default TCP port from an http(s) URL.
+func extractEffectiveURLPort(rawURL string) (int, bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return 0, false
+	}
+	if pStr := u.Port(); pStr != "" {
+		p, err := strconv.Atoi(pStr)
+		if err != nil || p < 1 || p > 65535 {
+			return 0, false
+		}
+		return p, true
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return 443, true
+	case "http":
+		return 80, true
+	default:
+		return 0, false
+	}
+}
+
+func daemonStateListenPort(st *daemonState) (int, bool) {
+	if st == nil {
+		return 0, false
+	}
+	if st.ListenPort >= 1 && st.ListenPort <= 65535 {
+		return st.ListenPort, true
+	}
+	if strings.TrimSpace(st.URL) != "" {
+		return extractEffectiveURLPort(st.URL)
+	}
+	return 0, false
+}
+
+// readDaemonStateSecure validates pidFile before trusting ControlAddr/ControlToken:
+// refuses symlinks/non-regular files, caps read size to 64 KiB, refuses group/world-accessible
+// permissions on Unix, and verifies ControlAddr is strictly loopback.
+func readDaemonStateSecure(pidFile string) (*daemonState, error) {
+	pidFile = strings.TrimSpace(pidFile)
+	if pidFile == "" {
+		return nil, os.ErrNotExist
+	}
+	lstatInfo, err := os.Lstat(pidFile)
+	if err != nil {
+		return nil, err
+	}
+	if !lstatInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing non-regular daemon pid file %s", pidFile)
+	}
+	if runtime.GOOS != "windows" && lstatInfo.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("refusing daemon pid file %s with insecure permissions %04o", pidFile, lstatInfo.Mode().Perm())
+	}
+	if lstatInfo.Size() > maxDaemonPIDFileBytes {
+		return nil, fmt.Errorf("refusing oversized daemon pid file %s (%d bytes)", pidFile, lstatInfo.Size())
+	}
+
+	f, err := os.Open(pidFile)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	fstatInfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(lstatInfo, fstatInfo) || !fstatInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing modified or non-regular daemon pid file %s", pidFile)
+	}
+	if runtime.GOOS != "windows" && fstatInfo.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("refusing daemon pid file %s with insecure permissions %04o", pidFile, fstatInfo.Mode().Perm())
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxDaemonPIDFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxDaemonPIDFileBytes {
+		return nil, fmt.Errorf("refusing oversized daemon pid file %s (>%d bytes)", pidFile, maxDaemonPIDFileBytes)
+	}
+
+	var st daemonState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil, fmt.Errorf("parse pid file %s: %w", pidFile, err)
+	}
+	if !isLoopbackControlAddr(st.ControlAddr) {
+		return nil, fmt.Errorf("refusing non-loopback control_addr %q in %s", st.ControlAddr, pidFile)
+	}
+	if strings.TrimSpace(st.ControlToken) == "" {
+		return nil, fmt.Errorf("pid file %s missing control_token", pidFile)
+	}
+	return &st, nil
+}
+
 func removeDaemonStateIfOwned(pidFile string, pid int) {
 	if strings.TrimSpace(pidFile) == "" {
 		return
@@ -130,10 +285,19 @@ func removeDaemonStateIfOwned(pidFile string, pid int) {
 // so `go-share stop` / `restart` / `tray` can trigger clean graceful shutdown (WAL + mDNS + SSE drain)
 // across Windows, Linux, and macOS.
 func startLoopbackControlServer(onShutdown func()) (addr, token string, closeFn func(), err error) {
-	return startLoopbackControlServerWithStatus(onShutdown, nil)
+	return startLoopbackControlServerWithCallbacks(loopbackControlCallbacks{
+		OnShutdown: onShutdown,
+	})
 }
 
 func startLoopbackControlServerWithStatus(onShutdown func(), updateStatusFn func() any) (addr, token string, closeFn func(), err error) {
+	return startLoopbackControlServerWithCallbacks(loopbackControlCallbacks{
+		OnShutdown:   onShutdown,
+		UpdateStatus: updateStatusFn,
+	})
+}
+
+func startLoopbackControlServerWithCallbacks(cb loopbackControlCallbacks) (addr, token string, closeFn func(), err error) {
 	var rawTok [32]byte
 	if _, err := io.ReadFull(rand.Reader, rawTok[:]); err != nil {
 		return "", "", nil, fmt.Errorf("generate loopback control token: %w", err)
@@ -170,17 +334,67 @@ func startLoopbackControlServerWithStatus(onShutdown func(), updateStatusFn func
 		if !checkAuth(w, r) {
 			return
 		}
-		if updateStatusFn == nil {
+		if cb.UpdateStatus == nil {
 			http.NotFound(w, r)
 			return
 		}
-		st := updateStatusFn()
+		st := cb.UpdateStatus()
 		if st == nil {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(st)
+	})
+	mux.HandleFunc("/cli-session", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !checkAuth(w, r) {
+			return
+		}
+		if cb.IssueCLISession == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(cliLocalSessionError{
+				Code:  "cli_local_auth_disabled",
+				Error: "local CLI auto-auth is disabled (CLI_LOCAL_AUTH=false)",
+			})
+			return
+		}
+		res, status, err := cb.IssueCLISession(r.Context())
+		if err != nil {
+			if status < 400 || status > 599 {
+				status = http.StatusInternalServerError
+			}
+			payload := cliLocalSessionError{Error: err.Error()}
+			var apiErr *controlAPIError
+			if errors.As(err, &apiErr) {
+				payload.Code = apiErr.Code
+				payload.Error = apiErr.Message
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(payload)
+			return
+		}
+		if res == nil || strings.TrimSpace(res.AccessToken) == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(cliLocalSessionError{
+				Error: "failed to issue CLI session token",
+			})
+			return
+		}
+		if status <= 0 {
+			status = http.StatusOK
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(res)
 	})
 	mux.HandleFunc("/shutdown", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -197,8 +411,8 @@ func startLoopbackControlServerWithStatus(onShutdown func(), updateStatusFn func
 			f.Flush()
 		}
 		stopOnce.Do(func() {
-			if onShutdown != nil {
-				go onShutdown()
+			if cb.OnShutdown != nil {
+				go cb.OnShutdown()
 			}
 		})
 	})
@@ -295,6 +509,54 @@ func resolveDaemonPaths(configPath string) (cfgFile string, cfg config.Config, h
 		return "", loaded, true, loaded.ResolvedPIDFile(), loaded.ResolvedLogFile()
 	}
 	return cfgFile, config.Config{}, false, filepath.Join(".", "data", "state", "go-share.pid"), filepath.Join(".", "data", "logs", "server.log")
+}
+
+// resolvePIDFileForLocalAuth locates go-share.pid for local CLI auto-auth.
+// When an explicit configPath is supplied, it reads DB_LOCAL_DIR directly from that file
+// without mutating process env (and without being shadowed by a default user config loaded
+// earlier for TLS CA discovery).
+func resolvePIDFileForLocalAuth(configPath string) string {
+	explicit := strings.TrimSpace(configPath)
+	if explicit != "" {
+		if dir, ok := readEnvValueFromFile(explicit, "DB_LOCAL_DIR"); ok && dir != "" {
+			return filepath.Join(dir, "go-share.pid")
+		}
+	}
+	_, _, _, pidFile, _ := resolveDaemonPaths(explicit)
+	return pidFile
+}
+
+func readEnvValueFromFile(path, wantKey string) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(io.LimitReader(f, 64<<10))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "export ") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		}
+		idx := strings.IndexByte(line, '=')
+		if idx <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:idx])
+		if key != wantKey {
+			continue
+		}
+		val := strings.TrimSpace(line[idx+1:])
+		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+			val = val[1 : len(val)-1]
+		}
+		return strings.TrimSpace(val), true
+	}
+	return "", false
 }
 
 func buildDetachedServeArgs(cfgFile, dataDir string, autoInit, autoInitExplicit, insecureHTTP bool, logFile string) []string {

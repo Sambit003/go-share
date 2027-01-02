@@ -11,7 +11,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -30,6 +33,13 @@ const (
 	cliRefreshCookieChunkSize = 3000
 	cliRefreshCookieMaxChunks = 8
 	cliTokenExpiryLeeway      = 30 * time.Second
+)
+
+var (
+	errLocalSetupRequired   = errors.New("no account created yet")
+	errLocalAuthNotLoopback = errors.New("target server URL is not loopback")
+	errLocalAuthPortMismatch = errors.New("target server port does not match running local daemon")
+	errLocalAuthDisabled    = errors.New("local CLI auto-auth is disabled")
 )
 
 // runLogin authenticates with a Go-Share server and persists credentials to credentials.json (0600).
@@ -303,17 +313,133 @@ func runLogoutWithUI(args []string, ui, errUI *termui.Renderer) error {
 	return nil
 }
 
+// isLoopbackServerURL returns true iff raw is an http(s) URL whose host is strictly
+// loopback (127.0.0.1, localhost, or ::1).
+func isLoopbackServerURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
+}
+
+// tryLocalDaemonCLISession requests a short-lived access token from the local daemon's
+// 0600 loopback control socket (POST /cli-session) when serverURL targets the same local
+// loopback host and listening port as the running daemon.
+func tryLocalDaemonCLISession(ctx context.Context, serverURL, configPath string) (string, error) {
+	if !isLoopbackServerURL(serverURL) {
+		return "", errLocalAuthNotLoopback
+	}
+	targetPort, ok := extractEffectiveURLPort(serverURL)
+	if !ok {
+		return "", errLocalAuthPortMismatch
+	}
+	pidFile := resolvePIDFileForLocalAuth(configPath)
+	st, err := readDaemonStateSecure(pidFile)
+	if err != nil {
+		return "", err
+	}
+	daemonPort, ok := daemonStateListenPort(st)
+	if !ok || daemonPort != targetPort {
+		return "", errLocalAuthPortMismatch
+	}
+
+	ctrlHost, ctrlPort, err := net.SplitHostPort(strings.TrimSpace(st.ControlAddr))
+	if err != nil {
+		return "", fmt.Errorf("invalid control_addr %q: %w", st.ControlAddr, err)
+	}
+	ctrlIP, err := netip.ParseAddr(ctrlHost)
+	if err != nil || !ctrlIP.Unmap().IsLoopback() {
+		return "", fmt.Errorf("non-loopback control_addr %q", st.ControlAddr)
+	}
+	endpoint := fmt.Sprintf("http://%s/cli-session", net.JoinHostPort(ctrlIP.Unmap().String(), ctrlPort))
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{Proxy: nil},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set(controlTokenHeader, st.ControlToken)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return "", err
+	}
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var parsed cliLocalSessionResponse
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return "", fmt.Errorf("decode cli-session response: %w", err)
+		}
+		tok := strings.TrimSpace(parsed.AccessToken)
+		if tok == "" {
+			return "", errors.New("cli-session response missing access_token")
+		}
+		return tok, nil
+	case http.StatusConflict:
+		var apiErr cliLocalSessionError
+		_ = json.Unmarshal(body, &apiErr)
+		if apiErr.Code == "" || apiErr.Code == "setup_required" {
+			return "", errLocalSetupRequired
+		}
+		return "", fmt.Errorf("local daemon cli-session conflict (%s): %s", apiErr.Code, apiErr.Error)
+	case http.StatusForbidden:
+		return "", errLocalAuthDisabled
+	default:
+		return "", fmt.Errorf("local daemon cli-session returned HTTP %d", resp.StatusCode)
+	}
+}
+
 // resolveCLIToken resolves a bearer access token for CLI commands with the following precedence:
 //  1. Explicit flagToken or GOSHARE_TOKEN env var
 //  2. Explicit flagEmail + flagPassword (via POST /api/v1/auth/login)
 //  3. Saved credentials in credentials.json for serverURL, transparently refreshing expired tokens
 //     via POST /api/v1/auth/refresh (with refresh cookie) and persisting rotated tokens.
+//  4. Zero-prompt local-owner session via the local daemon's 0600 loopback control server
+//     (POST /cli-session) when serverURL targets the local daemon's loopback address & port.
 func resolveCLIToken(client *http.Client, serverURL, flagToken, flagEmail, flagPassword string) (string, error) {
 	access, _, err := resolveCLITokenPair(context.Background(), client, serverURL, flagToken, flagEmail, flagPassword)
 	return access, err
 }
 
 func resolveCLITokenPair(ctx context.Context, client *http.Client, serverURL, flagToken, flagEmail, flagPassword string) (string, string, error) {
+	return resolveCLITokenPairForConfig(ctx, client, serverURL, flagToken, flagEmail, flagPassword, "")
+}
+
+func resolveCLITokenPairForConfig(ctx context.Context, client *http.Client, serverURL, flagToken, flagEmail, flagPassword, configPath string) (string, string, error) {
 	if tok := strings.TrimSpace(flagToken); tok != "" {
 		return tok, "", nil
 	}
@@ -321,11 +447,10 @@ func resolveCLITokenPair(ctx context.Context, client *http.Client, serverURL, fl
 		return tok, "", nil
 	}
 
-	if client == nil {
-		client = newLANHTTPClientForServer(20*time.Second, serverURL)
-	}
-
 	if strings.TrimSpace(flagEmail) != "" && flagPassword != "" {
+		if client == nil {
+			client = newLANHTTPClientForServer(20*time.Second, serverURL)
+		}
 		entry, err := performCLILogin(ctx, client, serverURL, strings.TrimSpace(flagEmail), flagPassword)
 		if err != nil {
 			return "", "", err
@@ -339,7 +464,15 @@ func resolveCLITokenPair(ctx context.Context, client *http.Client, serverURL, fl
 	}
 	entry, ok := store.Get(serverURL)
 	if !ok {
-		return "", "", fmt.Errorf("authentication required for %s\nhint: run `go-share login --url %s`, or provide --token (GOSHARE_TOKEN) or --email and --password", serverURL, serverURL)
+		if localTok, localErr := tryLocalDaemonCLISession(ctx, serverURL, configPath); localErr == nil && localTok != "" {
+			return localTok, "", nil
+		} else if errors.Is(localErr, errLocalSetupRequired) {
+			return "", "", errors.New("no account created yet — open Go-Share in your browser or run 'go-share setup' first")
+		}
+		if isLoopbackServerURL(serverURL) {
+			return "", "", fmt.Errorf("authentication required for %s\nhint: run 'go-share login' (or start Go-Share with 'go-share start'), or provide --token (GOSHARE_TOKEN)", serverURL)
+		}
+		return "", "", fmt.Errorf("authentication required for %s\nhint: run 'go-share login --url %s', or provide --token (GOSHARE_TOKEN) or --email and --password", serverURL, serverURL)
 	}
 
 	now := time.Now().UTC()
@@ -351,6 +484,9 @@ func resolveCLITokenPair(ctx context.Context, client *http.Client, serverURL, fl
 		return "", "", fmt.Errorf("saved session for %s has expired and has no refresh token\nhint: run `go-share login --url %s` to re-authenticate", entry.ServerURL, entry.ServerURL)
 	}
 
+	if client == nil {
+		client = newLANHTTPClientForServer(20*time.Second, serverURL)
+	}
 	refreshed, err := performCLIRefresh(ctx, client, entry.ServerURL, entry.RefreshToken)
 	if err != nil {
 		return "", "", fmt.Errorf("refresh saved session for %s: %w\nhint: run `go-share login --url %s` to re-authenticate", entry.ServerURL, err, entry.ServerURL)

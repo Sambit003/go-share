@@ -556,3 +556,41 @@ func TestAutoUpdateConfigDefaultsAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestCLILocalAuthConfigDefaultsAndParsing(t *testing.T) {
+	for _, k := range []string{"APP_ENV", "JWT_ALG", "JWT_SECRET", "CLI_LOCAL_AUTH"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+
+	cfgDefault, err := Load()
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if !cfgDefault.CLILocalAuth {
+		t.Fatal("expected CLI_LOCAL_AUTH to default to true")
+	}
+
+	t.Setenv("CLI_LOCAL_AUTH", "false")
+	cfgOff, err := Load()
+	if err != nil {
+		t.Fatalf("Load CLI_LOCAL_AUTH=false: %v", err)
+	}
+	if cfgOff.CLILocalAuth {
+		t.Fatal("expected CLI_LOCAL_AUTH=false to disable local CLI auth")
+	}
+
+	t.Setenv("CLI_LOCAL_AUTH", "true")
+	cfgOn, err := Load()
+	if err != nil {
+		t.Fatalf("Load CLI_LOCAL_AUTH=true: %v", err)
+	}
+	if !cfgOn.CLILocalAuth {
+		t.Fatal("expected CLI_LOCAL_AUTH=true to enable local CLI auth")
+	}
+
+	t.Setenv("CLI_LOCAL_AUTH", "not-a-bool")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected invalid CLI_LOCAL_AUTH value to fail Load")
+	}
+}

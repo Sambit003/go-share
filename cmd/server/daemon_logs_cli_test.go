@@ -77,6 +77,7 @@ func TestDaemonPIDStateWriteReadAndOwnershipGuard(t *testing.T) {
 		Version:      "v0.2.4",
 		StartedAt:    time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC),
 		URL:          "https://192.168.0.129:8443",
+		ListenPort:   8443,
 		LogFile:      "/tmp/server.log",
 		ControlAddr:  "127.0.0.1:54321",
 		ControlToken: "abcdef",
@@ -88,8 +89,15 @@ func TestDaemonPIDStateWriteReadAndOwnershipGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("readDaemonState: %v", err)
 	}
-	if got.PID != want.PID || got.ControlToken != want.ControlToken || got.LogFile != want.LogFile {
+	if got.PID != want.PID || got.ControlToken != want.ControlToken || got.LogFile != want.LogFile || got.ListenPort != want.ListenPort {
 		t.Fatalf("unexpected daemonState: %+v", got)
+	}
+	gotSec, err := readDaemonStateSecure(pidFile)
+	if err != nil {
+		t.Fatalf("readDaemonStateSecure: %v", err)
+	}
+	if gotSec.ListenPort != 8443 || gotSec.ControlAddr != want.ControlAddr {
+		t.Fatalf("unexpected secure daemonState: %+v", gotSec)
 	}
 
 	// Another PID must not remove the file.

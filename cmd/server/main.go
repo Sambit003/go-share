@@ -2057,13 +2057,22 @@ func runServe(args []string, out, errOut io.Writer) error {
 	}
 
 	// Start loopback-only authenticated control listener so `go-share stop` / `restart`
-	// can trigger graceful shutdown on Windows, Linux, and macOS.
+	// can trigger graceful shutdown on Windows, Linux, and macOS, and local CLI commands
+	// can obtain a short-lived access token when CLI_LOCAL_AUTH=true.
 	pidFile := livePIDFile
-	ctrlAddr, ctrlToken, closeCtrl, ctrlErr := startLoopbackControlServerWithStatus(cancelRun, func() any {
-		if updateOrch == nil {
-			return nil
-		}
-		return updateOrch.Status()
+	var issueCLISessionFn func(context.Context) (*cliLocalSessionResponse, int, error)
+	if cfg.CLILocalAuth {
+		issueCLISessionFn = newCLILocalSessionIssuer(userRepo, tokens, auditLog)
+	}
+	ctrlAddr, ctrlToken, closeCtrl, ctrlErr := startLoopbackControlServerWithCallbacks(loopbackControlCallbacks{
+		OnShutdown: cancelRun,
+		UpdateStatus: func() any {
+			if updateOrch == nil {
+				return nil
+			}
+			return updateOrch.Status()
+		},
+		IssueCLISession: issueCLISessionFn,
 	})
 	if ctrlErr != nil {
 		logger.Warn("loopback daemon control listener unavailable", "error", ctrlErr)
@@ -2078,12 +2087,19 @@ func runServe(args []string, out, errOut io.Writer) error {
 	if len(reachableURLs) > 0 {
 		primaryURL = reachableURLs[0]
 	}
+	listenPort := 0
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+		listenPort = tcpAddr.Port
+	} else if p, ok := parsePortUint16(listenAddr); ok {
+		listenPort = int(p)
+	}
 	if err := writeDaemonState(pidFile, daemonState{
 		PID:          os.Getpid(),
 		Version:      buildinfo.Version,
 		StartedAt:    time.Now().UTC(),
 		ConfigPath:   cfgFile,
 		URL:          primaryURL,
+		ListenPort:   listenPort,
 		LogFile:      effectiveLogFile,
 		ControlAddr:  ctrlAddr,
 		ControlToken: ctrlToken,
@@ -2265,6 +2281,7 @@ var goShareSpecificEnvKeys = map[string]struct{}{
 	"PREFERRED_INTERFACE":     {},
 	"STARTUP_QR":         {},
 	"CLIPBOARD_SYNC":     {},
+	"CLI_LOCAL_AUTH":     {},
 	"STORAGE_BASE_PATH":  {},
 	"AUDIT_LOG_PATH":     {},
 	"UPLOAD_SESSION_TTL": {},
@@ -2686,5 +2703,58 @@ func selectPrimaryClipboardAdmin(users []domain.User, preferredOwnerID string) (
 		}
 	}
 	return chosen, hasChosen
+}
+
+// newCLILocalSessionIssuer builds the loopback control server callback for POST /cli-session.
+// It selects the earliest active administrator (deterministic tie-break by ID), mints a
+// short-lived access token ONLY (no refresh token, no sudo claim), and records an audit event.
+func newCLILocalSessionIssuer(
+	userRepo repository.UserRepository,
+	tokens *auth.TokenManager,
+	auditLog *audit.Logger,
+) func(context.Context) (*cliLocalSessionResponse, int, error) {
+	return func(ctx context.Context) (*cliLocalSessionResponse, int, error) {
+		if userRepo == nil || tokens == nil {
+			return nil, http.StatusServiceUnavailable, &controlAPIError{
+				Code:    "unavailable",
+				Message: "authentication service unavailable",
+			}
+		}
+		users, err := userRepo.ListAll(ctx)
+		if err != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("list users: %w", err)
+		}
+		admin, ok := selectPrimaryClipboardAdmin(users, "")
+		if !ok {
+			return nil, http.StatusConflict, &controlAPIError{
+				Code:    "setup_required",
+				Message: "no account created yet",
+			}
+		}
+		// Mint a short-lived access token ONLY (never return or persist a refresh token; never a sudo token).
+		pair, err := tokens.IssuePair(admin.ID, admin.Email, admin.Role)
+		if err != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("issue access token: %w", err)
+		}
+		pair.RefreshToken = ""
+		if auditLog != nil {
+			_, _ = auditLog.Record(audit.RecordInput{
+				ActorID:  admin.ID,
+				Action:   "auth.cli_local_session",
+				TargetID: admin.ID,
+				RemoteIP: "127.0.0.1",
+				Detail:   admin.Email,
+			})
+		}
+		return &cliLocalSessionResponse{
+			AccessToken: pair.AccessToken,
+			ExpiresIn:   pair.ExpiresIn,
+			User: cliLocalSessionUser{
+				ID:    admin.ID,
+				Email: admin.Email,
+				Role:  admin.Role,
+			},
+		}, http.StatusOK, nil
+	}
 }
 

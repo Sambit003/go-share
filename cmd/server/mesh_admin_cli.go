@@ -103,13 +103,12 @@ func resolveMeshAdminClient(ctx context.Context, f meshAdminFlags) (*http.Client
 		return nil, "", "", errors.New("could not determine server URL; pass --url or --config")
 	}
 	client := newLANHTTPClientForServer(20*time.Second, baseURL)
-	token, err := resolveAuthToken(ctx, client, baseURL, meshCLIOptions{
-		token:    f.token,
-		email:    f.email,
-		password: f.password,
-	})
+	token, _, err := resolveCLITokenPairForConfig(ctx, client, baseURL, f.token, f.email, f.password, f.configPath)
 	if err != nil {
 		return nil, "", "", err
+	}
+	if client != nil && baseURL != "" && strings.TrimSpace(token) != "" {
+		_ = refreshCLIPeerDirectory(ctx, client, baseURL, token)
 	}
 	return client, baseURL, token, nil
 }

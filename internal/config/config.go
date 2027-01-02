@@ -133,6 +133,7 @@ type Config struct {
 	JWTAccessTTL   time.Duration
 	JWTRefreshTTL  time.Duration
 	SigningKeyPath string
+	CLILocalAuth   bool
 
 	StorageMasterKey []byte
 	PQCProfile       crypto.SecurityProfile
@@ -337,6 +338,9 @@ func Load(envFiles ...string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.JWTRefreshTTL, err = getEnvDuration("JWT_REFRESH_TTL", 7*24*time.Hour); err != nil {
+		return Config{}, err
+	}
+	if cfg.CLILocalAuth, err = getEnvBool("CLI_LOCAL_AUTH", true); err != nil {
 		return Config{}, err
 	}
 	if cfg.DBMaxOpenConns, err = getEnvInt("DB_MAX_OPEN_CONNS", 25); err != nil {
