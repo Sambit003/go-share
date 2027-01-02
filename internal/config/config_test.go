@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestLoadFromEnvFileAndOverrides(t *testing.T) {
@@ -398,5 +399,198 @@ func TestWANTSNetAndGuestFunnelConfig(t *testing.T) {
 	t.Setenv("FUNNEL_RATE_LIMIT_RPS", "-1")
 	if _, err := Load(); err == nil {
 		t.Fatal("expected negative FUNNEL_RATE_LIMIT_RPS to fail validation")
+	}
+}
+
+func TestCORSDefaultSameOriginAndExplicitOverride(t *testing.T) {
+	for _, k := range []string{"APP_ENV", "JWT_ALG", "JWT_SECRET", "CORS_ALLOWED_ORIGINS"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+
+	// F-01: Default CORS_ALLOWED_ORIGINS must be empty (same-origin only), never "*".
+	cfgDefault, err := Load()
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if len(cfgDefault.CORSAllowedOrigins) != 0 {
+		t.Fatalf("SECURITY FAILURE (F-01): expected empty default CORSAllowedOrigins, got %v", cfgDefault.CORSAllowedOrigins)
+	}
+
+	// Explicit env configuration continues to work cleanly.
+	t.Setenv("CORS_ALLOWED_ORIGINS", "http://localhost:3000, https://portal.home.arpa")
+	cfgExplicit, err := Load()
+	if err != nil {
+		t.Fatalf("Load explicit CORS_ALLOWED_ORIGINS: %v", err)
+	}
+	if len(cfgExplicit.CORSAllowedOrigins) != 2 ||
+		cfgExplicit.CORSAllowedOrigins[0] != "http://localhost:3000" ||
+		cfgExplicit.CORSAllowedOrigins[1] != "https://portal.home.arpa" {
+		t.Fatalf("unexpected explicit CORSAllowedOrigins: %v", cfgExplicit.CORSAllowedOrigins)
+	}
+}
+
+func TestClipboardSyncDefaultsOnAndTracksExplicitEnv(t *testing.T) {
+	for _, k := range []string{"APP_ENV", "JWT_ALG", "JWT_SECRET", "CLIPBOARD_SYNC"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+
+	cfgDefault, err := Load()
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if !cfgDefault.ClipboardSync || cfgDefault.ClipboardSyncExplicit {
+		t.Fatalf("expected ClipboardSync=true ClipboardSyncExplicit=false by default, got sync=%v explicit=%v", cfgDefault.ClipboardSync, cfgDefault.ClipboardSyncExplicit)
+	}
+
+	t.Setenv("CLIPBOARD_SYNC", "false")
+	cfgOff, err := Load()
+	if err != nil {
+		t.Fatalf("Load CLIPBOARD_SYNC=false: %v", err)
+	}
+	if cfgOff.ClipboardSync || !cfgOff.ClipboardSyncExplicit {
+		t.Fatalf("expected ClipboardSync=false ClipboardSyncExplicit=true, got sync=%v explicit=%v", cfgOff.ClipboardSync, cfgOff.ClipboardSyncExplicit)
+	}
+
+	t.Setenv("CLIPBOARD_SYNC", "true")
+	cfgOn, err := Load()
+	if err != nil {
+		t.Fatalf("Load CLIPBOARD_SYNC=true: %v", err)
+	}
+	if !cfgOn.ClipboardSync || !cfgOn.ClipboardSyncExplicit {
+		t.Fatalf("expected ClipboardSync=true ClipboardSyncExplicit=true, got sync=%v explicit=%v", cfgOn.ClipboardSync, cfgOn.ClipboardSyncExplicit)
+	}
+}
+
+func TestAutoUpdateConfigDefaultsAndValidation(t *testing.T) {
+	for _, k := range []string{
+		"APP_ENV", "JWT_ALG", "JWT_SECRET",
+		"AUTO_UPDATE_MODE", "AUTO_UPDATE_INTERVAL", "AUTO_UPDATE_REPO",
+		"AUTO_UPDATE_PUBKEY", "GOSHARE_UPDATE_PUBKEY",
+		"AUTO_UPDATE_ALLOW_MESH", "AUTO_UPDATE_ALLOW_UNPINNED_RELAY",
+	} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+
+	// Pure-LAN safe defaults: mode=off, interval=6h, repo=Sambit003/go-share, allowMesh=true, allowUnpinnedRelay=false.
+	cfgDef, err := Load()
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if cfgDef.AutoUpdateMode != AutoUpdateModeOff {
+		t.Fatalf("expected default AUTO_UPDATE_MODE=off, got %q", cfgDef.AutoUpdateMode)
+	}
+	if cfgDef.AutoUpdateInterval != 6*time.Hour {
+		t.Fatalf("expected default AUTO_UPDATE_INTERVAL=6h, got %s", cfgDef.AutoUpdateInterval)
+	}
+	if cfgDef.AutoUpdateRepo != DefaultAutoUpdateRepo {
+		t.Fatalf("expected default AUTO_UPDATE_REPO=%q, got %q", DefaultAutoUpdateRepo, cfgDef.AutoUpdateRepo)
+	}
+	if cfgDef.AutoUpdatePubKey != "" {
+		t.Fatalf("expected empty default AUTO_UPDATE_PUBKEY, got %q", cfgDef.AutoUpdatePubKey)
+	}
+	if !cfgDef.AutoUpdateAllowMesh {
+		t.Fatal("expected default AUTO_UPDATE_ALLOW_MESH=true")
+	}
+	if cfgDef.AutoUpdateAllowUnpinnedRelay {
+		t.Fatal("expected default AUTO_UPDATE_ALLOW_UNPINNED_RELAY=false")
+	}
+
+	// Fallback to GOSHARE_UPDATE_PUBKEY when AUTO_UPDATE_PUBKEY is unset, and override when set.
+	t.Setenv("GOSHARE_UPDATE_PUBKEY", "/etc/go-share/release.pub")
+	cfgFallback, err := Load()
+	if err != nil {
+		t.Fatalf("Load GOSHARE_UPDATE_PUBKEY fallback: %v", err)
+	}
+	if cfgFallback.AutoUpdatePubKey != "/etc/go-share/release.pub" {
+		t.Fatalf("expected fallback pubkey, got %q", cfgFallback.AutoUpdatePubKey)
+	}
+	t.Setenv("AUTO_UPDATE_PUBKEY", "https://github.com/Sambit003/go-share/release.pub")
+	cfgOverride, err := Load()
+	if err != nil {
+		t.Fatalf("Load AUTO_UPDATE_PUBKEY override: %v", err)
+	}
+	if cfgOverride.AutoUpdatePubKey != "https://github.com/Sambit003/go-share/release.pub" {
+		t.Fatalf("expected AUTO_UPDATE_PUBKEY override, got %q", cfgOverride.AutoUpdatePubKey)
+	}
+
+	// Valid custom settings
+	for _, mode := range []string{"off", "check", "apply", "mesh"} {
+		t.Setenv("AUTO_UPDATE_MODE", mode)
+		t.Setenv("AUTO_UPDATE_INTERVAL", "15m")
+		t.Setenv("AUTO_UPDATE_REPO", "MyOrg-1/go_share.fork")
+		t.Setenv("AUTO_UPDATE_ALLOW_MESH", "false")
+		t.Setenv("AUTO_UPDATE_ALLOW_UNPINNED_RELAY", "true")
+		c, err := Load()
+		if err != nil {
+			t.Fatalf("Load valid mode=%s: %v", mode, err)
+		}
+		if c.AutoUpdateMode != mode || c.AutoUpdateInterval != 15*time.Minute || c.AutoUpdateAllowMesh || !c.AutoUpdateAllowUnpinnedRelay {
+			t.Fatalf("unexpected custom auto-update config: %+v", c)
+		}
+	}
+
+	// Invalid mode rejected
+	t.Setenv("AUTO_UPDATE_MODE", "auto")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected invalid AUTO_UPDATE_MODE=auto to fail")
+	}
+	t.Setenv("AUTO_UPDATE_MODE", "check")
+
+	// Interval < 15m or zero or invalid rejected
+	for _, badInt := range []string{"5m", "14m59s", "0s", "-1h", "notaduration"} {
+		t.Setenv("AUTO_UPDATE_INTERVAL", badInt)
+		if _, err := Load(); err == nil {
+			t.Fatalf("expected AUTO_UPDATE_INTERVAL=%q to fail validation", badInt)
+		}
+	}
+	t.Setenv("AUTO_UPDATE_INTERVAL", "30m")
+
+	// Invalid repo format rejected
+	for _, badRepo := range []string{"onlyowner", "a/b/c", "../evil", "owner/..", "https://github.com/a/b", "owner/repo?x=1", "/repo", "owner/"} {
+		t.Setenv("AUTO_UPDATE_REPO", badRepo)
+		if _, err := Load(); err == nil {
+			t.Fatalf("expected invalid AUTO_UPDATE_REPO=%q to fail validation", badRepo)
+		}
+	}
+}
+
+func TestCLILocalAuthConfigDefaultsAndParsing(t *testing.T) {
+	for _, k := range []string{"APP_ENV", "JWT_ALG", "JWT_SECRET", "CLI_LOCAL_AUTH"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+
+	cfgDefault, err := Load()
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if !cfgDefault.CLILocalAuth {
+		t.Fatal("expected CLI_LOCAL_AUTH to default to true")
+	}
+
+	t.Setenv("CLI_LOCAL_AUTH", "false")
+	cfgOff, err := Load()
+	if err != nil {
+		t.Fatalf("Load CLI_LOCAL_AUTH=false: %v", err)
+	}
+	if cfgOff.CLILocalAuth {
+		t.Fatal("expected CLI_LOCAL_AUTH=false to disable local CLI auth")
+	}
+
+	t.Setenv("CLI_LOCAL_AUTH", "true")
+	cfgOn, err := Load()
+	if err != nil {
+		t.Fatalf("Load CLI_LOCAL_AUTH=true: %v", err)
+	}
+	if !cfgOn.CLILocalAuth {
+		t.Fatal("expected CLI_LOCAL_AUTH=true to enable local CLI auth")
+	}
+
+	t.Setenv("CLI_LOCAL_AUTH", "not-a-bool")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected invalid CLI_LOCAL_AUTH value to fail Load")
 	}
 }

@@ -67,7 +67,15 @@ func NewTransferQueue(
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			q.WakeForPeer(ctx, info.NodeID, info.URLs...)
+			q.WakeForPeer(ctx, info.NodeID)
+		})
+		registry.SetOnPeerCandidateURLs(func(nodeID string, urls []string) {
+			if nodeID == "" || len(urls) == 0 {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			q.WakeForPeer(ctx, nodeID, urls...)
 		})
 	}
 	if pairing != nil {
@@ -247,25 +255,43 @@ func (q *TransferQueue) EnqueueForReplicatePolicy(ctx context.Context, file doma
 	}
 }
 
-// WakeForPeer resets retry backoff for pending transfers targeting nodeID (and updates
-// peer URLs if a reconnecting mDNS announcement reported a new LAN IP/port) and wakes the worker.
+// WakeForPeer resets retry backoff for pending transfers targeting nodeID and wakes the worker.
+// Candidate newURLs (e.g. from an mDNS DHCP reconnect announcement) are NEVER persisted or prepended
+// to TrustedPeer.BaseURLs unless they disallow TLS downgrade AND pass a signed ML-DSA-87 VerifyPeerEndpoint check.
 func (q *TransferQueue) WakeForPeer(ctx context.Context, nodeID string, newURLs ...string) {
 	if q.repo == nil || strings.TrimSpace(nodeID) == "" {
 		return
 	}
-	// If this is a paired peer with fresh reachable URLs, persist the updated URLs so retries connect immediately.
 	if q.pairing != nil && q.pairing.Peers() != nil && len(newURLs) > 0 {
 		if peer, err := q.pairing.Peers().GetByNodeID(ctx, nodeID); err == nil {
+			allowLoop := q.pairing.allowLoopback()
+			reqHTTPS := peerRequiresHTTPS(*peer)
 			changed := false
-			for _, u := range newURLs {
-				u = strings.TrimSpace(u)
-				if u != "" && !slices.Contains(peer.BaseURLs, u) {
-					peer.BaseURLs = append([]string{u}, peer.BaseURLs...)
-					changed = true
+			for _, raw := range newURLs {
+				u := strings.TrimRight(strings.TrimSpace(raw), "/")
+				if u == "" || containsURLFold(peer.BaseURLs, u) {
+					continue
 				}
+				if !isSafePeerBaseURLWithLoopback(u, allowLoop) {
+					continue
+				}
+				if reqHTTPS && !strings.HasPrefix(strings.ToLower(u), "https://") {
+					continue
+				}
+				if err := q.pairing.VerifyPeerEndpoint(ctx, *peer, u); err != nil {
+					if q.logger != nil {
+						q.logger.Warn("rejected unverified candidate peer URL", "node_id", nodeID, "url", u, "error", err)
+					}
+					continue
+				}
+				peer.BaseURLs = prependUniqueURL(u, peer.BaseURLs)
+				changed = true
 			}
 			if changed {
 				_ = q.pairing.Peers().Upsert(ctx, peer)
+				if q.registry != nil {
+					q.registry.MarkTrustedPeer(*peer)
+				}
 			}
 		}
 	}

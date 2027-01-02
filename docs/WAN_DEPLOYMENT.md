@@ -17,7 +17,7 @@ Go-Share enforces strict network, build-dependency, and PKI boundaries out of th
 | **`--quick` Compatibility** | Allowed (LAN-only) | **Blocked (fail-fast)** | **Blocked (fail-fast)** | **Blocked (fail-fast)** |
 
 > **Immutable Invariants:**
-> 1. `WAN_MODE` always defaults to `"off"` (zero outbound coordination sockets).
+> 1. `WAN_MODE` always defaults to `"off"` and `AUTO_UPDATE_MODE` defaults to `"off"` (zero outbound coordination or update-check sockets on pure-LAN nodes).
 > 2. Default `go.mod` and `go-share` binaries remain **100% zero third-party dependencies** (`CGO_ENABLED=0`). `tailscale.com/tsnet` lives strictly behind `//go:build tsnet`.
 > 3. `--quick` fails fast if combined with ANY non-`"off"` WAN mode (`overlay`, `tsnet`, or `guest-funnel`).
 
@@ -273,3 +273,37 @@ If you first initialized Go-Share with the default `--wan=off`, its existing Roo
    ```
    Go-Share automatically backs up your previous PKI files into `<TLS_CERTS_DIR>/backup-<timestamp>/` (mode `0700`, private keys `0600`) before generating the new overlay-constrained Root CA, Sub-CA, and leaf certificate.
 2. Re-trust the new Root CA on your devices (`go-share trust-ca` on desktop, or scan `/trust` on mobile).
+
+---
+
+## 9. Orchestrated Rolling Auto-Update Across LAN & Overlay Meshes
+
+Go-Share's built-in updater preserves the zero-outbound-traffic guarantee under `--wan=off` (`AUTO_UPDATE_MODE=off` by default) while allowing an internet-connected or overlay-connected admin node to keep an entire paired mesh up to date with **1-by-1 LAN/overlay-relayed rolling waves**.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `AUTO_UPDATE_MODE` | `off` | `off` (zero outbound network traffic under `--wan=off`), `check` (notify only), `apply` (self-update), or `mesh` (1-by-1 rolling wave across paired peers) |
+| `AUTO_UPDATE_INTERVAL` | `6h` | Background release check interval when enabled (minimum `15m`) |
+| `AUTO_UPDATE_REPO` | `Sambit003/go-share` | GitHub release repository (`owner/repo`) |
+| `AUTO_UPDATE_PUBKEY` | *(empty)* | Optional path or HTTPS URL to pinned ML-DSA-87 release public key (falls back to `GOSHARE_UPDATE_PUBKEY`) |
+| `AUTO_UPDATE_ALLOW_MESH` | `true` | Allow this node to accept 1-by-1 relayed updates from paired mesh admins |
+| `AUTO_UPDATE_ALLOW_UNPINNED_RELAY` | `false` | Permit relayed archives without a pinned ML-DSA-87 key (`false` recommended for WAN/overlay fleets) |
+
+### Running & Managing Updates
+
+- **Web UI:** Open the **Software Updates** card (`/nodes#software-updates`) or the **Settings drawer** to configure mode/interval, trigger checks, or start a rollout (protected by Admin role + **`X-GoShare-Sudo`** password step-up confirmation).
+- **CLI:**
+  ```bash
+  go-share update --auto mesh --interval 6h --restart
+  go-share mesh update --dry-run
+  go-share mesh update --version v0.4.1 --peer home-nas
+  go-share mesh update --force
+  ```
+
+### Security & Rollback Guarantees
+
+- **Single-Fetch Relay:** The coordinator fetches and verifies release archives against **ML-DSA-87** (`SHA384SUMS.manifest.json`) or direct GitHub **SHA-384** (`SHA384SUMS.txt`), then streams them over ML-DSA-87 signed peer RPC (`/api/v1/mesh/update/apply`) — so LAN-only peers do not need outbound internet access.
+- **Unconditional Remote Anti-Downgrade & Staged Smoke Test:** Target peers unconditionally reject remote downgrade attempts, smoke-test the staged binary before swapping, and keep the previous executable at `.prev`.
+- **Circuit-Breaker Halt & Health-Verified Rollback:** Nodes update strictly one at a time. If a peer fails its post-restart health probe, it rolls back automatically to `.prev` and the coordinator halts the rollout immediately.
+
+> See the complete **[Go-Share v0.4.x PDF Guidebook](Go-Share-Guidebook-v0.4.x.pdf)** and **[Setup & Usage Guidebook](GUIDE.md)** for full CLI and REST API references.

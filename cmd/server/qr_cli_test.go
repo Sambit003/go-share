@@ -13,6 +13,8 @@ import (
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/qr"
+	"go-share/internal/termui"
+	"go-share/internal/tlsutil"
 )
 
 func TestDeriveTrustURLAndURLSelection(t *testing.T) {
@@ -27,6 +29,31 @@ func TestDeriveTrustURLAndURLSelection(t *testing.T) {
 	}
 	if got := deriveTrustURL("https://192.168.0.129:8443", ""); got != "" {
 		t.Fatalf("expected empty trust URL without redirect addr, got %q", got)
+	}
+
+	if got := deriveMDNSTrustURL("https://goshare-box.local:8443", "http://192.168.0.129:8080/trust"); got != "http://goshare-box.local:8080/trust" {
+		t.Fatalf("unexpected mDNS trust URL: %q", got)
+	}
+	if got := deriveMDNSTrustURL("https://goshare-box.local:8443", "http://192.168.0.129/trust"); got != "http://goshare-box.local/trust" {
+		t.Fatalf("unexpected port-80 mDNS trust URL: %q", got)
+	}
+	if got := deriveMDNSTrustURL("https://goshare-box.local.:8443", "http://192.168.0.129:28080/trust"); got != "http://goshare-box.local:28080/trust" {
+		t.Fatalf("unexpected custom-port mDNS trust URL: %q", got)
+	}
+	for _, bad := range []struct {
+		mdns  string
+		trust string
+	}{
+		{"https://evil.example.com:8443", "http://192.168.0.129:8080/trust"},
+		{"https://.local:8443", "http://192.168.0.129:8080/trust"},
+		{"https://user@goshare-box.local:8443", "http://192.168.0.129:8080/trust"},
+		{"https://goshare-box.local:8443", "https://192.168.0.129:8443/trust"},
+		{"", "http://192.168.0.129:8080/trust"},
+		{"https://goshare-box.local:8443", ""},
+	} {
+		if got := deriveMDNSTrustURL(bad.mdns, bad.trust); got != "" {
+			t.Fatalf("deriveMDNSTrustURL(%q, %q) = %q, want empty", bad.mdns, bad.trust, got)
+		}
 	}
 
 	details := nodeRuntimeDetails{
@@ -50,9 +77,14 @@ func TestDeriveTrustURLAndURLSelection(t *testing.T) {
 		t.Fatalf("expected Trust URL, got %q", details.TrustURL)
 	}
 
+	// Non-auto default prefers .local when mDNS is available, with --ip fallback to direct IP.
 	title, target, err := pickQRTargetURL(details, false, false)
+	if err != nil || title != "Go-Share LAN Portal" || target != "https://goshare-box.local:8443" {
+		t.Fatalf("default .local QR target mismatch: title=%q target=%q err=%v", title, target, err)
+	}
+	title, target, err = pickQRTargetURLWithMode(details, false, false, false, true)
 	if err != nil || title != "Go-Share LAN Portal" || target != "https://192.168.0.129:8443" {
-		t.Fatalf("default QR target mismatch: title=%q target=%q err=%v", title, target, err)
+		t.Fatalf("--ip QR target mismatch: title=%q target=%q err=%v", title, target, err)
 	}
 	title, target, err = pickQRTargetURL(details, true, false)
 	if err != nil || title != "Go-Share CA Trust Onboarding" || target != "http://192.168.0.129:8080/trust" {
@@ -122,6 +154,23 @@ func TestRunQRAndStatusWithQRFlag(t *testing.T) {
 	}
 	if !strings.Contains(asciiGot, "##") || !strings.Contains(asciiGot, "Go-Share LAN Portal (mDNS)") {
 		t.Fatalf("expected ASCII QR and mDNS title, got:\n%s", asciiGot)
+	}
+
+	// 2b. Test `go-share qr --url ... --ip --no-color` encodes direct IP fallback
+	out.Reset()
+	errOut.Reset()
+	if err := runQR([]string{"--url", ts.URL, "--ip", "--no-color"}, &out, &errOut); err != nil {
+		t.Fatalf("runQR --ip --no-color failed: %v", err)
+	}
+	ipGot := out.String()
+	if !strings.Contains(ipGot, "QR URL      https://192.168.0.129:8443") {
+		t.Fatalf("expected --ip to encode direct LAN IP in QR URL, got:\n%s", ipGot)
+	}
+	if !strings.Contains(ipGot, "Scan with your phone camera to connect") {
+		t.Fatalf("expected IP fallback subtitle on --ip card, got:\n%s", ipGot)
+	}
+	if err := runQR([]string{"--ip", "--mdns"}, &out, &errOut); err == nil {
+		t.Fatal("expected runQR to reject conflicting --ip and --mdns")
 	}
 
 	// 3. Test `go-share status --url ... --qr --style invert`
@@ -510,5 +559,142 @@ func TestRenderConnectionCardSanitizesRemoteMetadataPreservingBrandSGR(t *testin
 	}
 	if !strings.Contains(tsOut, "\x1b[1m") || !strings.Contains(tsOut, "https://login.tailscale.com/a/ abc") {
 		t.Fatalf("renderTSNetAuthQR missing sanitized URL or Brand Bold SGR:\n%q", tsOut)
+	}
+}
+
+func TestRenderConnectionCard80ColLongMDNSNoWrap(t *testing.T) {
+	t.Setenv("COLUMNS", "80")
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+
+	longMDNS := "https://goshare-abcdefghijklmnopqrs.local:28480"
+	details := nodeRuntimeDetails{
+		Info: &mesh.NodeInfo{
+			NodeID: "9f15c03fd942b9cb",
+			Name:   "sambit-workstation",
+		},
+		PortalURL: "https://192.168.0.129:28480",
+		MDNSURL:   longMDNS,
+		TrustURL:  "http://192.168.0.129:28080/trust",
+		TLSMode:   "auto",
+		WANMode:   "off",
+	}
+
+	var buf bytes.Buffer
+	mdnsTrust := deriveMDNSTrustURL(details.MDNSURL, details.TrustURL)
+	if err := renderConnectionCardWithVerbose(&buf, "Go-Share Smart Connect", mdnsTrust+"?next=portal", details, qr.TerminalCompact, true, false); err != nil {
+		t.Fatalf("renderConnectionCardWithVerbose: %v", err)
+	}
+	got := buf.String()
+	plain := termui.StripANSI(got)
+	if !strings.Contains(plain, longMDNS) {
+		t.Fatalf("expected long mDNS URL %q in rendered card:\n%s", longMDNS, plain)
+	}
+	if !strings.Contains(plain, "mDNS") {
+		t.Fatalf("expected aligned mDNS row in rendered card:\n%s", plain)
+	}
+	for _, line := range strings.Split(plain, "\n") {
+		if w := termui.VisibleWidth(line); w > 78 {
+			t.Fatalf("rendered 80-col TUI card line exceeds 78 visible cols (%d): %q", w, line)
+		}
+	}
+	if !strings.Contains(plain, "Scan with phone") || !strings.Contains(plain, "IP fallback: go-share qr --ip") {
+		t.Fatalf("expected Smart Connect .local IP fallback subtitle in rendered card:\n%s", plain)
+	}
+}
+
+func TestSmartConnectSubtitleAndRedirectMDNSWiring(t *testing.T) {
+	// 1. Default Smart Connect with mDNS encodes .local /trust?next=portal with IP fallback listed cleanly underneath.
+	t.Setenv("COLUMNS", "110")
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+
+	details := nodeRuntimeDetails{
+		PortalURL:    "https://192.168.0.129:8443",
+		MDNSURL:      "https://goshare-studio.local:8443",
+		TrustURL:     "http://192.168.0.129:8080/trust",
+		RedirectAddr: ":8080",
+		TLSMode:      "auto",
+	}
+	title, target, err := pickQRTargetURLWithOptions(details, false, false, false)
+	if err != nil || title != "Go-Share Smart Connect" || target != "http://goshare-studio.local:8080/trust?next=portal" {
+		t.Fatalf("expected Smart Connect .local /trust default, got title=%q target=%q err=%v", title, target, err)
+	}
+	var wide bytes.Buffer
+	if err := renderConnectionCardWithVerbose(&wide, title, target, details, qr.TerminalCompact, true, false); err != nil {
+		t.Fatalf("renderConnectionCardWithVerbose: %v", err)
+	}
+	widePlain := termui.StripANSI(wide.String())
+	if !strings.Contains(widePlain, "Scan with phone · IP fallback: go-share qr --ip") {
+		t.Fatalf("expected concise Smart Connect .local IP fallback subtitle:\n%s", widePlain)
+	}
+	for _, want := range []string{
+		"http://goshare-studio.local:8080/trust?next=portal",
+		"https://192.168.0.129:8443",
+		"http://192.168.0.129:8080/trust",
+	} {
+		if !strings.Contains(widePlain, want) {
+			t.Fatalf("Smart Connect card missing %q:\n%s", want, widePlain)
+		}
+	}
+	// Verify side-by-side layout stayed intact (QR blocks appear on the same line as the title).
+	sideBySideFound := false
+	for _, line := range strings.Split(widePlain, "\n") {
+		if strings.Contains(line, "Go-Share Smart Connect") && strings.ContainsAny(line, "█▀▄") {
+			sideBySideFound = true
+			break
+		}
+	}
+	if !sideBySideFound {
+		t.Fatalf("expected side-by-side layout to remain intact at 110 cols:\n%s", widePlain)
+	}
+
+	// 1b. --ip forces IP Smart Connect URL and uses the clean direct camera subtitle.
+	ipTitle, ipTarget, err := pickQRTargetURLWithMode(details, false, false, false, true)
+	if err != nil || ipTitle != "Go-Share Smart Connect" || ipTarget != "http://192.168.0.129:8080/trust?next=portal" {
+		t.Fatalf("expected Smart Connect --ip fallback, got title=%q target=%q err=%v", ipTitle, ipTarget, err)
+	}
+	var ipCard bytes.Buffer
+	if err := renderConnectionCardWithVerbose(&ipCard, ipTitle, ipTarget, details, qr.TerminalCompact, true, false); err != nil {
+		t.Fatalf("renderConnectionCardWithVerbose --ip: %v", err)
+	}
+	if !strings.Contains(termui.StripANSI(ipCard.String()), "Scan with your phone camera to connect") {
+		t.Fatalf("expected IP Smart Connect subtitle:\n%s", termui.StripANSI(ipCard.String()))
+	}
+
+	// 1c. When mDNS is absent, default Smart Connect automatically falls back to IP.
+	noMDNS := details
+	noMDNS.MDNSURL = ""
+	_, fbTarget, err := pickQRTargetURLWithOptions(noMDNS, false, false, false)
+	if err != nil || fbTarget != "http://192.168.0.129:8080/trust?next=portal" {
+		t.Fatalf("expected IP fallback when mDNS unavailable, got target=%q err=%v", fbTarget, err)
+	}
+
+	// 2. --mdns continues to encode the direct .local portal URL cleanly.
+	mdnsTitle, mdnsTarget, err := pickQRTargetURLWithOptions(details, false, true, false)
+	if err != nil || mdnsTitle != "Go-Share LAN Portal (mDNS)" || mdnsTarget != "https://goshare-studio.local:8443" {
+		t.Fatalf("--mdns mismatch: title=%q target=%q err=%v", mdnsTitle, mdnsTarget, err)
+	}
+
+	// 3. Plain-HTTP redirect /trust listener forwards GetMDNSURL into HTML + strict connect-src CSP.
+	fakeCA := []byte("-----BEGIN CERTIFICATE-----\nFAKECA\n-----END CERTIFICATE-----\n")
+	h := newHTTPRedirectHandlerWithOptions(httpRedirectOptions{
+		HTTPSPort:  "8443",
+		NodeName:   "Studio-Mac",
+		GetCA:      func() ([]byte, *tlsutil.CertInfo) { return fakeCA, nil },
+		GetMDNSURL: func() string { return "https://goshare-studio.local:8443" },
+	})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://192.168.0.129:8080/trust?next=portal", nil)
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on :8080/trust, got %d", rec.Code)
+	}
+	wantCSP := tlsutil.BuildTrustPageCSP("https://192.168.0.129:8443/", "https://goshare-studio.local:8443")
+	if gotCSP := rec.Header().Get("Content-Security-Policy"); gotCSP != wantCSP {
+		t.Fatalf("unexpected :8080/trust CSP:\ngot:  %q\nwant: %q", gotCSP, wantCSP)
+	}
+	if !strings.Contains(rec.Body.String(), `data-mdns-url="https://goshare-studio.local:8443"`) {
+		t.Fatal("expected data-mdns-url on :8080/trust when mDNS is active")
 	}
 }

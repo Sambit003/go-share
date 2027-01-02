@@ -107,6 +107,11 @@ func runTray(args []string, out, errOut io.Writer) error {
 	}
 
 	targetURL, _ := resolveLocalServerURL(serverURL, resolvedCfg)
+	if resolvedCfg != "" {
+		opts.configPath = resolvedCfg
+	} else {
+		opts.configPath = configPath
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -838,7 +843,7 @@ func installTrayAutostart(goos, baseOverride, exePath, configPath string) (strin
 		if configPath != "" {
 			execLine += fmt.Sprintf(" --config %s", desktopQuote(configPath))
 		}
-		content = fmt.Sprintf("[Desktop Entry]\nType=Application\nName=Go-Share\nComment=Encrypted Local-Network File Mesh\nIcon=go-share\nExec=%s\nTerminal=false\nX-GNOME-Autostart-enabled=true\n", execLine)
+		content = fmt.Sprintf("[Desktop Entry]\nType=Application\nName=Go-Share\nComment=Private Wi-Fi File Sharing\nIcon=go-share\nExec=%s\nTerminal=false\nX-GNOME-Autostart-enabled=true\n", execLine)
 	}
 
 	if err := os.WriteFile(entryPath, []byte(content), 0o644); err != nil {

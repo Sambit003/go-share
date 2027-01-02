@@ -18,6 +18,7 @@ import {
   File as FileIcon,
   FolderUp,
   Globe,
+  Inbox,
   KeyRound,
   Link2,
   Loader2,
@@ -36,7 +37,6 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { AppShell } from "@/components/app-shell";
 import { BrandWordmark } from "@/components/brand-logo";
 import { FolderKindIcon } from "@/components/folder-icon";
 import { NearbyDevicesStrip } from "@/components/nearby-devices-strip";
@@ -58,8 +58,9 @@ import {
 } from "@/lib/api";
 import { formatFolderDisplay } from "@/lib/folder-labels";
 import { downloadBlobSafely, safeCopyText } from "@/lib/preview";
-import { extractDroppedFiles } from "@/lib/uploader";
+import { extractDroppedFiles, formatSpeedDecimal } from "@/lib/uploader";
 import { cn, formatBytes, formatDateTime } from "@/lib/utils";
+import { acquireWakeLock, releaseWakeLock } from "@/lib/wake-lock";
 
 const QRScannerDialog = dynamic(
   () => import("@/components/qr-scanner-dialog").then((m) => m.QRScannerDialog),
@@ -96,7 +97,7 @@ interface DeliveredTextNote {
 }
 
 const FUNNEL_BANDWIDTH_NOTE =
-  "Tailscale Funnel is best for quick guest drops/links; use Tailnet Overlay for multi-GB builds.";
+  "Public web links are best for quick drops and smaller files. For very large files (many GB), use your Private VPN.";
 
 function formatPinDisplay(digits: string): string {
   const clean = digits.replace(/\D/g, "").slice(0, 6);
@@ -168,7 +169,7 @@ function resolveDropScope(
     mode === "guest-funnel" ||
     (isTsNetURL && mode !== "overlay" && mode !== "tsnet")
   ) {
-    return { kind: "public", label: "Public Internet Guest Link (Funnel)" };
+    return { kind: "public", label: "Public web link" };
   }
   if (
     s === "overlay" ||
@@ -176,9 +177,9 @@ function resolveDropScope(
     mode === "tsnet" ||
     (url && (/\.ts\.net\b|\.internal\b/i.test(url) || /\/\/100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(url)))
   ) {
-    return { kind: "overlay", label: "Tailnet Overlay" };
+    return { kind: "overlay", label: "Private VPN" };
   }
-  return { kind: "lan", label: "Same Wi-Fi / LAN Only" };
+  return { kind: "lan", label: "Same Wi-Fi only" };
 }
 
 function HoldActionButton({
@@ -339,6 +340,15 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
   const copyTimerRef = React.useRef<number | null>(null);
   const pinAbortRef = React.useRef<AbortController | null>(null);
   const sessionQrCacheRef = React.useRef<Map<string, string>>(new Map());
+
+  const hasActiveGuestUpload = queue.some((q) => q.status === "uploading" || q.status === "queued");
+  React.useEffect(() => {
+    if (!hasActiveGuestUpload) return;
+    acquireWakeLock();
+    return () => {
+      releaseWakeLock();
+    };
+  }, [hasActiveGuestUpload]);
 
   React.useEffect(() => {
     const map = abortMapRef.current;
@@ -569,10 +579,10 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
         window.dispatchEvent(new CustomEvent("goshare:localsend-updated", { detail: updated }));
       }
       toast.success(
-        `LocalSend Bridge enabled as "${updated.alias}"${updated.port ? ` (port ${updated.port})` : ""}`
+        `Now visible to LocalSend apps as "${updated.alias}"${updated.port ? ` (port ${updated.port})` : ""}`
       );
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not enable LocalSend Bridge");
+      toast.error(err instanceof Error ? err.message : "Couldn't turn on LocalSend");
     } finally {
       setEnablingLocalSend(false);
     }
@@ -808,7 +818,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
       return;
     }
     if (guestTextBytes > MAX_DROP_TEXT_BYTES) {
-      toast.error("Text exceeds the 256 KiB Quick-Drop note limit");
+      toast.error("That note is too long (max 250 KB).");
       return;
     }
     setSendingText(true);
@@ -994,10 +1004,10 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
       />
 
       {isFunnelGuestView && (
-        <div className="space-y-1 rounded-xl border border-amber-500/30 bg-amber-500/5 px-3.5 py-2.5">
+        <div className="space-y-1 rounded-xl border border-border/80 bg-secondary/40 px-3.5 py-2.5">
           <Badge variant="warning" className="gap-1">
             <Globe className="h-3 w-3" />
-            Public Internet Guest Link (Funnel)
+            Public web link
           </Badge>
           <p className="text-[11px] leading-relaxed text-muted-foreground">
             {FUNNEL_BANDWIDTH_NOTE}
@@ -1089,7 +1099,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
             <div className="min-w-0 flex-1">
               <h2 className="font-display text-sm font-semibold tracking-tight">Enter 6-Digit Inbox PIN</h2>
               <p className="mt-0.5 text-xs text-muted-foreground">
-                Scan a Quick-Drop QR or enter the recipient&apos;s PIN — paste works with spaces or dots.
+                Ask the receiver for the 6-digit code on their screen, or tap Scan QR to open your camera.
               </p>
             </div>
             <Button
@@ -1150,7 +1160,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
         <TabsList className="grid h-11 w-full grid-cols-2 p-1 sm:h-10">
           <TabsTrigger value="files" className="h-9 gap-1.5 text-xs sm:h-8">
             <UploadCloud className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate">Photos, Files &amp; Folders</span>
+            <span className="truncate">Files &amp; Photos</span>
           </TabsTrigger>
           <TabsTrigger value="text" className="h-9 gap-1.5 text-xs sm:h-8">
             <MessageSquareText className="h-3.5 w-3.5 shrink-0" />
@@ -1160,17 +1170,8 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
 
         <TabsContent value="files" className="mt-3 space-y-4">
           <div
-            role={canDropFiles ? "button" : undefined}
-            tabIndex={canDropFiles ? 0 : -1}
-            aria-disabled={!canDropFiles}
             onClick={() => {
               if (canDropFiles) fileInputRef.current?.click();
-            }}
-            onKeyDown={(e) => {
-              if (canDropFiles && (e.key === "Enter" || e.key === " ")) {
-                e.preventDefault();
-                fileInputRef.current?.click();
-              }
             }}
             onDragOver={(e) => {
               if (!canDropFiles) return;
@@ -1191,15 +1192,15 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
               }
             }}
             className={cn(
-              "flex flex-col items-center justify-center rounded-xl border border-dashed bg-card px-5 py-8 text-center transition-[border-color,background-color,opacity,transform] duration-150 ease-out-quint",
+              "group flex flex-col items-center justify-center rounded-xl border border-dashed bg-card px-5 py-8 text-center transition-[border-color,background-color,opacity] duration-150 ease-out-quint",
               canDropFiles
                 ? dropActive
                   ? "cursor-pointer border-signal bg-signal/10"
-                  : "cursor-pointer border-border hover:border-foreground/40 active:scale-[0.99]"
+                  : "cursor-pointer border-border hover:border-foreground/40"
                 : "cursor-not-allowed border-border/60 opacity-60"
             )}
           >
-            <UploadCloud className="h-7 w-7 text-foreground" />
+            <UploadCloud className="gs-nudge-up h-7 w-7 text-foreground" />
             <p className="mt-2.5 text-sm font-medium text-foreground">
               {!pinVerified
                 ? "Verify the 6-digit PIN above to drop files"
@@ -1208,7 +1209,9 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                 : "Tap or drop files and folders here"}
             </p>
             <p className="mt-1 text-xs text-muted-foreground">
-              Multi-file resumable transfer · PIN stays active across batches
+              {pinVerified
+                ? "Connected! Drop photos, files, or folders below — you can send as many batches as you like."
+                : "No account needed — files go straight to the receiver's inbox."}
             </p>
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
               <Button
@@ -1276,8 +1279,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                 {queue.map((item) => {
                   const pct = item.total > 0 ? Math.min(100, Math.round((item.loaded / item.total) * 100)) : 100;
                   const folderDisplay = item.folderPath ? formatFolderDisplay(item.folderPath) : null;
-                  const speedText = item.speedBps > 0 ? ` · ${formatBytes(Math.round(item.speedBps))}/s` : "";
-                  const etaText = item.etaSeconds ? ` · ${formatEta(item.etaSeconds)}` : "";
+                  const etaText = item.etaSeconds ? formatEta(item.etaSeconds) : "";
                   return (
                     <div key={item.id} className="gs-bar-enter space-y-1.5 px-3.5 py-2.5 text-xs">
                       <div className="flex items-center justify-between gap-2">
@@ -1330,14 +1332,28 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                         </div>
                       </div>
                       {item.status === "uploading" && (
-                        <>
-                          <Progress value={pct} />
+                        <div className="space-y-1.5">
+                          {item.speedBps > 0 && (
+                            <div className="flex items-baseline justify-between gap-2">
+                              <span
+                                className="font-pixel text-lg font-semibold leading-none tracking-tight text-foreground tabular-nums sm:text-xl"
+                                aria-live="off"
+                              >
+                                {formatSpeedDecimal(item.speedBps)}
+                              </span>
+                              {etaText && (
+                                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                                  {etaText}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          <Progress value={pct} className="h-1 [&>div]:bg-signal" />
                           <p className="font-mono text-[10px] text-muted-foreground tabular-nums">
                             {pct}% · {formatBytes(item.loaded)} / {formatBytes(item.file.size)}
-                            {speedText}
-                            {etaText}
+                            {item.speedBps <= 0 && " · Starting…"}
                           </p>
-                        </>
+                        </div>
                       )}
                       {item.status === "done" && (
                         <p className="font-mono text-[10px] text-signal-ink tabular-nums">
@@ -1429,12 +1445,12 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
           {setupStatus?.wan_mode === "guest-funnel" && (
             <Badge variant="warning" className="gap-1">
               <Globe className="h-3 w-3" />
-              Public Internet Guest Link (Funnel)
+              Public web link
             </Badge>
           )}
         </div>
         <p className="text-xs text-muted-foreground">
-          Guests scan the QR or enter the 6-digit PIN to send files straight into your encrypted vault.
+          Need a file from someone nearby? Tap below for a temporary 6-digit PIN and QR code — they won&apos;t need an account.
         </p>
         {setupStatus?.wan_mode === "guest-funnel" && (
           <p className="text-[11px] leading-relaxed text-muted-foreground">
@@ -1507,8 +1523,8 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
           <span className="truncate">
             Options ({maxFiles || "50"} files ·{" "}
             {inboxLabel.trim()
-              ? formatFolderDisplay(`Quick Drop/${inboxLabel.trim()}`).label
-              : "Quick Drop"}
+              ? `Instant Drop · ${inboxLabel.trim()}`
+              : "Instant Drop"}
             )
           </span>
           <ChevronDown
@@ -1675,7 +1691,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                     size="sm"
                     variant="secondary"
                     className={cn(
-                      "h-10 gap-1.5 px-3.5 text-xs transition-[border-color,color,transform] duration-150 sm:h-9",
+                      "h-10 gap-1.5 px-3.5 text-xs sm:h-9",
                       copiedKey === "pin" && "border border-signal/40 text-signal-ink"
                     )}
                     onClick={() =>
@@ -1694,8 +1710,8 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                       size="sm"
                       variant="outline"
                       className={cn(
-                        "h-10 gap-1.5 px-3.5 text-xs transition-[border-color,color,transform] duration-150 sm:h-9",
-                        copiedKey === "link" && "border-signal/40 text-signal-ink"
+                        "h-10 gap-1.5 px-3.5 text-xs sm:h-9",
+                        copiedKey === "link" && "border border-signal/40 text-signal-ink"
                       )}
                       onClick={() => void copyValue("link", createdDropURL, "Copied Quick-Drop link")}
                     >
@@ -1709,7 +1725,11 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                   )}
                 </div>
 
-                <p className="text-xs text-muted-foreground tabular-nums">
+                <p className="text-xs text-muted-foreground">
+                  Ask the other person to scan this code with their camera — files will appear right below.
+                </p>
+
+                <p className="text-[11px] text-muted-foreground tabular-nums">
                   Up to {createdSession.max_files} files · Expires {formatDateTime(createdSession.expires_at)}
                 </p>
               </div>
@@ -1737,6 +1757,14 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
             </div>
           )}
 
+          {/* Waiting state when active inbox has no files yet */}
+          {createdSession?.pin && liveReceived.length === 0 && !uploadingHint && (
+            <div className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-border/80 bg-card/40 px-4 py-5 text-center text-xs text-muted-foreground">
+              <Inbox className="h-4 w-4 shrink-0" />
+              <span>Waiting for files… anything dropped using this PIN shows up here live.</span>
+            </div>
+          )}
+
           {/* Live Incoming Files Feed */}
           {(liveReceived.length > 0 || uploadingHint) && (
             <div className="space-y-2.5">
@@ -1756,7 +1784,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                     ? `/?folder=${encodeURIComponent(f.folder_path)}`
                     : "/";
                   return (
-                    <div key={f.id} className="gs-bar-enter flex items-start justify-between gap-2 px-3.5 py-2.5 text-xs">
+                    <div key={f.id} className="gs-bar-enter flex items-start justify-between gap-2 px-3.5 py-2.5 text-xs transition-colors duration-150 hover:bg-secondary/25">
                       <div className="flex min-w-0 flex-1 items-start gap-2.5">
                         <FileIcon className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
                         <div className="min-w-0 flex-1 space-y-0.5">
@@ -1856,7 +1884,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                   const sessionPin = s.pin || extractPinFromDropURL(s.drop_url);
                   const rowLabel = s.description || s.id.slice(0, 8);
                   return (
-                    <div key={s.id} className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 text-xs">
+                    <div key={s.id} className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 text-xs transition-colors duration-150 hover:bg-secondary/25">
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex min-w-0 flex-wrap items-center gap-1.5 font-mono tabular-nums">
                           <span
@@ -1866,7 +1894,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                             {rowLabel}
                           </span>
                           <Badge variant={sScope.kind === "public" ? "warning" : "outline"} className="shrink-0 text-[10px]">
-                            {sScope.kind === "lan" ? "LAN" : sScope.kind === "overlay" ? "Overlay" : "Public (Funnel)"}
+                            {sScope.kind === "lan" ? "Wi-Fi" : sScope.kind === "overlay" ? "VPN" : "Public link"}
                           </Badge>
                           <span className="shrink-0 text-muted-foreground">
                             {s.uploaded}/{s.max_files} files
@@ -1956,13 +1984,13 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
             {singleFocusGuest
               ? pinInfo?.host_name
                 ? `Drop to ${pinInfo.host_name}`
-                : "Quick Drop"
+                : "Instant Drop"
               : "Drop"}
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
             {singleFocusGuest
-              ? "Send photos, folders, or links directly into this encrypted inbox — no account required."
-              : "Share a 6-digit PIN inbox or beam directly to nearby devices on your network."}
+              ? "Send photos, folders, or links straight to this inbox — no account needed."
+              : "Get a 6-digit code to receive files from anyone — or send directly to nearby devices."}
           </p>
         </div>
 
@@ -2021,7 +2049,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                   <Radio
                     className={cn(
                       "h-3.5 w-3.5 shrink-0",
-                      localSendStatus.running ? "text-muted-foreground" : "text-amber-500"
+                      localSendStatus.running ? "text-signal-ink" : "text-muted-foreground"
                     )}
                   />
                   <span className="min-w-0 leading-snug text-foreground">
@@ -2055,8 +2083,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                 <div className="flex min-w-0 flex-1 items-start gap-2">
                   <Radio className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                   <span className="min-w-0 leading-snug">
-                    Receive from LocalSend app? Enable the LAN bridge
-                    {localSendStatus.port ? ` on port ${localSendStatus.port}` : ""} without installing a CA.
+                    Want to receive from the LocalSend app? Turn it on — no setup profile needed.
                   </span>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -2068,7 +2095,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                     disabled={enablingLocalSend}
                     onClick={() => void handleEnableLocalSendQuick()}
                   >
-                    {enablingLocalSend ? "Enabling…" : "Enable Bridge"}
+                    {enablingLocalSend ? "Turning on…" : "Turn On LocalSend"}
                   </Button>
                   <Button
                     type="button"
@@ -2090,8 +2117,8 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
         <QRScannerDialog
           open={scannerOpen}
           onOpenChange={setScannerOpen}
-          title="Scan Quick-Drop or Room QR"
-          description="Point your camera at a Quick-Drop PIN QR, Broadcast Room QR, or share link QR."
+          title="Scan Drop or Room QR"
+          description="Point your camera at a Drop PIN QR, Live Room QR, or share link QR."
           onScan={handleScannedDropQR}
         />
       )}
@@ -2121,9 +2148,5 @@ export default function DropPage() {
     );
   }
 
-  return (
-    <AppShell allowGuest>
-      <QuickDropWorkspace />
-    </AppShell>
-  );
+  return <QuickDropWorkspace />;
 }

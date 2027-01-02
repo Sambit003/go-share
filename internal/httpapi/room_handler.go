@@ -76,7 +76,8 @@ func roomTokenFromRequest(r *http.Request) string {
 }
 
 func (h *roomHandler) requireRoomAccess(w http.ResponseWriter, r *http.Request, code string) bool {
-	ok, err := h.manager.AuthorizeAccess(code, h.optionalUserID(r), r.Header.Get("X-Room-Passphrase"), roomTokenFromRequest(r))
+	clientIP := lan.ClientIPString(r, h.trustedProxies)
+	ok, err := h.manager.AuthorizeAccessFromIP(code, h.optionalUserID(r), r.Header.Get("X-Room-Passphrase"), roomTokenFromRequest(r), clientIP)
 	if err != nil {
 		h.writeRoomError(w, r, err)
 		return false
@@ -98,7 +99,12 @@ func (h *roomHandler) writeRoomError(w http.ResponseWriter, r *http.Request, err
 		writeError(w, r, http.StatusForbidden, "guest_post_disabled", err.Error(), "")
 	case errors.Is(err, rooms.ErrPassphraseRequired), errors.Is(err, rooms.ErrInvalidPassphrase):
 		writeError(w, r, http.StatusUnauthorized, "invalid_room_passphrase", err.Error(), "passphrase")
-	case errors.Is(err, rooms.ErrRoomLimitReached), errors.Is(err, rooms.ErrSubscriberLimitReached), errors.Is(err, rooms.ErrRoomLockedOut):
+	case errors.Is(err, rooms.ErrRoomStorageFull):
+		writeError(w, r, http.StatusInsufficientStorage, "room_storage_full", err.Error(), "")
+	case errors.Is(err, rooms.ErrRoomLockedOut):
+		w.Header().Set("Retry-After", "60")
+		writeError(w, r, http.StatusTooManyRequests, "room_locked_out", err.Error(), "passphrase")
+	case errors.Is(err, rooms.ErrRoomLimitReached), errors.Is(err, rooms.ErrSubscriberLimitReached):
 		writeError(w, r, http.StatusTooManyRequests, "room_limit_reached", err.Error(), "")
 	default:
 		writeDomainError(w, r, h.logger, err)
@@ -195,7 +201,8 @@ func (h *roomHandler) getRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	callerID := h.optionalUserID(r)
-	authorized, authErr := h.manager.AuthorizeAccess(code, callerID, r.Header.Get("X-Room-Passphrase"), roomTokenFromRequest(r))
+	clientIP := lan.ClientIPString(r, h.trustedProxies)
+	authorized, authErr := h.manager.AuthorizeAccessFromIP(code, callerID, r.Header.Get("X-Room-Passphrase"), roomTokenFromRequest(r), clientIP)
 	if authErr != nil {
 		h.writeRoomError(w, r, authErr)
 		return
@@ -223,7 +230,8 @@ func (h *roomHandler) unlockRoom(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
-	snap, tok, err := h.manager.UnlockRoom(PathParam(r, "code"), in.Passphrase)
+	clientIP := lan.ClientIPString(r, h.trustedProxies)
+	snap, tok, err := h.manager.UnlockRoomFromIP(PathParam(r, "code"), in.Passphrase, clientIP)
 	if err != nil {
 		h.writeRoomError(w, r, err)
 		return

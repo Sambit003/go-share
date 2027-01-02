@@ -1,5 +1,5 @@
 // Go-Share air-gapped Service Worker (zero external dependencies)
-const CACHE_NAME = "goshare-shell-v5";
+const CACHE_NAME = "goshare-shell-v7";
 const SHARE_CACHE = "goshare-share-staging-v1";
 const MAX_SHARE_FILES = 25;
 const MAX_SHARE_TOTAL_BYTES = 250 * 1024 * 1024; // 250 MiB safety cap
@@ -9,10 +9,15 @@ const SHELL_ASSETS = [
   "/nodes",
   "/clipboard",
   "/drop",
+  "/room",
   "/security",
   "/share-target",
   "/logo.svg",
   "/icon.svg",
+  "/apple-touch-icon.png",
+  "/icons/icon-192.png",
+  "/icons/icon-512.png",
+  "/icons/icon-maskable-512.png",
   "/manifest.webmanifest",
 ];
 
@@ -21,7 +26,6 @@ self.addEventListener("install", (event) => {
     caches
       .open(CACHE_NAME)
       .then((cache) => cache.addAll(SHELL_ASSETS).catch(() => {}))
-      .then(() => self.skipWaiting())
   );
 });
 
@@ -38,6 +42,12 @@ self.addEventListener("activate", (event) => {
       )
       .then(() => self.clients.claim())
   );
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "SKIP_WAITING") {
+    self.skipWaiting();
+  }
 });
 
 async function handleShareTargetPost(request) {
@@ -118,7 +128,9 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  // Strictly network-only for APIs, WebDAV, quick-drop HTTP endpoints, CA setup profiles, and cross-origin requests.
   if (
+    url.origin !== self.location.origin ||
     event.request.method !== "GET" ||
     url.pathname.startsWith("/api/") ||
     url.pathname.startsWith("/dav/") ||
@@ -133,15 +145,50 @@ self.addEventListener("fetch", (event) => {
   ) {
     return;
   }
+
+  const accept = event.request.headers.get("accept") || "";
+  const isNavigation =
+    event.request.mode === "navigate" || accept.includes("text/html");
+
+  if (isNavigation) {
+    // Network-first for HTML/navigation so app upgrades never serve stale markup.
+    // Only cache known shell route pathnames — never persist capability URLs (/s/*, /room/*) or query strings.
+    event.respondWith(
+      fetch(event.request)
+        .then((resp) => {
+          if (resp.ok && resp.type === "basic" && SHELL_ASSETS.includes(url.pathname)) {
+            const clone = resp.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(url.pathname, clone)).catch(() => {});
+          }
+          return resp;
+        })
+        .catch(async () => {
+          const pathMatch = await caches.match(url.pathname);
+          if (pathMatch) return pathMatch;
+          const shell = await caches.match("/");
+          return shell || Response.error();
+        })
+    );
+    return;
+  }
+
+  // Network-first with cache fallback for shell assets & immutable Next.js bundles.
   event.respondWith(
     fetch(event.request)
       .then((resp) => {
-        if (resp.ok && (url.pathname.startsWith("/_next/") || SHELL_ASSETS.includes(url.pathname))) {
+        if (
+          resp.ok &&
+          resp.type === "basic" &&
+          !url.search &&
+          (url.pathname.startsWith("/_next/") ||
+            url.pathname.startsWith("/icons/") ||
+            SHELL_ASSETS.includes(url.pathname))
+        ) {
           const clone = resp.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone)).catch(() => {});
+          caches.open(CACHE_NAME).then((cache) => cache.put(url.pathname, clone)).catch(() => {});
         }
         return resp;
       })
-      .catch(() => caches.match(event.request))
+      .catch(() => caches.match(url.pathname))
   );
 });

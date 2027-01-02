@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { ThemeProvider, useTheme } from "next-themes";
 import { Toaster, toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
@@ -24,8 +24,17 @@ import {
   TokenPair,
   User,
 } from "@/lib/api";
-import { filterAndSortOtherDevices, parseDeviceEventPayload } from "@/lib/devices";
+import { resolveClientDeviceIdentity } from "@/lib/device-identity";
+import {
+  extractSelfHostIPs,
+  filterAndSortOtherDevices,
+  getDeviceDisplayMeta,
+  isSameHostDesktopDevice,
+  isViewerOnSelfHost,
+  parseDeviceEventPayload,
+} from "@/lib/devices";
 import { formatFolderDisplay } from "@/lib/folder-labels";
+import { friendlyErrorMessage } from "@/lib/friendly-error";
 import { downloadBlobSafely, isSafeHTTPURL, isSafeRelativePath, safeCopyText } from "@/lib/preview";
 import { SSEMessage, SSEStatus, useEventStream } from "@/lib/sse";
 import { QueuedUploadItem, runResumableUpload } from "@/lib/uploader";
@@ -51,6 +60,11 @@ function isPublicSharePathname(pathname: string | null | undefined): boolean {
 function isDropPathname(pathname: string | null | undefined): boolean {
   if (!pathname) return false;
   return pathname === "/drop" || pathname === "/drop/" || pathname === "/drop.html";
+}
+
+function isClipboardPathname(pathname: string | null | undefined): boolean {
+  if (!pathname) return false;
+  return pathname === "/clipboard" || pathname.startsWith("/clipboard/") || pathname === "/clipboard.html";
 }
 
 function isGuestPinDropLocation(): boolean {
@@ -112,6 +126,7 @@ export interface DevicesContextValue {
   otherDevices: ConnectedDevice[];
   selfDeviceId: string;
   refreshConnectedDevices: () => Promise<void>;
+  patchConnectedDevice: (device: ConnectedDevice) => void;
   lastDeviceConnected: { device_id?: string; device_name?: string; platform?: string; at: number } | null;
 }
 
@@ -119,13 +134,14 @@ export interface MeshContextValue {
   selfNode: NodeInfo | null;
   peers: NodeInfo[];
   refreshPeers: () => Promise<void>;
-  peerDisplayName: (nodeId?: string) => string;
+  peerDisplayName: (nodeId?: string, fallback?: string) => string;
 }
 
 export interface SSEContextValue {
   sseStatus: SSEStatus;
   eventTick: Record<string, number>;
   lastEvent: SSEMessage | null;
+  availableUpdate?: { version: string; release_url?: string; at: number } | null;
 }
 
 export interface UploadActionsValue {
@@ -144,6 +160,33 @@ export interface UploadContextValue extends UploadActionsValue {
   uploads: QueuedUploadItem[];
 }
 
+interface BeforeInstallPromptEvent extends Event {
+  readonly platforms?: string[];
+  readonly userChoice: Promise<{ outcome: "accepted" | "dismissed"; platform: string }>;
+  prompt: () => Promise<void>;
+}
+
+interface NavigatorWithBadge {
+  setAppBadge?: (contents?: number) => Promise<void>;
+  clearAppBadge?: () => Promise<void>;
+  standalone?: boolean;
+}
+
+export interface PWAContextValue {
+  isStandalone: boolean;
+  canInstallPrompt: boolean;
+  isIOS: boolean;
+  installGuideOpen: boolean;
+  setInstallGuideOpen: (open: boolean) => void;
+  promptInstall: () => Promise<void>;
+  isOnline: boolean;
+  serverUnreachable: boolean;
+  retryingConnection: boolean;
+  retryConnection: () => Promise<void>;
+  updateReady: boolean;
+  applyUpdate: () => void;
+}
+
 export interface AppContextValue
   extends AuthContextValue,
     MeshContextValue,
@@ -157,6 +200,13 @@ const SSEContext = React.createContext<SSEContextValue | null>(null);
 const UploadActionsContext = React.createContext<UploadActionsValue | null>(null);
 const UploadContext = React.createContext<UploadContextValue | null>(null);
 const SecurityUXContext = React.createContext<SecurityUXContextValue | null>(null);
+const PWAContext = React.createContext<PWAContextValue | null>(null);
+
+export function usePWA(): PWAContextValue {
+  const ctx = React.useContext(PWAContext);
+  if (!ctx) throw new Error("usePWA must be used inside <Providers>");
+  return ctx;
+}
 
 export function useDevices(): DevicesContextValue {
   const ctx = React.useContext(DevicesContext);
@@ -260,7 +310,7 @@ function LocalSendIncomingToast({
         toast.info(`Declined LocalSend transfer from ${senderAlias}`);
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not send decision");
+      toast.error(friendlyErrorMessage(err, "Couldn't send your response. Please try again."));
       setSubmitting(null);
     }
   };
@@ -321,6 +371,12 @@ function LocalSendIncomingToast({
 
 function AppStateProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const router = useRouter();
+  const pathnameRef = React.useRef<string | null>(pathname);
+  pathnameRef.current = pathname;
+  const routerRef = React.useRef(router);
+  routerRef.current = router;
+  const lastLocalClipboardWriteAtRef = React.useRef<number>(0);
   const isQuickRoute = isQuickPathname(pathname);
   const isShareRoute = isPublicSharePathname(pathname);
   const isDropRoute = isDropPathname(pathname);
@@ -333,8 +389,12 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   const [guestOnlyOrigin, setGuestOnlyOrigin] = React.useState(false);
   const [mobileClaimError, setMobileClaimError] = React.useState<string>("");
   const [selfNode, setSelfNode] = React.useState<NodeInfo | null>(null);
+  const selfNodeRef = React.useRef<NodeInfo | null>(null);
+  selfNodeRef.current = selfNode;
   const [peers, setPeers] = React.useState<NodeInfo[]>([]);
   const [connectedDevices, setConnectedDevices] = React.useState<ConnectedDevice[]>([]);
+  const connectedDevicesRef = React.useRef<ConnectedDevice[]>([]);
+  connectedDevicesRef.current = connectedDevices;
   const [lastDeviceConnected, setLastDeviceConnected] = React.useState<{
     device_id?: string;
     device_name?: string;
@@ -343,8 +403,165 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   } | null>(null);
   const [eventTick, setEventTick] = React.useState<Record<string, number>>({});
   const [lastEvent, setLastEvent] = React.useState<SSEMessage | null>(null);
+  const [availableUpdate, setAvailableUpdate] = React.useState<{
+    version: string;
+    release_url?: string;
+    at: number;
+  } | null>(null);
   const [uploads, setUploads] = React.useState<QueuedUploadItem[]>([]);
   const [selfDeviceId, setSelfDeviceId] = React.useState<string>("");
+
+  // PWA install, SW update, offline recovery & hidden-tab badge state
+  const [isStandalone, setIsStandalone] = React.useState(false);
+  const [canInstallPrompt, setCanInstallPrompt] = React.useState(false);
+  const [isIOS, setIsIOS] = React.useState(false);
+  const [installGuideOpen, setInstallGuideOpen] = React.useState(false);
+  const [isOnline, setIsOnline] = React.useState(true);
+  const [serverUnreachable, setServerUnreachable] = React.useState(false);
+  const [retryingConnection, setRetryingConnection] = React.useState(false);
+  const [updateReady, setUpdateReady] = React.useState(false);
+
+  const deferredInstallPromptRef = React.useRef<BeforeInstallPromptEvent | null>(null);
+  const waitingWorkerRef = React.useRef<ServiceWorker | null>(null);
+  const reloadingForSWRef = React.useRef(false);
+  const hiddenBadgeCountRef = React.useRef(0);
+
+  const bumpHiddenAppBadge = React.useCallback(() => {
+    if (typeof document === "undefined" || typeof navigator === "undefined") return;
+    if (!document.hidden) return;
+    const nav = navigator as NavigatorWithBadge;
+    if (typeof nav.setAppBadge !== "function") return;
+    hiddenBadgeCountRef.current += 1;
+    void nav.setAppBadge(hiddenBadgeCountRef.current).catch(() => {});
+  }, []);
+
+  const clearHiddenAppBadge = React.useCallback(() => {
+    if (typeof navigator === "undefined") return;
+    hiddenBadgeCountRef.current = 0;
+    const nav = navigator as NavigatorWithBadge;
+    if (typeof nav.clearAppBadge === "function") {
+      void nav.clearAppBadge().catch(() => {});
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const nav = navigator as NavigatorWithBadge;
+    const standaloneMQ =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(display-mode: standalone)")
+        : null;
+    const updateStandalone = () => {
+      const next = Boolean(standaloneMQ?.matches || nav.standalone === true);
+      setIsStandalone(next);
+      if (next) {
+        deferredInstallPromptRef.current = null;
+        setCanInstallPrompt(false);
+        setInstallGuideOpen(false);
+      }
+    };
+    updateStandalone();
+
+    const ua = navigator.userAgent || "";
+    const iosDetected =
+      /iPad|iPhone|iPod/i.test(ua) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    setIsIOS(iosDetected);
+
+    const onBeforeInstallPrompt = (e: Event) => {
+      e.preventDefault();
+      deferredInstallPromptRef.current = e as BeforeInstallPromptEvent;
+      setCanInstallPrompt(true);
+    };
+    const onAppInstalled = () => {
+      deferredInstallPromptRef.current = null;
+      setCanInstallPrompt(false);
+      setIsStandalone(true);
+      setInstallGuideOpen(false);
+    };
+
+    window.addEventListener("beforeinstallprompt", onBeforeInstallPrompt);
+    window.addEventListener("appinstalled", onAppInstalled);
+    standaloneMQ?.addEventListener("change", updateStandalone);
+
+    return () => {
+      window.removeEventListener("beforeinstallprompt", onBeforeInstallPrompt);
+      window.removeEventListener("appinstalled", onAppInstalled);
+      standaloneMQ?.removeEventListener("change", updateStandalone);
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onFocusOrVisible = () => {
+      if (!document.hidden) {
+        clearHiddenAppBadge();
+      }
+    };
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    return () => {
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+    };
+  }, [clearHiddenAppBadge]);
+
+  const promptInstall = React.useCallback(async () => {
+    const prompt = deferredInstallPromptRef.current;
+    if (prompt) {
+      try {
+        await prompt.prompt();
+        const choice = await prompt.userChoice;
+        if (choice.outcome === "accepted") {
+          deferredInstallPromptRef.current = null;
+          setCanInstallPrompt(false);
+        }
+      } catch {
+        // user dismissed or browser blocked duplicate prompt
+      }
+      return;
+    }
+    if (!isStandalone) {
+      setInstallGuideOpen(true);
+    }
+  }, [isStandalone]);
+
+  const applyUpdate = React.useCallback(() => {
+    const waiting = waitingWorkerRef.current;
+    if (waiting) {
+      waiting.postMessage({ type: "SKIP_WAITING" });
+    } else if (typeof window !== "undefined") {
+      window.location.reload();
+    }
+  }, []);
+
+  const probeServerHealth = React.useCallback(async (): Promise<boolean> => {
+    if (typeof window === "undefined") return true;
+    if (!navigator.onLine) {
+      setIsOnline(false);
+      setServerUnreachable(true);
+      return false;
+    }
+    setIsOnline(true);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 5000);
+    try {
+      const resp = await fetch("/api/v1/mesh/self", {
+        cache: "no-store",
+        credentials: "same-origin",
+        signal: controller.signal,
+      });
+      // HTTP 404 on guest-funnel still means the host is reachable.
+      const ok = resp.ok || resp.status === 404 || resp.status < 500;
+      setServerUnreachable(!ok);
+      return ok;
+    } catch {
+      setServerUnreachable(true);
+      return false;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }, []);
 
   React.useEffect(() => {
     if (typeof window !== "undefined") {
@@ -549,6 +766,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   }, [sudoExpiresAt, clearSudo]);
 
   // Register air-gapped Service Worker (skip on standalone plain-HTTP /quick and public /s/* links)
+  // and prompt calmly when a newer shell version is ready to activate.
   React.useEffect(() => {
     if (typeof window === "undefined" || !("serviceWorker" in navigator)) return;
     if (
@@ -559,8 +777,85 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     ) {
       return;
     }
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
+
+    const notifyUpdateReady = (worker: ServiceWorker) => {
+      waitingWorkerRef.current = worker;
+      setUpdateReady(true);
+      toast("Update ready", {
+        id: "goshare-sw-update",
+        description: "A newer version of Go-Share is ready on this device.",
+        duration: Infinity,
+        action: {
+          label: "Reload",
+          onClick: () => {
+            waitingWorkerRef.current?.postMessage({ type: "SKIP_WAITING" });
+          },
+        },
+      });
+    };
+
+    const onControllerChange = () => {
+      if (reloadingForSWRef.current) return;
+      reloadingForSWRef.current = true;
+      window.location.reload();
+    };
+
+    navigator.serviceWorker.addEventListener("controllerchange", onControllerChange);
+
+    let cleanupReg: (() => void) | undefined;
+    navigator.serviceWorker
+      .register("/sw.js")
+      .then((reg) => {
+        if (reg.waiting && navigator.serviceWorker.controller) {
+          notifyUpdateReady(reg.waiting);
+        }
+        const onUpdateFound = () => {
+          const installing = reg.installing;
+          if (!installing) return;
+          const onStateChange = () => {
+            if (installing.state === "installed" && navigator.serviceWorker.controller) {
+              notifyUpdateReady(installing);
+            }
+          };
+          installing.addEventListener("statechange", onStateChange);
+        };
+        reg.addEventListener("updatefound", onUpdateFound);
+        cleanupReg = () => reg.removeEventListener("updatefound", onUpdateFound);
+      })
+      .catch(() => {});
+
+    return () => {
+      cleanupReg?.();
+      navigator.serviceWorker.removeEventListener("controllerchange", onControllerChange);
+    };
   }, [isQuickRoute, isShareRoute]);
+
+  // Monitor browser online/offline state and auto-recover silently on wake.
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    setIsOnline(navigator.onLine);
+    const onOnline = () => {
+      setIsOnline(true);
+      void probeServerHealth();
+    };
+    const onOffline = () => {
+      setIsOnline(false);
+      setServerUnreachable(true);
+    };
+    const onVisible = () => {
+      if (!document.hidden) {
+        void probeServerHealth();
+      }
+    };
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [probeServerHealth]);
 
   const refreshSetupStatus = React.useCallback(async (): Promise<SetupStatus | null> => {
     const res = await api.probeSetupStatus();
@@ -583,6 +878,25 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore transient or unsupported endpoint errors
     }
+  }, []);
+
+  const patchConnectedDevice = React.useCallback((device: ConnectedDevice) => {
+    const dId = device.device_id || device.id || "";
+    if (!dId) return;
+    setConnectedDevices((prev) => {
+      const idx = prev.findIndex((d) => (d.device_id || d.id) === dId);
+      if (idx === -1) return [...prev, { ...device, device_id: dId }];
+      const next = prev.slice();
+      next[idx] = {
+        ...prev[idx],
+        ...device,
+        device_id: dId,
+        device_model: device.device_model || prev[idx].device_model,
+        ip: device.ip || prev[idx].ip,
+        connected_at: device.connected_at || prev[idx].connected_at,
+      };
+      return next;
+    });
   }, []);
 
   // Fetch public self node identity immediately (skip on /quick, /s/*, and unauthenticated guest /drop to avoid 404 noise on --wan=guest-funnel)
@@ -616,10 +930,80 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Hydrate auth on mount: skip on standalone /quick and public /s/* routes, handle 1-scan Mobile QR handoff
-  // (?mobile_login=1#t=<token>) first, check setup-status before attempting HttpOnly cookie refresh
-  // (silently tolerating 404 on --wan=guest-funnel where /api/v1/auth/* & /api/v1/mesh/* are unmounted),
-  // and skip unsolicited refresh on guest /drop routes without an auth hint.
+  // Hydrate auth on mount: skip on standalone /quick and public /s/* routes, handle 1-scan Mobile QR
+  // (?mobile_login=1#t=<token>) or local CLI (#src=cli&t=<token>) handoff first, check setup-status
+  // before attempting HttpOnly cookie refresh (silently tolerating 404 on --wan=guest-funnel where
+  // /api/v1/auth/* & /api/v1/mesh/* are unmounted), and skip unsolicited refresh on guest /drop routes
+  // without an auth hint.
+  const redeemFragmentClaim = React.useCallback(
+    async (claimToken: string, isCLIClaim: boolean, isActive: () => boolean, alreadySignedIn: boolean): Promise<boolean> => {
+      // Immediately scrub secret token from address bar before network round-trip.
+      try {
+        window.history.replaceState(null, "", "/");
+      } catch {
+        // ignore
+      }
+      const dev = await resolveClientDeviceIdentity(250);
+      if (!isActive()) return false;
+      try {
+        const res = await api.claimMobileQR({
+          token: claimToken,
+          device_id: dev.deviceId,
+          device_name: dev.deviceName,
+          device_model: dev.deviceModel,
+          platform: dev.platform,
+        });
+        if (!isActive()) return false;
+        saveTokens(res.tokens);
+        setAuthHint(true);
+        authHydratedRef.current = true;
+        clearSudo();
+        setToken(res.tokens.access_token);
+        setUser(res.user);
+        setMobileClaimError("");
+        setVaultLockedState(false);
+        lastActivityRef.current = Date.now();
+        try {
+          sessionStorage.removeItem(VAULT_LOCKED_KEY);
+        } catch {
+          // ignore
+        }
+        toast.success(privacyModeRef.current ? "Signed in" : `Signed in as ${res.user.email}`, {
+          id: "auth-signin",
+          duration: 3000,
+        });
+        void refreshPeers();
+        void refreshConnectedDevices();
+        void refreshSetupStatus();
+        setAuthLoading(false);
+        return true;
+      } catch (err) {
+        if (!isActive()) return false;
+        const expiredMsg = isCLIClaim
+          ? "Sign-in link expired or already used — run go-share open again"
+          : "QR code expired or already used — scan a fresh code on your laptop";
+        const isExpiredStatus =
+          err instanceof APIError && (err.status === 401 || err.status === 404 || err.status === 410);
+        const rawMsg = err instanceof Error && err.message ? err.message : "";
+        const lower = rawMsg.toLowerCase();
+        const isExpiredText =
+          !rawMsg ||
+          lower.includes("authentication") ||
+          lower.includes("expired") ||
+          lower.includes("invalid") ||
+          lower.includes("used");
+        const msg = isExpiredStatus || isExpiredText ? expiredMsg : rawMsg;
+        if (!alreadySignedIn) {
+          setMobileClaimError(msg);
+        } else {
+          toast.error(msg, { id: "auth-signin", duration: 4000 });
+        }
+        return false;
+      }
+    },
+    [clearSudo, refreshPeers, refreshConnectedDevices, refreshSetupStatus]
+  );
+
   React.useEffect(() => {
     if (
       isQuickRoute ||
@@ -639,58 +1023,12 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         const hash = window.location.hash || "";
         const hashParams = new URLSearchParams(hash.startsWith("#") ? hash.slice(1) : hash);
         const claimToken = hashParams.get("t") || "";
+        const isCLIClaim = hashParams.get("src") === "cli";
         const isMobileLogin = params.get("mobile_login") === "1" || Boolean(claimToken);
 
         if (isMobileLogin && claimToken) {
-          // Immediately scrub secret token from address bar before network round-trip.
-          try {
-            window.history.replaceState(null, "", "/");
-          } catch {
-            // ignore
-          }
-          const dev = getOrCreateClientDeviceInfo();
-          try {
-            const res = await api.claimMobileQR({
-              token: claimToken,
-              device_id: dev.deviceId,
-              device_name: dev.deviceName,
-              platform: dev.platform,
-            });
-            if (!active) return;
-            saveTokens(res.tokens);
-            setAuthHint(true);
-            authHydratedRef.current = true;
-            setToken(res.tokens.access_token);
-            setUser(res.user);
-            setMobileClaimError("");
-            setVaultLockedState(false);
-            lastActivityRef.current = Date.now();
-            try {
-              sessionStorage.removeItem(VAULT_LOCKED_KEY);
-            } catch {
-              // ignore
-            }
-            toast.success(`Signed in as ${res.user.email}`);
-            void refreshPeers();
-            void refreshConnectedDevices();
-            void refreshSetupStatus();
-            setAuthLoading(false);
-            return;
-          } catch (err) {
-            if (!active) return;
-            const expiredMsg = "QR code expired or already used — scan a fresh code on your laptop";
-            const isExpiredStatus =
-              err instanceof APIError && (err.status === 401 || err.status === 404 || err.status === 410);
-            const rawMsg = err instanceof Error && err.message ? err.message : "";
-            const lower = rawMsg.toLowerCase();
-            const isExpiredText =
-              !rawMsg ||
-              lower.includes("authentication") ||
-              lower.includes("expired") ||
-              lower.includes("invalid") ||
-              lower.includes("used");
-            setMobileClaimError(isExpiredStatus || isExpiredText ? expiredMsg : rawMsg);
-          }
+          const claimed = await redeemFragmentClaim(claimToken, isCLIClaim, () => active, false);
+          if (claimed || !active) return;
         }
       }
 
@@ -712,6 +1050,8 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
 
       let current = getAccessToken();
       if (!current) {
+        // Skip unauthenticated POST /api/v1/auth/refresh on first-run setup or fresh visits
+        // with no prior session hint so browsers never emit noisy 401 console errors.
         if (status?.needs_setup) {
           setAuthHint(false);
           authHydratedRef.current = true;
@@ -720,8 +1060,10 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         }
         const onDropPage =
           isDropRoute || (typeof window !== "undefined" && isDropPathname(window.location.pathname));
-        if ((isGuestPinDropLocation() || onDropPage) && !hasAuthHint()) {
-          // Keep authHydratedRef false so navigating to Sign In (/) still hydrates if needed.
+        if (!hasAuthHint()) {
+          if (!onDropPage && !isGuestPinDropLocation()) {
+            authHydratedRef.current = true;
+          }
           setAuthLoading(false);
           return;
         }
@@ -740,6 +1082,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         if (!active) return;
         setAuthHint(true);
         setUser(u);
+        setMobileClaimError("");
         setToken(getAccessToken());
         void refreshPeers();
         void refreshConnectedDevices();
@@ -756,7 +1099,43 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, [isQuickRoute, isShareRoute, isDropRoute, pathname, refreshPeers, refreshConnectedDevices, refreshSetupStatus]);
+  }, [isQuickRoute, isShareRoute, isDropRoute, pathname, redeemFragmentClaim, refreshPeers, refreshConnectedDevices]);
+
+  // Handle #src=cli&t=<token> (or QR #t=<token>) arriving via hashchange in an already-hydrated tab
+  // (e.g. when the browser/PWA reuses an existing tab on `go-share open`). Raw visits without #t= are untouched.
+  React.useEffect(() => {
+    if (typeof window === "undefined" || isQuickRoute || isShareRoute) return;
+    let active = true;
+    const onHashChange = () => {
+      if (!authHydratedRef.current) return;
+      if (isQuickPathname(window.location.pathname) || isPublicSharePathname(window.location.pathname)) {
+        return;
+      }
+      const hash = window.location.hash || "";
+      const hashParams = new URLSearchParams(hash.startsWith("#") ? hash.slice(1) : hash);
+      const claimToken = hashParams.get("t") || "";
+      if (!claimToken) return;
+      const isCLIClaim = hashParams.get("src") === "cli";
+      void redeemFragmentClaim(claimToken, isCLIClaim, () => active, Boolean(user));
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => {
+      active = false;
+      window.removeEventListener("hashchange", onHashChange);
+    };
+  }, [isQuickRoute, isShareRoute, redeemFragmentClaim, user]);
+
+  // Track local WebUI clipboard writes to suppress redundant self-toasts across tabs/events
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onLocalClipWrite = () => {
+      lastLocalClipboardWriteAtRef.current = Date.now();
+    };
+    window.addEventListener("goshare:clipboard-local-write", onLocalClipWrite);
+    return () => {
+      window.removeEventListener("goshare:clipboard-local-write", onLocalClipWrite);
+    };
+  }, []);
 
   // Keep in-memory token React state aligned whenever silent cookie refresh rotates tokens
   React.useEffect(() => {
@@ -800,9 +1179,23 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         } else if (parsedDev) {
           setConnectedDevices((prev) => {
             const idx = prev.findIndex((d) => (d.device_id || d.id) === parsedDev.device_id);
-            if (idx === -1) return [...prev, parsedDev];
+            if (idx === -1) {
+              return [
+                ...prev,
+                {
+                  ...parsedDev,
+                  connected_at: parsedDev.connected_at || new Date().toISOString(),
+                },
+              ];
+            }
             const next = prev.slice();
-            next[idx] = { ...prev[idx], ...parsedDev };
+            next[idx] = {
+              ...prev[idx],
+              ...parsedDev,
+              device_model: parsedDev.device_model || prev[idx].device_model,
+              ip: parsedDev.ip || prev[idx].ip,
+              connected_at: parsedDev.connected_at || prev[idx].connected_at,
+            };
             return next;
           });
         }
@@ -811,13 +1204,20 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
 
         if (msg.type === "device.connected") {
           const dId = parsedDev?.device_id;
-          const dName = parsedDev?.device_name || "Device";
+          const dName = parsedDev ? getDeviceDisplayMeta(parsedDev).title : "Device";
           const dPlat = parsedDev?.platform || "web";
           const myId = typeof window !== "undefined" ? getOrCreateClientDeviceInfo().deviceId : "";
-          setLastDeviceConnected({ device_id: dId, device_name: dName, platform: dPlat, at: Date.now() });
-          if (!vaultLockedRef.current && (!dId || dId !== myId)) {
+          const selfHostIPs = extractSelfHostIPs(selfNodeRef.current?.urls);
+          const viewerLocal = isViewerOnSelfHost(connectedDevicesRef.current, myId, selfHostIPs);
+          const isSameHostTab = Boolean(
+            parsedDev && isSameHostDesktopDevice(parsedDev, viewerLocal, selfHostIPs)
+          );
+          if (!isSameHostTab) {
+            setLastDeviceConnected({ device_id: dId, device_name: dName, platform: dPlat, at: Date.now() });
+          }
+          if (!vaultLockedRef.current && !isSameHostTab && (!dId || dId !== myId)) {
             toast.success(privacyModeRef.current ? "Device connected" : `${dName} connected`, {
-              description: "Ready for instant file beaming & clipboard sync",
+              description: "Ready to send files & share your clipboard",
             });
           }
         }
@@ -829,12 +1229,82 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      if (msg.type === "localsend.peers_updated") {
+      if (msg.type === "localsend.peers_updated" || msg.type === "clipboard.bridge_updated") {
+        return;
+      }
+
+      if (msg.type === "update.progress") {
+        return;
+      }
+
+      if (msg.type === "update.available") {
+        const rawVer =
+          typeof msg.data?.latest_version === "string" && msg.data.latest_version
+            ? msg.data.latest_version
+            : typeof msg.data?.version === "string" && msg.data.version
+            ? msg.data.version
+            : "";
+        const rawReleaseURL =
+          typeof msg.data?.release_url === "string" && isSafeHTTPURL(msg.data.release_url)
+            ? msg.data.release_url
+            : undefined;
+        if (rawVer) {
+          setAvailableUpdate({ version: rawVer, release_url: rawReleaseURL, at: Date.now() });
+        }
+        if (!vaultLockedRef.current && isAdminRef.current && rawVer) {
+          const verLabel = rawVer.startsWith("v") ? rawVer : `v${rawVer}`;
+          toast(`Go-Share ${verLabel} is available`, {
+            id: `goshare-app-update-${rawVer}`,
+            description: "Review and install from Software Updates.",
+            duration: 12000,
+            action: {
+              label: "View",
+              onClick: () => {
+                routerRef.current.push("/nodes#software-updates");
+              },
+            },
+          });
+        }
+        return;
+      }
+
+      if (msg.type === "update.completed") {
+        setAvailableUpdate(null);
+        if (!vaultLockedRef.current) {
+          const rawVer =
+            typeof msg.data?.target_version === "string" && msg.data.target_version
+              ? msg.data.target_version
+              : typeof msg.data?.version === "string" && msg.data.version
+              ? msg.data.version
+              : "";
+          const verLabel = rawVer ? (rawVer.startsWith("v") ? rawVer : `v${rawVer}`) : "";
+          toast.success(verLabel ? `Updated to ${verLabel}` : "Software update completed", {
+            id: "goshare-app-update-completed",
+          });
+        }
+        return;
+      }
+
+      if (msg.type === "update.failed") {
+        if (!vaultLockedRef.current && isAdminRef.current) {
+          toast.error("Update paused for safety", {
+            id: "goshare-app-update-failed",
+            description: "Remaining devices were paused automatically to keep your network safe.",
+            duration: 12000,
+            action: {
+              label: "View",
+              onClick: () => {
+                routerRef.current.push("/nodes#software-updates");
+              },
+            },
+          });
+        }
         return;
       }
 
       if (msg.type === "localsend.completed") {
         bumpEvent("file.created");
+        bumpHiddenAppBadge();
         const sessionId = typeof msg.data?.session_id === "string" ? msg.data.session_id : "";
         if (sessionId) {
           toast.dismiss(`localsend-incoming-${sessionId}`);
@@ -927,6 +1397,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
           { id: toastId, duration }
         );
       } else if (msg.type === "drop.received") {
+        bumpHiddenAppBadge();
         const name =
           typeof msg.data?.file_name === "string"
             ? msg.data.file_name
@@ -936,17 +1407,68 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         const sender = typeof msg.data?.sender_name === "string" && msg.data.sender_name ? ` from ${msg.data.sender_name}` : "";
         toast.success(isPrivate ? "Quick-Drop file received (hidden)" : `Quick-Drop received: ${name}${sender}`);
       } else if (msg.type === "mesh.peer_online") {
-        const name = typeof msg.data?.name === "string" ? msg.data.name : "LAN peer";
-        toast.info(`LAN peer online: ${name}`);
+        const name = typeof msg.data?.name === "string" ? msg.data.name : "Nearby device";
+        toast.info(`${name} is nearby`);
         void refreshPeers();
       } else if (msg.type === "clipboard.updated") {
-        toast.info("LAN Clipboard updated");
+        const data = msg.data || {};
+        if (typeof data.deleted_id === "string" && data.deleted_id) {
+          return;
+        }
+        const currentPath =
+          pathnameRef.current || (typeof window !== "undefined" ? window.location.pathname : "");
+        if (isClipboardPathname(currentPath)) {
+          return;
+        }
+        const recentlyWrittenLocally = Date.now() - lastLocalClipboardWriteAtRef.current < 2500;
+        const source = typeof data.source === "string" ? data.source : "";
+        const originDeviceName =
+          typeof data.origin_device_name === "string" ? data.origin_device_name.trim() : "";
+        const myDeviceName =
+          typeof window !== "undefined" ? getOrCreateClientDeviceInfo().deviceName : "";
+        if (recentlyWrittenLocally || (source === "api" && originDeviceName && originDeviceName === myDeviceName)) {
+          return;
+        }
+        if (data.cleared === true) {
+          toast.info("Shared Clipboard cleared", { id: "clipboard-updated", duration: 2500 });
+          return;
+        }
+        const kind = typeof data.kind === "string" ? data.kind : "text";
+        const isSensitive = data.sensitive === true || data.category === "secret";
+        const title = isPrivate
+          ? "Clipboard updated"
+          : originDeviceName
+          ? kind === "image"
+            ? `Screenshot from ${originDeviceName}`
+            : `Clipboard from ${originDeviceName}`
+          : kind === "image"
+          ? "Screenshot received"
+          : "Shared Clipboard updated";
+        const description = isPrivate
+          ? "Content hidden in Privacy Mode"
+          : isSensitive
+          ? "Sensitive item masked — open to view or copy"
+          : kind === "image"
+          ? "Ready to view or copy on your clipboard"
+          : "Ready to copy on your clipboard";
+        toast(title, {
+          id: "clipboard-updated",
+          description,
+          duration: 5000,
+          action: {
+            label: "Open",
+            onClick: () => {
+              routerRef.current.push("/clipboard");
+            },
+          },
+        });
       } else if (msg.type === "device.file_offer") {
         const targetDeviceId = typeof msg.data?.device_id === "string" ? msg.data.device_id : "";
         const myDeviceId = typeof window !== "undefined" ? getOrCreateClientDeviceInfo().deviceId : "";
         if (targetDeviceId && myDeviceId && targetDeviceId !== myDeviceId) {
           return;
         }
+        bumpHiddenAppBadge();
         const fileName =
           typeof msg.data?.file_name === "string"
             ? msg.data.file_name
@@ -995,10 +1517,10 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         const from =
           typeof msg.data?.from_node_name === "string" && msg.data.from_node_name
             ? msg.data.from_node_name
-            : "Paired node";
+            : "Paired device";
 
         if (safeURL) {
-          toast(`Link beamed from ${from}`, {
+          toast(`Link sent from ${from}`, {
             description: isPrivate
               ? "URL hidden in Privacy Mode — click Open to visit"
               : title
@@ -1014,14 +1536,14 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
           });
         } else if (note) {
           // Never flash raw beamed note contents (often tokens/passwords) on screen.
-          toast(`Note beamed from ${from}`, {
+          toast(`Note sent from ${from}`, {
             description: `Hidden (${note.length} chars) — click Copy without revealing`,
             duration: 12000,
             action: {
               label: "Copy",
               onClick: () => {
                 void safeCopyText(note).then((ok) => {
-                  if (ok) toast.success("Copied beamed note");
+                  if (ok) toast.success("Copied note");
                 });
               },
             },
@@ -1029,7 +1551,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         }
       }
     },
-    [bumpEvent, refreshPeers, refreshConnectedDevices]
+    [bumpEvent, bumpHiddenAppBadge, refreshPeers, refreshConnectedDevices]
   );
 
   const sseStatus = useEventStream(user ? token : "", handleSSE);
@@ -1038,9 +1560,39 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   // phones that joined during a reload or brief network blip appear right away.
   React.useEffect(() => {
     if (user && sseStatus === "connected") {
+      setServerUnreachable(false);
       void refreshConnectedDevices();
     }
   }, [user, sseStatus, refreshConnectedDevices]);
+
+  // If authenticated SSE stays disconnected past a brief grace window, probe host health.
+  React.useEffect(() => {
+    if (!user || sseStatus === "connected") return;
+    if (!isOnline) {
+      setServerUnreachable(true);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void probeServerHealth();
+    }, 3500);
+    return () => window.clearTimeout(timer);
+  }, [user, sseStatus, isOnline, probeServerHealth]);
+
+  const retryConnection = React.useCallback(async () => {
+    setRetryingConnection(true);
+    try {
+      const ok = await probeServerHealth();
+      if (ok && typeof window !== "undefined") {
+        window.dispatchEvent(new Event("online"));
+        if (user) {
+          void refreshPeers();
+          void refreshConnectedDevices();
+        }
+      }
+    } finally {
+      setRetryingConnection(false);
+    }
+  }, [probeServerHealth, user, refreshPeers, refreshConnectedDevices]);
 
   // Refresh LAN peer & connected device status immediately when returning to the tab or waking from sleep.
   React.useEffect(() => {
@@ -1113,14 +1665,16 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     setUser(null);
     setPeers([]);
     setConnectedDevices([]);
+    setAvailableUpdate(null);
   }, [clearSudo]);
 
   const peerDisplayName = React.useCallback(
-    (nodeId?: string): string => {
-      if (!nodeId) return "This Node";
-      if (selfNode && nodeId === selfNode.node_id) return selfNode.name || "This Node";
+    (nodeId?: string, fallback?: string): string => {
+      if (!nodeId) return fallback || "This Device";
+      if (selfNode && nodeId === selfNode.node_id) return selfNode.name || fallback || "This Device";
       const match = peers.find((p) => p.node_id === nodeId);
-      return match ? match.name || match.hostname || nodeId.slice(0, 8) : nodeId.slice(0, 8);
+      if (match) return match.name || match.hostname || fallback || nodeId.slice(0, 8);
+      return fallback || nodeId.slice(0, 8);
     },
     [peers, selfNode]
   );
@@ -1147,7 +1701,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
           bumpEvent("file.created");
         }
       } catch (err) {
-        const message = err instanceof Error ? err.message : "Upload failed";
+        const message = friendlyErrorMessage(err, "The upload ran into a problem. Check your Wi-Fi and tap Retry.", "upload");
         // Retain retryable file & passphrase refs while status === "error";
         // scrubbed on retry completion, cancel, dismiss, clearFinishedUploads, or logout.
         patchUpload(item.clientId, {
@@ -1310,8 +1864,8 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   );
 
   const otherDevices = React.useMemo(
-    () => filterAndSortOtherDevices(connectedDevices, selfDeviceId),
-    [connectedDevices, selfDeviceId]
+    () => filterAndSortOtherDevices(connectedDevices, selfDeviceId, selfNode?.urls),
+    [connectedDevices, selfDeviceId, selfNode?.urls]
   );
 
   const devicesValue = React.useMemo<DevicesContextValue>(
@@ -1320,9 +1874,10 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
       otherDevices,
       selfDeviceId,
       refreshConnectedDevices,
+      patchConnectedDevice,
       lastDeviceConnected,
     }),
-    [connectedDevices, otherDevices, selfDeviceId, refreshConnectedDevices, lastDeviceConnected]
+    [connectedDevices, otherDevices, selfDeviceId, refreshConnectedDevices, patchConnectedDevice, lastDeviceConnected]
   );
 
   const meshValue = React.useMemo<MeshContextValue>(
@@ -1331,8 +1886,8 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   );
 
   const sseValue = React.useMemo<SSEContextValue>(
-    () => ({ sseStatus, eventTick, lastEvent }),
-    [sseStatus, eventTick, lastEvent]
+    () => ({ sseStatus, eventTick, lastEvent, availableUpdate }),
+    [sseStatus, eventTick, lastEvent, availableUpdate]
   );
 
   const uploadActionsValue = React.useMemo<UploadActionsValue>(
@@ -1386,28 +1941,60 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     ]
   );
 
+  const pwaValue = React.useMemo<PWAContextValue>(
+    () => ({
+      isStandalone,
+      canInstallPrompt,
+      isIOS,
+      installGuideOpen,
+      setInstallGuideOpen,
+      promptInstall,
+      isOnline,
+      serverUnreachable,
+      retryingConnection,
+      retryConnection,
+      updateReady,
+      applyUpdate,
+    }),
+    [
+      isStandalone,
+      canInstallPrompt,
+      isIOS,
+      installGuideOpen,
+      promptInstall,
+      isOnline,
+      serverUnreachable,
+      retryingConnection,
+      retryConnection,
+      updateReady,
+      applyUpdate,
+    ]
+  );
+
   return (
-    <AuthContext.Provider value={authValue}>
-      <DevicesContext.Provider value={devicesValue}>
-        <MeshContext.Provider value={meshValue}>
-          <SSEContext.Provider value={sseValue}>
-            <SecurityUXContext.Provider value={securityUXValue}>
-              <UploadActionsContext.Provider value={uploadActionsValue}>
-                <UploadContext.Provider value={uploadValue}>
-                  {children}
-                  <SudoConfirmDialog
-                    state={sudoPrompt}
-                    userEmail={user?.email}
-                    onVerify={handleSudoVerify}
-                    onCancel={handleSudoCancel}
-                  />
-                </UploadContext.Provider>
-              </UploadActionsContext.Provider>
-            </SecurityUXContext.Provider>
-          </SSEContext.Provider>
-        </MeshContext.Provider>
-      </DevicesContext.Provider>
-    </AuthContext.Provider>
+    <PWAContext.Provider value={pwaValue}>
+      <AuthContext.Provider value={authValue}>
+        <DevicesContext.Provider value={devicesValue}>
+          <MeshContext.Provider value={meshValue}>
+            <SSEContext.Provider value={sseValue}>
+              <SecurityUXContext.Provider value={securityUXValue}>
+                <UploadActionsContext.Provider value={uploadActionsValue}>
+                  <UploadContext.Provider value={uploadValue}>
+                    {children}
+                    <SudoConfirmDialog
+                      state={sudoPrompt}
+                      userEmail={user?.email}
+                      onVerify={handleSudoVerify}
+                      onCancel={handleSudoCancel}
+                    />
+                  </UploadContext.Provider>
+                </UploadActionsContext.Provider>
+              </SecurityUXContext.Provider>
+            </SSEContext.Provider>
+          </MeshContext.Provider>
+        </DevicesContext.Provider>
+      </AuthContext.Provider>
+    </PWAContext.Provider>
   );
 }
 
@@ -1429,13 +2016,18 @@ function ThemedToaster() {
     <Toaster
       theme={theme}
       richColors
-      position={isMobileViewport ? "top-center" : "bottom-right"}
+      expand
+      gap={8}
+      visibleToasts={isMobileViewport ? 3 : 4}
+      position={isMobileViewport ? "bottom-center" : "bottom-right"}
+      offset={isMobileViewport ? undefined : 20}
       mobileOffset={{
-        top: "calc(3.75rem + env(safe-area-inset-top, 0px))",
+        bottom: "calc(5.25rem + env(safe-area-inset-bottom, 0px))",
         left: 16,
         right: 16,
       }}
       toastOptions={{
+        className: "max-w-[calc(100vw-2rem)]",
         style: {
           fontFamily: "inherit",
         },

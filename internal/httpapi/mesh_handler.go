@@ -372,6 +372,90 @@ func (h *meshHandler) unpairPeer(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// renamePeer serves PATCH /api/v1/mesh/peers/{nodeId} (admin Bearer), updating or resetting
+// a peer's persistent local nickname, auditing mesh.peer.renamed, and broadcasting mesh.peer_updated.
+func (h *meshHandler) renamePeer(w http.ResponseWriter, r *http.Request) {
+	if h.registry == nil {
+		writeError(w, r, http.StatusNotImplemented, "mesh_unavailable", "mesh peer registry is not configured", "")
+		return
+	}
+	nodeID := strings.TrimSpace(PathParam(r, "nodeId"))
+	if nodeID == "" {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "nodeId is required", "nodeId")
+		return
+	}
+
+	const maxRenameBodyBytes = 8 << 10
+	r.Body = http.MaxBytesReader(w, r.Body, maxRenameBodyBytes)
+	var in struct {
+		Name  string `json:"name"`
+		Reset bool   `json:"reset,omitempty"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&in); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeDomainError(w, r, h.logger, err)
+			return
+		}
+		if errors.Is(err, io.EOF) {
+			writeError(w, r, http.StatusBadRequest, "validation_error", "request body must not be empty", "body")
+			return
+		}
+		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid JSON payload", "body")
+		return
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "unexpected trailing JSON data", "body")
+		return
+	}
+
+	cleanName := mesh.SanitizePeerName(in.Name)
+	if !in.Reset && cleanName == "" {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "name is required unless reset is true", "name")
+		return
+	}
+
+	updated, err := h.registry.RenamePeer(r.Context(), nodeID, cleanName, in.Reset)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			writeError(w, r, http.StatusNotFound, "peer_not_found", "peer not found", "nodeId")
+			return
+		}
+		writeDomainError(w, r, h.logger, err)
+		return
+	}
+
+	if h.auditLog != nil {
+		detail := updated.Name
+		if in.Reset {
+			detail = "reset -> " + updated.Name
+		}
+		_, _ = h.auditLog.Record(audit.RecordInput{
+			ActorID:  UserIDFromContext(r.Context()),
+			Action:   "mesh.peer.renamed",
+			TargetID: updated.NodeID,
+			RemoteIP: lan.ClientIPString(r, h.trustedProxies),
+			Detail:   detail,
+		})
+	}
+	if h.broker != nil && !h.registry.HasOnPeerUpdated() {
+		h.broker.Publish(events.Event{
+			Type: events.TypeMeshPeerUpdated,
+			Data: map[string]any{
+				"node_id":     updated.NodeID,
+				"name":        updated.Name,
+				"custom_name": updated.CustomName,
+				"urls":        updated.URLs,
+				"paired":      updated.Paired,
+				"online":      updated.Online,
+			},
+		})
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
 // rpcPing serves POST /api/v1/mesh/rpc/ping authenticated via PeerAuthMiddleware.
 func (h *meshHandler) rpcPing(w http.ResponseWriter, r *http.Request) {
 	peer := MeshPeerFromContext(r.Context())

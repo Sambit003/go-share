@@ -48,6 +48,21 @@ export function FileTypeIcon({ file }: { file: FileRecord }) {
   return <FileIcon className={cls} />;
 }
 
+function formatEncryptionMode(mode: string): string {
+  switch (mode) {
+    case "managed":
+      return "Auto-Encrypted";
+    case "passphrase":
+      return "Passphrase-Locked";
+    case "pqc":
+      return "Quantum-Locked";
+    case "none":
+      return "Unencrypted";
+    default:
+      return mode;
+  }
+}
+
 export interface FileItemCallbacks {
   onQuickLook: (index: number) => void;
   onToggleSelect: (id: string) => void;
@@ -128,7 +143,7 @@ function FileRowMenu({
         </DropdownMenuItem>
         {canStream && (
           <DropdownMenuItem onClick={() => onCopyStreamURL(file)}>
-            <Play className="h-4 w-4 text-muted-foreground" /> Copy Stream URL (VLC)
+            <Play className="h-4 w-4 text-muted-foreground" /> Copy Video Link
           </DropdownMenuItem>
         )}
         <DropdownMenuItem onClick={() => onDownload(file)}>
@@ -140,11 +155,11 @@ function FileRowMenu({
         {pushTargets.length > 0 && (
           <>
             <DropdownMenuSeparator />
-            <DropdownMenuLabel>Push to Peer</DropdownMenuLabel>
+            <DropdownMenuLabel>Send to Device</DropdownMenuLabel>
             <DropdownMenuItem onClick={() => onBroadcast(file)}>
               <Radio className="h-3.5 w-3.5 text-foreground" />
               <span className="font-medium">
-                Broadcast to All{pushTargets.length > 1 ? ` (${pushTargets.length})` : ""}
+                Send to All Devices{pushTargets.length > 1 ? ` (${pushTargets.length})` : ""}
               </span>
             </DropdownMenuItem>
             {pushTargets.map((p) => (
@@ -167,7 +182,7 @@ function FileRowMenu({
         </DropdownMenuItem>
         {isLocal && hasRemoteCopy && (
           <DropdownMenuItem onClick={() => onEvictLocal(file)}>
-            <HardDrive className="h-3.5 w-3.5 text-muted-foreground" /> Evict Local Copy
+            <HardDrive className="h-3.5 w-3.5 text-muted-foreground" /> Free Up Space Here
           </DropdownMenuItem>
         )}
         <DropdownMenuItem className="text-destructive focus:text-destructive" onClick={() => onMoveToTrash(file)}>
@@ -221,10 +236,10 @@ export const FileGridCard = React.memo(function FileGridCard({
       }}
       data-state={isSelected ? "selected" : undefined}
       className={cn(
-        "group relative flex flex-col overflow-hidden rounded-xl border bg-background transition-[border-color,box-shadow] duration-150 ease-out-quint",
+        "group gs-card-hover relative flex flex-col overflow-hidden rounded-xl border bg-background",
         isSelected
           ? "border-foreground ring-1 ring-foreground/20"
-          : "border-border/80 [@media(hover:hover)_and_(pointer:fine)]:hover:border-foreground/35"
+          : "border-border/80"
       )}
     >
       <div className="relative">
@@ -232,15 +247,22 @@ export const FileGridCard = React.memo(function FileGridCard({
           type="button"
           onClick={() => onQuickLook(index)}
           className={cn(
-            "block w-full text-left transition-transform duration-150 ease-out-quint active:scale-[0.99]",
+            "block w-full text-left transition-transform duration-150 ease-out-quint active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
             privacyMode && "select-none blur-md"
           )}
           title={privacyMode ? undefined : file.name}
         >
           <FileThumbnail file={file} isLocal={isLocal} />
         </button>
-        {/* 44x44px touch-friendly hit area around checkbox on mobile */}
-        <label className="absolute left-0.5 top-0.5 flex h-11 w-11 cursor-pointer items-center justify-center rounded-lg sm:left-1 sm:top-1 sm:h-9 sm:w-9">
+        {/* 44x44px touch-friendly hit area around checkbox on mobile; fades in on fine-pointer hover/focus or when selected */}
+        <label
+          className={cn(
+            "absolute left-0.5 top-0.5 flex h-11 w-11 cursor-pointer items-center justify-center rounded-lg transition-opacity duration-150 sm:left-1 sm:top-1 sm:h-9 sm:w-9",
+            isSelected
+              ? "opacity-100"
+              : "opacity-100 [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within:opacity-100"
+          )}
+        >
           <span className="flex h-6 w-6 items-center justify-center rounded-md border border-border/80 bg-background/90 backdrop-blur-sm">
             <input
               type="checkbox"
@@ -343,9 +365,9 @@ export const FileTableRow = React.memo(function FileTableRow({
   const folderDisplay = file.folder_path ? formatFolderDisplay(file.folder_path) : null;
   const locationLabel =
     isLocal && reps.length > 1
-      ? `This Node +${reps.length - 1}`
+      ? `This Device +${reps.length - 1}`
       : isLocal
-      ? "This Node"
+      ? "This Device"
       : peerDisplayName(reps[0] || file.origin_node_id);
 
   return (
@@ -418,7 +440,7 @@ export const FileTableRow = React.memo(function FileTableRow({
       <TableCell className="hidden whitespace-nowrap md:table-cell">
         <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
           {file.encryption_mode !== "none" && <Lock className="h-3 w-3 shrink-0" />}
-          <span className="capitalize">{file.encryption_mode}</span>
+          <span>{formatEncryptionMode(file.encryption_mode)}</span>
         </span>
       </TableCell>
       <TableCell className="hidden max-w-[140px] whitespace-nowrap sm:table-cell">
@@ -435,37 +457,39 @@ export const FileTableRow = React.memo(function FileTableRow({
         {formatDateTime(file.updated_at)}
       </TableCell>
       <TableCell className="w-12 whitespace-nowrap p-0 pr-1 text-right sm:w-auto sm:p-4">
-        <div className="inline-flex items-center justify-end gap-0.5 opacity-100 transition-opacity duration-150 [@media(hover:hover)_and_(pointer:fine)]:opacity-80 [@media(hover:hover)_and_(pointer:fine)]:group-hover:opacity-100">
-          <Button
-            variant="ghost"
-            size="icon"
-            className="hidden h-8 w-8 text-muted-foreground hover:text-foreground sm:inline-flex"
-            onClick={() => onQuickLook(index)}
-            title="Quick Look"
-            aria-label={`Quick Look ${file.name}`}
-          >
-            <Eye className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="hidden h-8 w-8 text-muted-foreground hover:text-foreground sm:inline-flex"
-            onClick={() => onDownload(file)}
-            title="Download"
-            aria-label={`Download ${file.name}`}
-          >
-            <Download className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="hidden h-8 w-8 text-muted-foreground hover:text-foreground sm:inline-flex"
-            onClick={() => onShare(file)}
-            title="Share & QR"
-            aria-label={`Share ${file.name}`}
-          >
-            <Share2 className="h-3.5 w-3.5" />
-          </Button>
+        <div className="inline-flex items-center justify-end gap-0.5">
+          <div className="hidden items-center gap-0.5 transition-[opacity,transform] duration-150 ease-out-quint motion-reduce:transform-none sm:inline-flex [@media(hover:hover)_and_(pointer:fine)]:translate-x-1 [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover:translate-x-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within:translate-x-0 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within:opacity-100">
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-8 w-8 text-muted-foreground hover:text-foreground"
+              onClick={() => onQuickLook(index)}
+              title="Quick Look"
+              aria-label={`Quick Look ${file.name}`}
+            >
+              <Eye className="gs-nudge-scale h-3.5 w-3.5" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-8 w-8 text-muted-foreground hover:text-foreground"
+              onClick={() => onDownload(file)}
+              title="Download"
+              aria-label={`Download ${file.name}`}
+            >
+              <Download className="gs-nudge-down h-3.5 w-3.5" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-8 w-8 text-muted-foreground hover:text-foreground"
+              onClick={() => onShare(file)}
+              title="Share & QR"
+              aria-label={`Share ${file.name}`}
+            >
+              <Share2 className="gs-nudge-diag h-3.5 w-3.5" />
+            </Button>
+          </div>
           <FileRowMenu
             file={file}
             index={index}

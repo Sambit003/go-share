@@ -165,16 +165,28 @@ func TestMLDSA87RefreshCookieFitsUnderBrowser4KBLimit(t *testing.T) {
 		}
 	}
 	var keptCookies []*http.Cookie
+	var accessCookies []*http.Cookie
 	for _, c := range resp.Cookies() {
 		if c.MaxAge >= 0 && c.Value != "" {
-			if !c.HttpOnly || c.SameSite != http.SameSiteStrictMode || c.Path != "/api/v1/auth" {
-				t.Fatalf("invalid chunk cookie attributes on %q: httponly=%v samesite=%v path=%q", c.Name, c.HttpOnly, c.SameSite, c.Path)
+			wantPath := "/api/v1/auth"
+			if strings.HasPrefix(c.Name, "goshare_access") {
+				wantPath = "/api/v1/events"
 			}
-			keptCookies = append(keptCookies, c)
+			if !c.HttpOnly || c.SameSite != http.SameSiteStrictMode || c.Path != wantPath {
+				t.Fatalf("invalid chunk cookie attributes on %q: httponly=%v samesite=%v path=%q (want %q)", c.Name, c.HttpOnly, c.SameSite, c.Path, wantPath)
+			}
+			if strings.HasPrefix(c.Name, "goshare_access") {
+				accessCookies = append(accessCookies, c)
+			} else {
+				keptCookies = append(keptCookies, c)
+			}
 		}
 	}
 	if len(keptCookies) < 2 {
 		t.Fatalf("expected ML-DSA-87 refresh token split across >=2 cookies, got %d", len(keptCookies))
+	}
+	if len(accessCookies) < 2 {
+		t.Fatalf("expected ML-DSA-87 SSE access token split across >=2 HttpOnly cookies, got %d", len(accessCookies))
 	}
 
 	// 2. Reload/refresh using ONLY those browser-accepted HttpOnly cookies

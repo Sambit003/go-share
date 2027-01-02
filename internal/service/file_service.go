@@ -19,6 +19,241 @@ import (
 	"go-share/internal/storage"
 )
 
+const fileCopyBufferSize = 1 << 20 // 1 MiB
+
+var fileCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, fileCopyBufferSize)
+		return &b
+	},
+}
+
+func getFileCopyBuf() *[]byte {
+	return fileCopyBufPool.Get().(*[]byte)
+}
+
+func putFileCopyBuf(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	*bp = (*bp)[:cap(*bp)]
+	clear(*bp)
+	fileCopyBufPool.Put(bp)
+}
+
+// readFullUntilEOF fills buf from src until len(buf) bytes have been read or src
+// reaches a genuine io.EOF. Unlike io.ReadFull, it sets eof=true ONLY on io.EOF
+// and propagates io.ErrUnexpectedEOF (and any other non-EOF error) as err != nil
+// so truncated multipart/HTTP uploads are never committed as complete files.
+func readFullUntilEOF(src io.Reader, buf []byte) (n int, eof bool, err error) {
+	const maxEmptyReads = 100
+	emptyReads := 0
+	for n < len(buf) {
+		nn, rerr := src.Read(buf[n:])
+		n += nn
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				if n == len(buf) {
+					return n, false, nil
+				}
+				return n, true, nil
+			}
+			return n, false, rerr
+		}
+		if nn == 0 {
+			emptyReads++
+			if emptyReads > maxEmptyReads {
+				return n, false, io.ErrNoProgress
+			}
+		} else {
+			emptyReads = 0
+		}
+	}
+	return n, false, nil
+}
+
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c contextReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+type plainHashTask struct {
+	data []byte
+	done chan struct{}
+}
+
+// copyPlainWithConcurrentHashes streams plaintext from src to dst in 1 MiB pooled
+// chunks while running SHA-256 and SHA-384 concurrently across worker goroutines.
+// Small single-chunk streams run inline without goroutine setup overhead.
+func copyPlainWithConcurrentHashes(ctx context.Context, dst io.Writer, src io.Reader) (int64, string, string, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, "", "", err
+	}
+
+	h256 := sha256.New()
+	h384 := sha512.New384()
+
+	slot0Ptr := getFileCopyBuf()
+	slot0Buf := *slot0Ptr
+
+	n0, isFinal0, readErr0 := readFullUntilEOF(src, slot0Buf)
+	if readErr0 != nil {
+		putFileCopyBuf(slot0Ptr)
+		return 0, "", "", readErr0
+	}
+
+	if isFinal0 {
+		defer putFileCopyBuf(slot0Ptr)
+		data := slot0Buf[:n0]
+		if n0 > 64<<10 {
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, _ = h256.Write(data)
+			}()
+			go func() {
+				defer wg.Done()
+				_, _ = h384.Write(data)
+			}()
+			wn, werr := dst.Write(data)
+			wg.Wait()
+			if werr != nil {
+				return int64(wn), "", "", werr
+			}
+			if wn != n0 {
+				return int64(wn), "", "", io.ErrShortWrite
+			}
+		} else if n0 > 0 {
+			_, _ = h256.Write(data)
+			_, _ = h384.Write(data)
+			wn, werr := dst.Write(data)
+			if werr != nil {
+				return int64(wn), "", "", werr
+			}
+			if wn != n0 {
+				return int64(wn), "", "", io.ErrShortWrite
+			}
+		}
+		return int64(n0), hex.EncodeToString(h256.Sum(nil)), hex.EncodeToString(h384.Sum(nil)), nil
+	}
+
+	const numSlots = 3
+	type slot struct {
+		ptr     *[]byte
+		buf     []byte
+		done256 chan struct{}
+		done384 chan struct{}
+	}
+	var slots [numSlots]slot
+	slots[0] = slot{
+		ptr:     slot0Ptr,
+		buf:     slot0Buf,
+		done256: make(chan struct{}, 1),
+		done384: make(chan struct{}, 1),
+	}
+	for i := 1; i < numSlots; i++ {
+		p := getFileCopyBuf()
+		slots[i] = slot{
+			ptr:     p,
+			buf:     *p,
+			done256: make(chan struct{}, 1),
+			done384: make(chan struct{}, 1),
+		}
+		slots[i].done256 <- struct{}{}
+		slots[i].done384 <- struct{}{}
+	}
+
+	h256Ch := make(chan plainHashTask, numSlots)
+	h384Ch := make(chan plainHashTask, numSlots)
+	var workersWG sync.WaitGroup
+	workersWG.Add(2)
+	go func() {
+		defer workersWG.Done()
+		for task := range h256Ch {
+			_, _ = h256.Write(task.data)
+			task.done <- struct{}{}
+		}
+	}()
+	go func() {
+		defer workersWG.Done()
+		for task := range h384Ch {
+			_, _ = h384.Write(task.data)
+			task.done <- struct{}{}
+		}
+	}()
+
+	stopAndRelease := func() {
+		close(h256Ch)
+		close(h384Ch)
+		workersWG.Wait()
+		for i := range slots {
+			if slots[i].ptr != nil {
+				putFileCopyBuf(slots[i].ptr)
+				slots[i].ptr = nil
+				slots[i].buf = nil
+			}
+		}
+	}
+
+	var total int64 = int64(n0)
+	h256Ch <- plainHashTask{data: slots[0].buf[:n0], done: slots[0].done256}
+	h384Ch <- plainHashTask{data: slots[0].buf[:n0], done: slots[0].done384}
+	if wn, werr := dst.Write(slots[0].buf[:n0]); werr != nil {
+		stopAndRelease()
+		return int64(wn), "", "", werr
+	} else if wn != n0 {
+		stopAndRelease()
+		return int64(wn), "", "", io.ErrShortWrite
+	}
+
+	for idx := 1; ; idx++ {
+		if err := ctx.Err(); err != nil {
+			stopAndRelease()
+			return total, "", "", err
+		}
+		s := &slots[idx%numSlots]
+		<-s.done256
+		<-s.done384
+
+		n, isFinal, rerr := readFullUntilEOF(src, s.buf)
+		if rerr != nil {
+			stopAndRelease()
+			return total, "", "", rerr
+		}
+
+		if n > 0 {
+			h256Ch <- plainHashTask{data: s.buf[:n], done: s.done256}
+			h384Ch <- plainHashTask{data: s.buf[:n], done: s.done384}
+			wn, werr := dst.Write(s.buf[:n])
+			total += int64(wn)
+			if werr != nil {
+				stopAndRelease()
+				return total, "", "", werr
+			}
+			if wn != n {
+				stopAndRelease()
+				return total, "", "", io.ErrShortWrite
+			}
+		} else {
+			s.done256 <- struct{}{}
+			s.done384 <- struct{}{}
+		}
+
+		if isFinal {
+			stopAndRelease()
+			return total, hex.EncodeToString(h256.Sum(nil)), hex.EncodeToString(h384.Sum(nil)), nil
+		}
+	}
+}
+
 // UploadInput describes a file upload request.
 type UploadInput struct {
 	OwnerID        string
@@ -279,27 +514,71 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 		}
 	}
 
-	hasher256 := sha256.New()
-	hasher384 := sha512.New384()
-	counter := &countingReader{r: io.TeeReader(in.Content, io.MultiWriter(hasher256, hasher384))}
-
-	if mode == domain.EncryptionNone {
-		if _, err := s.storage.Put(ctx, storageKey, counter); err != nil {
-			return nil, fmt.Errorf("store file: %w", err)
-		}
-	} else {
-		if err := s.putEncrypted(ctx, storageKey, counter, dek); err != nil {
-			_ = s.storage.Delete(context.Background(), storageKey)
-			return nil, fmt.Errorf("store encrypted file: %w", err)
-		}
-	}
-
 	syncPolicy := in.SyncPolicy
 	if syncPolicy == "" {
 		syncPolicy = domain.SyncPolicyLocal
 	}
 	if !syncPolicy.IsValid() {
 		return nil, domain.NewValidationError("sync_policy", "must be local or replicate")
+	}
+
+	chunkSize := crypto.HighThroughputChunkSize
+	if in.ExpectedSize > 0 && in.ExpectedSize < crypto.HighThroughputChunkSize {
+		chunkSize = crypto.DefaultChunkSize
+	}
+
+	var (
+		written   int64
+		sha256Hex string
+		sha384Hex string
+	)
+
+	if localStore, ok := s.storage.(*storage.LocalStorage); ok {
+		tw, twErr := localStore.OpenTempWriter(ctx, storageKey)
+		if twErr != nil {
+			if mode == domain.EncryptionNone {
+				return nil, fmt.Errorf("store file: %w", twErr)
+			}
+			return nil, fmt.Errorf("store encrypted file: %w", twErr)
+		}
+		defer func() { _ = tw.Abort() }()
+
+		if mode == domain.EncryptionNone {
+			written, sha256Hex, sha384Hex, err = copyPlainWithConcurrentHashes(ctx, tw, in.Content)
+			if err != nil {
+				return nil, fmt.Errorf("store file: %w", err)
+			}
+		} else {
+			written, sha256Hex, sha384Hex, err = crypto.EncryptStreamWithHashes(tw, contextReader{ctx: ctx, r: in.Content}, dek, crypto.StreamOptions{
+				Suite:     s.streamSuite,
+				ChunkSize: chunkSize,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("store encrypted file: %w", err)
+			}
+		}
+		if err := tw.Commit(); err != nil {
+			if mode == domain.EncryptionNone {
+				return nil, fmt.Errorf("store file: %w", err)
+			}
+			return nil, fmt.Errorf("store encrypted file: %w", err)
+		}
+	} else if mode == domain.EncryptionNone {
+		hasher256 := sha256.New()
+		hasher384 := sha512.New384()
+		counter := &countingReader{r: io.TeeReader(in.Content, io.MultiWriter(hasher256, hasher384))}
+		if _, err := s.storage.Put(ctx, storageKey, counter); err != nil {
+			return nil, fmt.Errorf("store file: %w", err)
+		}
+		written = counter.n
+		sha256Hex = hex.EncodeToString(hasher256.Sum(nil))
+		sha384Hex = hex.EncodeToString(hasher384.Sum(nil))
+	} else {
+		written, sha256Hex, sha384Hex, err = s.putEncryptedWithHashes(ctx, storageKey, in.Content, dek, chunkSize)
+		if err != nil {
+			_ = s.storage.Delete(context.Background(), storageKey)
+			return nil, fmt.Errorf("store encrypted file: %w", err)
+		}
 	}
 
 	var replicas []string
@@ -314,9 +593,9 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 		Name:           name,
 		FolderPath:     folderPath,
 		ContentType:    contentType,
-		Size:           counter.n,
-		SHA256:         hex.EncodeToString(hasher256.Sum(nil)),
-		SHA384:         hex.EncodeToString(hasher384.Sum(nil)),
+		Size:           written,
+		SHA256:         sha256Hex,
+		SHA384:         sha384Hex,
 		Description:    desc,
 		StorageKey:     storageKey,
 		EncryptionMode: mode,
@@ -329,31 +608,35 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 		UpdatedAt:      now,
 	}
 
+	return s.finalizeNewFile(ctx, file, ownerEnvelope)
+}
+
+func (s *FileService) finalizeNewFile(ctx context.Context, file *domain.File, ownerEnvelope *domain.FileKeyEnvelope) (*domain.File, error) {
 	s.quotaMu.Lock()
 	if s.userQuotaBytes > 0 || s.maxTotalBytes > 0 {
-		userUsed, totalUsed, qErr := s.StorageUsage(ctx, in.OwnerID)
+		userUsed, totalUsed, qErr := s.StorageUsage(ctx, file.OwnerID)
 		if qErr != nil {
 			s.quotaMu.Unlock()
-			_ = s.storage.Delete(context.Background(), storageKey)
+			_ = s.storage.Delete(context.Background(), file.StorageKey)
 			return nil, qErr
 		}
-		if (s.userQuotaBytes > 0 && userUsed+counter.n > s.userQuotaBytes) ||
-			(s.maxTotalBytes > 0 && totalUsed+counter.n > s.maxTotalBytes) {
+		if (s.userQuotaBytes > 0 && userUsed+file.Size > s.userQuotaBytes) ||
+			(s.maxTotalBytes > 0 && totalUsed+file.Size > s.maxTotalBytes) {
 			s.quotaMu.Unlock()
-			_ = s.storage.Delete(context.Background(), storageKey)
+			_ = s.storage.Delete(context.Background(), file.StorageKey)
 			return nil, domain.ErrQuotaExceeded
 		}
 	}
-	err = s.files.Create(ctx, file)
+	err := s.files.Create(ctx, file)
 	s.quotaMu.Unlock()
 	if err != nil {
-		_ = s.storage.Delete(context.Background(), storageKey)
+		_ = s.storage.Delete(context.Background(), file.StorageKey)
 		return nil, err
 	}
 	if ownerEnvelope != nil {
 		if err := s.pqcKeys.UpsertFileEnvelope(ctx, ownerEnvelope); err != nil {
 			_ = s.files.Delete(context.Background(), file.ID)
-			_ = s.storage.Delete(context.Background(), storageKey)
+			_ = s.storage.Delete(context.Background(), file.StorageKey)
 			return nil, err
 		}
 	}
@@ -364,26 +647,32 @@ func (s *FileService) Upload(ctx context.Context, in UploadInput) (*domain.File,
 	return file, nil
 }
 
-func (s *FileService) putEncrypted(ctx context.Context, key string, src io.Reader, dek []byte) error {
+func (s *FileService) putEncryptedWithHashes(ctx context.Context, key string, src io.Reader, dek []byte, chunkSize int) (int64, string, string, error) {
 	pr, pw := io.Pipe()
-	errCh := make(chan error, 1)
+	type encResult struct {
+		written   int64
+		sha256Hex string
+		sha384Hex string
+		err       error
+	}
+	resCh := make(chan encResult, 1)
 	go func() {
-		_, err := crypto.EncryptStreamWithOptions(pw, src, dek, crypto.StreamOptions{
+		w, h256, h384, err := crypto.EncryptStreamWithHashes(pw, contextReader{ctx: ctx, r: src}, dek, crypto.StreamOptions{
 			Suite:     s.streamSuite,
-			ChunkSize: crypto.DefaultChunkSize,
+			ChunkSize: chunkSize,
 		})
 		_ = pw.CloseWithError(err)
-		errCh <- err
+		resCh <- encResult{written: w, sha256Hex: h256, sha384Hex: h384, err: err}
 	}()
 
 	_, putErr := s.storage.Put(ctx, key, pr)
 	_ = pr.CloseWithError(putErr)
-	encErr := <-errCh
+	res := <-resCh
 
 	if putErr != nil {
-		return putErr
+		return res.written, "", "", putErr
 	}
-	return encErr
+	return res.written, res.sha256Hex, res.sha384Hex, res.err
 }
 
 // List returns a paginated list of files owned by filter.OwnerID.
@@ -485,6 +774,27 @@ func (s *FileService) Download(ctx context.Context, userID, fileID, secret strin
 		return nil, err
 	}
 	return s.openFileStream(ctx, file, userID, secret)
+}
+
+// DownloadSequential opens a high-throughput sequential plaintext stream optimized
+// for full-file downloads (no Range seek required). Uses pooled in-place NewDecryptReader
+// for encrypted blobs while preserving AllowRange metadata so responses advertise Accept-Ranges.
+func (s *FileService) DownloadSequential(ctx context.Context, userID, fileID, secret string) (*DownloadResult, error) {
+	file, err := s.files.GetByID(ctx, fileID)
+	if err != nil {
+		return nil, err
+	}
+	if file.DeletedAt != nil {
+		return nil, domain.ErrNotFound
+	}
+	if err := s.authorizeRead(ctx, userID, file); err != nil {
+		return nil, err
+	}
+	dek, err := s.resolveFileDEK(ctx, file, userID, secret)
+	if err != nil {
+		return nil, err
+	}
+	return s.openFileStreamSequentialWithDEK(ctx, file, dek)
 }
 
 // Delete removes the file metadata (cascading shares/links), archived versions, and deletes blobs from storage.
@@ -657,6 +967,30 @@ func (s *FileService) openFileStreamWithDEK(ctx context.Context, file *domain.Fi
 	}, nil
 }
 
+func (s *FileService) openFileStreamSequentialWithDEK(ctx context.Context, file *domain.File, dek []byte) (*DownloadResult, error) {
+	defer zeroBytes(dek)
+
+	rawStream, err := s.storage.Get(ctx, file.StorageKey)
+	if err != nil {
+		return nil, err
+	}
+	_, seekable := rawStream.(io.ReadSeeker)
+	if len(dek) == 0 {
+		return &DownloadResult{File: *file, Reader: rawStream, AllowRange: seekable}, nil
+	}
+
+	decReader, err := crypto.NewDecryptReader(rawStream, dek)
+	if err != nil {
+		_ = rawStream.Close()
+		return nil, fmt.Errorf("initialize decrypt reader: %w", err)
+	}
+	return &DownloadResult{
+		File:       *file,
+		Reader:     &readCloserWrap{Reader: decReader, closer: rawStream},
+		AllowRange: seekable,
+	}, nil
+}
+
 type countingReader struct {
 	r io.Reader
 	n int64
@@ -674,7 +1008,22 @@ type readCloserWrap struct {
 }
 
 func (w *readCloserWrap) Close() error {
-	return w.closer.Close()
+	var innerErr error
+	if c, ok := w.Reader.(io.Closer); ok && c != w.closer {
+		innerErr = c.Close()
+	}
+	closeErr := w.closer.Close()
+	if closeErr != nil {
+		return closeErr
+	}
+	return innerErr
+}
+
+func (w *readCloserWrap) WriteTo(dst io.Writer) (int64, error) {
+	if wt, ok := w.Reader.(io.WriterTo); ok {
+		return wt.WriteTo(dst)
+	}
+	return io.Copy(dst, w.Reader)
 }
 
 type readSeekCloserWrap struct {
@@ -683,7 +1032,22 @@ type readSeekCloserWrap struct {
 }
 
 func (w *readSeekCloserWrap) Close() error {
-	return w.closer.Close()
+	var innerErr error
+	if c, ok := w.ReadSeeker.(io.Closer); ok && c != w.closer {
+		innerErr = c.Close()
+	}
+	closeErr := w.closer.Close()
+	if closeErr != nil {
+		return closeErr
+	}
+	return innerErr
+}
+
+func (w *readSeekCloserWrap) WriteTo(dst io.Writer) (int64, error) {
+	if wt, ok := w.ReadSeeker.(io.WriterTo); ok {
+		return wt.WriteTo(dst)
+	}
+	return io.Copy(dst, w.ReadSeeker)
 }
 
 func zeroBytes(b []byte) {

@@ -187,6 +187,8 @@ func TestGuestFunnelRouterExhaustiveNegativeSecurityBoundary(t *testing.T) {
 		{http.MethodGet, "/clipboard.txt"},
 		{http.MethodGet, "/security.txt"},
 		{http.MethodGet, "/sw.js"},
+		{http.MethodGet, "/icons/.."},
+		{http.MethodGet, "/icons/../s.txt"},
 	}
 
 	for _, tc := range privateRoutes {
@@ -236,6 +238,10 @@ func TestGuestFunnelPositiveShareDropUploadLimitAndAudit(t *testing.T) {
 		"/drop.txt",
 		"/icon.svg",
 		"/logo.svg",
+		"/apple-touch-icon.png",
+		"/icons/icon-192.png",
+		"/icons/icon-512.png",
+		"/icons/icon-maskable-512.png",
 		"/manifest.webmanifest",
 	} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)

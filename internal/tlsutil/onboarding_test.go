@@ -65,14 +65,18 @@ func TestBuildMobileConfigAndTrustOnboarding(t *testing.T) {
 		t.Fatalf("expected 200, got %d", rec.Code)
 	}
 	csp := rec.Header().Get("Content-Security-Policy")
-	if csp != TrustPageCSP {
-		t.Fatalf("unexpected CSP: got %q want %q", csp, TrustPageCSP)
+	wantCSP := BuildTrustPageCSP("https://192.168.0.129:8443/", "")
+	if csp != wantCSP {
+		t.Fatalf("unexpected CSP: got %q want %q", csp, wantCSP)
 	}
 	if strings.Contains(csp, "script-src 'unsafe-inline'") {
 		t.Fatalf("SECURITY FAILURE: script-src must not allow 'unsafe-inline': %q", csp)
 	}
-	if !strings.Contains(csp, "connect-src") || !strings.Contains(csp, "https:") {
-		t.Fatalf("CSP must allow HTTPS probe via connect-src https:: %q", csp)
+	if strings.Contains(csp, " https:;") || strings.Contains(csp, " https: ") || strings.Contains(csp, "*") {
+		t.Fatalf("SECURITY FAILURE: connect-src must never allow broad https: or wildcards: %q", csp)
+	}
+	if !strings.Contains(csp, "connect-src 'self' https://192.168.0.129:8443;") {
+		t.Fatalf("CSP must pin exact httpsOrigin in connect-src: %q", csp)
 	}
 
 	body := rec.Body.String()
@@ -312,7 +316,289 @@ func TestTrustOnboardingUserAgentAndOptions(t *testing.T) {
 			t.Errorf("macOS /trust missing expected snippet %q", want)
 		}
 	}
-	if strings.Contains(bodyMac, "javascript:alert(1)") || strings.Contains(bodyMac, `<div class="quick-hatch">`) {
+	if strings.Contains(bodyMac, "javascript:alert(1)") || strings.Contains(bodyMac, "Skip CA install") {
 		t.Error("SECURITY FAILURE: unsafe javascript: QuickDropURL was not rejected")
+	}
+	if !strings.Contains(bodyMac, "Ask the host for a 6-digit Instant Drop code.") {
+		t.Error("expected calm Instant Drop escape hatch reassurance when QuickDropURL is empty/rejected")
+	}
+
+	// 6. Consumer rewrite, FAQ accordion, Technical details disclosure, mobile 390px unclipped tabs,
+	// frame-0 dark-mode defaults, and visual tap-path chips.
+	for _, tc := range []struct {
+		name string
+		ua   string
+		want []string
+	}{
+		{
+			name: "iOS Safari consumer polish",
+			ua:   uaCases[0].ua,
+			want: []string{
+				`<meta name="color-scheme" content="dark light">`,
+				`@media(prefers-color-scheme:dark){:root,html,body{color-scheme:dark;background:#09090b;`,
+				`.pills{display:flex;flex-wrap:wrap;gap:6px;`,
+				`.pill{appearance:none;border:1px solid var(--bd);background:var(--soft);color:var(--muted);min-height:44px;`,
+				`Private HTTPS`,
+				`One-Time Safe Connection Profile`,
+				`<details class="why-box">`,
+				`Why does my browser show a security warning?`,
+				`<details class="meta">`,
+				`<summary>Technical details</summary>`,
+				`Hybrid PQC TLS 1.3`,
+				`Dual-CA · Local Root CA`,
+				`Tap Download`,
+				`Profile Downloaded`,
+				`tap-chip-on">Toggle ON`,
+			},
+		},
+		{
+			name: "iOS non-Safari tap-path chips",
+			ua:   uaCases[1].ua,
+			want: []string{
+				`Copy URL`,
+				`Open Safari`,
+				`Paste &amp; Go`,
+			},
+		},
+		{
+			name: "Android search mock and tap-path chips",
+			ua:   uaCases[4].ua,
+			want: []string{
+				`class="search-mock"`,
+				`Install anyway`,
+				`go-share-ca.cer`,
+				`Alternative download (.crt)`,
+			},
+		},
+		{
+			name: "macOS tap-path chips and plain-English copy",
+			ua:   uaCases[5].ua,
+			want: []string{
+				`Set Up Automatically (Recommended)`,
+				`Copy command`,
+				`Open Terminal`,
+				`Paste &amp; Enter`,
+				`Advanced options`,
+			},
+		},
+		{
+			name: "Windows tap-path chips",
+			ua:   uaCases[6].ua,
+			want: []string{
+				`data-panel="windows"`,
+				`no Administrator prompt needed`,
+				`Copy command`,
+			},
+		},
+		{
+			name: "Linux tap-path chips",
+			ua:   uaCases[7].ua,
+			want: []string{
+				`data-panel="linux"`,
+				`update-ca-certificates`,
+				`Copy command`,
+			},
+		},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://192.168.1.20:8080/trust", nil)
+		req.Header.Set("User-Agent", tc.ua)
+		rec := httptest.NewRecorder()
+		WriteTrustOnboardingResponseWithOptions(rec, req, TrustOnboardingOptions{
+			NodeName: "Home-Laptop",
+			HTTPSURL: "https://192.168.1.20:8443/",
+			CertInfo: info,
+		})
+		body := rec.Body.String()
+		for _, w := range tc.want {
+			if !strings.Contains(body, w) {
+				t.Errorf("%s missing expected snippet %q", tc.name, w)
+			}
+		}
+		for _, banned := range []string{
+			"local Name-Constrained Root CA",
+			"Zero-Sudo Login Keychain",
+			"<script src=",
+			"fonts.googleapis.com",
+			"cdn.jsdelivr.net",
+		} {
+			if strings.Contains(body, banned) {
+				t.Errorf("%s contains banned jargon or external dependency %q", tc.name, banned)
+			}
+		}
+		// Ensure Hybrid PQC TLS 1.3 only lives inside <details class="meta"> Technical details.
+		metaIdx := strings.Index(body, `<details class="meta">`)
+		pqcIdx := strings.Index(body, "Hybrid PQC TLS 1.3")
+		if metaIdx < 0 || pqcIdx < metaIdx {
+			t.Errorf("%s must tuck Hybrid PQC TLS 1.3 inside <details class=\"meta\">", tc.name)
+		}
+	}
+
+	// 7. BuildMobileConfig uses plain-English labels shown in iOS Settings.
+	dir := t.TempDir()
+	mgr, err := NewManager(ManagerOptions{CertsDir: dir, Hostnames: []string{"localhost"}})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mcInfo := mgr.Info()
+	mc, err := BuildMobileConfig("LivingRoom", mgr.CACertPEM(), &mcInfo)
+	if err != nil {
+		t.Fatalf("BuildMobileConfig: %v", err)
+	}
+	mcStr := string(mc)
+	for _, want := range []string{
+		"Go-Share Safe Connection (LivingRoom)",
+		"Go-Share Private HTTPS (LivingRoom)",
+		"Go-Share Local Wi-Fi",
+		"Private connection profile for LivingRoom on local Wi-Fi",
+	} {
+		if !strings.Contains(mcStr, want) {
+			t.Errorf("BuildMobileConfig missing plain-English string %q", want)
+		}
+	}
+	if strings.Contains(mcStr, "Hybrid PQC") {
+		t.Error("BuildMobileConfig should not expose Hybrid PQC jargon in iOS Settings")
+	}
+}
+
+func TestTrustOnboardingMDNSAutoUpgradeCSPAndOpenRedirectGuards(t *testing.T) {
+	info := &CertInfo{
+		CAFingerprintSHA256: "6f304503d74d40196a774244abcdef0123456789abcdef01234567899a1c8e2b",
+	}
+
+	// 1. Valid MDNSURL sets data-mdns-url, calm 1-line note, strict connect-src with ONLY
+	// 'self' + httpsOrigin + mdnsOrigin, exact script SHA-256 hash, 700ms AbortController probe,
+	// and /api/v1/health endpoint.
+	req := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:8080/trust?next=/clipboard", nil)
+	req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1")
+	rec := httptest.NewRecorder()
+	WriteTrustOnboardingResponseWithOptions(rec, req, TrustOnboardingOptions{
+		NodeName: "Studio-Mac",
+		HTTPSURL: "https://192.168.1.50:8443/",
+		MDNSURL:  "https://goshare-studio.local:8443/",
+		CertInfo: info,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	csp := rec.Header().Get("Content-Security-Policy")
+	wantCSP := BuildTrustPageCSP("https://192.168.1.50:8443/", "https://goshare-studio.local:8443")
+	if csp != wantCSP {
+		t.Fatalf("unexpected CSP:\ngot:  %q\nwant: %q", csp, wantCSP)
+	}
+	if !strings.Contains(csp, "connect-src 'self' https://192.168.1.50:8443 https://goshare-studio.local:8443;") {
+		t.Fatalf("CSP connect-src must contain ONLY 'self', httpsOrigin, and mdnsOrigin: %q", csp)
+	}
+	if strings.Contains(csp, "*") || strings.Contains(csp, " https:;") {
+		t.Fatalf("SECURITY FAILURE: CSP connect-src must never contain wildcard or broad https:: %q", csp)
+	}
+
+	body := rec.Body.String()
+	// Verify script hash matches exact inline script bytes
+	sIdx := strings.Index(body, "<script>")
+	eIdx := strings.Index(body, "</script>")
+	if sIdx < 0 || eIdx <= sIdx || strings.Count(body, "<script>") != 1 {
+		t.Fatal("expected single inline <script> block")
+	}
+	sum := sha256.Sum256([]byte(body[sIdx+len("<script>") : eIdx]))
+	wantHash := "sha256-" + base64.StdEncoding.EncodeToString(sum[:])
+	if !strings.Contains(csp, "script-src '"+wantHash+"'") {
+		t.Fatalf("CSP hash mismatch: want %q in %q", wantHash, csp)
+	}
+
+	for _, want := range []string{
+		`data-https-url="https://192.168.1.50:8443/"`,
+		`data-mdns-url="https://goshare-studio.local:8443"`,
+		`data-next="/clipboard"`,
+		`href="https://192.168.1.50:8443/clipboard"`,
+		`Permanent address: <code>goshare-studio.local</code> &middot; auto-used when supported by your phone`,
+		`"/api/v1/health"`,
+		`AbortController`,
+		`probeOrigin(mdnsOrigin,700)`,
+		`probeOrigin(ipOrigin,700)`,
+		`mode:"no-cors",cache:"no-store"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/trust HTML missing expected mDNS upgrade snippet %q", want)
+		}
+	}
+
+	// 2. Spoofed, non-.local, non-HTTPS, path-bearing, or CSP-injection MDNSURL values MUST be rejected.
+	badMDNS := []string{
+		"http://goshare-studio.local:8080",
+		"https://evil.example.com:8443",
+		"https://goshare-studio.local.evil.com:8443",
+		"https://.local:8443",
+		"https://goshare-studio.local:8443/evil",
+		"https://goshare-studio.local:8443?x=1",
+		"https://user@goshare-studio.local:8443",
+		"https://goshare-studio.local:8443; script-src 'unsafe-inline'",
+		"https://-bad.local:8443",
+		"https://bad-.local:8443",
+		"https://goshare-studio.local:99999",
+		"https://goshare-studio.local:08443",
+		"javascript:alert(1)",
+	}
+	for _, raw := range badMDNS {
+		if got := SanitizeMDNSURL(raw); got != "" {
+			t.Errorf("SECURITY FAILURE: SanitizeMDNSURL(%q) = %q, want empty", raw, got)
+		}
+		recBad := httptest.NewRecorder()
+		WriteTrustOnboardingResponseWithOptions(recBad, nil, TrustOnboardingOptions{
+			NodeName: "Studio-Mac",
+			HTTPSURL: "https://192.168.1.50:8443/",
+			MDNSURL:  raw,
+			CertInfo: info,
+		})
+		cspBad := recBad.Header().Get("Content-Security-Policy")
+		if cspBad != BuildTrustPageCSP("https://192.168.1.50:8443/", "") {
+			t.Errorf("SECURITY FAILURE: rejected MDNSURL %q polluted CSP: %q", raw, cspBad)
+		}
+		bodyBad := recBad.Body.String()
+		if !strings.Contains(bodyBad, `data-mdns-url=""`) || strings.Contains(bodyBad, "Permanent address:") {
+			t.Errorf("SECURITY FAILURE: rejected MDNSURL %q leaked into /trust HTML", raw)
+		}
+	}
+
+	// 3. Open-redirect protection on ?next= and safe relative path acceptance.
+	nextCases := []struct {
+		raw  string
+		want string
+	}{
+		{"mobile_login", "mobile_login"},
+		{"portal", "portal"},
+		{"/drop", "/drop"},
+		{"/clipboard?tab=history", "/clipboard?tab=history"},
+		{"https://evil.example.com/", ""},
+		{"http://evil.example.com/", ""},
+		{"//evil.example.com/phish", ""},
+		{"/\\evil.example.com/phish", ""},
+		{"javascript:alert(1)", ""},
+		{"data:text/html,<script>alert(1)</script>", ""},
+		{"/ok#injected-hash", ""},
+		{"/ok\r\nEvil: 1", ""},
+		{"evil.com/path", ""},
+	}
+	for _, tc := range nextCases {
+		if got := sanitizeNextParam(tc.raw); got != tc.want {
+			t.Errorf("sanitizeNextParam(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+		reqNext := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:8080/trust", nil)
+		q := reqNext.URL.Query()
+		q.Set("next", tc.raw)
+		reqNext.URL.RawQuery = q.Encode()
+		recNext := httptest.NewRecorder()
+		WriteTrustOnboardingResponseWithOptions(recNext, reqNext, TrustOnboardingOptions{
+			NodeName: "Studio-Mac",
+			HTTPSURL: "https://192.168.1.50:8443/",
+			MDNSURL:  "https://goshare-studio.local:8443",
+			CertInfo: info,
+		})
+		b := recNext.Body.String()
+		if !strings.Contains(b, `data-next="`+tc.want+`"`) {
+			t.Errorf("?next=%q rendered unexpected data-next in HTML (want %q)", tc.raw, tc.want)
+		}
+		if tc.want == "" && strings.Contains(b, "evil.example.com") {
+			t.Errorf("SECURITY FAILURE: unsafe ?next=%q leaked into /trust HTML", tc.raw)
+		}
 	}
 }

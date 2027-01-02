@@ -33,6 +33,24 @@ func configureMulticastSocket(conn *net.UDPConn, ip netip.Addr) {
 	})
 }
 
+func configureMulticastSocketV6(conn *net.UDPConn, ifaceIndex int) {
+	if conn == nil {
+		return
+	}
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = raw.Control(func(fd uintptr) {
+		if ifaceIndex > 0 {
+			_ = syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_IF, ifaceIndex)
+		}
+		// RFC 6762 §11: mDNS packets MUST be sent with IPv6 Hop Limit = 255.
+		_ = syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_HOPS, mdnsMulticastTTL)
+		_ = syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_LOOP, 1)
+	})
+}
+
 func isLocalNetworkPermissionErr(err error) bool {
 	return false
 }

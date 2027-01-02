@@ -8,6 +8,7 @@ import {
   Laptop,
   Loader2,
   LogOut,
+  Pencil,
   Plus,
   Send,
   Smartphone,
@@ -16,9 +17,11 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { useDevices, useSecurityUX } from "@/components/providers";
+import { RenameDeviceDialog } from "@/components/rename-device-dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, ConnectedDevice } from "@/lib/api";
-import { getDeviceKind } from "@/lib/devices";
+import { setCustomDeviceName } from "@/lib/device-identity";
+import { getDeviceDisplayMeta, getDeviceKind } from "@/lib/devices";
 import { extractDroppedFiles, runResumableUpload } from "@/lib/uploader";
 import { cn } from "@/lib/utils";
 
@@ -54,16 +57,19 @@ function isSupportedDrag(e: React.DragEvent): boolean {
  */
 export function SidebarPhoneSection({
   onConnectPhone,
+  onDeviceUpdated,
 }: {
   onConnectPhone: () => void;
+  onDeviceUpdated?: (device: ConnectedDevice) => void;
 }) {
-  const { otherDevices, refreshConnectedDevices } = useDevices();
+  const { otherDevices, selfDeviceId, refreshConnectedDevices, patchConnectedDevice } = useDevices();
   const { privacyMode } = useSecurityUX();
   const router = useRouter();
 
   const [dragOverId, setDragOverId] = React.useState<string | null>(null);
   const [transfers, setTransfers] = React.useState<Record<string, CardTransferState>>({});
   const [revokingId, setRevokingId] = React.useState<string | null>(null);
+  const [renameTarget, setRenameTarget] = React.useState<ConnectedDevice | null>(null);
 
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const targetDeviceRef = React.useRef<ConnectedDevice | null>(null);
@@ -97,7 +103,7 @@ export function SidebarPhoneSection({
     async (dev: ConnectedDevice, fileId: string, fileName: string) => {
       const devId = dev.device_id || dev.id || "";
       if (!devId) return;
-      const targetLabel = privacyMode ? "device" : dev.device_name || "Phone";
+      const targetLabel = privacyMode ? "device" : getDeviceDisplayMeta(dev).title;
       const fileLabel = privacyMode ? "file" : `"${fileName}"`;
 
       if (clearTimersRef.current[devId]) {
@@ -132,7 +138,7 @@ export function SidebarPhoneSection({
       const devId = dev.device_id || dev.id || "";
       if (!devId || files.length === 0) return;
 
-      const targetLabel = privacyMode ? "device" : dev.device_name || "Phone";
+      const targetLabel = privacyMode ? "device" : getDeviceDisplayMeta(dev).title;
       const totalBytes = files.reduce((acc, f) => acc + Math.max(f.size, 1), 0);
       let completedBytes = 0;
 
@@ -261,7 +267,7 @@ export function SidebarPhoneSection({
     const devId = dev.device_id || dev.id || "";
     if (!devId) return;
     setRevokingId(devId);
-    const label = privacyMode ? "device" : dev.device_name || "device";
+    const label = privacyMode ? "device" : getDeviceDisplayMeta(dev).title;
     try {
       await api.disconnectDevice(devId);
       toast.success(`Signed out ${label}`);
@@ -273,15 +279,33 @@ export function SidebarPhoneSection({
     }
   };
 
+  const handleRenameSave = async (cleaned: string) => {
+    const dev = renameTarget;
+    if (!dev) return;
+    const devId = dev.device_id || dev.id || "";
+    if (!devId) return;
+    const updated = await api.renameDevice(devId, cleaned);
+    const nextDevice: ConnectedDevice = updated?.device_id
+      ? updated
+      : { ...dev, device_id: devId, device_name: cleaned };
+    patchConnectedDevice(nextDevice);
+    onDeviceUpdated?.(nextDevice);
+    if (devId === selfDeviceId) {
+      setCustomDeviceName(cleaned);
+    }
+    toast.success(privacyMode ? "Device renamed" : `Renamed to "${cleaned}"`);
+    void refreshConnectedDevices();
+  };
+
   if (otherDevices.length === 0) {
     return (
-      <div className="pt-4">
+      <div className="pt-4" data-tour="connect-phone-desktop">
         <button
           type="button"
           onClick={onConnectPhone}
-          className="flex w-full items-center gap-2.5 rounded-lg border border-border/80 bg-card px-2.5 py-2 text-[13px] font-medium text-foreground transition-[background-color,border-color,transform] duration-150 ease-out-quint hover:bg-secondary/60 active:scale-[0.98]"
+          className="group gs-interactive-card flex w-full items-center gap-2.5 rounded-lg border border-border/80 bg-card px-2.5 py-2 text-[13px] font-medium text-foreground hover:bg-secondary/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <Smartphone className="h-4 w-4 text-muted-foreground" />
+          <Smartphone className="gs-nudge-scale h-4 w-4 text-muted-foreground group-hover:text-foreground" />
           <span>Connect Phone</span>
         </button>
       </div>
@@ -289,7 +313,7 @@ export function SidebarPhoneSection({
   }
 
   return (
-    <div className="pt-4">
+    <div className="pt-4" data-tour="connect-phone-desktop">
       <input
         ref={fileInputRef}
         type="file"
@@ -318,12 +342,12 @@ export function SidebarPhoneSection({
       <div
         className={cn(
           "space-y-2",
-          otherDevices.length > 2 && "max-h-[240px] overflow-y-auto overscroll-contain pr-0.5"
+          otherDevices.length > 2 && "-mx-0.5 -my-1 max-h-[240px] overflow-y-auto overscroll-contain px-0.5 py-1"
         )}
       >
         {otherDevices.map((dev) => {
           const devId = dev.device_id || dev.id || "";
-          const deviceName = dev.device_name || "Connected Device";
+          const display = getDeviceDisplayMeta(dev);
           const isDragOver = dragOverId === devId;
           const transfer = transfers[devId];
           const isBusy = Boolean(transfer && !transfer.done) || revokingId === devId;
@@ -332,6 +356,7 @@ export function SidebarPhoneSection({
             <div
               key={devId}
               data-device-drop-target="true"
+              data-drag-over={isDragOver ? "true" : undefined}
               onDragEnter={(e) => {
                 if (!isSupportedDrag(e)) return;
                 e.preventDefault();
@@ -352,41 +377,68 @@ export function SidebarPhoneSection({
               }}
               onDrop={(e) => void handleDropOnCard(e, dev)}
               className={cn(
-                "gs-bar-enter relative overflow-hidden rounded-xl border bg-card p-2.5 transition-[border-color,background-color] duration-150 ease-out",
+                "gs-bar-enter gs-card-hover relative overflow-hidden rounded-xl border bg-card p-2.5",
                 isDragOver
                   ? "border-signal bg-signal/10 ring-1 ring-signal/40"
-                  : "border-border/80 hover:border-border"
+                  : "border-border/80"
               )}
             >
-              {/* Identity Row: Icon + Name + Quiet Mono Status */}
-              <div className="flex items-center gap-2.5">
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-secondary/70 text-foreground">
+              {/* Identity Row: Icon + Name + Model + Rename */}
+              <div className="flex items-start gap-2.5">
+                <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-secondary/70 text-foreground">
                   <DeviceGlyph device={dev} className="h-4 w-4" />
                 </div>
                 <div className="min-w-0 flex-1">
-                  <p
-                    className={cn(
-                      "truncate text-xs font-semibold leading-tight text-foreground",
-                      privacyMode && "select-none blur-[4px]"
-                    )}
-                    title={privacyMode ? undefined : deviceName}
-                  >
-                    {deviceName}
-                  </p>
-                  <p className="mt-0.5 flex items-center gap-1 truncate font-mono text-[10px] leading-tight text-muted-foreground">
-                    <span className="shrink-0 text-foreground/80">Connected</span>
-                    <span aria-hidden="true">·</span>
-                    {dev.ip ? (
-                      <span
-                        className={cn("truncate", privacyMode && "select-none blur-[4px]")}
-                        title={privacyMode ? undefined : dev.ip}
+                  <div className="flex items-start justify-between gap-1">
+                    <div className="min-w-0 flex-1">
+                      <p
+                        className={cn(
+                          "truncate text-xs font-semibold leading-tight text-foreground",
+                          privacyMode && "select-none blur-[4px]"
+                        )}
+                        title={privacyMode ? undefined : display.title}
                       >
-                        {dev.ip}
-                      </span>
-                    ) : (
-                      <span className="truncate">LAN</span>
-                    )}
-                  </p>
+                        {display.title}
+                      </p>
+                      <p className="mt-0.5 flex items-center gap-1 truncate font-mono text-[10px] leading-tight text-muted-foreground">
+                        <span
+                          className={cn(
+                            "truncate text-foreground/80",
+                            privacyMode && "select-none blur-[4px]"
+                          )}
+                          title={privacyMode ? undefined : display.subtitle}
+                        >
+                          {display.subtitle}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        {dev.ip ? (
+                          <span
+                            className={cn("shrink-0", privacyMode && "select-none blur-[4px]")}
+                            title={privacyMode ? undefined : dev.ip}
+                          >
+                            {dev.ip}
+                          </span>
+                        ) : (
+                          <span className="shrink-0">Connected</span>
+                        )}
+                      </p>
+                    </div>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => setRenameTarget(dev)}
+                          title="Rename device"
+                          aria-label={privacyMode ? "Rename device" : `Rename ${display.title}`}
+                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/70 transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring active:scale-[0.95] disabled:pointer-events-none disabled:opacity-40"
+                        >
+                          <Pencil className="h-3 w-3" />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="top">Rename device</TooltipContent>
+                    </Tooltip>
+                  </div>
                 </div>
               </div>
 
@@ -417,7 +469,7 @@ export function SidebarPhoneSection({
                   </div>
                   <div className="h-1 w-full overflow-hidden rounded-full bg-secondary">
                     <div
-                      className="h-full w-full origin-left rounded-full bg-signal transition-transform duration-150 ease-out"
+                      className="h-full w-full origin-left bg-signal transition-transform duration-150 ease-out"
                       style={{
                         transform: `scaleX(${Math.max(0.04, Math.min(1, transfer.percent / 100))})`,
                       }}
@@ -432,9 +484,9 @@ export function SidebarPhoneSection({
                   type="button"
                   disabled={isBusy}
                   onClick={() => handlePickFiles(dev)}
-                  className="inline-flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md bg-secondary/80 px-2 text-[11px] font-medium text-foreground transition-[background-color,transform] duration-150 ease-out-quint hover:bg-secondary active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50"
+                  className="group inline-flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md bg-secondary/80 px-2 text-[11px] font-medium text-foreground transition-[background-color,transform] duration-150 ease-out-quint hover:bg-secondary active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50"
                 >
-                  <Send className="h-3 w-3 shrink-0 text-muted-foreground" />
+                  <Send className="gs-nudge-diag h-3 w-3 shrink-0 text-muted-foreground group-hover:text-foreground" />
                   <span className="truncate">
                     {transfer && !transfer.done ? "Sending…" : "Send File"}
                   </span>
@@ -462,7 +514,7 @@ export function SidebarPhoneSection({
                       type="button"
                       disabled={isBusy}
                       onClick={() => void handleSignOutDevice(dev)}
-                      aria-label={privacyMode ? "Sign out device" : `Sign out ${deviceName}`}
+                      aria-label={privacyMode ? "Sign out device" : `Sign out ${display.title}`}
                       className={cn(
                         "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-destructive/10 hover:text-destructive active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50",
                         revokingId === devId && "opacity-50"
@@ -480,7 +532,7 @@ export function SidebarPhoneSection({
                 <div className="gs-bar-enter pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-1 rounded-xl bg-card/95 px-3 text-center backdrop-blur-[2px]">
                   <UploadCloud className="h-4 w-4 text-signal-ink" />
                   <p className="max-w-full truncate text-[11px] font-semibold text-signal-ink">
-                    Drop to send to {privacyMode ? "device" : deviceName}
+                    Drop to send to {privacyMode ? "device" : display.title}
                   </p>
                 </div>
               )}
@@ -497,6 +549,18 @@ export function SidebarPhoneSection({
         <Plus className="h-3.5 w-3.5" />
         <span>Connect another phone</span>
       </button>
+
+      <RenameDeviceDialog
+        open={Boolean(renameTarget)}
+        onOpenChange={(open) => {
+          if (!open) setRenameTarget(null);
+        }}
+        title="Rename device"
+        description="Give this device a friendly name so it's easy to spot when sending files."
+        currentName={renameTarget ? getDeviceDisplayMeta(renameTarget).title : ""}
+        placeholder="e.g. Everyday Phone"
+        onSave={handleRenameSave}
+      />
     </div>
   );
 }

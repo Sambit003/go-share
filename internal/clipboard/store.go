@@ -6,9 +6,14 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"regexp"
 	"strings"
@@ -29,13 +34,15 @@ const (
 	CategorySecret = "secret"
 	CategoryImage  = "image"
 
-	MaxSnippetBytes  = 128 << 10 // 128 KiB text
-	MaxImageBytes    = 8 << 20   // 8 MiB PNG/JPEG/WebP screenshot in RAM
-	MaxHistoryItems  = 20        // Per-user RAM ring buffer size
-	MaxUserRAMBytes  = 16 << 20  // 16 MiB total encrypted RAM budget per user
-	DefaultTTL       = 5 * time.Minute
-	SecretDefaultTTL = 60 * time.Second
-	MaxTTL           = 1 * time.Hour
+	MaxSnippetBytes   = 128 << 10  // 128 KiB text
+	MaxImageBytes     = 8 << 20    // 8 MiB PNG/JPEG/WebP screenshot in RAM
+	MaxImageDimension = 8192       // Max raster width or height per side
+	MaxImagePixels    = 33_554_432 // Max raster pixel count (8192 * 4096, ~33.5 MP)
+	MaxHistoryItems   = 20         // Per-user RAM ring buffer size
+	MaxUserRAMBytes   = 16 << 20   // 16 MiB total encrypted RAM budget per user
+	DefaultTTL        = 5 * time.Minute
+	SecretDefaultTTL  = 60 * time.Second
+	MaxTTL            = 1 * time.Hour
 )
 
 // Snippet represents a decrypted ephemeral LAN clipboard entry returned to the owner.
@@ -165,6 +172,115 @@ func DetectImageMIME(data []byte) (string, bool) {
 	return "", false
 }
 
+// ValidateImageDimensions inspects raster image headers without decoding pixel buffers and
+// rejects decompression bombs exceeding MaxImageDimension (8192) per side or MaxImagePixels (33,554,432).
+func ValidateImageDimensions(data []byte) error {
+	checkBounds := func(w, h uint64) error {
+		if w == 0 || h == 0 || w > MaxImageDimension || h > MaxImageDimension || w*h > MaxImagePixels {
+			return domain.NewValidationError(
+				"image",
+				fmt.Sprintf("clipboard image dimensions %dx%d exceed safe decode limit (%dx%d, %d pixels)", w, h, MaxImageDimension, MaxImageDimension, MaxImagePixels),
+			)
+		}
+		return nil
+	}
+
+	if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(data)); cfgErr == nil {
+		if cfg.Width <= 0 || cfg.Height <= 0 {
+			return domain.NewValidationError("image", fmt.Sprintf("clipboard image dimensions %dx%d are invalid", cfg.Width, cfg.Height))
+		}
+		if err := checkBounds(uint64(cfg.Width), uint64(cfg.Height)); err != nil {
+			return err
+		}
+	}
+
+	// Raw PNG IHDR check catches 0x0, >=2^31, paletted headers lacking PLTE, or bad-CRC PNG bombs.
+	if len(data) >= 24 &&
+		bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) &&
+		bytes.Equal(data[12:16], []byte("IHDR")) {
+		w := uint64(binary.BigEndian.Uint32(data[16:20]))
+		h := uint64(binary.BigEndian.Uint32(data[20:24]))
+		if err := checkBounds(w, h); err != nil {
+			return err
+		}
+	}
+
+	// Raw JPEG SOFn marker scan catches lossless/arithmetic SOF3..SOF15 headers unsupported by stdlib image/jpeg.
+	if len(data) >= 11 && data[0] == 0xff && data[1] == 0xd8 {
+		pos := 2
+		for pos+4 <= len(data) {
+			if data[pos] != 0xff {
+				break
+			}
+			for pos < len(data) && data[pos] == 0xff {
+				pos++
+			}
+			if pos >= len(data) {
+				break
+			}
+			marker := data[pos]
+			pos++
+			if marker == 0xd9 || marker == 0xda { // EOI or SOS
+				break
+			}
+			if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8) {
+				continue
+			}
+			if pos+2 > len(data) {
+				break
+			}
+			segLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+			if segLen < 2 || pos+segLen > len(data) {
+				break
+			}
+			if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc {
+				if segLen >= 7 {
+					h := uint64(binary.BigEndian.Uint16(data[pos+3 : pos+5]))
+					w := uint64(binary.BigEndian.Uint16(data[pos+5 : pos+7]))
+					if err := checkBounds(w, h); err != nil {
+						return err
+					}
+				}
+				break
+			}
+			pos += segLen
+		}
+	}
+
+	// WebP RIFF header check covers VP8X, VP8L, and keyframe VP8 chunks (stdlib image has no WebP decoder).
+	if len(data) >= 25 && bytes.Equal(data[0:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")) {
+		switch string(data[12:16]) {
+		case "VP8X":
+			if len(data) >= 30 {
+				w := (uint64(data[24]) | uint64(data[25])<<8 | uint64(data[26])<<16) + 1
+				h := (uint64(data[27]) | uint64(data[28])<<8 | uint64(data[29])<<16) + 1
+				if err := checkBounds(w, h); err != nil {
+					return err
+				}
+			}
+		case "VP8L":
+			if data[20] == 0x2f {
+				bits := binary.LittleEndian.Uint32(data[21:25])
+				w := uint64(bits&0x3fff) + 1
+				h := uint64((bits>>14)&0x3fff) + 1
+				if err := checkBounds(w, h); err != nil {
+					return err
+				}
+			}
+		case "VP8 ":
+			if len(data) >= 30 && data[20]&1 == 0 && data[23] == 0x9d && data[24] == 0x01 && data[25] == 0x2a {
+				w := uint64(binary.LittleEndian.Uint16(data[26:28]) & 0x3fff)
+				h := uint64(binary.LittleEndian.Uint16(data[28:30]) & 0x3fff)
+				if err := checkBounds(w, h); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
 var (
 	reAWSKey      = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
 	reGitHubToken = regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|github_pat_[A-Za-z0-9_]{20,}`)
@@ -275,6 +391,9 @@ func (s *Store) SetItem(ownerID string, in SetInput) (*Snippet, bool, error) {
 		if !ok {
 			return nil, false, domain.NewValidationError("image", "only PNG, JPEG, and WebP images are allowed")
 		}
+		if err := ValidateImageDimensions(in.Data); err != nil {
+			return nil, false, err
+		}
 		plain = in.Data
 		mimeType = detected
 		category = CategoryImage
@@ -301,7 +420,17 @@ func (s *Store) SetItem(ownerID string, in SetInput) (*Snippet, bool, error) {
 		ttl = MaxTTL
 	}
 
-	sum := sha256.Sum256(plain)
+	var hashBytes []byte
+	if kind == KindText {
+		canonical := in.Text
+		if strings.ContainsRune(canonical, '\r') {
+			canonical = strings.ReplaceAll(strings.ReplaceAll(canonical, "\r\n", "\n"), "\r", "\n")
+		}
+		hashBytes = []byte(canonical)
+	} else {
+		hashBytes = plain
+	}
+	sum := sha256.Sum256(hashBytes)
 	hashHex := hex.EncodeToString(sum[:])
 
 	id := strings.TrimSpace(in.ID)
@@ -358,6 +487,9 @@ func (s *Store) SetItem(ownerID string, in SetInput) (*Snippet, bool, error) {
 			}
 			if updatedMs > existing.updatedAtMs {
 				existing.updatedAtMs = updatedMs
+				if in.OriginNodeID != "" {
+					existing.originNodeID = in.OriginNodeID
+				}
 				if dn := strings.TrimSpace(in.OriginDeviceName); dn != "" {
 					existing.originDeviceName = dn
 				}
@@ -366,6 +498,12 @@ func (s *Store) SetItem(ownerID string, in SetInput) (*Snippet, bool, error) {
 					existing.originDeviceName = dn
 				}
 			}
+			if in.Seq > bucket.seq {
+				bucket.seq = in.Seq + 1
+			} else {
+				bucket.seq++
+			}
+			existing.seq = bucket.seq
 			newExp := now.Add(ttl)
 			if newExp.After(existing.expiresAt) {
 				existing.expiresAt = newExp

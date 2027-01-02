@@ -72,6 +72,15 @@ func isUniqueViolation(err error) bool {
 
 // --- UserRepo ---
 
+// firstAdminAdvisoryLockKey is a fixed 64-bit PostgreSQL transaction-scoped advisory lock key
+// ("GOSHARE1" = 0x474f534841524531) serializing initial RoleAdmin registration across replicas.
+const firstAdminAdvisoryLockKey int64 = 0x474f534841524531
+
+// CreateFirstAdmin atomically creates the initial RoleAdmin user on an empty PostgreSQL database.
+func (s *Store) CreateFirstAdmin(ctx context.Context, user *domain.User) error {
+	return (&UserRepo{db: s.db}).CreateFirstAdmin(ctx, user)
+}
+
 type UserRepo struct{ db *sql.DB }
 
 func (r *UserRepo) Create(ctx context.Context, user *domain.User) error {
@@ -80,6 +89,57 @@ func (r *UserRepo) Create(ctx context.Context, user *domain.User) error {
 		role = domain.RoleMember
 	}
 	return r.CreateUserWithRole(ctx, user, role)
+}
+
+// CreateFirstAdmin acquires a transaction-scoped PostgreSQL advisory lock (pg_advisory_xact_lock),
+// re-checks SELECT COUNT(*) FROM users under READ COMMITTED isolation, and inserts user as
+// domain.RoleAdmin only when the database still has 0 users. Concurrent replicas racing on an
+// empty database receive domain.ErrConflict once the winner commits.
+func (r *UserRepo) CreateFirstAdmin(ctx context.Context, user *domain.User) error {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return fmt.Errorf("begin first-admin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, firstAdminAdvisoryLockKey); err != nil {
+		return fmt.Errorf("acquire first-admin advisory lock: %w", err)
+	}
+
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
+		return fmt.Errorf("count users under first-admin lock: %w", err)
+	}
+	if count > 0 {
+		return domain.ErrConflict
+	}
+
+	const q = `
+		INSERT INTO users (id, email, name, role, password_hash, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)`
+	if _, err := tx.ExecContext(ctx, q,
+		user.ID,
+		domain.NormalizeEmail(user.Email),
+		user.Name,
+		domain.RoleAdmin,
+		user.PasswordHash,
+		user.CreatedAt.UTC(),
+		user.UpdatedAt.UTC(),
+	); err != nil {
+		if isUniqueViolation(err) {
+			return domain.ErrConflict
+		}
+		return fmt.Errorf("insert first admin user: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		if isUniqueViolation(err) {
+			return domain.ErrConflict
+		}
+		return fmt.Errorf("commit first-admin tx: %w", err)
+	}
+	user.Role = domain.RoleAdmin
+	return nil
 }
 
 func (r *UserRepo) CreateUserWithRole(ctx context.Context, user *domain.User, role string) error {

@@ -15,14 +15,15 @@ import (
 
 // NodeInfo describes a Go-Share node participating on the local network.
 type NodeInfo struct {
-	NodeID       string    `json:"node_id"`
-	Name         string    `json:"name"`
-	Hostname     string    `json:"hostname"`
-	OS           string    `json:"os"`
-	Arch         string    `json:"arch"`
-	Version      string    `json:"version"`
-	URLs         []string  `json:"urls"`
-	TLS          bool      `json:"tls"`
+	NodeID        string         `json:"node_id"`
+	Name          string         `json:"name"`
+	CustomName    string         `json:"custom_name,omitempty"`
+	Hostname      string         `json:"hostname"`
+	OS            string         `json:"os"`
+	Arch          string         `json:"arch"`
+	Version       string         `json:"version"`
+	URLs          []string       `json:"urls"`
+	TLS           bool           `json:"tls"`
 	SigningKeyFP  string         `json:"signing_key_fp"`
 	BootNonce     string         `json:"boot_nonce,omitempty"`
 	Paired        bool           `json:"paired"`

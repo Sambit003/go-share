@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -1674,30 +1675,48 @@ func randomSerial() (*big.Int, error) {
 }
 
 func writeAtomic(dstPath string, data []byte, perm os.FileMode) error {
-	tmpPath := dstPath + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
+	dir := filepath.Dir(dstPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
 		return err
 	}
+	tmpPath := f.Name()
+	closed := false
 	cleanup := true
 	defer func() {
-		if cleanup {
+		if !closed {
 			_ = f.Close()
+		}
+		if cleanup {
 			_ = os.Remove(tmpPath)
 		}
 	}()
+	if perm == 0 {
+		perm = 0o600
+	}
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(perm); err != nil {
+			return err
+		}
+	}
 	if _, err := f.Write(data); err != nil {
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		return err
 	}
+	closed = true
 	if err := f.Close(); err != nil {
 		return err
 	}
-	_ = os.Remove(dstPath)
 	if err := os.Rename(tmpPath, dstPath); err != nil {
 		return err
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(dstPath, perm)
 	}
 	cleanup = false
 	return nil

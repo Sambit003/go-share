@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"archive/zip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,9 +10,11 @@ import (
 	"mime"
 	"net/http"
 	"net/netip"
+	"os"
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go-share/internal/audit"
@@ -21,6 +24,34 @@ import (
 	"go-share/internal/mesh"
 	"go-share/internal/service"
 )
+
+const (
+	// smallMultipartMemoryLimit bounds the fast in-memory multipart parse path so
+	// small uploads with arbitrary field ordering avoid disk spill while large
+	// uploads stream directly via MultipartReader() with zero /tmp spill.
+	smallMultipartMemoryLimit = 4 << 20
+	maxMultipartMetadataBytes = 64 << 10
+	downloadCopyBufferSize    = 1 << 20
+)
+
+var downloadCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, downloadCopyBufferSize)
+		return &b
+	},
+}
+
+func putDownloadCopyBuf(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	*bp = (*bp)[:cap(*bp)]
+	clear(*bp)
+	downloadCopyBufPool.Put(bp)
+}
+
+type downloadReaderOnly struct{ io.Reader }
+type downloadWriterOnly struct{ io.Writer }
 
 type fileHandler struct {
 	svc            *service.FileService
@@ -40,51 +71,215 @@ func (h *fileHandler) upload(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, h.maxUploadBytes)
 	}
 
-	// Keep up to 16 MiB in RAM and spill larger uploads to temp files automatically.
-	const maxMemory = 16 << 20
-	if err := r.ParseMultipartForm(maxMemory); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
+	if r.ContentLength >= 0 && r.ContentLength <= smallMultipartMemoryLimit {
+		// Small uploads stay completely in RAM (zero /tmp spill) and support arbitrary field order.
+		const maxMemory = 8 << 20
+		if err := r.ParseMultipartForm(maxMemory); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeDomainError(w, r, h.logger, err)
+				return
+			}
+			writeError(w, r, http.StatusBadRequest, "invalid_multipart", "failed to parse multipart/form-data upload", "file")
+			return
+		}
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
+
+		src, header, err := r.FormFile("file")
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "validation_error", "missing file field in multipart form", "file")
+			return
+		}
+		defer src.Close()
+
+		passphrase := r.Header.Get("X-File-Passphrase")
+		if passphrase == "" {
+			passphrase = r.FormValue("passphrase")
+		}
+
+		file, err := h.svc.Upload(r.Context(), service.UploadInput{
+			OwnerID:        UserIDFromContext(r.Context()),
+			FileName:       header.Filename,
+			FolderPath:     r.FormValue("folder_path"),
+			ContentType:    header.Header.Get("Content-Type"),
+			Description:    r.FormValue("description"),
+			EncryptionMode: domain.EncryptionMode(strings.ToLower(strings.TrimSpace(r.FormValue("encryption_mode")))),
+			Passphrase:     passphrase,
+			SyncPolicy:     domain.SyncPolicy(strings.ToLower(strings.TrimSpace(r.FormValue("sync_policy")))),
+			ExpectedSize:   header.Size,
+			Content:        src,
+		})
+		if err != nil {
 			writeDomainError(w, r, h.logger, err)
 			return
 		}
+		h.recordUploadAudit(r, file)
+		writeJSON(w, http.StatusCreated, file)
+		return
+	}
+
+	// Large or chunked-encoding uploads stream straight from the multipart reader
+	// into FileService.Upload with zero /tmp disk spill.
+	mr, err := r.MultipartReader()
+	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "invalid_multipart", "failed to parse multipart/form-data upload", "file")
 		return
 	}
-	defer func() {
-		if r.MultipartForm != nil {
-			_ = r.MultipartForm.RemoveAll()
-		}
-	}()
 
-	src, header, err := r.FormFile("file")
-	if err != nil {
+	fields := make(map[string]string, 5)
+	var metaBytes int64
+	var uploaded *domain.File
+	ownerID := UserIDFromContext(r.Context())
+	headerPassphrase := r.Header.Get("X-File-Passphrase")
+
+	cleanupUploaded := func() {
+		if uploaded != nil {
+			_ = h.svc.Delete(context.Background(), ownerID, uploaded.ID)
+			uploaded = nil
+		}
+	}
+
+	for {
+		part, pErr := mr.NextPart()
+		if errors.Is(pErr, io.EOF) {
+			break
+		}
+		if pErr != nil {
+			cleanupUploaded()
+			var maxErr *http.MaxBytesError
+			if errors.As(pErr, &maxErr) {
+				writeDomainError(w, r, h.logger, pErr)
+				return
+			}
+			writeError(w, r, http.StatusBadRequest, "invalid_multipart", "failed to parse multipart/form-data upload", "file")
+			return
+		}
+
+		formName := part.FormName()
+		if formName == "file" {
+			if uploaded != nil {
+				_ = part.Close()
+				cleanupUploaded()
+				writeError(w, r, http.StatusBadRequest, "validation_error", "multiple file parts are not supported in a single upload", "file")
+				return
+			}
+			passphrase := headerPassphrase
+			if passphrase == "" {
+				passphrase = fields["passphrase"]
+			}
+			var upErr error
+			uploaded, upErr = h.svc.Upload(r.Context(), service.UploadInput{
+				OwnerID:        ownerID,
+				FileName:       part.FileName(),
+				FolderPath:     fields["folder_path"],
+				ContentType:    part.Header.Get("Content-Type"),
+				Description:    fields["description"],
+				EncryptionMode: domain.EncryptionMode(strings.ToLower(strings.TrimSpace(fields["encryption_mode"]))),
+				Passphrase:     passphrase,
+				SyncPolicy:     domain.SyncPolicy(strings.ToLower(strings.TrimSpace(fields["sync_policy"]))),
+				Content:        part,
+			})
+			_ = part.Close()
+			if upErr != nil {
+				writeDomainError(w, r, h.logger, upErr)
+				return
+			}
+			continue
+		}
+
+		// Bound metadata form fields tightly to prevent memory abuse.
+		remainingMeta := maxMultipartMetadataBytes - metaBytes
+		if remainingMeta <= 0 {
+			_ = part.Close()
+			cleanupUploaded()
+			writeError(w, r, http.StatusBadRequest, "validation_error", "multipart form metadata exceeds limit", formName)
+			return
+		}
+		valBytes, rErr := io.ReadAll(io.LimitReader(part, remainingMeta+1))
+		_ = part.Close()
+		if rErr != nil {
+			clear(valBytes)
+			cleanupUploaded()
+			var maxErr *http.MaxBytesError
+			if errors.As(rErr, &maxErr) {
+				writeDomainError(w, r, h.logger, rErr)
+				return
+			}
+			writeError(w, r, http.StatusBadRequest, "invalid_multipart", "failed to read multipart form field", formName)
+			return
+		}
+		if int64(len(valBytes)) > remainingMeta {
+			clear(valBytes)
+			cleanupUploaded()
+			writeError(w, r, http.StatusBadRequest, "validation_error", "multipart form metadata exceeds limit", formName)
+			return
+		}
+		metaBytes += int64(len(valBytes))
+		val := string(valBytes)
+		clear(valBytes)
+
+		if uploaded == nil {
+			fields[formName] = val
+			continue
+		}
+
+		// Fail closed if any security or routing field arrives after the streamed file
+		// and differs from what was stored on uploaded.
+		switch formName {
+		case "encryption_mode":
+			trailingMode := domain.EncryptionMode(strings.ToLower(strings.TrimSpace(val)))
+			if (trailingMode != "" && trailingMode != uploaded.EncryptionMode) ||
+				(trailingMode == "" && strings.TrimSpace(fields["encryption_mode"]) != "") {
+				cleanupUploaded()
+				writeError(w, r, http.StatusBadRequest, "validation_error", "place metadata fields before file in multipart uploads (or pass headers)", "encryption_mode")
+				return
+			}
+		case "passphrase":
+			if headerPassphrase == "" && val != fields["passphrase"] {
+				cleanupUploaded()
+				writeError(w, r, http.StatusBadRequest, "validation_error", "place passphrase before file in multipart uploads or pass the X-File-Passphrase header", "passphrase")
+				return
+			}
+		case "sync_policy":
+			trailingPolicy := domain.SyncPolicy(strings.ToLower(strings.TrimSpace(val)))
+			if trailingPolicy == "" {
+				trailingPolicy = domain.SyncPolicyLocal
+			}
+			if trailingPolicy != uploaded.SyncPolicy {
+				cleanupUploaded()
+				writeError(w, r, http.StatusBadRequest, "validation_error", "place metadata fields before file in multipart uploads", "sync_policy")
+				return
+			}
+		case "folder_path":
+			sanitizedFolder, fErr := domain.SanitizeFolderPath(val)
+			if fErr != nil || sanitizedFolder != uploaded.FolderPath {
+				cleanupUploaded()
+				writeError(w, r, http.StatusBadRequest, "validation_error", "place metadata fields before file in multipart uploads", "folder_path")
+				return
+			}
+		case "description":
+			if fields["description"] == "" && strings.TrimSpace(val) != "" {
+				desc := val
+				if updated, uErr := h.svc.UpdateMetadata(r.Context(), ownerID, uploaded.ID, service.UpdateFileInput{Description: &desc}); uErr == nil && updated != nil {
+					uploaded = updated
+				}
+			}
+		}
+	}
+
+	if uploaded == nil {
 		writeError(w, r, http.StatusBadRequest, "validation_error", "missing file field in multipart form", "file")
 		return
 	}
-	defer src.Close()
+	h.recordUploadAudit(r, uploaded)
+	writeJSON(w, http.StatusCreated, uploaded)
+}
 
-	passphrase := r.Header.Get("X-File-Passphrase")
-	if passphrase == "" {
-		passphrase = r.FormValue("passphrase")
-	}
-
-	file, err := h.svc.Upload(r.Context(), service.UploadInput{
-		OwnerID:        UserIDFromContext(r.Context()),
-		FileName:       header.Filename,
-		FolderPath:     r.FormValue("folder_path"),
-		ContentType:    header.Header.Get("Content-Type"),
-		Description:    r.FormValue("description"),
-		EncryptionMode: domain.EncryptionMode(strings.ToLower(strings.TrimSpace(r.FormValue("encryption_mode")))),
-		Passphrase:     passphrase,
-		SyncPolicy:     domain.SyncPolicy(strings.ToLower(strings.TrimSpace(r.FormValue("sync_policy")))),
-		ExpectedSize:   header.Size,
-		Content:        src,
-	})
-	if err != nil {
-		writeDomainError(w, r, h.logger, err)
-		return
-	}
+func (h *fileHandler) recordUploadAudit(r *http.Request, file *domain.File) {
 	if h.auditLog != nil && file != nil {
 		_, _ = h.auditLog.Record(audit.RecordInput{
 			ActorID:  file.OwnerID,
@@ -94,7 +289,6 @@ func (h *fileHandler) upload(w http.ResponseWriter, r *http.Request) {
 			Detail:   file.Name,
 		})
 	}
-	writeJSON(w, http.StatusCreated, file)
 }
 
 func (h *fileHandler) list(w http.ResponseWriter, r *http.Request) {
@@ -176,7 +370,8 @@ func (h *fileHandler) download(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
-		if err := h.meshCatalog.ProxyDownload(r.Context(), w, r, userID, file); err != nil {
+		safeW := newSafeProxyResponseWriter(w, file.Name, false)
+		if err := h.meshCatalog.ProxyDownload(r.Context(), safeW, r, userID, file); err != nil {
 			writeDomainError(w, r, h.logger, err)
 		}
 		return
@@ -185,7 +380,14 @@ func (h *fileHandler) download(w http.ResponseWriter, r *http.Request) {
 	if decapKey := strings.TrimSpace(r.Header.Get("X-PQC-Decap-Key")); decapKey != "" {
 		secret = decapKey
 	}
-	res, err := h.svc.Download(r.Context(), userID, fileID, secret)
+
+	fullFast := isFullFileDownloadRequest(r)
+	var res *service.DownloadResult
+	if fullFast {
+		res, err = h.svc.DownloadSequential(r.Context(), userID, fileID, secret)
+	} else {
+		res, err = h.svc.Download(r.Context(), userID, fileID, secret)
+	}
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return
@@ -199,7 +401,89 @@ func (h *fileHandler) download(w http.ResponseWriter, r *http.Request) {
 			Detail:   file.Name,
 		})
 	}
+	if fullFast {
+		streamDownloadFast(w, r, h.logger, res)
+		return
+	}
 	streamDownload(w, r, h.logger, res)
+}
+
+func isFullFileDownloadRequest(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	return r.Header.Get("Range") == "" &&
+		r.Header.Get("If-Range") == "" &&
+		r.Header.Get("If-Match") == "" &&
+		r.Header.Get("If-None-Match") == "" &&
+		r.Header.Get("If-Modified-Since") == "" &&
+		r.Header.Get("If-Unmodified-Since") == ""
+}
+
+// streamDownloadFast streams a full-file download without http.ServeContent's 32 KiB
+// buffer, hitting NewDecryptReader.WriteTo directly for encrypted streams or a pooled
+// 1 MiB copy buffer for unencrypted files. Range and conditional requests use streamDownload.
+func streamDownloadFast(w http.ResponseWriter, r *http.Request, logger *slog.Logger, res *service.DownloadResult) {
+	defer res.Reader.Close()
+
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+
+	contentType := res.File.ContentType
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": res.File.Name})
+	if disposition == "" {
+		disposition = "attachment"
+	}
+
+	hdr := w.Header()
+	hdr.Set("Content-Type", contentType)
+	hdr.Set("Content-Disposition", disposition)
+	hdr.Set("X-Content-Type-Options", "nosniff")
+	hdr.Set("Content-Security-Policy", proxyDownloadSandboxCSP)
+	hdr.Set("Cache-Control", "no-store")
+	if res.File.SHA256 != "" {
+		hdr.Set("ETag", `"`+res.File.SHA256+`"`)
+	}
+	if !res.File.UpdatedAt.IsZero() && !res.File.UpdatedAt.Equal(time.Unix(0, 0)) {
+		hdr.Set("Last-Modified", res.File.UpdatedAt.UTC().Format(http.TimeFormat))
+	}
+	if res.AllowRange {
+		hdr.Set("Accept-Ranges", "bytes")
+	} else {
+		hdr.Set("Accept-Ranges", "none")
+	}
+	if res.File.Size >= 0 {
+		hdr.Set("Content-Length", strconv.FormatInt(res.File.Size, 10))
+	}
+
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+
+	var copyErr error
+	if _, isOSFile := res.Reader.(*os.File); !isOSFile {
+		if wt, ok := res.Reader.(io.WriterTo); ok {
+			_, copyErr = wt.WriteTo(w)
+		} else {
+			bp := downloadCopyBufPool.Get().(*[]byte)
+			defer putDownloadCopyBuf(bp)
+			_, copyErr = io.CopyBuffer(downloadWriterOnly{w}, downloadReaderOnly{res.Reader}, *bp)
+		}
+	} else {
+		bp := downloadCopyBufPool.Get().(*[]byte)
+		defer putDownloadCopyBuf(bp)
+		_, copyErr = io.CopyBuffer(downloadWriterOnly{w}, downloadReaderOnly{res.Reader}, *bp)
+	}
+	if copyErr != nil && logger != nil {
+		logger.Warn("stream download interrupted",
+			"request_id", RequestIDFromContext(r.Context()),
+			"file_id", res.File.ID,
+			"error", copyErr,
+		)
+	}
 }
 
 func (h *fileHandler) delete(w http.ResponseWriter, r *http.Request) {
@@ -440,6 +724,7 @@ func (h *fileHandler) downloadFolderArchive(w http.ResponseWriter, r *http.Reque
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", disposition)
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 
 	zw := zip.NewWriter(w)
@@ -452,29 +737,18 @@ func (h *fileHandler) downloadFolderArchive(w http.ResponseWriter, r *http.Reque
 			// Skip files requiring a different secret (e.g. passphrase-protected inside mixed folder).
 			continue
 		}
-		relDir := f.FolderPath
+		safeFullDir := sanitizeZipFolderSegments(f.FolderPath)
+		relDir := safeFullDir
 		if prefix != "" {
 			if relDir == prefix {
 				relDir = ""
 			} else if strings.HasPrefix(relDir, prefix+"/") {
 				relDir = strings.TrimPrefix(relDir, prefix+"/")
-			}
-		}
-		entryPath := f.Name
-		if relDir != "" {
-			entryPath = relDir + "/" + f.Name
-		}
-		if cnt := usedNames[entryPath]; cnt > 0 {
-			ext := path.Ext(f.Name)
-			stem := strings.TrimSuffix(f.Name, ext)
-			alt := fmt.Sprintf("%s_%d%s", stem, cnt, ext)
-			if relDir != "" {
-				entryPath = relDir + "/" + alt
 			} else {
-				entryPath = alt
+				relDir = ""
 			}
 		}
-		usedNames[entryPath]++
+		entryPath := uniqueSafeZipEntryPath(relDir, f.Name, f.ID, usedNames)
 
 		hdr := &zip.FileHeader{
 			Name:     entryPath,
@@ -581,26 +855,8 @@ func (h *fileHandler) downloadSelectedArchive(w http.ResponseWriter, r *http.Req
 		if dlErr != nil {
 			continue
 		}
-		safeDir, _ := domain.SanitizeFolderPath(f.FolderPath)
-		safeName := domain.SanitizeFilename(f.Name)
-		if safeName == "" {
-			safeName = f.ID
-		}
-		entryPath := safeName
-		if safeDir != "" {
-			entryPath = safeDir + "/" + safeName
-		}
-		if cnt := usedNames[entryPath]; cnt > 0 {
-			ext := path.Ext(safeName)
-			stem := strings.TrimSuffix(safeName, ext)
-			alt := fmt.Sprintf("%s_%d%s", stem, cnt, ext)
-			if safeDir != "" {
-				entryPath = safeDir + "/" + alt
-			} else {
-				entryPath = alt
-			}
-		}
-		usedNames[entryPath]++
+		safeDir := sanitizeZipFolderSegments(f.FolderPath)
+		entryPath := uniqueSafeZipEntryPath(safeDir, f.Name, f.ID, usedNames)
 
 		hdr := &zip.FileHeader{
 			Name:     entryPath,
@@ -680,4 +936,68 @@ func (h *fileHandler) dedupCheck(w http.ResponseWriter, r *http.Request) {
 		"existing_sha256": existing256,
 		"existing_sha384": existing384,
 	})
+}
+
+// sanitizeZipFolderSegments sanitizes a folder path for ZIP archive headers, stripping
+// any traversal (".."), absolute leading slashes, backslashes, drive colons, or control chars.
+func sanitizeZipFolderSegments(raw string) string {
+	if clean, err := domain.SanitizeFolderPath(raw); err == nil {
+		return clean
+	}
+	// If mesh-synced metadata contained unsafe segments (e.g. "team/../../etc"), drop unsafe segments strictly.
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	parts := strings.Split(s, "/")
+	out := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		seg = strings.TrimSpace(seg)
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "..") || strings.ContainsRune(seg, ':') {
+			continue
+		}
+		cleanSeg := domain.SanitizeFilename(seg)
+		if cleanSeg == "" || cleanSeg == "." || cleanSeg == ".." {
+			continue
+		}
+		out = append(out, cleanSeg)
+		if len(out) >= 32 {
+			break
+		}
+	}
+	return strings.Join(out, "/")
+}
+
+func uniqueSafeZipEntryPath(safeDir, rawName, fallbackID string, usedNames map[string]int) string {
+	safeDir, err := domain.SanitizeFolderPath(safeDir)
+	if err != nil {
+		safeDir = ""
+	}
+	safeName := domain.SanitizeFilename(rawName)
+	if safeName == "" || strings.Contains(safeName, "..") || strings.ContainsAny(safeName, "/\\:") {
+		safeName = domain.SanitizeFilename(fallbackID)
+	}
+	if safeName == "" {
+		safeName = "file.bin"
+	}
+
+	entryPath := safeName
+	if safeDir != "" {
+		entryPath = safeDir + "/" + safeName
+	}
+	if cnt := usedNames[entryPath]; cnt > 0 {
+		ext := path.Ext(safeName)
+		stem := strings.TrimSuffix(safeName, ext)
+		alt := fmt.Sprintf("%s_%d%s", stem, cnt, ext)
+		if safeDir != "" {
+			entryPath = safeDir + "/" + alt
+		} else {
+			entryPath = alt
+		}
+	}
+	usedNames[entryPath]++
+
+	// Final invariant guard against Zip-Slip ("..", leading "/", or backslashes).
+	cleaned := path.Clean(strings.ReplaceAll(entryPath, "\\", "/"))
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") {
+		return "file.bin"
+	}
+	return cleaned
 }

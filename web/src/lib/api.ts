@@ -1,5 +1,12 @@
 "use client";
 
+import {
+  ClientDeviceIdentity,
+  getCachedClientDeviceIdentity,
+  resolveClientDeviceIdentity,
+} from "./device-identity";
+import { translateAPIError } from "./friendly-error";
+
 export interface User {
   id: string;
   email: string;
@@ -32,6 +39,7 @@ export interface SetupStatus {
   wan_mode: "off" | "overlay" | "tsnet" | "guest-funnel" | string;
   trust_url?: string;
   quick_drop_url?: string;
+  mdns_url?: string;
 }
 
 export interface DiscoveryTelemetry {
@@ -47,6 +55,7 @@ export interface ConnectedDevice {
   id?: string;
   device_id: string;
   device_name: string;
+  device_model?: string;
   platform: string;
   ip?: string;
   user_agent?: string;
@@ -62,6 +71,8 @@ export interface NearbyDevice {
   id: string;
   kind: "mesh_node" | "client_device" | "localsend_device";
   name: string;
+  custom_name?: string;
+  device_model?: string;
   platform?: string;
   os?: string;
   paired?: boolean;
@@ -80,6 +91,75 @@ export interface GuestFunnelStatus {
   max_upload_bytes: number;
   rate_limit_rps: number;
   last_error?: string;
+}
+
+export type AutoUpdateMode = "off" | "check" | "apply" | "mesh";
+export type RolloutState = "idle" | "running" | "completed" | "failed" | "halted";
+export type NodeRolloutState =
+  | "pending"
+  | "downloading"
+  | "relaying"
+  | "draining"
+  | "verifying"
+  | "restarting"
+  | "healthy"
+  | "skipped"
+  | "rolled_back"
+  | "failed";
+
+export interface NodeRolloutStatus {
+  node_id: string;
+  name: string;
+  self: boolean;
+  goos: string;
+  goarch: string;
+  from_version: string;
+  target_version: string;
+  state: NodeRolloutState;
+  message?: string;
+  updated_at?: string;
+}
+
+export interface UpdateRolloutStatus {
+  id: string;
+  state: RolloutState;
+  target_version?: string;
+  scope?: "self" | "mesh";
+  started_at?: string;
+  finished_at?: string;
+  error?: string;
+  nodes: NodeRolloutStatus[];
+}
+
+export interface UpdateStatus {
+  current_version: string;
+  goos: string;
+  goarch: string;
+  mode: AutoUpdateMode;
+  interval_seconds: number;
+  repo: string;
+  allow_mesh: boolean;
+  has_pinned_key: boolean;
+  can_self_update: boolean;
+  last_checked_at?: string;
+  latest_version?: string;
+  release_url?: string;
+  update_available: boolean;
+  check_error?: string;
+  rollout?: UpdateRolloutStatus | null;
+}
+
+export interface UpdateConfigPatch {
+  mode?: AutoUpdateMode;
+  interval_seconds?: number;
+  allow_mesh?: boolean;
+}
+
+export interface UpdateRolloutRequest {
+  scope: "self" | "mesh";
+  target_version?: string;
+  force?: boolean;
+  peer_ids?: string[];
 }
 
 export interface NearbyResponse {
@@ -123,6 +203,10 @@ export interface MobileQRHandoff {
   trust_claim_url?: string;
   qr_svg?: string;
   trust_qr_svg?: string;
+  mdns_url?: string;
+  mdns_qr_svg?: string;
+  mdns_trust_url?: string;
+  mdns_trust_qr_svg?: string;
   expires_at: string;
   ttl_seconds?: number;
 }
@@ -211,6 +295,7 @@ export interface Page<T> {
 export interface NodeInfo {
   node_id: string;
   name: string;
+  custom_name?: string;
   hostname: string;
   os: string;
   arch: string;
@@ -223,6 +308,8 @@ export interface NodeInfo {
   last_seen_at?: string;
   discovery?: DiscoveryTelemetry;
 }
+
+export type MeshNodeInfo = NodeInfo;
 
 export interface PairingOffer {
   node_id: string;
@@ -347,13 +434,24 @@ export interface ClipboardBridgeStatus {
   available: boolean;
   running: boolean;
   paused: boolean;
+  enabled?: boolean;
+  bound?: boolean;
+  default_on?: boolean;
   adapter: string;
   owner_id?: string;
   synced_out: number;
   synced_in: number;
+  pushed_count?: number;
+  applied_count?: number;
   skipped_concealed: number;
   last_sync_at?: string;
+  last_synced_at?: string;
+  last_direction?: "pushed" | "applied" | "";
+  last_peer?: string;
   last_error?: string;
+  password_safe?: boolean;
+  warning?: string;
+  state_reason?: string;
 }
 
 export interface ClipboardShortcutToken {
@@ -461,87 +559,11 @@ const LEGACY_ACCESS_TOKEN_KEY = "goshare_access_token";
 const LEGACY_REFRESH_TOKEN_KEY = "goshare_refresh_token";
 const LEGACY_SESSION_TOKEN_KEY = "goshare_token";
 const LOGOUT_SYNC_KEY = "goshare_logout_at";
-const CLIENT_DEVICE_ID_KEY = "goshare_device_id";
-let memoryClientDeviceId = "";
 
-export interface ClientDeviceInfo {
-  deviceId: string;
-  deviceName: string;
-  platform: string;
-}
-
-function generateUUID(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  const bytes = new Uint8Array(16);
-  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
-  }
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
+export type ClientDeviceInfo = ClientDeviceIdentity;
 
 export function getOrCreateClientDeviceInfo(): ClientDeviceInfo {
-  if (typeof window === "undefined") {
-    return { deviceId: "web-ssr", deviceName: "Browser", platform: "web" };
-  }
-  let deviceId = memoryClientDeviceId;
-  try {
-    const stored = localStorage.getItem(CLIENT_DEVICE_ID_KEY) || "";
-    if (stored) {
-      deviceId = stored;
-    } else {
-      if (!deviceId) {
-        deviceId = generateUUID();
-      }
-      localStorage.setItem(CLIENT_DEVICE_ID_KEY, deviceId);
-    }
-  } catch {
-    if (!deviceId) {
-      deviceId = generateUUID();
-    }
-  }
-  memoryClientDeviceId = deviceId;
-
-  const ua = navigator.userAgent || "";
-  let platform = "web";
-  let deviceLabel = "Browser";
-  if (/iPhone/i.test(ua)) {
-    platform = "ios";
-    deviceLabel = "iPhone";
-  } else if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1)) {
-    platform = "ios";
-    deviceLabel = "iPad";
-  } else if (/Android/i.test(ua)) {
-    platform = "android";
-    deviceLabel = "Android";
-  } else if (/Macintosh|Mac OS X/i.test(ua)) {
-    platform = "macos";
-    deviceLabel = "Mac";
-  } else if (/Windows/i.test(ua)) {
-    platform = "windows";
-    deviceLabel = "Windows";
-  } else if (/Linux/i.test(ua)) {
-    platform = "linux";
-    deviceLabel = "Linux";
-  }
-
-  let browser = "Browser";
-  if (/Edg\//i.test(ua)) browser = "Edge";
-  else if (/FxiOS|Firefox/i.test(ua)) browser = "Firefox";
-  else if (/CriOS|Chrome/i.test(ua)) browser = "Chrome";
-  else if (/Safari/i.test(ua)) browser = "Safari";
-
-  return {
-    deviceId,
-    deviceName: `${deviceLabel} · ${browser}`,
-    platform,
-  };
+  return getCachedClientDeviceIdentity();
 }
 
 function normalizeAuthResult(raw: Record<string, unknown>): AuthResult {
@@ -625,6 +647,12 @@ export function isAccessTokenExpiringSoon(token: string, leewaySeconds = 30): bo
   }
 }
 
+function notifyLocalClipboardWrite(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("goshare:clipboard-local-write"));
+  }
+}
+
 export function clearTokens(broadcastLogout = false): void {
   memoryAccessToken = "";
   purgeLegacyTokenStorage();
@@ -644,12 +672,25 @@ export class APIError extends Error {
   status: number;
   code: string;
   field?: string;
-  constructor(status: number, code: string, message: string, field?: string) {
+  detail?: string;
+  constructor(status: number, code: string, message: string, field?: string, detail?: string) {
     super(message);
     this.status = status;
     this.code = code;
     this.field = field;
+    this.detail = detail;
   }
+}
+
+function makeAPIError(
+  status: number,
+  code: string | undefined,
+  rawMessage: string | undefined,
+  field?: string,
+  context: "upload" | "download" | "auth" | "general" = "general"
+): APIError {
+  const translated = translateAPIError(status, code, rawMessage, context);
+  return new APIError(status, code || "api_error", translated.message, field, translated.detail);
 }
 
 function isGuestOptionalProbePath(path: string): boolean {
@@ -713,14 +754,14 @@ export async function refreshAccessToken(): Promise<string> {
 
 function formatNetworkUnreachableMessage(): string {
   if (typeof window === "undefined") {
-    return "Cannot reach Go-Share server — verify 'go-share serve' is running.";
+    return "Can't reach Go-Share right now — make sure it's still running and you're on the same Wi-Fi.";
   }
   const { protocol, hostname, port, host } = window.location;
   if (hostname.toLowerCase().endsWith(".local")) {
     const localFallback = `${protocol}//localhost${port ? `:${port}` : ""}`;
-    return `Cannot reach ${host} (.local mDNS did not resolve). Open ${localFallback} on this PC or use the node's LAN IP.`;
+    return `Can't reach this device at ${host}. Try opening ${localFallback} on this computer or use its Wi-Fi address.`;
   }
-  return `Cannot reach Go-Share server at ${host} — verify 'go-share serve' is running.`;
+  return `Can't reach Go-Share right now at ${host} — make sure it's still running and you're on the same Wi-Fi.`;
 }
 
 export async function apiFetch(path: string, init: RequestInit = {}, retryAuth = true): Promise<Response> {
@@ -778,7 +819,7 @@ export async function apiJSON<T>(path: string, init: RequestInit = {}): Promise<
   }
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new APIError(resp.status, data.code || "api_error", data.error || `HTTP ${resp.status}`, data.field);
+    throw makeAPIError(resp.status, data.code || "api_error", data.error, data.field);
   }
   return data as T;
 }
@@ -854,23 +895,32 @@ export const api = {
     }),
   claimMobileQR: async (payload: {
     token: string;
-    device_id: string;
-    device_name: string;
-    platform: string;
+    device_id?: string;
+    device_name?: string;
+    device_model?: string;
+    platform?: string;
   }): Promise<AuthResult & { device_id?: string }> => {
+    const identity = await resolveClientDeviceIdentity(250);
+    const body = {
+      token: payload.token,
+      device_id: payload.device_id || identity.deviceId,
+      device_name: payload.device_name || identity.deviceName,
+      device_model: payload.device_model ?? identity.deviceModel,
+      platform: payload.platform || identity.platform,
+    };
     const resp = await fetch("/api/v1/auth/mobile-claim", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json", "X-GoShare-Client": "web" },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(body),
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      throw new APIError(resp.status, data.code || "claim_error", data.error || `HTTP ${resp.status}`);
+      throw makeAPIError(resp.status, data.code || "claim_error", data.error, undefined, "auth");
     }
     return {
       ...normalizeAuthResult(data),
-      device_id: typeof data.device_id === "string" ? data.device_id : payload.device_id,
+      device_id: typeof data.device_id === "string" ? data.device_id : body.device_id,
     };
   },
   cancelMobileQR: (handoffId: string) =>
@@ -879,6 +929,12 @@ export const api = {
     apiJSON<{ devices?: ConnectedDevice[]; items?: ConnectedDevice[] }>("/api/v1/devices", { signal }).then(
       (res) => res.devices || res.items || []
     ),
+  renameDevice: (deviceId: string, deviceName: string) =>
+    apiJSON<ConnectedDevice>(`/api/v1/devices/${encodeURIComponent(deviceId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_name: deviceName }),
+    }),
   disconnectDevice: (deviceId: string) =>
     apiJSON<void>(`/api/v1/devices/${encodeURIComponent(deviceId)}`, { method: "DELETE" }),
   beamFileToDevice: (deviceId: string, fileId: string) =>
@@ -946,12 +1002,7 @@ export const api = {
       }
     }
     if (!resp.ok) {
-      throw new APIError(
-        resp.status,
-        data.code || "localsend_send_error",
-        data.error || `HTTP ${resp.status}`,
-        data.field
-      );
+      throw makeAPIError(resp.status, data.code || "localsend_send_error", data.error, data.field);
     }
     return data as LocalSendSendResult;
   },
@@ -960,7 +1011,7 @@ export const api = {
   getQuickInfo: async (nonce: string, signal?: AbortSignal): Promise<QuickSessionInfo> => {
     const resp = await fetch(`/api/v1/quick/info?s=${encodeURIComponent(nonce)}`, { signal });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "quick_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "quick_error", data.error);
     return data as QuickSessionInfo;
   },
   verifyQuickPin: async (nonce: string, pin: string): Promise<QuickVerifyResult> => {
@@ -970,7 +1021,7 @@ export const api = {
       body: JSON.stringify({ nonce, pin }),
     });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "quick_verify_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "quick_verify_error", data.error);
     return data as QuickVerifyResult;
   },
   uploadQuickFile: (
@@ -1007,10 +1058,12 @@ export const api = {
           resolve(data as unknown as FileRecord);
         } else {
           reject(
-            new APIError(
+            makeAPIError(
               xhr.status,
               String(data.code || "quick_upload_error"),
-              String(data.error || `Upload failed (HTTP ${xhr.status})`)
+              typeof data.error === "string" ? data.error : undefined,
+              undefined,
+              "upload"
             )
           );
         }
@@ -1028,11 +1081,15 @@ export const api = {
       xhr.send(fd);
     }),
   logout: async (): Promise<void> => {
+    const token = getAccessToken();
     try {
       await fetch("/api/v1/auth/logout", {
         method: "POST",
         credentials: "same-origin",
-        headers: { "X-GoShare-Client": "web" },
+        headers: {
+          "X-GoShare-Client": "web",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
       });
     } catch {
       // ignore network failure on logout
@@ -1151,13 +1208,13 @@ export const api = {
   inspectPublicLink: async (token: string, signal?: AbortSignal): Promise<PublicLinkPreview> => {
     const resp = await fetch(`/api/v1/s/${encodeURIComponent(token)}`, { signal });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "link_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "link_error", data.error);
     return data as PublicLinkPreview;
   },
   getPublicManifest: async (token: string, signal?: AbortSignal): Promise<FileManifest> => {
     const resp = await fetch(`/api/v1/s/${encodeURIComponent(token)}/manifest`, { signal });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "manifest_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "manifest_error", data.error);
     return data as FileManifest;
   },
 
@@ -1201,6 +1258,12 @@ export const api = {
       headers,
     });
   },
+  renameMeshPeer: (nodeId: string, name: string, reset = false) =>
+    apiJSON<MeshNodeInfo>(`/api/v1/mesh/peers/${encodeURIComponent(nodeId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, reset }),
+    }),
   unpairPeer: (nodeId: string, sudoToken?: string) => {
     const headers: Record<string, string> = {};
     if (sudoToken) headers["X-GoShare-Sudo"] = sudoToken;
@@ -1219,7 +1282,7 @@ export const api = {
       body: JSON.stringify({ file_id, target_node_id, queue_if_offline: true }),
     });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "push_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "push_error", data.error);
     if (resp.status === 202) return { queued: true, job: data.job };
     return { queued: false, file: data as FileRecord };
   },
@@ -1242,7 +1305,7 @@ export const api = {
       body: JSON.stringify({ file_id, queue_if_offline: true }),
     });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "broadcast_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "broadcast_error", data.error);
     return data;
   },
   beamToNodes: (payload: {
@@ -1271,13 +1334,15 @@ export const api = {
     const resp = await apiFetch("/api/v1/clipboard", { signal });
     if (resp.status === 404) return null;
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "clipboard_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "clipboard_error", data.error);
     return data as ClipboardSnippet;
   },
   listClipboardHistory: (signal?: AbortSignal) =>
     apiJSON<{ items: ClipboardSnippet[]; max_items: number; max_ram_bytes: number }>("/api/v1/clipboard/history", { signal }),
-  setClipboard: (text: string, ttl_seconds: number, gossip: boolean, target_node_id?: string) =>
-    apiJSON<ClipboardSnippet>("/api/v1/clipboard", {
+  setClipboard: (text: string, ttl_seconds: number, gossip: boolean, target_node_id?: string) => {
+    notifyLocalClipboardWrite();
+    const deviceName = getOrCreateClientDeviceInfo().deviceName;
+    return apiJSON<ClipboardSnippet>("/api/v1/clipboard", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1285,30 +1350,35 @@ export const api = {
         ttl_seconds,
         gossip,
         target_node_id: target_node_id || undefined,
+        origin_device_name: deviceName,
       }),
-    }),
+    });
+  },
   setClipboardImage: async (
     blob: Blob,
     ttl_seconds: number,
     gossip: boolean,
     target_node_id?: string
   ): Promise<ClipboardSnippet> => {
+    notifyLocalClipboardWrite();
+    const deviceName = getOrCreateClientDeviceInfo().deviceName;
     const fd = new FormData();
     const ext = blob.type === "image/jpeg" ? "jpg" : blob.type === "image/webp" ? "webp" : "png";
     fd.append("image", blob, `clipboard.${ext}`);
     fd.append("ttl_seconds", String(ttl_seconds));
     fd.append("gossip", String(gossip));
+    fd.append("origin_device_name", deviceName);
     if (target_node_id) fd.append("target_node_id", target_node_id);
     const resp = await apiFetch("/api/v1/clipboard/image", { method: "POST", body: fd });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "clipboard_image_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "clipboard_image_error", data.error, undefined, "upload");
     return data as ClipboardSnippet;
   },
   fetchClipboardItemBlob: async (id: string, signal?: AbortSignal): Promise<Blob> => {
     const resp = await apiFetch(`/api/v1/clipboard/items/${encodeURIComponent(id)}/content`, { signal });
     if (!resp.ok) {
       const data = await resp.json().catch(() => ({}));
-      throw new APIError(resp.status, data.code || "clipboard_content_error", data.error || `HTTP ${resp.status}`);
+      throw makeAPIError(resp.status, data.code || "clipboard_content_error", data.error, undefined, "download");
     }
     return resp.blob();
   },
@@ -1318,9 +1388,14 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ pinned }),
     }),
-  deleteClipboardItem: (id: string) =>
-    apiJSON<void>(`/api/v1/clipboard/items/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  deleteClipboard: () => apiJSON<void>("/api/v1/clipboard", { method: "DELETE" }),
+  deleteClipboardItem: (id: string) => {
+    notifyLocalClipboardWrite();
+    return apiJSON<void>(`/api/v1/clipboard/items/${encodeURIComponent(id)}`, { method: "DELETE" });
+  },
+  deleteClipboard: () => {
+    notifyLocalClipboardWrite();
+    return apiJSON<void>("/api/v1/clipboard", { method: "DELETE" });
+  },
   getClipboardBridge: (signal?: AbortSignal) =>
     apiJSON<ClipboardBridgeStatus>("/api/v1/clipboard/bridge", { signal }),
   toggleClipboardBridge: (enabled: boolean) =>
@@ -1360,7 +1435,7 @@ export const api = {
   getDropPinInfo: async (pin: string, signal?: AbortSignal): Promise<DropPinInfo> => {
     const resp = await fetch(`/api/v1/drop/${encodeURIComponent(pin)}/info`, { signal });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "drop_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "drop_error", data.error);
     return data as DropPinInfo;
   },
   guestDropText: async (
@@ -1378,7 +1453,7 @@ export const api = {
       }),
     });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "drop_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "drop_error", data.error);
     return data as FileRecord;
   },
   guestDropUpload: (
@@ -1496,7 +1571,7 @@ export const api = {
         });
         const initData = await initResp.json().catch(() => ({}));
         if (!initResp.ok) {
-          throw new APIError(initResp.status, initData.code || "drop_error", initData.error || `HTTP ${initResp.status}`);
+          throw makeAPIError(initResp.status, initData.code || "drop_error", initData.error, undefined, "upload");
         }
         const uploadId = String(initData.id || initData.upload_id || "");
         const abortStagedUpload = () => {
@@ -1547,10 +1622,12 @@ export const api = {
                 } catch {
                   // ignore
                 }
-                throw new APIError(
+                throw makeAPIError(
                   patchResult.status,
                   String(errData.code || "drop_error"),
-                  String(errData.error || `HTTP ${patchResult.status}`)
+                  typeof errData.error === "string" ? errData.error : undefined,
+                  undefined,
+                  "upload"
                 );
               }
               offset = end;
@@ -1568,7 +1645,7 @@ export const api = {
           );
           const doneData = await doneResp.json().catch(() => ({}));
           if (!doneResp.ok) {
-            throw new APIError(doneResp.status, doneData.code || "drop_error", doneData.error || `HTTP ${doneResp.status}`);
+            throw makeAPIError(doneResp.status, doneData.code || "drop_error", doneData.error, undefined, "upload");
           }
           opts.onProgress?.(file.size, file.size);
           return doneData as FileRecord;
@@ -1611,10 +1688,12 @@ export const api = {
           resolve(data as unknown as FileRecord);
         } else {
           reject(
-            new APIError(
+            makeAPIError(
               xhr.status,
               String(data.code || "drop_error"),
-              String(data.error || `HTTP ${xhr.status}`)
+              typeof data.error === "string" ? data.error : undefined,
+              undefined,
+              "upload"
             )
           );
         }
@@ -1652,7 +1731,7 @@ export const api = {
     if (roomToken) headers["X-Room-Token"] = roomToken;
     const resp = await apiFetch(`/api/v1/rooms/${encodeURIComponent(code)}`, { signal, headers });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "room_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "room_error", data.error);
     return data as BroadcastRoom;
   },
   unlockRoom: async (code: string, passphrase: string): Promise<{ room: BroadcastRoom; room_token: string }> => {
@@ -1662,7 +1741,7 @@ export const api = {
       body: JSON.stringify({ passphrase }),
     });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "room_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "room_error", data.error);
     return data as { room: BroadcastRoom; room_token: string };
   },
   postRoomMessage: async (
@@ -1680,7 +1759,7 @@ export const api = {
       signal,
     });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "room_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "room_error", data.error);
     return data as RoomItem;
   },
   postRoomFile: async (
@@ -1702,7 +1781,7 @@ export const api = {
       signal,
     });
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new APIError(resp.status, data.code || "room_error", data.error || `HTTP ${resp.status}`);
+    if (!resp.ok) throw makeAPIError(resp.status, data.code || "room_error", data.error);
     return data as RoomItem;
   },
 
@@ -1721,4 +1800,27 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enabled }),
     }),
+
+  // Orchestrated Auto-Update
+  getUpdateStatus: (signal?: AbortSignal) =>
+    apiJSON<UpdateStatus>("/api/v1/system/update", { signal }),
+  updateUpdateConfig: (patch: UpdateConfigPatch) =>
+    apiJSON<UpdateStatus>("/api/v1/system/update/config", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    }),
+  checkForUpdate: () =>
+    apiJSON<UpdateStatus>("/api/v1/system/update/check", {
+      method: "POST",
+    }),
+  startUpdateRollout: (payload: UpdateRolloutRequest, sudoToken?: string) => {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (sudoToken) headers["X-GoShare-Sudo"] = sudoToken;
+    return apiJSON<UpdateRolloutStatus>("/api/v1/system/update/rollout", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+  },
 };

@@ -33,16 +33,22 @@ type osClipboardAdapter struct {
 	readPayload  func(ctx context.Context) (*clipbridge.Payload, error)
 	writePayload func(ctx context.Context, p clipbridge.Payload) error
 	seqNum       func() (uint32, bool)
+	closeFn      func() error
 	name         string
 }
 
 func defaultOSClipboard() osClipboardAdapter {
 	native := clipbridge.DefaultAdapter()
+	var closeFn func() error
+	if closer, ok := native.(io.Closer); ok {
+		closeFn = closer.Close
+	}
 	return osClipboardAdapter{
 		name:         native.Name(),
 		seqNum:       native.SequenceNumber,
 		readPayload:  native.Read,
 		writePayload: native.Write,
+		closeFn:      closeFn,
 		read: func(ctx context.Context) (string, error) {
 			p, err := native.Read(ctx)
 			if err != nil || p == nil {
@@ -62,6 +68,7 @@ type cliTokenSession struct {
 	refreshToken string
 	client       *http.Client
 	baseURL      string
+	configPath   string
 }
 
 func (s *cliTokenSession) Token() string {
@@ -73,8 +80,20 @@ func (s *cliTokenSession) Token() string {
 func (s *cliTokenSession) Refresh(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	rt := s.refreshToken
+	baseURL := s.baseURL
+	configPath := s.configPath
 	s.mu.Unlock()
 	if rt == "" {
+		if isLoopbackServerURL(baseURL) {
+			tok, err := tryLocalDaemonCLISession(ctx, baseURL, configPath)
+			if err != nil {
+				return "", fmt.Errorf("renew local CLI session: %w", err)
+			}
+			s.mu.Lock()
+			s.accessToken = tok
+			s.mu.Unlock()
+			return tok, nil
+		}
 		return "", errors.New("no refresh token available to renew expired CLI session")
 	}
 	body, err := json.Marshal(map[string]string{"refresh_token": rt})
@@ -117,20 +136,20 @@ func (s *cliTokenSession) Refresh(ctx context.Context) (string, error) {
 
 func printClipUsage(w io.Writer) {
 	ui := termui.New(w)
-	ui.Header("Clipboard", "Sync, read, or push LAN clipboard snippets")
+	ui.Header("Clipboard", "Copy on one device, paste on another")
 	fmt.Fprintf(w, "\n  %s\n", ui.Bold("Usage"))
 	fmt.Fprintf(w, "    go-share clip <sync|get|set> [flags]\n\n")
 	fmt.Fprintf(w, "  %s\n", ui.Bold("Subcommands"))
 	ui.KV([]termui.KVRow{
-		{Key: "  sync", Value: "Live two-way OS clipboard bridge over LAN SSE (--interval, --ttl)"},
+		{Key: "  sync", Value: "Keep clipboards synced live across your devices (--interval, --ttl)"},
 		{Key: "  get", Value: "Write raw LAN clipboard bytes to stdout (pipe-safe)"},
-		{Key: "  set", Value: "Push text from arguments or stdin to LAN clipboard (--ttl, --gossip)"},
+		{Key: "  set", Value: "Push text from arguments or stdin to your shared clipboard (--ttl, --gossip)"},
 	})
 	fmt.Fprintf(w, "\n  %s\n", ui.Bold("Common Flags"))
 	ui.KV([]termui.KVRow{
 		{Key: "  --url URL", Value: "Target Go-Share server URL (auto-detected from config if omitted)"},
-		{Key: "  --token JWT", Value: "Bearer JWT access token (or GOSHARE_TOKEN / saved login)"},
-		{Key: "  --ttl SECONDS", Value: "Snippet expiration TTL (set: 900s, sync: 1800s)"},
+		{Key: "  --token JWT", Value: "Saved login token (omit to use `go-share login`)"},
+		{Key: "  --ttl SECONDS", Value: "How long copied items stay available (set: 900s, sync: 1800s)"},
 	})
 	fmt.Fprintln(w)
 	ui.Hint("run `go-share clip <subcommand> --help` for full flag details")
@@ -161,9 +180,8 @@ func runClipGet(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("clip get", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	var opts meshCLIOptions
-	var configPath string
 	fs.StringVar(&opts.target, "url", "", "Go-Share server URL (auto-detected from config if omitted)")
-	fs.StringVar(&configPath, "config", "", "Path to go-share.env configuration file")
+	fs.StringVar(&opts.configPath, "config", "", "Path to go-share.env configuration file")
 	fs.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN)")
 	fs.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token is not set")
 	fs.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token is not set")
@@ -171,7 +189,7 @@ func runClipGet(args []string, out, errOut io.Writer) error {
 		return err
 	}
 
-	baseURL, _ := resolveLocalServerURL(opts.target, configPath)
+	baseURL, _ := resolveLocalServerURL(opts.target, opts.configPath)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	client := newLANHTTPClient(15 * time.Second)
@@ -194,11 +212,10 @@ func runClipSet(args []string, in io.Reader, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("clip set", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	var opts meshCLIOptions
-	var configPath string
 	var ttlSeconds int64
 	var gossip bool
 	fs.StringVar(&opts.target, "url", "", "Go-Share server URL (auto-detected from config if omitted)")
-	fs.StringVar(&configPath, "config", "", "Path to go-share.env configuration file")
+	fs.StringVar(&opts.configPath, "config", "", "Path to go-share.env configuration file")
 	fs.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN)")
 	fs.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token is not set")
 	fs.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token is not set")
@@ -225,7 +242,7 @@ func runClipSet(args []string, in io.Reader, out, errOut io.Writer) error {
 		return errors.New("clipboard text cannot be empty")
 	}
 
-	baseURL, _ := resolveLocalServerURL(opts.target, configPath)
+	baseURL, _ := resolveLocalServerURL(opts.target, opts.configPath)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	client := newLANHTTPClient(15 * time.Second)
@@ -267,11 +284,10 @@ func runClipSync(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("clip sync", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	var opts meshCLIOptions
-	var configPath string
 	var interval time.Duration
 	var ttlSeconds int64
 	fs.StringVar(&opts.target, "url", "", "Go-Share server URL (auto-detected from config if omitted)")
-	fs.StringVar(&configPath, "config", "", "Path to go-share.env configuration file")
+	fs.StringVar(&opts.configPath, "config", "", "Path to go-share.env configuration file")
 	fs.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN)")
 	fs.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token is not set")
 	fs.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token is not set")
@@ -284,7 +300,7 @@ func runClipSync(args []string, out, errOut io.Writer) error {
 		interval = 100 * time.Millisecond
 	}
 
-	baseURL, _ := resolveLocalServerURL(opts.target, configPath)
+	baseURL, _ := resolveLocalServerURL(opts.target, opts.configPath)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -298,6 +314,7 @@ func runClipSync(args []string, out, errOut io.Writer) error {
 		refreshToken: refreshTok,
 		client:       client,
 		baseURL:      baseURL,
+		configPath:   opts.configPath,
 	}
 
 	adapter := defaultOSClipboard()
@@ -346,12 +363,22 @@ func runClipboardBridgeWithUI(
 	if errUI == nil {
 		errUI = termui.NewPlain(io.Discard)
 	}
+	if adapter.closeFn != nil {
+		defer func() {
+			_ = adapter.closeFn()
+		}()
+	}
 	var (
-		mu       sync.Mutex
-		outMu    sync.Mutex
-		lastHash string
-		lastSeq  uint32
-		hasSeq   bool
+		ioMu              sync.Mutex
+		mu                sync.Mutex
+		outMu             sync.Mutex
+		lastHash          string
+		lastSeq           uint32
+		hasSeq            bool
+		writeGen          uint64
+		lastConcealedSeq  uint32
+		hasConcealedSeq   bool
+		lastReadConcealed bool
 	)
 	logOut := func(format string, args ...any) {
 		outMu.Lock()
@@ -414,25 +441,37 @@ func runClipboardBridgeWithUI(
 			return
 		}
 		h := p.ComputeHash()
+		ioMu.Lock()
+		defer ioMu.Unlock()
+
 		mu.Lock()
 		if h == lastHash {
 			mu.Unlock()
 			return
 		}
-		lastHash = h
 		mu.Unlock()
+
 		if err := writeOS(ctx, *p); err != nil {
 			warnErr("clip sync write", err)
 			return
 		}
+		// Record hash & seq strictly AFTER writeOS succeeds so transient errors never poison dedup.
+		var (
+			seq   uint32
+			okSeq bool
+		)
 		if adapter.seqNum != nil {
-			if seq, ok := adapter.seqNum(); ok {
-				mu.Lock()
-				lastSeq = seq
-				hasSeq = true
-				mu.Unlock()
-			}
+			seq, okSeq = adapter.seqNum()
 		}
+		mu.Lock()
+		lastHash = h
+		lastReadConcealed = false
+		writeGen++
+		if okSeq {
+			lastSeq = seq
+			hasSeq = true
+		}
+		mu.Unlock()
 		if p.Kind == clipboard.KindImage {
 			mime := termui.Sanitize(p.MimeType)
 			logOut("  %s %s  %s\n", ui.Signal(pullGlyph), ui.Bold("Pulled image"), ui.Muted(termui.FormatBytes(int64(len(p.Data)))+sep+mime))
@@ -474,9 +513,9 @@ func runClipboardBridgeWithUI(
 	}
 	outMu.Lock()
 	if ui.Caps.IsTTY {
-		sub := "Live two-way OS clipboard bridge · Ctrl+C to stop"
+		sub := "Syncing your clipboard across devices · Ctrl+C to stop"
 		if !ui.Caps.Unicode {
-			sub = "Live two-way OS clipboard bridge - Ctrl+C to stop"
+			sub = "Syncing your clipboard across devices - Ctrl+C to stop"
 		}
 		ui.Header("Clipboard Sync", sub)
 		ui.KV([]termui.KVRow{
@@ -486,7 +525,7 @@ func runClipboardBridgeWithUI(
 		})
 		fmt.Fprintln(ui.Out)
 	} else {
-		fmt.Fprintf(ui.Out, "Live OS clipboard bridge active (%s · %s, interval=%s). Press Ctrl+C to stop.\n",
+		fmt.Fprintf(ui.Out, "Clipboard sync active (%s · %s, interval=%s). Press Ctrl+C to stop.\n",
 			termui.Sanitize(baseURL), adapterName, interval)
 	}
 	outMu.Unlock()
@@ -508,50 +547,113 @@ func runClipboardBridgeWithUI(
 		case <-refreshTicker.C:
 			_, _ = sess.Refresh(ctx)
 		case <-ticker.C:
+			if !ioMu.TryLock() {
+				continue
+			}
+			var (
+				seq        uint32
+				okSeq      bool
+				prevSeq    uint32
+				prevHasSeq bool
+			)
+			mu.Lock()
+			prevSeq = lastSeq
+			prevHasSeq = hasSeq
+			mu.Unlock()
+
 			if adapter.seqNum != nil {
-				if seq, ok := adapter.seqNum(); ok {
-					mu.Lock()
-					unchanged := hasSeq && seq == lastSeq
-					if !unchanged {
-						lastSeq = seq
-						hasSeq = true
-					}
-					mu.Unlock()
-					if unchanged {
-						continue
-					}
+				seq, okSeq = adapter.seqNum()
+				if okSeq && prevHasSeq && seq == prevSeq {
+					ioMu.Unlock()
+					continue
 				}
 			}
 			p, err := readOS(ctx)
 			if err != nil {
+				shouldLogConcealed := false
+				mu.Lock()
+				if okSeq {
+					lastSeq = seq
+					hasSeq = true
+				}
 				if errors.Is(err, clipbridge.ErrConcealed) {
+					if okSeq {
+						if !hasConcealedSeq || seq != lastConcealedSeq {
+							shouldLogConcealed = true
+							lastConcealedSeq = seq
+							hasConcealedSeq = true
+						}
+					} else if !lastReadConcealed {
+						shouldLogConcealed = true
+					}
+					lastReadConcealed = true
+				} else if errors.Is(err, clipbridge.ErrEmpty) {
+					lastReadConcealed = false
+				}
+				mu.Unlock()
+				ioMu.Unlock()
+				if shouldLogConcealed {
 					logOut("  %s %s\n", ui.Muted(skipGlyph), ui.Muted("Skipped concealed password-manager clipboard entry"))
 				}
 				continue
 			}
 			if p == nil {
+				ioMu.Unlock()
 				continue
 			}
 			if p.Kind == clipboard.KindText && (p.Text == "" || len(p.Text) > maxClipboardSyncBytes) {
+				mu.Lock()
+				lastReadConcealed = false
+				if okSeq {
+					lastSeq = seq
+					hasSeq = true
+				}
+				mu.Unlock()
+				ioMu.Unlock()
 				continue
 			}
 			if p.Kind == clipboard.KindImage && (len(p.Data) == 0 || len(p.Data) > clipboard.MaxImageBytes) {
+				mu.Lock()
+				lastReadConcealed = false
+				if okSeq {
+					lastSeq = seq
+					hasSeq = true
+				}
+				mu.Unlock()
+				ioMu.Unlock()
 				continue
 			}
 			h := p.ComputeHash()
 			mu.Lock()
-			changed := h != lastHash
-			if changed {
-				lastHash = h
+			lastReadConcealed = false
+			if okSeq {
+				lastSeq = seq
+				hasSeq = true
 			}
+			changed := h != lastHash
+			gen := writeGen
 			mu.Unlock()
+			ioMu.Unlock()
+
 			if !changed {
 				continue
 			}
+			// Record lastHash strictly AFTER push succeeds so transient network errors never poison dedup.
 			if err := pushRemoteClipboardPayloadWithSession(ctx, client, baseURL, sess, *p, ttlSeconds, true); err != nil {
+				mu.Lock()
+				if writeGen == gen {
+					lastSeq = prevSeq
+					hasSeq = prevHasSeq
+				}
+				mu.Unlock()
 				warnErr("clip sync push", err)
 				continue
 			}
+			mu.Lock()
+			if writeGen == gen {
+				lastHash = h
+			}
+			mu.Unlock()
 			if p.Kind == clipboard.KindImage {
 				mime := termui.Sanitize(p.MimeType)
 				logOut("  %s %s  %s\n", ui.Signal(pushGlyph), ui.Bold("Pushed image"), ui.Muted(termui.FormatBytes(int64(len(p.Data)))+sep+mime))
@@ -760,7 +862,6 @@ func runBeam(args []string, out, errOut io.Writer) error {
 	fs.SetOutput(errOut)
 	var (
 		opts       meshCLIOptions
-		configPath string
 		serverURL  string
 		targetNode string
 		title      string
@@ -768,7 +869,7 @@ func runBeam(args []string, out, errOut io.Writer) error {
 		allPeers   bool
 	)
 	fs.StringVar(&serverURL, "url", "", "Local Go-Share server URL (auto-detected from config if omitted)")
-	fs.StringVar(&configPath, "config", "", "Path to go-share.env configuration file")
+	fs.StringVar(&opts.configPath, "config", "", "Path to go-share.env configuration file")
 	fs.StringVar(&targetNode, "to", "", "Target paired node ID (defaults to all paired nodes when omitted or --all)")
 	fs.BoolVar(&allPeers, "all", false, "Beam to all paired nodes")
 	fs.StringVar(&title, "title", "", "Optional display title for the beamed link/note")
@@ -793,7 +894,7 @@ func runBeam(args []string, out, errOut io.Writer) error {
 		return errors.New("usage: go-share beam <https://url-or-note> [--to NODE_ID | --all] [--title TITLE]")
 	}
 
-	baseURL, _ := resolveLocalServerURL(serverURL, configPath)
+	baseURL, _ := resolveLocalServerURL(serverURL, opts.configPath)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	client := newLANHTTPClient(20 * time.Second)

@@ -253,7 +253,7 @@ func TestPeerDirectoryStorePersistenceAndLoadVerification(t *testing.T) {
 		LocalAlias:   "goshare-expired.local",
 		LANAddrs:     []string{"192.168.1.50:8443"},
 		OverlayAddrs: []string{"100.80.12.50:8443"},
-		IssuedAt:     now.Add(-48 * time.Hour),
+		IssuedAt:     now.Add(-24 * time.Hour),
 		ExpiresAt:    now.Add(-1 * time.Hour),
 	}
 	if err := SignPeerDirectoryRecord(signerExpired, &expiredRec); err != nil {
@@ -504,6 +504,15 @@ func TestPeerDirectoryRejectsInvalidAliasOverlayFQDNAndEndpoints(t *testing.T) {
 		{"zero port", func(r *PeerDirectoryRecord) { r.LANAddrs = []string{"192.168.1.42:0"} }},
 		{"port out of range", func(r *PeerDirectoryRecord) { r.OverlayAddrs = []string{"100.80.12.5:65536"} }},
 		{"non-numeric port", func(r *PeerDirectoryRecord) { r.LANAddrs = []string{"192.168.1.42:https"} }},
+		{"loopback ipv4 in lan_addrs", func(r *PeerDirectoryRecord) { r.LANAddrs = []string{"127.0.0.1:8443"} }},
+		{"loopback ipv6 in overlay_addrs", func(r *PeerDirectoryRecord) { r.OverlayAddrs = []string{"[::1]:8443"} }},
+		{"cloud metadata link-local ipv4 in lan_addrs", func(r *PeerDirectoryRecord) { r.LANAddrs = []string{"169.254.169.254:80"} }},
+		{"link-local ipv6 in overlay_addrs", func(r *PeerDirectoryRecord) { r.OverlayAddrs = []string{"[fe80::1]:8443"} }},
+		{"zero-network ipv4 in lan_addrs", func(r *PeerDirectoryRecord) { r.LANAddrs = []string{"0.0.0.1:8443"} }},
+		{"public WAN ipv4 in lan_addrs", func(r *PeerDirectoryRecord) { r.LANAddrs = []string{"8.8.8.8:8443"} }},
+		{"public WAN ipv4 in overlay_addrs", func(r *PeerDirectoryRecord) { r.OverlayAddrs = []string{"203.0.113.5:8443"} }},
+		{"CGNAT in lan_addrs", func(r *PeerDirectoryRecord) { r.LANAddrs = []string{"100.80.12.5:8443"} }},
+		{"RFC1918 in overlay_addrs", func(r *PeerDirectoryRecord) { r.OverlayAddrs = []string{"192.168.1.42:8443"} }},
 	}
 
 	for _, tc := range invalidCases {
@@ -527,4 +536,92 @@ func TestPeerDirectoryRejectsInvalidAliasOverlayFQDNAndEndpoints(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFinding03_PeerDirectoryNodeIDBindingAndTTLCap(t *testing.T) {
+	victimSigner, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner victim: %v", err)
+	}
+	attackerSigner, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner attacker: %v", err)
+	}
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	// 1. PinPeerKey and PinPeerKeyIfAbsent MUST reject NodeID != hex(SHA-384(pubKey)[:8]).
+	store := NewPeerDirectoryStore("")
+	store.SetClock(func() time.Time { return now })
+	if err := store.PinPeerKey(victimSigner.KeyID(), attackerSigner.PublicKeyBytes()); !errors.Is(err, ErrInvalidPeerSignature) {
+		t.Fatalf("PinPeerKey accepted mismatched NodeID/pubKey: %v", err)
+	}
+	if err := store.PinPeerKeyIfAbsent(victimSigner.KeyID(), attackerSigner.PublicKeyBytes()); !errors.Is(err, ErrInvalidPeerSignature) {
+		t.Fatalf("PinPeerKeyIfAbsent accepted mismatched NodeID/pubKey: %v", err)
+	}
+
+	// 2. Hand-signed record claiming victim's NodeID signed by attacker's ML-DSA-87 key MUST fail VerifyPeerDirectoryRecord.
+	forged := PeerDirectoryRecord{
+		NodeID:       victimSigner.KeyID(),
+		LocalAlias:   "home-vault.local",
+		LANAddrs:     []string{"192.168.1.66:8443"},
+		CertSHA256:   strings.Repeat("ee", 32),
+		IssuedAt:     now,
+		ExpiresAt:    now.Add(12 * time.Hour),
+	}
+	sig, err := attackerSigner.Sign(ContextPeerDirectory, CanonicalPeerDirectoryPayload(forged))
+	if err != nil {
+		t.Fatalf("attacker Sign: %v", err)
+	}
+	forged.SignatureMLDSA87 = encodeStdBase64(sig)
+	if err := VerifyPeerDirectoryRecord(forged, attackerSigner.PublicKeyBytes(), now); !errors.Is(err, ErrInvalidPeerSignature) {
+		t.Fatalf("VerifyPeerDirectoryRecord accepted record whose NodeID does not derive from pubKey: %v", err)
+	}
+
+	// 3. Record with ExpiresAt > 24h (e.g. 25h or year 2099) MUST be rejected by both Sign and Verify!
+	longTTL := PeerDirectoryRecord{
+		NodeID:     attackerSigner.KeyID(),
+		LocalAlias: "attacker-box.local",
+		LANAddrs:   []string{"192.168.1.66:8443"},
+		IssuedAt:   now,
+		ExpiresAt:  now.Add(25 * time.Hour),
+	}
+	if err := SignPeerDirectoryRecord(attackerSigner, &longTTL); err == nil {
+		t.Fatal("SignPeerDirectoryRecord accepted >24h TTL")
+	}
+	rawSig, err := attackerSigner.Sign(ContextPeerDirectory, CanonicalPeerDirectoryPayload(longTTL))
+	if err != nil {
+		t.Fatalf("manual Sign longTTL: %v", err)
+	}
+	longTTL.SignatureMLDSA87 = encodeStdBase64(rawSig)
+	if err := VerifyPeerDirectoryRecord(longTTL, attackerSigner.PublicKeyBytes(), now); !errors.Is(err, ErrPeerRecordExpired) {
+		t.Fatalf("VerifyPeerDirectoryRecord accepted >24h TTL: got %v, want ErrPeerRecordExpired", err)
+	}
+}
+
+func encodeStdBase64(b []byte) string {
+	const std = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	out := make([]byte, 0, ((len(b)+2)/3)*4)
+	for i := 0; i < len(b); i += 3 {
+		var v uint32
+		rem := len(b) - i
+		v |= uint32(b[i]) << 16
+		if rem > 1 {
+			v |= uint32(b[i+1]) << 8
+		}
+		if rem > 2 {
+			v |= uint32(b[i+2])
+		}
+		out = append(out, std[(v>>18)&0x3F], std[(v>>12)&0x3F])
+		if rem > 1 {
+			out = append(out, std[(v>>6)&0x3F])
+		} else {
+			out = append(out, '=')
+		}
+		if rem > 2 {
+			out = append(out, std[v&0x3F])
+		} else {
+			out = append(out, '=')
+		}
+	}
+	return string(out)
 }

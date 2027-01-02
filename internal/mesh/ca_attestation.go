@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -179,15 +180,138 @@ func isUnknownAuthorityError(err error) bool {
 	return false
 }
 
-// fetchBootstrapCA downloads a peer's public Root CA from its plain-HTTP /ca.crt onboarding endpoint.
+// fetchBootstrapCA downloads a peer's public Root CA from its HTTPS endpoint or plain-HTTP /ca.crt onboarding endpoint.
 // Callers MUST still authenticate the peer cryptographically (6-digit pairing code for new peers,
 // or VerifyCAAttestation against the pinned ML-DSA-87 public key for already-paired peers).
 func fetchBootstrapCA(ctx context.Context, rawPeerURL, fallbackHTTPPort string, timeout time.Duration) ([]byte, error) {
-	parsed, err := url.Parse(strings.TrimSpace(rawPeerURL))
+	caPEM, _, _, err := fetchBootstrapCAWithAttestation(ctx, rawPeerURL, fallbackHTTPPort, timeout, isLoopbackTestAllowed())
+	return caPEM, err
+}
+
+func verifyPeerTLSChainAgainstCA(cs *tls.ConnectionState, caPEM []byte, serverName string) error {
+	if cs == nil || len(cs.PeerCertificates) == 0 {
+		return errors.New("peer presented no TLS certificates")
+	}
+	if !isValidCertPEM(caPEM) {
+		return errors.New("invalid peer Root CA PEM")
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return errors.New("failed to parse peer Root CA PEM")
+	}
+	ints := x509.NewCertPool()
+	for _, ic := range cs.PeerCertificates[1:] {
+		ints.AddCert(ic)
+	}
+	_, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{
+		DNSName:       serverName,
+		Roots:         pool,
+		Intermediates: ints,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	})
+	return err
+}
+
+func fetchBootstrapCAOverTLS(ctx context.Context, origin, host string, timeout time.Duration, allowLoopback bool) ([]byte, *CAAttestation, string, error) {
+	tr := &http.Transport{
+		Proxy:       nil,
+		DialContext: newSafePeerDialContext(allowLoopback),
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			ServerName:         host,
+			InsecureSkipVerify: true, // Strictly read-only discovery GET; verified immediately against returned Root CA + SAN below before any pairing code is sent.
+			VerifyConnection: func(cs tls.ConnectionState) error {
+				if cs.Version != tls.VersionTLS13 {
+					return errors.New("peer TLS 1.3 required for CA bootstrap")
+				}
+				if len(cs.PeerCertificates) == 0 {
+					return errors.New("peer presented no TLS certificates")
+				}
+				return cs.PeerCertificates[0].VerifyHostname(host)
+			},
+		},
+	}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Timeout:       timeout,
+		Transport:     tr,
+		CheckRedirect: refusePeerRedirects,
+	}
+
+	// 1. Prefer GET /api/v1/mesh/self which provides ML-DSA-87 signed CAAttestation without firing /ca.crt export side effects.
+	selfCtx, selfCancel := context.WithTimeout(ctx, timeout)
+	selfReq, err := http.NewRequestWithContext(selfCtx, http.MethodGet, origin+"/api/v1/mesh/self", nil)
+	if err == nil {
+		resp, doErr := client.Do(selfReq)
+		if doErr == nil {
+			var info NodeInfo
+			decErr := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&info)
+			tlsState := resp.TLS
+			_ = resp.Body.Close()
+			selfCancel()
+			if resp.StatusCode == http.StatusOK && decErr == nil && info.CAAttestation != nil && isValidCertPEM(info.CAAttestation.CACertPEM) {
+				if vErr := verifyPeerTLSChainAgainstCA(tlsState, info.CAAttestation.CACertPEM, host); vErr == nil {
+					return append([]byte(nil), bytes.TrimSpace(info.CAAttestation.CACertPEM)...), info.CAAttestation, strings.TrimSpace(info.SigningKeyFP), nil
+				}
+			}
+		} else {
+			selfCancel()
+		}
+	} else {
+		selfCancel()
+	}
+
+	// 2. Fallback to GET /ca.crt on the same HTTPS port (verifying the live TLS 1.3 chain against the returned Root CA).
+	caCtx, caCancel := context.WithTimeout(ctx, timeout)
+	defer caCancel()
+	caReq, err := http.NewRequestWithContext(caCtx, http.MethodGet, origin+"/ca.crt", nil)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	caResp, err := client.Do(caReq)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	caBytes, readErr := io.ReadAll(io.LimitReader(caResp.Body, 128<<10))
+	tlsState := caResp.TLS
+	_ = caResp.Body.Close()
+	if readErr != nil || caResp.StatusCode != http.StatusOK || !isValidCertPEM(caBytes) {
+		return nil, nil, "", fmt.Errorf("HTTPS CA bootstrap from %s returned HTTP %d", origin, caResp.StatusCode)
+	}
+	if err := verifyPeerTLSChainAgainstCA(tlsState, caBytes, host); err != nil {
+		return nil, nil, "", fmt.Errorf("peer TLS chain did not validate against %s/ca.crt: %w", origin, err)
+	}
+	return append([]byte(nil), bytes.TrimSpace(caBytes)...), nil, "", nil
+}
+
+func fetchBootstrapCAWithAttestation(
+	ctx context.Context,
+	rawPeerURL string,
+	fallbackHTTPPort string,
+	timeout time.Duration,
+	allowLoopback bool,
+) ([]byte, *CAAttestation, string, error) {
+	cleanURL := strings.TrimRight(strings.TrimSpace(rawPeerURL), "/")
+	if !isSafePeerBaseURLWithLoopback(cleanURL, allowLoopback) {
+		return nil, nil, "", fmt.Errorf("unsafe peer URL for CA bootstrap: %q", rawPeerURL)
+	}
+	parsed, err := url.Parse(cleanURL)
 	if err != nil || parsed.Hostname() == "" {
-		return nil, fmt.Errorf("invalid peer URL for CA bootstrap: %q", rawPeerURL)
+		return nil, nil, "", fmt.Errorf("invalid peer URL for CA bootstrap: %q", rawPeerURL)
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
 	}
 	host := parsed.Hostname()
+
+	// Try direct TLS 1.3 bootstrap on the peer's exact HTTPS port first (works on any custom HTTPS port without :8080).
+	if strings.EqualFold(parsed.Scheme, "https") {
+		if caPEM, att, sigFP, tlsErr := fetchBootstrapCAOverTLS(ctx, cleanURL, host, timeout, allowLoopback); tlsErr == nil && len(caPEM) > 0 {
+			return caPEM, att, sigFP, nil
+		}
+	}
+
 	port := strings.TrimSpace(fallbackHTTPPort)
 	if parsed.Scheme == "http" && parsed.Port() != "" {
 		port = parsed.Port()
@@ -195,41 +319,43 @@ func fetchBootstrapCA(ctx context.Context, rawPeerURL, fallbackHTTPPort string, 
 	if port == "" {
 		port = DefaultCABootstrapPort
 	}
-	target := "http://" + net.JoinHostPort(host, port) + "/ca.crt"
-
-	if timeout <= 0 {
-		timeout = 5 * time.Second
+	targetOrigin := "http://" + net.JoinHostPort(host, port)
+	if !isSafePeerBaseURLWithLoopback(targetOrigin, allowLoopback) {
+		return nil, nil, "", fmt.Errorf("unsafe HTTP bootstrap origin %q", targetOrigin)
 	}
+	target := targetOrigin + "/ca.crt"
+
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	tr := &http.Transport{
+		Proxy:       nil,
+		DialContext: newSafePeerDialContext(allowLoopback),
+	}
+	defer tr.CloseIdleConnections()
 	client := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Proxy: nil,
-		},
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Timeout:       timeout,
+		Transport:     tr,
+		CheckRedirect: refusePeerRedirects,
 	}
 	req, err := http.NewRequestWithContext(cctx, http.MethodGet, target, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, "", err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("fetch peer CA from %s: %w", target, err)
+		return nil, nil, "", fmt.Errorf("fetch peer CA from %s: %w", target, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetch peer CA from %s: HTTP %d", target, resp.StatusCode)
+		return nil, nil, "", fmt.Errorf("fetch peer CA from %s: HTTP %d", target, resp.StatusCode)
 	}
 	caPEM, err := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
 	if err != nil {
-		return nil, err
+		return nil, nil, "", err
 	}
 	if !isValidCertPEM(caPEM) {
-		return nil, fmt.Errorf("invalid X.509 PEM returned by %s", target)
+		return nil, nil, "", fmt.Errorf("invalid X.509 PEM returned by %s", target)
 	}
-	return caPEM, nil
+	return caPEM, nil, "", nil
 }

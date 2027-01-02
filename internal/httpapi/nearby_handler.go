@@ -20,6 +20,7 @@ type nearbyDevice struct {
 	ID          string    `json:"id"`
 	Kind        string    `json:"kind"` // "mesh_node" | "client_device" | "localsend_device"
 	Name        string    `json:"name"`
+	DeviceModel string    `json:"device_model,omitempty"`
 	Platform    string    `json:"platform,omitempty"`
 	OS          string    `json:"os,omitempty"`
 	Paired      bool      `json:"paired"`
@@ -98,16 +99,17 @@ func (h *nearbyHandler) buildPayload(userID string) map[string]any {
 	if h.presence != nil {
 		for _, dev := range h.presence.List(userID) {
 			devices = append(devices, nearbyDevice{
-				ID:        dev.DeviceID,
-				Kind:      "client_device",
-				Name:      dev.DeviceName,
-				Platform:  dev.Platform,
-				OS:        dev.Platform,
-				Paired:    true,
-				Online:    true,
-				IP:        dev.IP,
-				Transport: classifyTransportByIP(dev.IP),
-				LastSeen:  dev.LastSeenAt,
+				ID:          dev.DeviceID,
+				Kind:        "client_device",
+				Name:        dev.DeviceName,
+				DeviceModel: dev.DeviceModel,
+				Platform:    dev.Platform,
+				OS:          dev.Platform,
+				Paired:      true,
+				Online:      true,
+				IP:          dev.IP,
+				Transport:   classifyTransportByIP(dev.IP),
+				LastSeen:    dev.LastSeenAt,
 			})
 		}
 	}

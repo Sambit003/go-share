@@ -3,10 +3,10 @@
 import * as React from "react";
 import {
   getAccessToken,
-  getOrCreateClientDeviceInfo,
   isAccessTokenExpiringSoon,
   refreshAccessToken,
 } from "@/lib/api";
+import { resolveClientDeviceIdentity } from "@/lib/device-identity";
 
 export type SSEStatus = "disconnected" | "connecting" | "connected";
 
@@ -29,6 +29,7 @@ const KNOWN_EVENTS = [
   "mesh.transfer_progress",
   "mesh.beam",
   "clipboard.updated",
+  "clipboard.bridge_updated",
   "device.connected",
   "device.disconnected",
   "device.updated",
@@ -36,6 +37,10 @@ const KNOWN_EVENTS = [
   "localsend.incoming",
   "localsend.completed",
   "localsend.peers_updated",
+  "update.available",
+  "update.progress",
+  "update.completed",
+  "update.failed",
 ] as const;
 
 export function useEventStream(
@@ -108,14 +113,20 @@ export function useEventStream(
           return;
         }
 
-        const dev = getOrCreateClientDeviceInfo();
+        const dev = await resolveClientDeviceIdentity(250);
+        if (closed || gen !== myGen) return;
         const qs = new URLSearchParams({
-          access_token: activeToken,
           device_id: dev.deviceId,
           device_name: dev.deviceName,
           platform: dev.platform,
         });
-        const source = new EventSource(`/api/v1/events?${qs.toString()}`);
+        if (dev.deviceModel) {
+          qs.set("device_model", dev.deviceModel);
+        }
+        // Authenticate cleanly via the HttpOnly goshare_access cookie (never place JWTs in query strings).
+        const source = new EventSource(`/api/v1/events?${qs.toString()}`, {
+          withCredentials: true,
+        });
         es = source;
 
         source.addEventListener("connected", () => {

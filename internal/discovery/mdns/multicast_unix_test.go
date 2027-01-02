@@ -71,3 +71,42 @@ func TestFormatLocalNetworkHintDarwin(t *testing.T) {
 		t.Fatalf("expected no macOS hint on linux, got %q", hint)
 	}
 }
+
+func TestConfigureMulticastSocketV6SetsHopLimit255AndLoop(t *testing.T) {
+	conn, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: 0})
+	if err != nil {
+		t.Skipf("IPv6 unavailable in test environment: %v", err)
+	}
+	defer conn.Close()
+
+	configureMulticastSocketV6(conn, 0)
+
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		t.Fatalf("SyscallConn: %v", err)
+	}
+	var (
+		hops    int
+		loop    int
+		hopsErr error
+		loopErr error
+	)
+	if err := raw.Control(func(fd uintptr) {
+		hops, hopsErr = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_HOPS)
+		loop, loopErr = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_LOOP)
+	}); err != nil {
+		t.Fatalf("raw.Control: %v", err)
+	}
+	if hopsErr != nil {
+		t.Fatalf("GetsockoptInt(IPV6_MULTICAST_HOPS): %v", hopsErr)
+	}
+	if hops != 255 {
+		t.Fatalf("IPV6_MULTICAST_HOPS = %d, want 255 (RFC 6762 §11)", hops)
+	}
+	if loopErr != nil {
+		t.Fatalf("GetsockoptInt(IPV6_MULTICAST_LOOP): %v", loopErr)
+	}
+	if loop != 1 {
+		t.Fatalf("IPV6_MULTICAST_LOOP = %d, want 1", loop)
+	}
+}

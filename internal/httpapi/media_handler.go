@@ -136,6 +136,7 @@ func (h *mediaHandler) issueStreamToken(w http.ResponseWriter, r *http.Request) 
 
 	streamPath := "/api/v1/stream/" + tok
 	streamURL := preferredShareBaseURL(r, currentURLs(h.reachableURLs), h.publicBaseURL, h.trustedProxies) + streamPath
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token":       tok,
 		"stream_path": streamPath,
@@ -250,13 +251,15 @@ func (h *mediaHandler) streamByToken(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, domain.ErrNotFound)
 		return
 	}
+	isDownload := r.URL.Query().Get("download") == "1"
 	if file.StorageKey == "" {
 		if h.meshCatalog == nil {
 			writeDomainError(w, r, h.logger, domain.ErrNotFound)
 			return
 		}
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
-		if err := h.meshCatalog.ProxyDownload(r.Context(), w, r, grant.userID, file); err != nil {
+		safeW := newSafeProxyResponseWriter(w, file.Name, !isDownload)
+		if err := h.meshCatalog.ProxyDownload(r.Context(), safeW, r, grant.userID, file); err != nil {
 			writeDomainError(w, r, h.logger, err)
 		}
 		return
@@ -266,7 +269,7 @@ func (h *mediaHandler) streamByToken(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
-	if r.URL.Query().Get("download") == "1" {
+	if isDownload {
 		streamDownload(w, r, h.logger, res)
 		return
 	}

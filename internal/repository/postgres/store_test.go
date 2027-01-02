@@ -16,21 +16,67 @@ import (
 
 // Minimal fake database/sql/driver to test PostgreSQL repository SQL construction and error mapping locally.
 type fakeDriver struct {
-	mu      sync.Mutex
-	execFn  func(query string, args []driver.NamedValue) (driver.Result, error)
-	queryFn func(query string, args []driver.NamedValue) (driver.Rows, error)
-	queries []string
+	mu         sync.Mutex
+	advisoryMu sync.Mutex
+	execFn     func(query string, args []driver.NamedValue) (driver.Result, error)
+	queryFn    func(query string, args []driver.NamedValue) (driver.Rows, error)
+	queries    []string
 }
 
 func (d *fakeDriver) Open(string) (driver.Conn, error) { return &fakeConn{d: d}, nil }
 
-type fakeConn struct{ d *fakeDriver }
+type fakeConn struct {
+	d            *fakeDriver
+	heldAdvisory bool
+}
 
 func (c *fakeConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("not implemented") }
-func (c *fakeConn) Close() error                        { return nil }
-func (c *fakeConn) Begin() (driver.Tx, error)           { return nil, errors.New("not implemented") }
+func (c *fakeConn) Close() error {
+	if c.heldAdvisory {
+		c.heldAdvisory = false
+		c.d.advisoryMu.Unlock()
+	}
+	return nil
+}
+func (c *fakeConn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
+func (c *fakeConn) BeginTx(_ context.Context, _ driver.TxOptions) (driver.Tx, error) {
+	c.d.mu.Lock()
+	c.d.queries = append(c.d.queries, "BEGIN")
+	c.d.mu.Unlock()
+	return &fakeTx{c: c}, nil
+}
+
+type fakeTx struct{ c *fakeConn }
+
+func (tx *fakeTx) Commit() error {
+	tx.c.d.mu.Lock()
+	tx.c.d.queries = append(tx.c.d.queries, "COMMIT")
+	tx.c.d.mu.Unlock()
+	if tx.c.heldAdvisory {
+		tx.c.heldAdvisory = false
+		tx.c.d.advisoryMu.Unlock()
+	}
+	return nil
+}
+
+func (tx *fakeTx) Rollback() error {
+	tx.c.d.mu.Lock()
+	tx.c.d.queries = append(tx.c.d.queries, "ROLLBACK")
+	tx.c.d.mu.Unlock()
+	if tx.c.heldAdvisory {
+		tx.c.heldAdvisory = false
+		tx.c.d.advisoryMu.Unlock()
+	}
+	return nil
+}
 
 func (c *fakeConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if strings.Contains(query, "pg_advisory_xact_lock") && !c.heldAdvisory {
+		c.d.advisoryMu.Lock()
+		c.heldAdvisory = true
+	}
 	c.d.mu.Lock()
 	c.d.queries = append(c.d.queries, query)
 	fn := c.d.execFn
@@ -247,5 +293,106 @@ func TestPostgresConsumeLinkDownloadAtomicAndEncryptedToken(t *testing.T) {
 	}
 	if err := store.Shares().ConsumeLinkDownload(ctx, "link-1", time.Now()); !errors.Is(err, domain.ErrDownloadLimitReached) {
 		t.Fatalf("expected ErrDownloadLimitReached, got %v", err)
+	}
+}
+
+func TestL1_PostgresCreateFirstAdminAdvisoryLockMultiReplicaRace(t *testing.T) {
+	ctx := context.Background()
+	store := openFakeDB(t)
+	now := time.Now().UTC()
+
+	var (
+		stateMu       sync.Mutex
+		insertedUsers []domain.User
+		lockAcquires  int
+	)
+
+	drv.execFn = func(query string, args []driver.NamedValue) (driver.Result, error) {
+		if strings.Contains(query, "pg_advisory_xact_lock") {
+			if len(args) != 1 || args[0].Value != firstAdminAdvisoryLockKey {
+				t.Errorf("unexpected advisory lock key args: %+v", args)
+			}
+			stateMu.Lock()
+			lockAcquires++
+			stateMu.Unlock()
+			return driver.RowsAffected(1), nil
+		}
+		if strings.Contains(query, "INSERT INTO users") {
+			stateMu.Lock()
+			insertedUsers = append(insertedUsers, domain.User{
+				ID:    args[0].Value.(string),
+				Email: args[1].Value.(string),
+				Name:  args[2].Value.(string),
+				Role:  args[3].Value.(string),
+			})
+			stateMu.Unlock()
+			return driver.RowsAffected(1), nil
+		}
+		return driver.RowsAffected(1), nil
+	}
+	drv.queryFn = func(query string, args []driver.NamedValue) (driver.Rows, error) {
+		if strings.Contains(query, "SELECT COUNT(*) FROM users") {
+			stateMu.Lock()
+			n := int64(len(insertedUsers))
+			stateMu.Unlock()
+			return &fakeRows{cols: []string{"count"}, data: [][]driver.Value{{n}}}, nil
+		}
+		return &fakeRows{}, nil
+	}
+
+	const replicas = 12
+	var (
+		wins      int
+		conflicts int
+		resMu     sync.Mutex
+		wg        sync.WaitGroup
+	)
+	start := make(chan struct{})
+	for i := 0; i < replicas; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			u := &domain.User{
+				ID:           "00000000-0000-4000-8000-" + strings.Repeat("a", 11) + string(rune('a'+idx)),
+				Email:        "replica-" + string(rune('a'+idx)) + "@lan.local",
+				Name:         "Replica",
+				PasswordHash: "hash",
+				CreatedAt:    now,
+				UpdatedAt:    now,
+			}
+			err := store.CreateFirstAdmin(ctx, u)
+			resMu.Lock()
+			defer resMu.Unlock()
+			if err == nil {
+				if u.Role != domain.RoleAdmin {
+					t.Errorf("winner Role = %q, want admin", u.Role)
+				}
+				wins++
+			} else if errors.Is(err, domain.ErrConflict) {
+				conflicts++
+			} else {
+				t.Errorf("unexpected CreateFirstAdmin error: %v", err)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if wins != 1 || conflicts != replicas-1 {
+		t.Fatalf("SECURITY FAILURE (L1): expected 1 admin winner and %d ErrConflict losers, got wins=%d conflicts=%d",
+			replicas-1, wins, conflicts)
+	}
+	stateMu.Lock()
+	gotInserted := len(insertedUsers)
+	gotLocks := lockAcquires
+	var gotRole string
+	if gotInserted == 1 {
+		gotRole = insertedUsers[0].Role
+	}
+	stateMu.Unlock()
+	if gotLocks != replicas || gotInserted != 1 || gotRole != domain.RoleAdmin {
+		t.Fatalf("expected %d advisory lock checks and 1 admin row, got locks=%d rows=%d role=%q",
+			replicas, gotLocks, gotInserted, gotRole)
 	}
 }

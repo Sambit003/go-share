@@ -220,22 +220,22 @@
 @keyframes gs-modal-in {
   from {
     opacity: 0;
-    transform: translate(-50%, -50%) scale(0.96);
+    transform: translate(var(--tw-translate-x, -50%), var(--tw-translate-y, -50%)) scale(0.96);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
+    transform: translate(var(--tw-translate-x, -50%), var(--tw-translate-y, -50%)) scale(1);
   }
 }
 
 @keyframes gs-modal-out {
   from {
     opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
+    transform: translate(var(--tw-translate-x, -50%), var(--tw-translate-y, -50%)) scale(1);
   }
   to {
     opacity: 0;
-    transform: translate(-50%, -50%) scale(0.96);
+    transform: translate(var(--tw-translate-x, -50%), var(--tw-translate-y, -50%)) scale(0.96);
   }
 }
 
@@ -395,11 +395,155 @@
 }
 
 .gs-bar-enter {
-  animation: gs-bar-enter 180ms var(--ease-out) both;
+  animation: gs-bar-enter 180ms var(--ease-out) backwards;
 }
 
 .gs-check-pop {
   animation: gs-check-pop 160ms var(--ease-out) both;
+}
+
+/* Smooth compositor-only page entrance on route change (never blocks interaction) */
+@keyframes gs-page-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.gs-page-enter {
+  animation: gs-page-enter 190ms var(--ease-out) backwards;
+}
+
+/* Subtle panel/tab fade so swaps bridge smoothly without slowing frequent switching */
+@keyframes gs-tab-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.gs-tab-fade[data-state="active"] {
+  animation: gs-tab-fade 140ms var(--ease-out) backwards;
+}
+
+/* Organic non-uniform stagger (shrinking gaps, capped at 8 items, <200ms total delay)
+   Uses fill-mode: backwards so completed items release their transform layer and never
+   block .gs-interactive-card hover/active transforms or drag-over scales. */
+@keyframes gs-stagger-enter {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.gs-stagger-item {
+  animation: gs-stagger-enter 200ms var(--ease-out) backwards;
+}
+
+.gs-stagger-item:nth-child(1) { animation-delay: 0ms; }
+.gs-stagger-item:nth-child(2) { animation-delay: 28ms; }
+.gs-stagger-item:nth-child(3) { animation-delay: 52ms; }
+.gs-stagger-item:nth-child(4) { animation-delay: 74ms; }
+.gs-stagger-item:nth-child(5) { animation-delay: 94ms; }
+.gs-stagger-item:nth-child(6) { animation-delay: 112ms; }
+.gs-stagger-item:nth-child(7) { animation-delay: 128ms; }
+.gs-stagger-item:nth-child(8) { animation-delay: 142ms; }
+.gs-stagger-item:nth-child(n+9) { animation-delay: 152ms; }
+
+@layer components {
+  /* Reusable tactile press feedback for interactive controls */
+  .gs-pressable {
+    transition: transform 140ms var(--ease-out), background-color 140ms ease, border-color 140ms ease, color 140ms ease, opacity 140ms ease;
+  }
+
+  .gs-pressable:active {
+    transform: scale(0.97);
+  }
+
+  /* Container cards holding inner action buttons: calm border brightening + subtle surface tint on hover,
+     ZERO :active whole-card shrink and ZERO translateY lift clipping. */
+  .gs-card-hover {
+    transition: border-color 160ms ease, background-color 160ms ease;
+  }
+
+  /* Single-action clickable cards/tiles: crisp lift + border brightening on fine-pointer hover,
+     snappy press feedback on :active. */
+  .gs-interactive-card {
+    transition: transform 160ms var(--ease-out), border-color 160ms ease, background-color 160ms ease, opacity 160ms ease;
+  }
+
+  .gs-interactive-card:active {
+    transform: scale(0.985);
+  }
+
+  /* Subtle icon directional micro-nudges & brand arrow nudge (strictly gated on hover devices) */
+  .gs-nudge-up,
+  .gs-nudge-down,
+  .gs-nudge-right,
+  .gs-nudge-diag,
+  .gs-nudge-scale,
+  .gs-brand-arrow {
+    transition: transform 160ms var(--ease-out);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .gs-card-hover:not([data-state="selected"]):not([data-drag-over="true"]):hover {
+      border-color: hsl(var(--foreground) / 0.28);
+      background-color: hsl(var(--secondary) / 0.25);
+    }
+
+    .gs-interactive-card:hover {
+      transform: translateY(-2px);
+    }
+
+    .gs-interactive-card:not([aria-checked="true"]):not([data-drag-over="true"]):hover {
+      border-color: hsl(var(--foreground) / 0.35);
+    }
+
+    :is(.group, button, a):hover > .gs-nudge-up,
+    .group:hover > :not(.group):not(button):not(a) > .gs-nudge-up {
+      transform: translateY(-2px);
+    }
+
+    :is(.group, button, a):hover > .gs-nudge-down,
+    .group:hover > :not(.group):not(button):not(a) > .gs-nudge-down {
+      transform: translateY(2px);
+    }
+
+    :is(.group, button, a):hover > .gs-nudge-right,
+    .group:hover > :not(.group):not(button):not(a) > .gs-nudge-right {
+      transform: translateX(2px);
+    }
+
+    :is(.group, button, a):hover > .gs-nudge-diag,
+    .group:hover > :not(.group):not(button):not(a) > .gs-nudge-diag {
+      transform: translate(1.5px, -1.5px);
+    }
+
+    :is(.group, button, a):hover > .gs-nudge-scale,
+    .group:hover > :not(.group):not(button):not(a) > .gs-nudge-scale {
+      transform: scale(1.06);
+    }
+
+    .group:hover .gs-brand-arrow {
+      transform: translate(1px, -1px);
+    }
+  }
+
+  /* Sliding navigation indicator */
+  .gs-nav-indicator {
+    transition: transform 200ms var(--ease-out), opacity 150ms ease;
+  }
 }
 
 .no-scrollbar {
@@ -419,8 +563,27 @@
   .gs-sheet-left[data-state="open"],
   .gs-sheet-right[data-state="open"],
   .gs-bar-enter,
-  .gs-check-pop {
-    animation: gs-fade-in 150ms ease forwards;
+  .gs-check-pop,
+  .gs-page-enter,
+  .gs-stagger-item {
+    animation: gs-fade-in 150ms ease both;
+    animation-delay: 0ms !important;
+  }
+
+  .gs-interactive-card:hover,
+  .gs-interactive-card:active,
+  .gs-pressable:active,
+  .gs-nudge-up,
+  .gs-nudge-down,
+  .gs-nudge-right,
+  .gs-nudge-diag,
+  .gs-nudge-scale,
+  .gs-brand-arrow {
+    transform: none !important;
+  }
+
+  .gs-nav-indicator {
+    transition: opacity 150ms ease;
   }
 
   .gs-modal[data-state="closed"],

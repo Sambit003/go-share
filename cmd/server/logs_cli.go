@@ -26,21 +26,20 @@ func runLogs(args []string, out, errOut io.Writer) error {
 	fs.SetOutput(errOut)
 
 	var (
-		configPath string
-		filePath   string
-		remoteURL  string
-		follow     bool
-		lines      int
-		levelStr   string
-		grepStr    string
-		sinceStr   string
-		rawJSON    bool
-		noColor    bool
-		printPath  bool
-		clearFile  bool
-		opts       meshCLIOptions
+		filePath  string
+		remoteURL string
+		follow    bool
+		lines     int
+		levelStr  string
+		grepStr   string
+		sinceStr  string
+		rawJSON   bool
+		noColor   bool
+		printPath bool
+		clearFile bool
+		opts      meshCLIOptions
 	)
-	fs.StringVar(&configPath, "config", "", "Path to go-share.env configuration file")
+	fs.StringVar(&opts.configPath, "config", "", "Path to go-share.env configuration file")
 	fs.StringVar(&filePath, "file", "", "Explicit path to a server.log file")
 	fs.StringVar(&remoteURL, "url", "", "Stream live logs from a remote (or local) node via authenticated SSE")
 	fs.BoolVar(&follow, "f", false, "Follow live log output continuously (alias for --follow)")
@@ -88,7 +87,7 @@ func runLogs(args []string, out, errOut io.Writer) error {
 
 	resolvedLog := strings.TrimSpace(filePath)
 	if resolvedLog == "" {
-		_, _, _, pidFile, cfgLog := resolveDaemonPaths(configPath)
+		_, _, _, pidFile, cfgLog := resolveDaemonPaths(opts.configPath)
 		if st, err := readDaemonState(pidFile); err == nil && strings.TrimSpace(st.LogFile) != "" {
 			resolvedLog = st.LogFile
 		} else {
@@ -265,6 +264,7 @@ func tailLocalLogFile(
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
 
+	const maxPartialLineBytes = 1 << 20 // 1 MiB cap against unbounded newline-free lines
 	var partial string
 	emitChunk := func(chunk []byte) {
 		if len(chunk) == 0 {
@@ -274,7 +274,12 @@ func tailLocalLogFile(
 		for {
 			idx := strings.IndexByte(data, '\n')
 			if idx < 0 {
-				partial = data
+				if len(data) > maxPartialLineBytes {
+					// Flush oversized newline-free segment to keep memory O(1).
+					partial = ""
+				} else {
+					partial = data
+				}
 				break
 			}
 			line := data[:idx]

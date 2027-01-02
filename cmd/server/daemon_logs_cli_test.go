@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"go-share/internal/auth"
+	"go-share/internal/clipbridge"
 	"go-share/internal/crypto"
+	"go-share/internal/domain"
 	"go-share/internal/httpapi"
 	"go-share/internal/lan"
 	"go-share/internal/logging"
@@ -75,6 +77,7 @@ func TestDaemonPIDStateWriteReadAndOwnershipGuard(t *testing.T) {
 		Version:      "v0.2.4",
 		StartedAt:    time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC),
 		URL:          "https://192.168.0.129:8443",
+		ListenPort:   8443,
 		LogFile:      "/tmp/server.log",
 		ControlAddr:  "127.0.0.1:54321",
 		ControlToken: "abcdef",
@@ -86,8 +89,15 @@ func TestDaemonPIDStateWriteReadAndOwnershipGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("readDaemonState: %v", err)
 	}
-	if got.PID != want.PID || got.ControlToken != want.ControlToken || got.LogFile != want.LogFile {
+	if got.PID != want.PID || got.ControlToken != want.ControlToken || got.LogFile != want.LogFile || got.ListenPort != want.ListenPort {
 		t.Fatalf("unexpected daemonState: %+v", got)
+	}
+	gotSec, err := readDaemonStateSecure(pidFile)
+	if err != nil {
+		t.Fatalf("readDaemonStateSecure: %v", err)
+	}
+	if gotSec.ListenPort != 8443 || gotSec.ControlAddr != want.ControlAddr {
+		t.Fatalf("unexpected secure daemonState: %+v", gotSec)
 	}
 
 	// Another PID must not remove the file.
@@ -236,6 +246,65 @@ func TestBuildDetachedServeArgsForwardsAutoInitFalseAndInsecureHTTP(t *testing.T
 	joined2 := strings.Join(argsExplicit, " ")
 	if !strings.Contains(joined2, "--auto-init=true") || !strings.Contains(joined2, "--insecure-http") {
 		t.Fatalf("expected --auto-init=true and --insecure-http forwarded, got %v", argsExplicit)
+	}
+
+	argsClipOff := buildDetachedServeArgsWithOptions("", "", true, false, false, "", "", false, true)
+	if !strings.Contains(strings.Join(argsClipOff, " "), "--clip-sync=false") {
+		t.Fatalf("expected --clip-sync=false propagated to detached child, got %v", argsClipOff)
+	}
+	argsClipDefault := buildDetachedServeArgsWithOptions("", "", true, false, false, "", "", true, false)
+	if strings.Contains(strings.Join(argsClipDefault, " "), "--clip-sync") {
+		t.Fatalf("did not expect implicit --clip-sync forwarded when not explicit, got %v", argsClipDefault)
+	}
+}
+
+func TestResolveInitialClipboardSyncAndMultiUserAdminAutoBind(t *testing.T) {
+	prefPath := filepath.Join(t.TempDir(), clipbridge.SyncPrefFilename)
+	prefStore := clipbridge.NewPrefStore(prefPath)
+
+	// 1. Fresh install (no pref, no CLI/env override) defaults ON (true)!
+	if enabled, owner := resolveInitialClipboardSync(true, false, true, false, prefStore, nil); !enabled || owner != "" {
+		t.Fatalf("expected fresh install default enabled=true owner='', got enabled=%v owner=%q", enabled, owner)
+	}
+
+	// 2. Persisted WebUI pause survives restart!
+	if err := prefStore.Save(clipbridge.SyncPref{Enabled: false, OwnerID: "admin-2"}); err != nil {
+		t.Fatalf("Save pref: %v", err)
+	}
+	if enabled, owner := resolveInitialClipboardSync(true, false, true, false, prefStore, nil); enabled || owner != "admin-2" {
+		t.Fatalf("expected persisted pause honored (enabled=false owner=admin-2), got enabled=%v owner=%q", enabled, owner)
+	}
+
+	// 3. Explicit env overrides persisted pref; explicit CLI overrides both!
+	if enabled, _ := resolveInitialClipboardSync(true, false, true, true, prefStore, nil); !enabled {
+		t.Fatal("expected explicit CLIPBOARD_SYNC=true to override persisted pause")
+	}
+	if enabled, _ := resolveInitialClipboardSync(false, true, true, true, prefStore, nil); enabled {
+		t.Fatal("expected explicit --clip-sync=false to override CLIPBOARD_SYNC=true")
+	}
+
+	// 4. Multi-user boot auto-bind: adding a 2nd/3rd user MUST still bind primary/earliest admin!
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	users := []domain.User{
+		{ID: "member-1", Email: "bob@lan.local", Role: domain.RoleMember, CreatedAt: t0.Add(-time.Hour)},
+		{ID: "admin-2", Email: "second-admin@lan.local", Role: domain.RoleAdmin, CreatedAt: t0.Add(time.Hour)},
+		{ID: "admin-1", Email: "first-admin@lan.local", Role: domain.RoleAdmin, CreatedAt: t0},
+	}
+	chosen, ok := selectPrimaryClipboardAdmin(users, "")
+	if !ok || chosen.ID != "admin-1" {
+		t.Fatalf("expected earliest admin 'admin-1' selected with 3 users, got ok=%v user=%+v", ok, chosen)
+	}
+
+	// Preferred owner ID wins if still an admin.
+	chosenPref, ok := selectPrimaryClipboardAdmin(users, "admin-2")
+	if !ok || chosenPref.ID != "admin-2" {
+		t.Fatalf("expected preferred admin 'admin-2', got ok=%v user=%+v", ok, chosenPref)
+	}
+
+	// Preferred owner ID who is a non-admin falls back to earliest admin!
+	chosenNonAdmin, ok := selectPrimaryClipboardAdmin(users, "member-1")
+	if !ok || chosenNonAdmin.ID != "admin-1" {
+		t.Fatalf("non-admin preferred owner must fall back to earliest admin, got ok=%v user=%+v", ok, chosenNonAdmin)
 	}
 }
 

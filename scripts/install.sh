@@ -2,6 +2,8 @@
 # Go-Share verified cross-platform installer for Linux and macOS.
 #
 # Usage:
+#   curl -fsSL https://go-share.sambitchakraborty.com/install.sh | sh
+#   # or directly from GitHub:
 #   curl -fsSL https://raw.githubusercontent.com/Sambit003/go-share/main/scripts/install.sh | sh
 #
 # Environment variables:
@@ -63,6 +65,25 @@ validate_url() {
   esac
 }
 
+validate_repo() {
+  r="$1"
+  case "${r}" in
+    ""|*..*|*/*/*|/*|*/|*[!A-Za-z0-9._/-]*)
+      die "invalid GOSHARE_REPO format (expected owner/repo): ${r}"
+      ;;
+    */*)
+      owner="${r%%/*}"
+      name="${r#*/}"
+      if [ -z "${owner}" ] || [ -z "${name}" ] || [ "${owner}" = "." ] || [ "${name}" = "." ]; then
+        die "invalid GOSHARE_REPO format (expected owner/repo): ${r}"
+      fi
+      ;;
+    *)
+      die "invalid GOSHARE_REPO format (expected owner/repo): ${r}"
+      ;;
+  esac
+}
+
 validate_version() {
   v="$1"
   case "${v}" in
@@ -117,7 +138,7 @@ detect_os() {
       printf 'darwin'
       ;;
     MINGW*|MSYS*|CYGWIN*)
-      die "detected Windows shell (${uname_s}); use PowerShell installer instead: irm https://raw.githubusercontent.com/${REPO}/main/scripts/install.ps1 | iex"
+      die "detected Windows shell (${uname_s}); use PowerShell installer instead: irm https://go-share.sambitchakraborty.com/install.ps1 | iex (or https://raw.githubusercontent.com/${REPO}/main/scripts/install.ps1)"
       ;;
     *)
       die "unsupported operating system: ${uname_s}"
@@ -163,6 +184,23 @@ resolve_version() {
   VERSION="${tag}"
 }
 
+has_sha384_tool() {
+  has_cmd sha384sum || has_cmd shasum || has_cmd openssl
+}
+
+compute_sha384() {
+  file="$1"
+  if has_cmd sha384sum; then
+    sha384sum "${file}" | awk '{print tolower($1)}'
+  elif has_cmd shasum; then
+    shasum -a 384 "${file}" | awk '{print tolower($1)}'
+  elif has_cmd openssl; then
+    openssl dgst -sha384 "${file}" | awk '{print tolower($NF)}'
+  else
+    die "no SHA-384 tool found (need sha384sum, shasum, or openssl)"
+  fi
+}
+
 compute_sha256() {
   file="$1"
   if has_cmd sha256sum; then
@@ -176,13 +214,15 @@ compute_sha256() {
   fi
 }
 
-lookup_expected_sha256() {
+lookup_expected_digest() {
   sums_file="$1"
   asset_name="$2"
   awk -v target="${asset_name}" '
     NF >= 2 {
       digest = tolower($1)
+      sub(/\r$/, "", digest)
       name = $2
+      sub(/\r$/, "", name)
       sub(/^\*/, "", name)
       sub(/^\.\//, "", name)
       n = split(name, parts, "/")
@@ -199,28 +239,35 @@ verify_checksum() {
   archive_path="$1"
   sums_path="$2"
   asset_name="$3"
+  algo="$4"
+  expected_len="$5"
+  sums_name="$6"
 
-  expected="$(lookup_expected_sha256 "${sums_path}" "${asset_name}")"
+  expected="$(lookup_expected_digest "${sums_path}" "${asset_name}")"
   if [ -z "${expected}" ]; then
-    die "SHA256SUMS.txt does not contain an entry for ${asset_name}; aborting unverified install"
+    die "${sums_name} does not contain an entry for ${asset_name}; aborting unverified install"
   fi
   case "${expected}" in
     *[!0-9a-f]*)
-      die "invalid SHA-256 digest in SHA256SUMS.txt for ${asset_name}: ${expected}"
+      die "invalid ${algo} digest in ${sums_name} for ${asset_name}: ${expected}"
       ;;
   esac
-  if [ "${#expected}" -ne 64 ]; then
-    die "unexpected SHA-256 digest length (${#expected}) in SHA256SUMS.txt for ${asset_name}"
+  if [ "${#expected}" -ne "${expected_len}" ]; then
+    die "unexpected ${algo} digest length (${#expected}) in ${sums_name} for ${asset_name}"
   fi
 
-  actual="$(compute_sha256 "${archive_path}")"
+  if [ "${algo}" = "SHA-384" ]; then
+    actual="$(compute_sha384 "${archive_path}")"
+  else
+    actual="$(compute_sha256 "${archive_path}")"
+  fi
   if [ "${actual}" != "${expected}" ]; then
-    printf 'error: SHA-256 checksum verification FAILED for %s!\n' "${asset_name}" >&2
+    printf 'error: %s checksum verification FAILED for %s!\n' "${algo}" "${asset_name}" >&2
     printf '  expected: %s\n' "${expected}" >&2
     printf '  actual:   %s\n' "${actual}" >&2
     exit 1
   fi
-  info "SHA-256 verified: ${actual}"
+  info "${algo} verified: ${actual}"
 }
 
 resolve_install_dir() {
@@ -296,6 +343,8 @@ main() {
     die "tar is required to extract the release archive"
   fi
 
+  validate_repo "${REPO}"
+
   OS="$(detect_os)"
   ARCH="$(detect_arch)"
 
@@ -306,19 +355,36 @@ main() {
   ARCHIVE_NAME="go-share_${VERSION}_${OS}_${ARCH}.tar.gz"
   BASE_RELEASE_URL="${DOWNLOAD_BASE%/}/${REPO}/releases/download/${VERSION}"
   ARCHIVE_URL="${BASE_RELEASE_URL}/${ARCHIVE_NAME}"
-  SUMS_URL="${BASE_RELEASE_URL}/SHA256SUMS.txt"
+  SUMS384_URL="${BASE_RELEASE_URL}/SHA384SUMS.txt"
+  SUMS256_URL="${BASE_RELEASE_URL}/SHA256SUMS.txt"
 
   ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE_NAME}"
-  SUMS_PATH="${TMP_DIR}/SHA256SUMS.txt"
+  SUMS384_PATH="${TMP_DIR}/SHA384SUMS.txt"
+  SUMS256_PATH="${TMP_DIR}/SHA256SUMS.txt"
 
   info "Installing Go-Share ${VERSION} (${OS}/${ARCH})..."
   info "Downloading ${ARCHIVE_NAME}..."
   http_get "${ARCHIVE_URL}" "${ARCHIVE_PATH}" || die "failed to download ${ARCHIVE_URL}"
 
-  info "Downloading SHA256SUMS.txt..."
-  http_get "${SUMS_URL}" "${SUMS_PATH}" || die "failed to download ${SUMS_URL}"
+  VERIFIED="0"
+  if has_sha384_tool; then
+    info "Downloading SHA384SUMS.txt..."
+    if http_get "${SUMS384_URL}" "${SUMS384_PATH}" 2>/dev/null; then
+      verify_checksum "${ARCHIVE_PATH}" "${SUMS384_PATH}" "${ARCHIVE_NAME}" "SHA-384" 96 "SHA384SUMS.txt"
+      VERIFIED="1"
+    else
+      rm -f "${SUMS384_PATH}"
+      warn "SHA384SUMS.txt unavailable for ${VERSION}; falling back to SHA256SUMS.txt"
+    fi
+  else
+    warn "no SHA-384 tool found locally; falling back to SHA256SUMS.txt"
+  fi
 
-  verify_checksum "${ARCHIVE_PATH}" "${SUMS_PATH}" "${ARCHIVE_NAME}"
+  if [ "${VERIFIED}" != "1" ]; then
+    info "Downloading SHA256SUMS.txt..."
+    http_get "${SUMS256_URL}" "${SUMS256_PATH}" || die "failed to download ${SUMS256_URL}"
+    verify_checksum "${ARCHIVE_PATH}" "${SUMS256_PATH}" "${ARCHIVE_NAME}" "SHA-256" 64 "SHA256SUMS.txt"
+  fi
 
   EXTRACT_DIR="${TMP_DIR}/extract"
   mkdir -p "${EXTRACT_DIR}"
@@ -362,9 +428,9 @@ main() {
 
   info ""
   info "Next steps:"
-  info "  Instant zero-CA LAN Quick Drop:  go-share serve --quick"
-  info "  Full encrypted vault + WebDAV:   go-share"
-  info "  Trust local Root CA on desktop:  go-share trust-ca"
+  info "  Guided first-time setup:        go-share setup"
+  info "  Start in background + QR:       go-share start"
+  info "  Check status or updates:        go-share status  |  go-share update"
 }
 
 main "$@"

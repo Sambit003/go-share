@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
@@ -13,9 +14,11 @@ import (
 )
 
 const (
-	// defaultUploadChunkSize keeps a fast LAN transfer well inside a node's request limit
-	// (20 requests a second by default).
+	// Adaptive chunk sizes for resumable LAN uploads: small files stay at 4 MiB,
+	// while large transfers scale to 16-32 MiB to minimize per-chunk HTTP overhead.
 	defaultUploadChunkSize = 4 << 20
+	mediumUploadChunkSize  = 16 << 20
+	largeUploadChunkSize   = 32 << 20
 
 	// The rate limiter asks for a second. Longer waits are lockouts, which are reported, not sat out.
 	maxRetryAfter    = 5 * time.Second
@@ -24,13 +27,41 @@ const (
 	peerProbeTimeout = time.Second
 )
 
+func adaptiveUploadChunkSize(totalSize, requested int64) int64 {
+	if requested > 0 {
+		return requested
+	}
+	switch {
+	case totalSize >= 128<<20:
+		return largeUploadChunkSize
+	case totalSize >= 32<<20:
+		return mediumUploadChunkSize
+	default:
+		return defaultUploadChunkSize
+	}
+}
+
+// tuneUploadTransport configures an HTTP transport for maximum single-stream bulk LAN
+// throughput (HTTP/1.1 without HTTP/2 flow-control window overhead, large socket buffers,
+// no Expect: 100-continue RTT stalls, no redundant gzip compression).
+func tuneUploadTransport(tr *http.Transport) {
+	if tr == nil {
+		return
+	}
+	tr.WriteBufferSize = 256 << 10
+	tr.ReadBufferSize = 256 << 10
+	tr.DisableCompression = true
+	tr.ExpectContinueTimeout = 0
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+}
+
 // newUploadHTTPClient is newLANHTTPClient for commands that move files: when the node's rate limiter
 // turns a request away, it waits as long as the node asks and sends the request again.
 func newUploadHTTPClient(timeout time.Duration) *http.Client {
 	client := newLANHTTPClient(timeout)
 	if tr, ok := client.Transport.(*http.Transport); ok {
-		// Lets the node refuse a chunk before it is sent, rather than hang up halfway through it.
-		tr.ExpectContinueTimeout = 2 * time.Second
+		tuneUploadTransport(tr)
 	}
 	client.Transport = &rateLimitRetry{base: client.Transport}
 	return client

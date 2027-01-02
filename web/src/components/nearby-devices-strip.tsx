@@ -16,6 +16,7 @@ import {
   Laptop,
   Loader2,
   LogOut,
+  Pencil,
   Plus,
   Radio,
   RefreshCw,
@@ -24,7 +25,8 @@ import {
   Wifi,
 } from "lucide-react";
 import { toast } from "sonner";
-import { useDevices, useMesh, useSSE } from "@/components/providers";
+import { useAuth, useDevices, useMesh, useSecurityUX, useSSE } from "@/components/providers";
+import { RenameDeviceDialog } from "@/components/rename-device-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -38,6 +40,13 @@ import {
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { api, APIError, DiscoveryTelemetry, FileRecord, NearbyDevice } from "@/lib/api";
+import { setCustomDeviceName } from "@/lib/device-identity";
+import {
+  extractSelfHostIPs,
+  getDeviceDisplayMeta,
+  isSameHostDesktopDevice,
+  isViewerOnSelfHost,
+} from "@/lib/devices";
 import { isSafeHTTPURL, safeCopyText } from "@/lib/preview";
 import { extractDroppedFiles, runResumableUpload } from "@/lib/uploader";
 import { cn, formatBytes } from "@/lib/utils";
@@ -50,9 +59,19 @@ function formatBackendLabel(backend?: string): string {
   return backend || "mDNS";
 }
 
+function formatNearbyTargetLabel(dev: NearbyDevice, privacyMode: boolean): string {
+  if (privacyMode) {
+    return "device";
+  }
+  return getDeviceDisplayMeta({
+    device_name: dev.name,
+    device_model: dev.device_model,
+    platform: dev.platform || dev.os || dev.kind,
+  }).title;
+}
+
 export function DiscoveryStatusPill({
   discovery,
-  compact = false,
 }: {
   discovery?: DiscoveryTelemetry | null;
   compact?: boolean;
@@ -61,35 +80,30 @@ export function DiscoveryStatusPill({
     return (
       <span className="inline-flex max-w-full items-center gap-1.5 whitespace-nowrap rounded-md border border-border/80 bg-secondary/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
         <Wifi className="h-3 w-3 shrink-0" />
-        <span className="truncate">Checking LAN…</span>
+        <span className="truncate">Looking nearby…</span>
       </span>
     );
   }
   if (discovery.mdns_active) {
     const parts = [discovery.interface, discovery.ip, formatBackendLabel(discovery.backend)].filter(Boolean);
-    const fullLabel = parts.length > 0 ? `Visible on LAN (${parts.join(" · ")})` : "Visible on LAN";
+    const techDetail = parts.length > 0 ? `Wi-Fi discovery (${parts.join(" · ")})` : "Wi-Fi discovery active";
     return (
       <span
         className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/80 bg-secondary/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground"
-        title={discovery.hostname ? `Advertising ${discovery.hostname} · ${fullLabel}` : fullLabel}
+        title={discovery.hostname ? `${discovery.hostname} · ${techDetail}` : techDetail}
       >
         <Wifi className="h-3 w-3 shrink-0 text-muted-foreground" />
-        <span className="truncate">
-          Visible on LAN
-          {!compact && parts.length > 0 ? (
-            <span className="hidden sm:inline"> ({parts.join(" · ")})</span>
-          ) : null}
-        </span>
+        <span className="truncate">Visible on Wi-Fi</span>
       </span>
     );
   }
   return (
     <span
       className="inline-flex max-w-full items-center gap-1.5 whitespace-nowrap rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400"
-      title={discovery.last_error || "LAN mDNS advertisement is inactive"}
+      title={discovery.last_error || "Local Wi-Fi discovery is inactive"}
     >
       <AlertTriangle className="h-3 w-3 shrink-0" />
-      <span className="truncate">Not Discoverable</span>
+      <span className="truncate">Hidden on Wi-Fi</span>
     </span>
   );
 }
@@ -102,7 +116,7 @@ function CircularProgressRing({ pct }: { pct: number }) {
   const offset = circ - (clamped / 100) * circ;
   const completed = clamped >= 100;
   return (
-    <div
+    <span
       role="progressbar"
       aria-valuemin={0}
       aria-valuemax={100}
@@ -134,16 +148,17 @@ function CircularProgressRing({ pct }: { pct: number }) {
         />
       </svg>
       {completed && (
-        <span className="gs-check-pop absolute inset-1 flex items-center justify-center rounded-full bg-signal text-signal-foreground">
+        <span className="gs-check-pop bg-signal text-signal-foreground absolute inset-1 flex items-center justify-center rounded-full">
           <Check className="h-5 w-5 stroke-[2.5]" />
         </span>
       )}
-    </div>
+    </span>
   );
 }
 
 function DeviceTile({
   device,
+  canRename,
   dragTarget,
   progressPct,
   onDragOverTile,
@@ -152,11 +167,14 @@ function DeviceTile({
   onSendPickedFiles,
   onSendVaultFileToLocalSend,
   onPairNode,
+  onOpenRename,
   onDisconnectDevice,
   onOpenClipboard,
   onBeamUrl,
+  privacyMode,
 }: {
   device: NearbyDevice;
+  canRename: boolean;
   dragTarget: boolean;
   progressPct: number | null;
   onDragOverTile: (e: React.DragEvent<HTMLButtonElement>) => void;
@@ -165,9 +183,11 @@ function DeviceTile({
   onSendPickedFiles: (dev: NearbyDevice, files: File[]) => void;
   onSendVaultFileToLocalSend: (dev: NearbyDevice, fileId: string, fileName: string) => Promise<void>;
   onPairNode: (dev: NearbyDevice, code: string) => Promise<void>;
+  onOpenRename: (dev: NearbyDevice) => void;
   onDisconnectDevice: (dev: NearbyDevice) => Promise<void>;
   onOpenClipboard: () => void;
   onBeamUrl: (dev: NearbyDevice, url: string) => Promise<void>;
+  privacyMode: boolean;
 }) {
   const [open, setOpen] = React.useState(false);
   const [pairCode, setPairCode] = React.useState("");
@@ -179,6 +199,13 @@ function DeviceTile({
   const [loadingVaultFiles, setLoadingVaultFiles] = React.useState(false);
   const [copiedFqdn, setCopiedFqdn] = React.useState(false);
   const inputRef = React.useRef<HTMLInputElement | null>(null);
+
+  const display = getDeviceDisplayMeta({
+    device_name: device.name,
+    device_model: device.device_model,
+    platform: device.platform || device.os || device.kind,
+  });
+  const isClientDevice = device.kind === "client_device";
 
   const plat = (device.platform || device.os || "").toLowerCase();
   const isPhone =
@@ -203,7 +230,7 @@ function DeviceTile({
       ? device.online
         ? "Paired"
         : "Offline"
-      : "Tap to Pair";
+      : "Tap to Connect";
 
   const normalizedTransport = (device.transport || "").toLowerCase();
   const transportKind: "lan" | "overlay" | null =
@@ -218,9 +245,9 @@ function DeviceTile({
   const conciseStatus =
     device.kind === "mesh_node" && device.paired && device.online
       ? transportKind === "overlay"
-        ? "Paired · Overlay"
+        ? "Private VPN"
         : transportKind === "lan"
-        ? "Paired · LAN"
+        ? "Same Wi-Fi"
         : "Paired"
       : statusText;
 
@@ -258,7 +285,7 @@ function DeviceTile({
   const handlePair = async (e: React.FormEvent) => {
     e.preventDefault();
     if (pairCode.trim().length !== 6) {
-      toast.error("Enter the 6-digit pairing code shown on the other node");
+      toast.error("Enter the 6-digit code shown on the other device");
       return;
     }
     setPairing(true);
@@ -302,41 +329,71 @@ function DeviceTile({
       />
 
       <Popover open={open} onOpenChange={setOpen}>
-        <PopoverTrigger asChild>
-          <button
-            type="button"
-            onDragOver={canDrop ? onDragOverTile : undefined}
-            onDragLeave={canDrop ? onDragLeaveTile : undefined}
-            onDrop={canDrop ? (e) => onDropFiles(e, device) : undefined}
-            className={cn(
-              "group flex h-[116px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border px-2.5 py-3 text-center transition-[border-color,background-color,transform,opacity] duration-150 ease-out-quint active:scale-[0.97]",
-              dragTarget
-                ? "scale-[1.03] border-signal bg-signal/10 ring-1 ring-signal/40"
-                : device.online
-                ? "border-border/80 bg-card hover:border-foreground/30 hover:bg-secondary/35"
-                : "border-border/60 bg-card/60 opacity-60 hover:border-foreground/25 hover:opacity-85"
-            )}
-          >
-            <div className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-border/80 bg-secondary/70 text-foreground">
-              {progressPct !== null && <CircularProgressRing pct={progressPct} />}
-              {isPhone ? <Smartphone className="h-5 w-5" /> : <Laptop className="h-5 w-5" />}
-            </div>
+        <div className="group/tile relative shrink-0 snap-start">
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              data-drag-over={dragTarget ? "true" : undefined}
+              onDragOver={canDrop ? onDragOverTile : undefined}
+              onDragLeave={canDrop ? onDragLeaveTile : undefined}
+              onDrop={canDrop ? (e) => onDropFiles(e, device) : undefined}
+              className={cn(
+                "group gs-interactive-card gs-stagger-item flex h-[116px] w-[112px] flex-col items-center justify-between rounded-xl border px-2.5 py-3 text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                dragTarget
+                  ? "scale-[1.03] border-signal bg-signal/10 ring-1 ring-signal/40"
+                  : device.online
+                  ? "border-border/80 bg-card hover:bg-secondary/35"
+                  : "border-border/60 bg-card/60 opacity-60 hover:opacity-85"
+              )}
+            >
+              <span className="gs-nudge-scale relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-border/80 bg-secondary/70 text-foreground">
+                {progressPct !== null && <CircularProgressRing pct={progressPct} />}
+                {isPhone ? <Smartphone className="h-5 w-5" /> : <Laptop className="h-5 w-5" />}
+              </span>
 
-            <div className="flex w-full min-w-0 flex-col items-center gap-0.5">
-              <p className="w-full truncate text-xs font-medium text-foreground" title={device.name}>
-                {device.name}
-              </p>
-              <p
-                className={cn(
-                  "w-full truncate font-mono text-[10px] leading-tight",
-                  dragTarget || progressPct !== null ? "font-medium text-signal-ink" : "text-muted-foreground"
-                )}
-              >
-                {tileSubtitle}
-              </p>
-            </div>
-          </button>
-        </PopoverTrigger>
+              <span className="flex w-full min-w-0 flex-col items-center gap-0.5">
+                <span
+                  className={cn(
+                    "block w-full truncate text-xs font-medium text-foreground",
+                    privacyMode && isClientDevice && "select-none blur-[4px]"
+                  )}
+                  title={privacyMode && isClientDevice ? undefined : display.title}
+                >
+                  {display.title}
+                </span>
+                <span
+                  className={cn(
+                    "block w-full truncate font-mono text-[10px] leading-tight",
+                    dragTarget || progressPct !== null ? "font-medium text-signal-ink" : "text-muted-foreground",
+                    privacyMode && isClientDevice && !dragTarget && progressPct === null && "select-none blur-[4px]"
+                  )}
+                >
+                  {dragTarget || progressPct !== null
+                    ? tileSubtitle
+                    : isClientDevice && display.subtitle
+                    ? display.subtitle
+                    : tileSubtitle}
+                </span>
+              </span>
+            </button>
+          </PopoverTrigger>
+
+          {canRename && (
+            <button
+              type="button"
+              title="Rename device"
+              aria-label={privacyMode && isClientDevice ? "Rename device" : `Rename ${display.title}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setOpen(false);
+                onOpenRename(device);
+              }}
+              className="absolute right-1.5 top-1.5 z-10 inline-flex h-6 w-6 items-center justify-center rounded-md border border-border/70 bg-background/90 text-muted-foreground opacity-0 transition-[opacity,background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring active:scale-[0.95] group-hover/tile:opacity-100 group-focus-within/tile:opacity-100 [@media(hover:none)]:opacity-100"
+            >
+              <Pencil className="h-3 w-3" />
+            </button>
+          )}
+        </div>
 
         <PopoverContent
           align="start"
@@ -344,26 +401,58 @@ function DeviceTile({
           className="w-[min(18rem,calc(100vw-1.5rem))] max-h-[min(24rem,calc(100dvh-9rem))] space-y-3 overflow-y-auto overscroll-contain p-3.5"
         >
           <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0">
-              <p className="truncate text-xs font-semibold text-foreground" title={device.name}>
-                {device.name}
+            <div className="min-w-0 flex-1">
+              <p
+                className={cn(
+                  "truncate text-xs font-semibold text-foreground",
+                  privacyMode && isClientDevice && "select-none blur-[4px]"
+                )}
+                title={privacyMode && isClientDevice ? undefined : display.title}
+              >
+                {display.title}
               </p>
-              <p className="truncate font-mono text-[11px] text-muted-foreground">
-                {device.platform || device.os || device.kind}
+              <p
+                className={cn(
+                  "truncate font-mono text-[11px] text-muted-foreground",
+                  privacyMode && isClientDevice && "select-none blur-[4px]"
+                )}
+              >
+                {display.subtitle}
                 {device.ip ? ` · ${device.ip}` : ""}
               </p>
             </div>
-            <Badge variant={device.online ? "default" : "secondary"} className="shrink-0 font-mono text-[10px]">
-              {transportKind === "overlay" && <Globe className="h-2.5 w-2.5 shrink-0" />}
-              {conciseStatus}
-            </Badge>
+            <div className="flex shrink-0 items-center gap-1">
+              {canRename && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  title="Rename device"
+                  aria-label={privacyMode && isClientDevice ? "Rename device" : `Rename ${display.title}`}
+                  onClick={() => {
+                    setOpen(false);
+                    onOpenRename(device);
+                  }}
+                  className="h-8 w-8 px-0 text-muted-foreground hover:bg-secondary hover:text-foreground sm:h-6 sm:w-6"
+                >
+                  <Pencil className="h-3 w-3" />
+                </Button>
+              )}
+              <Badge variant={device.online ? "default" : "secondary"} className="shrink-0 font-mono text-[10px]">
+                {transportKind === "overlay" && <Globe className="h-2.5 w-2.5 shrink-0" />}
+                {conciseStatus}
+              </Badge>
+            </div>
           </div>
 
           {device.kind === "mesh_node" && device.overlay_fqdn && (
             <div className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-secondary/40 px-2.5 py-1.5">
               <div className="min-w-0">
-                <p className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-                  Overlay FQDN
+                <p
+                  className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground"
+                  title="Overlay FQDN"
+                >
+                  Private network address
                 </p>
                 <p
                   className="truncate font-mono text-[11px] text-foreground"
@@ -377,7 +466,7 @@ function DeviceTile({
                 size="icon"
                 variant="ghost"
                 className="h-9 w-9 shrink-0 sm:h-7 sm:w-7"
-                aria-label="Copy overlay FQDN"
+                aria-label="Copy private network address"
                 onClick={() => {
                   void safeCopyText(device.overlay_fqdn!).then((ok) => {
                     if (!ok) {
@@ -385,7 +474,7 @@ function DeviceTile({
                       return;
                     }
                     setCopiedFqdn(true);
-                    toast.success("Copied overlay FQDN");
+                    toast.success("Copied private network address");
                     window.setTimeout(() => setCopiedFqdn(false), 1500);
                   });
                 }}
@@ -431,39 +520,45 @@ function DeviceTile({
 
           {device.kind === "mesh_node" && device.paired && (
             <div className="space-y-2.5">
-              <Button size="sm" className="w-full justify-start gap-2 text-xs" onClick={() => inputRef.current?.click()}>
+              <Button
+                size="sm"
+                className="w-full justify-start gap-2 text-xs"
+                title="End-to-end encrypted (ML-KEM-1024)"
+                onClick={() => inputRef.current?.click()}
+              >
                 <Send className="h-3.5 w-3.5" />
-                {device.online ? "Send File(s) via ML-KEM" : "Queue File(s) for Sync"}
+                {device.online ? "Send File(s)" : "Send When Online"}
               </Button>
               <div className="space-y-1">
                 <form className="flex gap-1.5" onSubmit={(e) => void handleBeam(e)}>
                   <Input
                     disabled={!device.online}
                     enterKeyHint="send"
-                    placeholder={device.online ? "Beam URL or note…" : "Node offline"}
+                    placeholder={device.online ? "Send a link or note…" : "Offline"}
                     className="h-9 text-base sm:h-8 sm:text-xs"
                     value={beamInput}
                     onChange={(e) => setBeamInput(e.target.value)}
                   />
                   <Button
+                    type="submit"
                     size="sm"
                     variant="secondary"
                     className="h-9 shrink-0 px-2.5 text-xs sm:h-8"
                     disabled={!device.online || beaming || !beamInput.trim()}
                   >
-                    Beam
+                    Send
                   </Button>
                 </form>
                 {!device.online && (
                   <p className="text-[11px] text-muted-foreground">
-                    Node offline — Beam requires an online peer. Queued files sync automatically when it reconnects.
+                    This device is offline. Files you send now will arrive automatically when it comes back.
                   </p>
                 )}
               </div>
               {isSafeHTTPURL(device.url) && (
                 <Button size="sm" variant="outline" className="w-full justify-start gap-2 text-xs" asChild>
                   <a href={device.url} target="_blank" rel="noopener noreferrer">
-                    <ExternalLink className="h-3.5 w-3.5" /> Open Node Web UI
+                    <ExternalLink className="h-3.5 w-3.5" /> Open on Device
                   </a>
                 </Button>
               )}
@@ -473,7 +568,7 @@ function DeviceTile({
           {device.kind === "mesh_node" && !device.paired && (
             <form className="space-y-2" onSubmit={(e) => void handlePair(e)}>
               <p className="text-[11px] leading-relaxed text-muted-foreground">
-                1-Tap Pair: open <strong>Host a Pairing Code</strong> on {device.name} and enter the 6-digit code below.
+                Open <strong>Show pairing code</strong> on {device.name} and type the 6 digits here.
               </p>
               <div className="flex gap-1.5">
                 <Input
@@ -486,7 +581,7 @@ function DeviceTile({
                   value={pairCode}
                   onChange={(e) => setPairCode(e.target.value.replace(/\D/g, ""))}
                 />
-                <Button size="sm" className="h-9 shrink-0 gap-1 text-xs sm:h-8" disabled={pairing || pairCode.length !== 6}>
+                <Button type="submit" size="sm" className="h-9 shrink-0 gap-1 text-xs sm:h-8" disabled={pairing || pairCode.length !== 6}>
                   <KeyRound className="h-3 w-3" /> Pair
                 </Button>
               </div>
@@ -500,7 +595,7 @@ function DeviceTile({
                 className="w-full justify-start gap-2 text-xs"
                 onClick={() => inputRef.current?.click()}
               >
-                <Send className="h-3.5 w-3.5" /> Send File(s) via LocalSend
+                <Send className="h-3.5 w-3.5" /> Send File(s)
               </Button>
               <Button
                 size="sm"
@@ -509,7 +604,7 @@ function DeviceTile({
                 onClick={() => void handleOpenVaultPicker()}
               >
                 <FolderOpen className="h-3.5 w-3.5" />
-                {vaultPickerOpen ? "Hide Vault Files" : "Send Existing Vault File"}
+                {vaultPickerOpen ? "Hide Saved Files" : "Send Existing Vault File"}
               </Button>
 
               {vaultPickerOpen && (
@@ -547,7 +642,7 @@ function DeviceTile({
               )}
 
               <p className="text-[11px] leading-relaxed text-muted-foreground">
-                Drag OS files or Vault rows directly onto this tile to beam over LocalSend v2.
+                You can also drag any file directly onto this device.
               </p>
             </div>
           )}
@@ -566,8 +661,10 @@ export function NearbyDevicesStrip({
   onConnectPhone?: () => void;
   className?: string;
 }) {
-  const { selfNode, refreshPeers } = useMesh();
-  const { selfDeviceId, refreshConnectedDevices } = useDevices();
+  const { isAdmin } = useAuth();
+  const { selfNode, peers, refreshPeers } = useMesh();
+  const { connectedDevices, selfDeviceId, refreshConnectedDevices, patchConnectedDevice } = useDevices();
+  const { privacyMode } = useSecurityUX();
   const { eventTick } = useSSE();
   const router = useRouter();
 
@@ -579,6 +676,7 @@ export function NearbyDevicesStrip({
   const [progressById, setProgressById] = React.useState<Record<string, number>>({});
   const [copiedLAN, setCopiedLAN] = React.useState(false);
   const [macChecklistOpen, setMacChecklistOpen] = React.useState(false);
+  const [renameTarget, setRenameTarget] = React.useState<NearbyDevice | null>(null);
 
   // PIN prompt state for remote LocalSend peers returning 401 PIN required
   const [pinPrompt, setPinPrompt] = React.useState<{
@@ -638,6 +736,7 @@ export function NearbyDevicesStrip({
       fileId: string,
       initialPin?: string
     ): Promise<{ sent: boolean; pinUsed?: string }> => {
+      const targetLabel = formatNearbyTargetLabel(dev, privacyMode);
       let currentPin = initialPin;
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
@@ -647,10 +746,10 @@ export function NearbyDevicesStrip({
           const isPinRequired = err instanceof APIError && err.code === "pin_required";
           if (!isPinRequired) throw err;
           const entered = await requestLocalSendPin(
-            dev.name,
+            targetLabel,
             currentPin
               ? "Incorrect PIN — please enter the PIN shown in the LocalSend app."
-              : `${dev.name} requires a PIN to receive files over LocalSend.`
+              : `${targetLabel} requires a PIN to receive files over LocalSend.`
           );
           if (entered === null) {
             return { sent: false };
@@ -658,9 +757,9 @@ export function NearbyDevicesStrip({
           currentPin = entered;
         }
       }
-      throw new Error(`PIN rejected by ${dev.name}`);
+      throw new Error(`PIN rejected by ${targetLabel}`);
     },
-    [requestLocalSendPin]
+    [privacyMode, requestLocalSendPin]
   );
 
   const loadNearby = React.useCallback(async (signal?: AbortSignal) => {
@@ -695,10 +794,24 @@ export function NearbyDevicesStrip({
     }
   }, [selfNode?.discovery, discovery]);
 
-  const visibleDevices = React.useMemo(
-    () => devices.filter((d) => !(d.kind === "client_device" && d.id === selfDeviceId)),
-    [devices, selfDeviceId]
-  );
+  const visibleDevices = React.useMemo(() => {
+    const selfHostIPs = extractSelfHostIPs(selfNode?.urls);
+    const viewerLocal = isViewerOnSelfHost(connectedDevices, selfDeviceId, selfHostIPs);
+    return devices.filter((d) => {
+      if (d.kind !== "client_device") return true;
+      if (d.id === selfDeviceId) return false;
+      return !isSameHostDesktopDevice(
+        {
+          device_name: d.name,
+          device_model: d.device_model,
+          platform: d.platform || d.os || "web",
+          ip: d.ip,
+        },
+        viewerLocal,
+        selfHostIPs
+      );
+    });
+  }, [devices, connectedDevices, selfDeviceId, selfNode?.urls]);
 
   const handleScanNow = async () => {
     setScanning(true);
@@ -708,7 +821,7 @@ export function NearbyDevicesStrip({
       if (res.discovery) setDiscovery(res.discovery);
       void refreshPeers();
       void refreshConnectedDevices();
-      toast.success("Scanned LAN for nearby devices");
+      toast.success("Refreshed nearby devices");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Nearby scan failed");
     } finally {
@@ -719,10 +832,14 @@ export function NearbyDevicesStrip({
   const sendFilesToDevice = React.useCallback(
     async (dev: NearbyDevice, files: File[]) => {
       if (files.length === 0) return;
+      const targetLabel = formatNearbyTargetLabel(dev, privacyMode);
+      const displayTitle = formatNearbyTargetLabel(dev, false);
+      const initialItemLabel =
+        files.length === 1 ? (privacyMode ? "file" : `"${files[0].name}"`) : `${files.length} files`;
       const totalBytes = files.reduce((acc, f) => acc + f.size, 0) || 1;
       let completedBytes = 0;
       setProgressById((p) => ({ ...p, [dev.id]: 5 }));
-      const toastId = toast.loading(`Sending ${files.length} file${files.length > 1 ? "s" : ""} to ${dev.name}…`);
+      const toastId = toast.loading(`Sending ${initialItemLabel} to ${targetLabel}…`);
       let sent = 0;
       let batchPin: string | undefined;
       let cancelledByUser = false;
@@ -740,7 +857,7 @@ export function NearbyDevicesStrip({
                   : dev.kind === "localsend_device"
                   ? "LocalSend Outbox"
                   : "",
-              description: `Sent to ${dev.name}`,
+              description: `Sent to ${displayTitle}`,
               encryptionMode: "managed",
               passphrase: "",
               syncPolicy: "local",
@@ -774,26 +891,26 @@ export function NearbyDevicesStrip({
           }
           sent++;
         }
+        const sentItemLabel =
+          sent === 1 ? (privacyMode ? "file" : `"${files[0].name}"`) : `${sent} file${sent === 1 ? "" : "s"}`;
         if (cancelledByUser) {
           toast.info(
             sent > 0
-              ? `Sent ${sent} file${sent === 1 ? "" : "s"} to ${dev.name}; remaining cancelled`
-              : `Cancelled sending to ${dev.name}`,
+              ? `Sent ${sentItemLabel} to ${targetLabel}; remaining cancelled`
+              : `Cancelled sending to ${targetLabel}`,
             { id: toastId }
           );
         } else {
           setProgressById((p) => ({ ...p, [dev.id]: 100 }));
           toast.success(
-            dev.kind === "client_device"
-              ? `Offered ${sent} file${sent === 1 ? "" : "s"} to ${dev.name}`
-              : dev.kind === "localsend_device"
-              ? `Sent ${sent} file${sent === 1 ? "" : "s"} to ${dev.name} via LocalSend`
-              : `Sent ${sent} file${sent === 1 ? "" : "s"} to ${dev.name}`,
+            dev.kind === "localsend_device"
+              ? `Sent ${sentItemLabel} to ${targetLabel} via LocalSend`
+              : `Sent ${sentItemLabel} to ${targetLabel}`,
             { id: toastId }
           );
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : `Failed to send to ${dev.name}`, { id: toastId });
+        toast.error(err instanceof Error ? err.message : `Failed to send to ${targetLabel}`, { id: toastId });
       } finally {
         window.setTimeout(() => {
           setProgressById((p) => {
@@ -804,23 +921,25 @@ export function NearbyDevicesStrip({
         }, 800);
       }
     },
-    [sendToLocalSendWithPinRetry]
+    [privacyMode, sendToLocalSendWithPinRetry]
   );
 
   const handleSendVaultFileToLocalSend = React.useCallback(
     async (dev: NearbyDevice, fileId: string, fileName: string) => {
+      const targetLabel = formatNearbyTargetLabel(dev, privacyMode);
+      const fileLabel = privacyMode ? "file" : `"${fileName}"`;
       setProgressById((p) => ({ ...p, [dev.id]: 40 }));
-      const toastId = toast.loading(`Sending "${fileName}" to ${dev.name} via LocalSend…`);
+      const toastId = toast.loading(`Sending ${fileLabel} to ${targetLabel} via LocalSend…`);
       try {
         const res = await sendToLocalSendWithPinRetry(dev, fileId);
         if (!res.sent) {
-          toast.info(`Cancelled sending "${fileName}" to ${dev.name}`, { id: toastId });
+          toast.info(`Cancelled sending ${fileLabel} to ${targetLabel}`, { id: toastId });
           return;
         }
         setProgressById((p) => ({ ...p, [dev.id]: 100 }));
-        toast.success(`Sent "${fileName}" to ${dev.name} via LocalSend`, { id: toastId });
+        toast.success(`Sent ${fileLabel} to ${targetLabel} via LocalSend`, { id: toastId });
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : `Send to ${dev.name} failed`, { id: toastId });
+        toast.error(err instanceof Error ? err.message : `Send to ${targetLabel} failed`, { id: toastId });
       } finally {
         window.setTimeout(() => {
           setProgressById((p) => {
@@ -831,7 +950,7 @@ export function NearbyDevicesStrip({
         }, 700);
       }
     },
-    [sendToLocalSendWithPinRetry]
+    [privacyMode, sendToLocalSendWithPinRetry]
   );
 
   const handleDropOnTile = React.useCallback(
@@ -848,22 +967,24 @@ export function NearbyDevicesStrip({
           await handleSendVaultFileToLocalSend(dev, vaultFileId, vaultFileName);
           return;
         }
+        const targetLabel = formatNearbyTargetLabel(dev, privacyMode);
+        const fileLabel = privacyMode ? "file" : `"${vaultFileName}"`;
         setProgressById((p) => ({ ...p, [dev.id]: 40 }));
-        const toastId = toast.loading(`Sending "${vaultFileName}" to ${dev.name}…`);
+        const toastId = toast.loading(`Sending ${fileLabel} to ${targetLabel}…`);
         try {
           if (dev.kind === "client_device") {
             await api.beamFileToDevice(dev.id, vaultFileId);
-            toast.success(`Offered "${vaultFileName}" to ${dev.name}`, { id: toastId });
+            toast.success(`Sent ${fileLabel} to ${targetLabel}`, { id: toastId });
           } else if (dev.kind === "mesh_node") {
             const res = await api.pushFile(vaultFileId, dev.id);
             toast.success(
-              res.queued ? `Queued "${vaultFileName}" for ${dev.name}` : `Sent "${vaultFileName}" to ${dev.name}`,
+              res.queued ? `Queued ${fileLabel} for ${targetLabel}` : `Sent ${fileLabel} to ${targetLabel}`,
               { id: toastId }
             );
           }
           setProgressById((p) => ({ ...p, [dev.id]: 100 }));
         } catch (err) {
-          toast.error(err instanceof Error ? err.message : `Send to ${dev.name} failed`, { id: toastId });
+          toast.error(err instanceof Error ? err.message : `Send to ${targetLabel} failed`, { id: toastId });
         } finally {
           window.setTimeout(() => {
             setProgressById((p) => {
@@ -887,14 +1008,14 @@ export function NearbyDevicesStrip({
         }
       }
     },
-    [sendFilesToDevice, handleSendVaultFileToLocalSend]
+    [handleSendVaultFileToLocalSend, privacyMode, sendFilesToDevice]
   );
 
   const handlePairNode = React.useCallback(
     async (dev: NearbyDevice, code: string) => {
       const targetURL = dev.url || (dev.ip ? `https://${dev.ip}:8443` : "");
       if (!isSafeHTTPURL(targetURL)) {
-        toast.error("Node does not advertise a valid URL to pair with");
+        toast.error("Couldn't find an address for this device.");
         return;
       }
       try {
@@ -908,32 +1029,104 @@ export function NearbyDevicesStrip({
     [loadNearby, refreshPeers]
   );
 
+  const handleRenameSave = React.useCallback(
+    async (newName: string) => {
+      const dev = renameTarget;
+      if (!dev) return;
+
+      if (dev.kind === "mesh_node") {
+        const updated = await api.renameMeshPeer(dev.id, newName, false);
+        const resolvedName = updated?.name || newName;
+        setDevices((prev) =>
+          prev.map((d) =>
+            d.kind === "mesh_node" && d.id === dev.id
+              ? { ...d, name: resolvedName, custom_name: updated?.custom_name ?? newName }
+              : d
+          )
+        );
+        toast.success(privacyMode ? "Device renamed" : `Renamed to "${resolvedName}"`);
+        await Promise.all([refreshPeers(), loadNearby()]);
+        return;
+      }
+
+      const updated = await api.renameDevice(dev.id, newName);
+      setDevices((prev) =>
+        prev.map((d) =>
+          d.kind === "client_device" && d.id === dev.id
+            ? {
+                ...d,
+                name: updated?.device_name || newName,
+                device_model: updated?.device_model || d.device_model,
+              }
+            : d
+        )
+      );
+      patchConnectedDevice(
+        updated?.device_id
+          ? updated
+          : {
+              device_id: dev.id,
+              device_name: newName,
+              device_model: dev.device_model,
+              platform: dev.platform || dev.os || "web",
+            }
+      );
+      if (dev.id === selfDeviceId) {
+        setCustomDeviceName(newName);
+      }
+      toast.success(privacyMode ? "Device renamed" : `Renamed to "${newName}"`);
+      void refreshConnectedDevices();
+    },
+    [loadNearby, patchConnectedDevice, privacyMode, refreshConnectedDevices, refreshPeers, renameTarget, selfDeviceId]
+  );
+
+  const handleRenameReset = React.useCallback(async () => {
+    const dev = renameTarget;
+    if (!dev || dev.kind !== "mesh_node") return;
+    const updated = await api.renameMeshPeer(dev.id, "", true);
+    const resolvedName = updated?.name || dev.name;
+    setDevices((prev) =>
+      prev.map((d) =>
+        d.kind === "mesh_node" && d.id === dev.id
+          ? { ...d, name: resolvedName, custom_name: undefined }
+          : d
+      )
+    );
+    toast.success(privacyMode ? "Device name reset" : `Reset to "${resolvedName}"`);
+    await Promise.all([refreshPeers(), loadNearby()]);
+  }, [loadNearby, privacyMode, refreshPeers, renameTarget]);
+
   const handleDisconnectDevice = React.useCallback(
     async (dev: NearbyDevice) => {
+      const label = formatNearbyTargetLabel(dev, privacyMode);
       try {
         await api.disconnectDevice(dev.id);
-        toast.success(`Signed out ${dev.name}`);
+        toast.success(`Signed out ${label}`);
         await Promise.all([loadNearby(), refreshConnectedDevices()]);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "Could not sign out device");
       }
     },
-    [loadNearby, refreshConnectedDevices]
+    [loadNearby, privacyMode, refreshConnectedDevices]
   );
 
-  const handleBeamUrl = React.useCallback(async (dev: NearbyDevice, raw: string) => {
-    try {
-      const isUrl = isSafeHTTPURL(raw);
-      await api.beamToNodes({
-        url: isUrl ? raw : undefined,
-        note: isUrl ? undefined : raw,
-        target_node_id: dev.id,
-      });
-      toast.success(`Beamed to ${dev.name}`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Beam failed");
-    }
-  }, []);
+  const handleBeamUrl = React.useCallback(
+    async (dev: NearbyDevice, raw: string) => {
+      const targetLabel = formatNearbyTargetLabel(dev, privacyMode);
+      try {
+        const isUrl = isSafeHTTPURL(raw);
+        await api.beamToNodes({
+          url: isUrl ? raw : undefined,
+          note: isUrl ? undefined : raw,
+          target_node_id: dev.id,
+        });
+        toast.success(`Sent to ${targetLabel}`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not send message");
+      }
+    },
+    [privacyMode]
+  );
 
   const selfLANURL = React.useMemo(() => {
     const urls = selfNode?.urls || [];
@@ -946,7 +1139,7 @@ export function NearbyDevicesStrip({
     const ok = await safeCopyText(selfLANURL);
     if (ok) {
       setCopiedLAN(true);
-      toast.success("Copied direct LAN URL");
+      toast.success("Copied Wi-Fi address");
       window.setTimeout(() => setCopiedLAN(false), 1500);
     }
   };
@@ -965,6 +1158,7 @@ export function NearbyDevicesStrip({
   return (
     <section
       aria-label="Nearby devices"
+      data-tour="nearby-devices"
       className={cn("rounded-xl border border-border/80 bg-card/60 p-3.5 sm:p-4", className)}
     >
       {/* Non-wrapping header row: Scan Now stays pinned top-right at all viewports */}
@@ -1007,11 +1201,18 @@ export function NearbyDevicesStrip({
           type="button"
           variant="ghost"
           size="sm"
-          className="h-8 shrink-0 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground sm:h-7"
+          className="group h-8 shrink-0 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground sm:h-7"
           disabled={scanning}
           onClick={() => void handleScanNow()}
         >
-          <RefreshCw className={cn("h-3 w-3 shrink-0", scanning && "animate-spin motion-reduce:animate-none")} />
+          <RefreshCw
+            className={cn(
+              "h-3 w-3 shrink-0 transition-transform duration-200 ease-out-quint motion-reduce:transform-none",
+              scanning
+                ? "animate-spin motion-reduce:animate-none"
+                : "[@media(hover:hover)_and_(pointer:fine)]:group-hover:rotate-45"
+            )}
+          />
           <span>{scanning ? "Scanning…" : "Scan Now"}</span>
         </Button>
       </div>
@@ -1026,46 +1227,54 @@ export function NearbyDevicesStrip({
       {!collapsed && (
         <div className="mt-3 space-y-3">
           <div className="relative">
-            <div className="no-scrollbar flex snap-x snap-mandatory scroll-px-1 items-stretch gap-2.5 overflow-x-auto overscroll-x-contain pb-1 pr-6">
-              {visibleDevices.map((dev) => (
-                <DeviceTile
-                  key={`${dev.kind}:${dev.id}`}
-                  device={dev}
-                  dragTarget={dragTargetId === dev.id}
-                  progressPct={typeof progressById[dev.id] === "number" ? progressById[dev.id] : null}
-                  onDragOverTile={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (dragTargetId !== dev.id) setDragTargetId(dev.id);
-                  }}
-                  onDragLeaveTile={(e) => {
-                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-                      if (dragTargetId === dev.id) setDragTargetId(null);
-                    }
-                  }}
-                  onDropFiles={(e, d) => void handleDropOnTile(e, d)}
-                  onSendPickedFiles={(d, picked) => void sendFilesToDevice(d, picked)}
-                  onSendVaultFileToLocalSend={handleSendVaultFileToLocalSend}
-                  onPairNode={handlePairNode}
-                  onDisconnectDevice={handleDisconnectDevice}
-                  onOpenClipboard={() => router.push("/clipboard")}
-                  onBeamUrl={handleBeamUrl}
-                />
-              ))}
+            <div className="no-scrollbar -mx-1 -my-1.5 flex snap-x snap-mandatory scroll-px-1 items-stretch gap-2.5 overflow-x-auto overscroll-x-contain px-1 py-1.5 pr-7">
+              {visibleDevices.map((dev) => {
+                const canRename =
+                  dev.kind === "client_device" ||
+                  (dev.kind === "mesh_node" && Boolean(dev.paired) && isAdmin);
+                return (
+                  <DeviceTile
+                    key={`${dev.kind}:${dev.id}`}
+                    device={dev}
+                    canRename={canRename}
+                    dragTarget={dragTargetId === dev.id}
+                    progressPct={typeof progressById[dev.id] === "number" ? progressById[dev.id] : null}
+                    onDragOverTile={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (dragTargetId !== dev.id) setDragTargetId(dev.id);
+                    }}
+                    onDragLeaveTile={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                        if (dragTargetId === dev.id) setDragTargetId(null);
+                      }
+                    }}
+                    onDropFiles={(e, d) => void handleDropOnTile(e, d)}
+                    onSendPickedFiles={(d, picked) => void sendFilesToDevice(d, picked)}
+                    onSendVaultFileToLocalSend={handleSendVaultFileToLocalSend}
+                    onPairNode={handlePairNode}
+                    onOpenRename={setRenameTarget}
+                    onDisconnectDevice={handleDisconnectDevice}
+                    onOpenClipboard={() => router.push("/clipboard")}
+                    onBeamUrl={handleBeamUrl}
+                    privacyMode={privacyMode}
+                  />
+                );
+              })}
 
               {/* + Connect Phone chip (matched 116px height & slot alignment) */}
               <button
                 type="button"
                 onClick={handleConnectClick}
-                className="flex h-[116px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border border-dashed border-border/90 bg-background/40 px-2.5 py-3 text-center transition-[border-color,background-color,transform] duration-150 ease-out-quint hover:border-foreground/40 hover:bg-secondary/40 active:scale-[0.97]"
+                className="group gs-interactive-card flex h-[116px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border border-dashed border-border/90 bg-background/40 px-2.5 py-3 text-center hover:border-foreground/40 hover:bg-secondary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
-                <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-dashed border-border text-muted-foreground">
+                <span className="gs-nudge-scale flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-dashed border-border text-muted-foreground group-hover:text-foreground">
                   <Plus className="h-5 w-5" />
                 </span>
-                <div className="flex w-full flex-col items-center gap-0.5">
+                <span className="flex w-full flex-col items-center gap-0.5">
                   <span className="w-full truncate text-xs font-medium text-foreground">Connect Phone</span>
                   <span className="font-mono text-[10px] leading-tight text-muted-foreground">1-scan QR</span>
-                </div>
+                </span>
               </button>
             </div>
             <div
@@ -1085,8 +1294,8 @@ export function NearbyDevicesStrip({
                     </p>
                   )}
                   <p>
-                    On macOS, check System Settings → Privacy &amp; Security → Local Network and Network → Firewall →
-                    Options (allow go-share).
+                    On a Mac? Go to <strong>System Settings → Privacy &amp; Security → Local Network</strong> and turn on
+                    Go-Share. If it&apos;s still hidden, allow it under <strong>Network → Firewall</strong>.
                   </p>
                 </div>
               </div>
@@ -1098,7 +1307,7 @@ export function NearbyDevicesStrip({
                 onClick={() => void handleCopyLAN()}
               >
                 {copiedLAN ? <Check className="gs-check-pop h-3 w-3 text-signal-ink" /> : <Copy className="h-3 w-3" />}
-                Copy Direct LAN URL
+                Copy Wi-Fi Link
               </Button>
             </div>
           )}
@@ -1109,7 +1318,7 @@ export function NearbyDevicesStrip({
                 <div className="flex min-w-0 items-center gap-2">
                   <Wifi className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                   <p className="min-w-0 leading-relaxed">
-                    Drag files onto any phone, paired node, or LocalSend tile to beam directly.
+                    Drag any file onto a phone, computer, or LocalSend device to send it right away.
                   </p>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -1139,14 +1348,15 @@ export function NearbyDevicesStrip({
                     ) : (
                       <Copy className="h-3 w-3" />
                     )}
-                    Copy LAN URL
+                    Copy Wi-Fi Link
                   </Button>
                 </div>
               </div>
               {macChecklistOpen && (
                 <p className="border-t border-border/60 pt-2 leading-relaxed">
-                  On macOS, allow Go-Share in <strong>System Settings → Privacy &amp; Security → Local Network</strong>{" "}
-                  and <strong>Network → Firewall → Options</strong> (disable Stealth Mode if blocked).
+                  On a Mac? Go to <strong>System Settings → Privacy &amp; Security → Local Network</strong> and turn on
+                  Go-Share. If it&apos;s still hidden, allow it under <strong>Network → Firewall → Options</strong>{" "}
+                  (disable Stealth Mode if blocked).
                 </p>
               )}
             </div>
@@ -1187,6 +1397,37 @@ export function NearbyDevicesStrip({
           </form>
         </DialogContent>
       </Dialog>
+      <RenameDeviceDialog
+        open={Boolean(renameTarget)}
+        onOpenChange={(open) => {
+          if (!open) setRenameTarget(null);
+        }}
+        title="Rename device"
+        description={
+          renameTarget?.kind === "mesh_node"
+            ? "Give this computer a friendly name so it's easy to spot when sending files."
+            : "Give this device a friendly name so it's easy to spot when sending files."
+        }
+        currentName={
+          renameTarget
+            ? getDeviceDisplayMeta({
+                device_name: renameTarget.name,
+                device_model: renameTarget.device_model,
+                platform: renameTarget.platform || renameTarget.os || renameTarget.kind,
+              }).title
+            : ""
+        }
+        placeholder={
+          renameTarget?.kind === "mesh_node" ? "e.g. Studio MacBook" : "e.g. Everyday Phone"
+        }
+        canReset={Boolean(
+          renameTarget?.kind === "mesh_node" &&
+            (renameTarget.custom_name ||
+              peers.find((p) => p.node_id === renameTarget.id)?.custom_name)
+        )}
+        onSave={handleRenameSave}
+        onReset={renameTarget?.kind === "mesh_node" ? handleRenameReset : undefined}
+      />
     </section>
   );
 }

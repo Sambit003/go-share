@@ -27,18 +27,32 @@ const (
 
 	sendWarnMinInterval       = 30 * time.Second
 	defaultMulticastReplyRate = 1 * time.Second
+
+	// RFC 6762 §6.7 legacy unicast & QU=1 unicast response parameters & LAN flood protection.
+	// Allow a burst of >= 4 rapid queries per client IP so simultaneous A + AAAA + HTTPS
+	// (or Browse PTR + SRV/TXT + A/AAAA) queries from the same phone all succeed cleanly.
+	legacyUnicastMaxTTL       = uint32(10)
+	maxLegacyEchoQuestions    = 4
+	maxLegacyUnicastWire      = 1472
+	legacyUnicastBurst        = 8.0
+	legacyUnicastRefillEvery  = 250 * time.Millisecond
+	legacyUnicastGlobalBurst  = 64.0
+	legacyUnicastGlobalRefill = 30 * time.Millisecond
+	legacyUnicastMaxClients   = 256
+	legacyUnicastClientTTL    = 60 * time.Second
 )
 
 var (
 	mdnsIPv4Addr          = &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}
+	mdnsIPv6Addr          = &net.UDPAddr{IP: net.ParseIP("ff02::fb"), Port: 5353}
 	errBonjourUnsupported = errors.New("native Bonjour dns-sd registration is only supported on darwin")
 )
 
 // ServiceConfig defines the DNS-SD service record published on the local network.
 type ServiceConfig struct {
-	InstanceName string            // e.g. "Go-Share"
-	ServiceType  string            // default "_goshare._tcp"
-	Hostname     string            // e.g. "goshare" -> advertises goshare.local
+	InstanceName string // e.g. "Go-Share"
+	ServiceType  string // default "_goshare._tcp"
+	Hostname     string // e.g. "goshare" -> advertises goshare.local
 	Port         uint16
 	IPs          []netip.Addr      // LAN IPv4/IPv6 addresses
 	TXT          map[string]string // e.g. version=0.1.0, tls=false, api=/api/v1
@@ -104,8 +118,107 @@ type bonjourHandle interface {
 
 type boundSocket struct {
 	conn      net.PacketConn
+	target    net.Addr // per-socket multicast destination (e.g. 224.0.0.251:5353 or [ff02::fb]:5353); nil falls back to responder.target
 	ifaceName string
 	ip        netip.Addr
+}
+
+type tokenBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+func (b *tokenBucket) peek(now time.Time, burst float64, refillEvery time.Duration) float64 {
+	if b.last.IsZero() {
+		return burst
+	}
+	tokens := b.tokens
+	if elapsed := now.Sub(b.last); elapsed > 0 && refillEvery > 0 {
+		tokens += float64(elapsed) / float64(refillEvery)
+		if tokens > burst {
+			tokens = burst
+		}
+	}
+	return tokens
+}
+
+func (b *tokenBucket) consume(now time.Time, updatedTokens float64) {
+	b.tokens = updatedTokens - 1.0
+	b.last = now
+}
+
+type legacyUnicastRateLimiter struct {
+	mu      sync.Mutex
+	global  tokenBucket
+	clients map[netip.Addr]*tokenBucket
+}
+
+func newLegacyUnicastRateLimiter() *legacyUnicastRateLimiter {
+	return &legacyUnicastRateLimiter{
+		clients: make(map[netip.Addr]*tokenBucket),
+	}
+}
+
+func (l *legacyUnicastRateLimiter) allow(src net.Addr, now time.Time) bool {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	globalTokens := l.global.peek(now, legacyUnicastGlobalBurst, legacyUnicastGlobalRefill)
+	if globalTokens < 1.0 {
+		return false
+	}
+
+	var clientIP netip.Addr
+	if udpAddr, ok := src.(*net.UDPAddr); ok && udpAddr != nil && udpAddr.IP != nil {
+		if ip, ok := netip.AddrFromSlice(udpAddr.IP); ok {
+			clientIP = ip.Unmap()
+		}
+	}
+	if !clientIP.IsValid() {
+		l.global.consume(now, globalTokens)
+		return true
+	}
+
+	tb := l.clients[clientIP]
+	if tb == nil {
+		if len(l.clients) >= legacyUnicastMaxClients {
+			for k, v := range l.clients {
+				if now.Sub(v.last) > legacyUnicastClientTTL {
+					delete(l.clients, k)
+				}
+			}
+			if len(l.clients) >= legacyUnicastMaxClients {
+				var (
+					oldestKey netip.Addr
+					oldestAt  time.Time
+					hasOldest bool
+				)
+				for k, v := range l.clients {
+					if !hasOldest || v.last.Before(oldestAt) {
+						oldestKey = k
+						oldestAt = v.last
+						hasOldest = true
+					}
+				}
+				if hasOldest {
+					delete(l.clients, oldestKey)
+				}
+			}
+		}
+		tb = &tokenBucket{}
+		l.clients[clientIP] = tb
+	}
+
+	clientTokens := tb.peek(now, legacyUnicastBurst, legacyUnicastRefillEvery)
+	if clientTokens < 1.0 {
+		return false
+	}
+	tb.consume(now, clientTokens)
+	l.global.consume(now, globalTokens)
+	return true
 }
 
 type responder struct {
@@ -116,23 +229,25 @@ type responder struct {
 	hostFQDN     string // goshare.local
 	ips          []netip.Addr
 
-	conn       net.PacketConn   // optional injected conn for deterministic unit tests
-	conns      []net.PacketConn // active per-interface multicast sockets
-	target     net.Addr
-	started    bool
-	closed     bool
-	backend    string // "off", "bonjour", "multicast"
-	mdnsActive bool
-	ifaceName  string
-	primaryIP  string
-	lastError  string
-	lastWarnAt time.Time
+	conn              net.PacketConn // optional injected conn for deterministic unit tests
+	sockets           []boundSocket  // active per-interface IPv4/IPv6 multicast sockets
+	target            net.Addr       // default multicast target when a boundSocket has target == nil
+	started           bool
+	closed            bool
+	backend           string // "off", "bonjour", "multicast"
+	mdnsActive        bool
+	ifaceName         string
+	primaryIP         string
+	lastError         string
+	lastWarnAt        time.Time
+	lastUnicastWarnAt time.Time
 
 	bonjour                bonjourHandle
 	bonjourStarter         func(ctx context.Context, cfg ServiceConfig, onExit func(error)) (bonjourHandle, error)
 	socketOpener           func(preferredIPs []netip.Addr) []boundSocket
 	fallbackMulticastDial  func() (*net.UDPConn, error)
 	allowUnicastSource     func(src net.Addr) bool
+	legacyLimiter          *legacyUnicastRateLimiter
 	onPeerEvent            func(PeerEvent)
 	multicastReplyInterval time.Duration
 	now                    func() time.Time
@@ -191,20 +306,21 @@ func newResponder(cfg ServiceConfig, conn net.PacketConn, target net.Addr) (*res
 	ips := dedupeAddrs(cfg.IPs)
 	ifaceName, primaryIP := primaryInterfaceAndIP(ips)
 	return &responder{
-		cfg:                   cfg,
-		serviceFQDN:           svc,
-		instanceFQDN:          inst,
-		hostFQDN:              host,
-		ips:                   ips,
-		conn:                  conn,
-		target:                target,
-		backend:               "off",
-		ifaceName:             ifaceName,
-		primaryIP:             primaryIP,
+		cfg:                    cfg,
+		serviceFQDN:            svc,
+		instanceFQDN:           inst,
+		hostFQDN:               host,
+		ips:                    ips,
+		conn:                   conn,
+		target:                 target,
+		backend:                "off",
+		ifaceName:              ifaceName,
+		primaryIP:              primaryIP,
 		bonjourStarter:         startPlatformBonjour,
 		socketOpener:           openMulticastSockets,
 		fallbackMulticastDial:  defaultListenMulticastUDP,
 		allowUnicastSource:     isAllowedMDNSUnicastSource,
+		legacyLimiter:          newLegacyUnicastRateLimiter(),
 		onPeerEvent:            cfg.OnPeerEvent,
 		multicastReplyInterval: defaultMulticastReplyRate,
 		now:                    time.Now,
@@ -488,6 +604,7 @@ func (r *responder) Start(ctx context.Context) error {
 func (r *responder) startMulticastLocked(runCtx context.Context) error {
 	r.mu.RLock()
 	injectedConn := r.conn
+	defaultTarget := r.target
 	ips := append([]netip.Addr(nil), r.ips...)
 	opener := r.socketOpener
 	fallbackDial := r.fallbackMulticastDial
@@ -496,7 +613,7 @@ func (r *responder) startMulticastLocked(runCtx context.Context) error {
 	var bound []boundSocket
 	if injectedConn != nil {
 		ifaceName, _ := primaryInterfaceAndIP(ips)
-		bound = []boundSocket{{conn: injectedConn, ifaceName: ifaceName, ip: firstIPv4(ips)}}
+		bound = []boundSocket{{conn: injectedConn, target: defaultTarget, ifaceName: ifaceName, ip: firstIPv4(ips)}}
 	} else {
 		if opener != nil {
 			bound = opener(ips)
@@ -508,17 +625,24 @@ func (r *responder) startMulticastLocked(runCtx context.Context) error {
 			}
 			primaryV4 := firstIPv4(ips)
 			configureMulticastSocket(c, primaryV4)
-			bound = []boundSocket{{conn: c, ifaceName: lookupInterfaceForIP(primaryV4), ip: primaryV4}}
+			fallbackTarget := defaultTarget
+			if fallbackTarget == nil {
+				fallbackTarget = mdnsIPv4Addr
+			}
+			bound = []boundSocket{{conn: c, target: fallbackTarget, ifaceName: lookupInterfaceForIP(primaryV4), ip: primaryV4}}
 		}
 		if len(bound) == 0 {
 			return fmt.Errorf("bind mDNS multicast %s: no multicast sockets available", mdnsIPv4Addr)
 		}
 	}
 
-	conns := make([]net.PacketConn, 0, len(bound))
+	sockets := make([]boundSocket, 0, len(bound))
 	var chosenIface, chosenIP string
 	for _, b := range bound {
-		conns = append(conns, b.conn)
+		if b.target == nil {
+			b.target = defaultTarget
+		}
+		sockets = append(sockets, b)
 		if chosenIP == "" && b.ip.IsValid() {
 			chosenIP = b.ip.String()
 		}
@@ -534,15 +658,15 @@ func (r *responder) startMulticastLocked(runCtx context.Context) error {
 	if r.closed || runCtx.Err() != nil {
 		r.mu.Unlock()
 		if injectedConn == nil {
-			for _, c := range conns {
-				_ = c.Close()
+			for _, s := range sockets {
+				_ = s.conn.Close()
 			}
 		}
 		return nil
 	}
 	loopCtx, loopCancel := context.WithCancel(runCtx)
 	announceCtx, announceCancel := context.WithCancel(loopCtx)
-	r.conns = conns
+	r.sockets = sockets
 	r.loopCancel = loopCancel
 	r.announceCancel = announceCancel
 	if r.bonjour == nil {
@@ -560,12 +684,12 @@ func (r *responder) startMulticastLocked(runCtx context.Context) error {
 	delays := append([]time.Duration(nil), r.startupAnnounceDelays...)
 	r.mu.Unlock()
 
-	for _, c := range conns {
+	for _, s := range sockets {
 		r.wg.Add(1)
-		go func(conn net.PacketConn) {
+		go func(sock boundSocket) {
 			defer r.wg.Done()
-			r.serveLoop(loopCtx, conn)
-		}(c)
+			r.serveLoop(loopCtx, sock)
+		}(s)
 	}
 
 	// RFC 6762 §8.3: Emit immediate announcement (0s) plus follow-up announcements (1s, 3s).
@@ -605,7 +729,7 @@ func (r *responder) handleBonjourExit(exitErr error) {
 	parentCtx := r.parentCtx
 	logger := r.cfg.Logger
 	r.bonjour = nil
-	alreadyHasMulticast := len(r.conns) > 0
+	alreadyHasMulticast := len(r.sockets) > 0
 	if alreadyHasMulticast {
 		r.backend = "multicast"
 		r.mdnsActive = true
@@ -655,7 +779,7 @@ func (r *responder) UpdateIPs(ips []netip.Addr) {
 	started := r.started && !r.closed
 	backend := r.backend
 	injected := r.conn != nil
-	hasConns := len(r.conns) > 0
+	hasConns := len(r.sockets) > 0
 	ttl := r.cfg.TTL
 	parentCtx := r.parentCtx
 	r.mu.Unlock()
@@ -679,8 +803,9 @@ func (r *responder) UpdateIPs(ips []netip.Addr) {
 
 	r.mu.Lock()
 	oldLoopCancel := r.loopCancel
-	oldConns := r.conns
-	r.conns = nil
+	oldSockets := r.sockets
+	defaultTarget := r.target
+	r.sockets = nil
 	r.loopCancel = nil
 	opener := r.socketOpener
 	fallbackDial := r.fallbackMulticastDial
@@ -689,8 +814,8 @@ func (r *responder) UpdateIPs(ips []netip.Addr) {
 	if oldLoopCancel != nil {
 		oldLoopCancel()
 	}
-	for _, c := range oldConns {
-		_ = c.Close()
+	for _, s := range oldSockets {
+		_ = s.conn.Close()
 	}
 
 	var bound []boundSocket
@@ -701,7 +826,11 @@ func (r *responder) UpdateIPs(ips []netip.Addr) {
 		if c, err := fallbackDial(); err == nil {
 			primaryV4 := firstIPv4(cleanIPs)
 			configureMulticastSocket(c, primaryV4)
-			bound = []boundSocket{{conn: c, ifaceName: lookupInterfaceForIP(primaryV4), ip: primaryV4}}
+			fallbackTarget := defaultTarget
+			if fallbackTarget == nil {
+				fallbackTarget = mdnsIPv4Addr
+			}
+			bound = []boundSocket{{conn: c, target: fallbackTarget, ifaceName: lookupInterfaceForIP(primaryV4), ip: primaryV4}}
 		}
 	}
 	if len(bound) == 0 {
@@ -714,10 +843,13 @@ func (r *responder) UpdateIPs(ips []netip.Addr) {
 		return
 	}
 
-	conns := make([]net.PacketConn, 0, len(bound))
+	sockets := make([]boundSocket, 0, len(bound))
 	var chosenIface, chosenIP string
 	for _, b := range bound {
-		conns = append(conns, b.conn)
+		if b.target == nil {
+			b.target = defaultTarget
+		}
+		sockets = append(sockets, b)
 		if chosenIP == "" && b.ip.IsValid() {
 			chosenIP = b.ip.String()
 		}
@@ -729,13 +861,13 @@ func (r *responder) UpdateIPs(ips []netip.Addr) {
 	r.mu.Lock()
 	if r.closed || parentCtx == nil || parentCtx.Err() != nil {
 		r.mu.Unlock()
-		for _, c := range conns {
-			_ = c.Close()
+		for _, s := range sockets {
+			_ = s.conn.Close()
 		}
 		return
 	}
 	loopCtx, loopCancel := context.WithCancel(parentCtx)
-	r.conns = conns
+	r.sockets = sockets
 	r.loopCancel = loopCancel
 	if chosenIface != "" {
 		r.ifaceName = chosenIface
@@ -743,12 +875,12 @@ func (r *responder) UpdateIPs(ips []netip.Addr) {
 	if chosenIP != "" {
 		r.primaryIP = chosenIP
 	}
-	for _, c := range conns {
+	for _, s := range sockets {
 		r.wg.Add(1)
-		go func(conn net.PacketConn) {
+		go func(sock boundSocket) {
 			defer r.wg.Done()
-			r.serveLoop(loopCtx, conn)
-		}(c)
+			r.serveLoop(loopCtx, sock)
+		}(s)
 	}
 	r.mu.Unlock()
 
@@ -779,7 +911,7 @@ func (r *responder) Close() error {
 		r.announceCancel = nil
 		loopCancel := r.loopCancel
 		cancel := r.cancel
-		conns := append([]net.PacketConn(nil), r.conns...)
+		sockets := append([]boundSocket(nil), r.sockets...)
 		r.backend = "off"
 		r.mdnsActive = false
 		r.mu.Unlock()
@@ -798,8 +930,8 @@ func (r *responder) Close() error {
 		}
 
 		// Emit RFC 6762 §10.1 goodbye packet (TTL=0) before closing multicast sockets.
-		if started && len(conns) > 0 {
-			_, _ = r.announceOnConns(conns, 0)
+		if started && len(sockets) > 0 {
+			_, _ = r.announceOnSockets(sockets, 0)
 		}
 		if loopCancel != nil {
 			loopCancel()
@@ -807,8 +939,8 @@ func (r *responder) Close() error {
 		if cancel != nil {
 			cancel()
 		}
-		for _, c := range conns {
-			if err := c.Close(); err != nil && closeErr == nil {
+		for _, s := range sockets {
+			if err := s.conn.Close(); err != nil && closeErr == nil {
 				closeErr = err
 			}
 		}
@@ -861,9 +993,34 @@ func (r *responder) recordSendResult(sentOK int, err error, op string) {
 	}
 }
 
+func (r *responder) recordUnicastSendError(err error, op string) {
+	if err == nil {
+		return
+	}
+	var (
+		shouldLog bool
+		logger    *slog.Logger
+	)
+	now := time.Now()
+	r.mu.Lock()
+	logger = r.cfg.Logger
+	if r.lastUnicastWarnAt.IsZero() || now.Sub(r.lastUnicastWarnAt) >= sendWarnMinInterval {
+		r.lastUnicastWarnAt = now
+		shouldLog = true
+	}
+	r.mu.Unlock()
+
+	if shouldLog && logger != nil {
+		logger.Debug("mDNS unicast reply send failed", "op", op, "error", err)
+	}
+}
+
 func isAllowedMDNSUnicastSource(src net.Addr) bool {
 	udpAddr, ok := src.(*net.UDPAddr)
 	if !ok || udpAddr == nil || udpAddr.IP == nil {
+		return false
+	}
+	if udpAddr.Port <= 0 || udpAddr.Port > 65535 {
 		return false
 	}
 	if udpAddr.Port != 5353 && udpAddr.Port < 1024 {
@@ -877,10 +1034,16 @@ func isAllowedMDNSUnicastSource(src net.Addr) bool {
 	if !srcIP.IsValid() || srcIP.IsLoopback() || srcIP.IsMulticast() || srcIP.IsUnspecified() {
 		return false
 	}
+	// Explicitly permit link-local unicast peers (IPv6 fe80::/10 and IPv4 169.254.0.0/16)
+	// as well as private LAN CIDRs (RFC 1918 and IPv6 ULA fc00::/7).
+	if srcIP.IsLinkLocalUnicast() {
+		return true
+	}
 	return lan.ContainsAddr(lan.DefaultPrivateCIDRs(), srcIP)
 }
 
-func (r *responder) serveLoop(ctx context.Context, conn net.PacketConn) {
+func (r *responder) serveLoop(ctx context.Context, sock boundSocket) {
+	conn := sock.conn
 	buf := make([]byte, 4096)
 	var lastMulticastReply time.Time
 
@@ -916,6 +1079,53 @@ func (r *responder) serveLoop(ctx context.Context, conn net.PacketConn) {
 			continue
 		}
 
+		r.mu.RLock()
+		target := sock.target
+		if target == nil {
+			target = r.target
+		}
+		allowUnicast := r.allowUnicastSource
+		mcastInterval := r.multicastReplyInterval
+		nowFn := r.now
+		limiter := r.legacyLimiter
+		r.mu.RUnlock()
+		if allowUnicast == nil {
+			allowUnicast = isAllowedMDNSUnicastSource
+		}
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+
+		// RFC 6762 §6.7: Queries originating from a UDP source port other than 5353 are
+		// legacy unicast queries (used by Android netd, stub resolvers, Chrome/macOS
+		// fallback resolvers). Only respond to private/link-local LAN peers with port >= 1024,
+		// echo ID + bounded Questions, clear CacheFlush, cap TTL <= 10s, answer ONLY matched
+		// records, enforce <= 1472-byte MTU payload bound, and reply unicast directly to src
+		// without spamming multicast or letting per-client write errors affect MDNSActive.
+		if srcUDP, ok := src.(*net.UDPAddr); ok && srcUDP != nil && srcUDP.Port != 5353 {
+			if !allowUnicast(src) {
+				continue
+			}
+			resp, matched := r.buildLegacyUnicastResponse(msg)
+			if !matched {
+				continue
+			}
+			if !limiter.allow(src, nowFn()) {
+				continue
+			}
+			wire, err := encodeDNSMessage(resp)
+			if err != nil {
+				continue
+			}
+			if len(wire) > maxLegacyUnicastWire {
+				continue
+			}
+			if _, wErr := conn.WriteTo(wire, src); wErr != nil {
+				r.recordUnicastSendError(wErr, "legacy_unicast_response")
+			}
+			continue
+		}
+
 		resp, unicast, ok := r.buildQueryResponse(msg.Questions)
 		if !ok {
 			continue
@@ -925,48 +1135,26 @@ func (r *responder) serveLoop(ctx context.Context, conn net.PacketConn) {
 			continue
 		}
 
-		r.mu.RLock()
-		target := r.target
-		allowUnicast := r.allowUnicastSource
-		mcastInterval := r.multicastReplyInterval
-		nowFn := r.now
-		r.mu.RUnlock()
-		if allowUnicast == nil {
-			allowUnicast = isAllowedMDNSUnicastSource
-		}
-		if nowFn == nil {
-			nowFn = time.Now
-		}
-
 		// Throttle multicast query replies to at most 1 Hz per socket (RFC 6762 §6),
-		// and validate unicast QU=1 destinations to private/link-local LAN peers only
-		// (blocking off-link UDP reflection/amplification per RFC 6762 §5.4 / §6.7).
-		var (
-			sentOK   int
-			firstErr error
-		)
+		// and validate + rate-limit unicast QU=1 destinations to private/link-local LAN peers only
+		// (blocking off-link UDP reflection and LAN QU=1 floods per RFC 6762 §5.4 / §6.7).
+		// QU=1 unicast replies are sent immediately (within the per-IP burst) without waiting on
+		// the 1 Hz multicast timer, and per-client unicast errors never mark MDNSActive=false.
 		if target != nil {
 			now := nowFn()
 			if mcastInterval <= 0 || lastMulticastReply.IsZero() || now.Sub(lastMulticastReply) >= mcastInterval {
 				lastMulticastReply = now
 				if _, wErr := conn.WriteTo(wire, target); wErr != nil {
-					firstErr = wErr
+					r.recordSendResult(0, wErr, "query_response")
 				} else {
-					sentOK++
+					r.recordSendResult(1, nil, "query_response")
 				}
 			}
 		}
-		if unicast && src != nil && (target == nil || src.String() != target.String()) && allowUnicast(src) {
+		if unicast && src != nil && (target == nil || src.String() != target.String()) && allowUnicast(src) && limiter.allow(src, nowFn()) {
 			if _, wErr := conn.WriteTo(wire, src); wErr != nil {
-				if firstErr == nil {
-					firstErr = wErr
-				}
-			} else {
-				sentOK++
+				r.recordUnicastSendError(wErr, "unicast_query_response")
 			}
-		}
-		if firstErr != nil || sentOK > 0 {
-			r.recordSendResult(sentOK, firstErr, "query_response")
 		}
 	}
 }
@@ -1102,12 +1290,12 @@ func (r *responder) announce(ttl uint32) error {
 
 func (r *responder) announceWithStats(ttl uint32) (int, error) {
 	r.mu.RLock()
-	conns := append([]net.PacketConn(nil), r.conns...)
+	sockets := append([]boundSocket(nil), r.sockets...)
 	r.mu.RUnlock()
-	return r.announceOnConns(conns, ttl)
+	return r.announceOnSockets(sockets, ttl)
 }
 
-func (r *responder) announceOnConns(conns []net.PacketConn, ttl uint32) (int, error) {
+func (r *responder) announceOnSockets(sockets []boundSocket, ttl uint32) (int, error) {
 	msg, err := r.buildFullAnnouncement(ttl)
 	if err != nil {
 		return 0, err
@@ -1117,17 +1305,24 @@ func (r *responder) announceOnConns(conns []net.PacketConn, ttl uint32) (int, er
 		return 0, err
 	}
 	r.mu.RLock()
-	target := r.target
+	defaultTarget := r.target
 	r.mu.RUnlock()
-	if len(conns) == 0 || target == nil {
+	if len(sockets) == 0 {
 		return 0, nil
 	}
 	var (
 		sentOK  int
 		lastErr error
 	)
-	for _, c := range conns {
-		if _, err := c.WriteTo(wire, target); err != nil {
+	for _, s := range sockets {
+		target := s.target
+		if target == nil {
+			target = defaultTarget
+		}
+		if target == nil {
+			continue
+		}
+		if _, err := s.conn.WriteTo(wire, target); err != nil {
 			lastErr = err
 		} else {
 			sentOK++
@@ -1136,9 +1331,17 @@ func (r *responder) announceOnConns(conns []net.PacketConn, ttl uint32) (int, er
 	return sentOK, lastErr
 }
 
-// openMulticastSockets joins 224.0.0.251:5353 on every active non-virtual IPv4 LAN/VPN interface
-// and pins IP_MULTICAST_IF + IP_MULTICAST_TTL=255 + IP_MULTICAST_LOOP=1 so multi-homed hosts
-// answer mDNS queries reliably on the physical LAN as well as locally.
+func mdnsIPv6TargetForIface(ifaceName string) *net.UDPAddr {
+	return &net.UDPAddr{
+		IP:   append(net.IP(nil), mdnsIPv6Addr.IP...),
+		Port: mdnsIPv6Addr.Port,
+		Zone: ifaceName,
+	}
+}
+
+// openMulticastSockets joins IPv4 224.0.0.251:5353 and (best-effort) IPv6 [ff02::fb]:5353
+// on every active non-virtual LAN/VPN interface and pins multicast interface + TTL/Hop Limit=255
+// + loopback=1 so dual-stack hosts and phones resolve mDNS queries reliably across IPv4 and IPv6.
 func openMulticastSockets(preferredIPs []netip.Addr) []boundSocket {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -1159,7 +1362,11 @@ func openMulticastSockets(preferredIPs []netip.Addr) []boundSocket {
 		if err != nil {
 			continue
 		}
-		var chosenIP netip.Addr
+		var (
+			chosenV4 netip.Addr
+			chosenV6 netip.Addr
+			hasAnyV6 bool
+		)
 		for _, a := range addrs {
 			ipNet, ok := a.(*net.IPNet)
 			if !ok {
@@ -1170,28 +1377,58 @@ func openMulticastSockets(preferredIPs []netip.Addr) []boundSocket {
 				continue
 			}
 			addr = addr.Unmap()
-			if !addr.Is4() || addr.IsLoopback() || addr.IsLinkLocalUnicast() {
+			if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() {
 				continue
 			}
 			cls := lan.ClassifyInterface(iface.Name, addr)
-			if _, inPref := prefSet[addr]; inPref || cls == lan.ClassLAN {
-				chosenIP = addr
-				break
+			_, inPref := prefSet[addr]
+			if addr.Is4() {
+				if addr.IsLinkLocalUnicast() {
+					continue
+				}
+				if !chosenV4.IsValid() && (inPref || cls == lan.ClassLAN) {
+					chosenV4 = addr
+				}
+				continue
+			}
+			// IPv6 address on this interface (including fe80::/10 link-local on dual-stack Wi-Fi).
+			if cls != lan.ClassVirtual {
+				hasAnyV6 = true
+				if !addr.IsLinkLocalUnicast() && !chosenV6.IsValid() && (inPref || cls == lan.ClassLAN) {
+					chosenV6 = addr
+				}
 			}
 		}
-		if !chosenIP.IsValid() {
-			continue
+
+		if chosenV4.IsValid() {
+			if c4, err := net.ListenMulticastUDP("udp4", &iface, mdnsIPv4Addr); err == nil {
+				configureMulticastSocket(c4, chosenV4)
+				sockets = append(sockets, boundSocket{
+					conn:      c4,
+					target:    mdnsIPv4Addr,
+					ifaceName: iface.Name,
+					ip:        chosenV4,
+				})
+			}
 		}
-		c, err := net.ListenMulticastUDP("udp4", &iface, mdnsIPv4Addr)
-		if err != nil {
-			continue
+
+		// Best-effort IPv6 mDNS multicast ([ff02::fb]:5353) on active non-virtual interfaces
+		// so dual-stack phones sending A/AAAA queries over IPv6 receive our IPv4 A (and any AAAA) records.
+		if (chosenV4.IsValid() && hasAnyV6) || chosenV6.IsValid() {
+			if c6, err := net.ListenMulticastUDP("udp6", &iface, mdnsIPv6Addr); err == nil {
+				configureMulticastSocketV6(c6, iface.Index)
+				sockIP := chosenV6
+				if !sockIP.IsValid() {
+					sockIP = chosenV4
+				}
+				sockets = append(sockets, boundSocket{
+					conn:      c6,
+					target:    mdnsIPv6TargetForIface(iface.Name),
+					ifaceName: iface.Name,
+					ip:        sockIP,
+				})
+			}
 		}
-		configureMulticastSocket(c, chosenIP)
-		sockets = append(sockets, boundSocket{
-			conn:      c,
-			ifaceName: iface.Name,
-			ip:        chosenIP,
-		})
 	}
 	return sockets
 }
@@ -1281,6 +1518,207 @@ func (r *responder) buildQueryResponse(questions []dnsQuestion) (dnsMessage, boo
 		return dnsMessage{}, false, false
 	}
 	return msg, unicast, true
+}
+
+// buildLegacyUnicastResponse builds a minimal RFC 6762 §6.7 legacy unicast response:
+// copies the query ID, echoes the Question section when len(msg.Questions) <= 4 (or only
+// deduplicated matched questions capped at maxLegacyEchoQuestions when len(msg.Questions) > 4),
+// clears CacheFlush on all records, caps TTL to min(ttl, 10) seconds, and answers ONLY the
+// records matching msg.Questions.
+func (r *responder) buildLegacyUnicastResponse(msg dnsMessage) (dnsMessage, bool) {
+	r.mu.RLock()
+	svcFQDN := r.serviceFQDN
+	instFQDN := r.instanceFQDN
+	hostFQDN := r.hostFQDN
+	port := r.cfg.Port
+	ttl := r.cfg.TTL
+	ips := append([]netip.Addr(nil), r.ips...)
+	txtCopy := make(map[string]string, len(r.cfg.TXT))
+	for k, v := range r.cfg.TXT {
+		txtCopy[k] = v
+	}
+	r.mu.RUnlock()
+
+	if ttl > legacyUnicastMaxTTL {
+		ttl = legacyUnicastMaxTTL
+	}
+
+	svcNorm := normalizeDNSName(svcFQDN)
+	instNorm := normalizeDNSName(instFQDN)
+	hostNorm := normalizeDNSName(hostFQDN)
+	metaNorm := normalizeDNSName(dnsSDMetaService)
+
+	var (
+		matched          bool
+		matchedQuestions []dnsQuestion
+		answers          []dnsRecord
+		addedMetaPTR     bool
+		addedSvcPTR      bool
+		addedSRV         bool
+		addedTXT         bool
+		addedA           bool
+		addedAAAA        bool
+	)
+
+	for _, q := range msg.Questions {
+		if q.Class != 0 && q.Class != classIN && q.Class != typeANY {
+			continue
+		}
+		qName := normalizeDNSName(q.Name)
+		qMatched := false
+		switch qName {
+		case metaNorm:
+			if q.Type == typePTR || q.Type == typeANY {
+				qMatched = true
+				if !addedMetaPTR {
+					if ptrSvc, err := encodeDNSName(svcFQDN); err == nil {
+						answers = append(answers, dnsRecord{
+							Name:       dnsSDMetaService,
+							Type:       typePTR,
+							Class:      classIN,
+							CacheFlush: false,
+							TTL:        ttl,
+							RData:      ptrSvc,
+						})
+						addedMetaPTR = true
+					}
+				}
+			}
+		case svcNorm:
+			if q.Type == typePTR || q.Type == typeANY {
+				qMatched = true
+				if !addedSvcPTR {
+					if ptrInst, err := encodeDNSName(instFQDN); err == nil {
+						answers = append(answers, dnsRecord{
+							Name:       svcFQDN,
+							Type:       typePTR,
+							Class:      classIN,
+							CacheFlush: false,
+							TTL:        ttl,
+							RData:      ptrInst,
+						})
+						addedSvcPTR = true
+					}
+				}
+			}
+		case instNorm:
+			if q.Type == typeSRV || q.Type == typeANY {
+				qMatched = true
+				if !addedSRV {
+					if srvData, err := encodeSRVRData(0, 0, port, hostFQDN); err == nil {
+						answers = append(answers, dnsRecord{
+							Name:       instFQDN,
+							Type:       typeSRV,
+							Class:      classIN,
+							CacheFlush: false,
+							TTL:        ttl,
+							RData:      srvData,
+						})
+						addedSRV = true
+					}
+				}
+			}
+			if q.Type == typeTXT || q.Type == typeANY {
+				qMatched = true
+				if !addedTXT {
+					answers = append(answers, dnsRecord{
+						Name:       instFQDN,
+						Type:       typeTXT,
+						Class:      classIN,
+						CacheFlush: false,
+						TTL:        ttl,
+						RData:      encodeTXTRData(txtCopy),
+					})
+					addedTXT = true
+				}
+			}
+		case hostNorm:
+			if q.Type == typeA || q.Type == typeANY {
+				qMatched = true
+				if !addedA {
+					for _, ip := range ips {
+						if ip.Unmap().Is4() {
+							rt, rd := encodeAddrRData(ip)
+							answers = append(answers, dnsRecord{
+								Name:       hostFQDN,
+								Type:       rt,
+								Class:      classIN,
+								CacheFlush: false,
+								TTL:        ttl,
+								RData:      rd,
+							})
+						}
+					}
+					addedA = true
+				}
+			}
+			if q.Type == typeAAAA || q.Type == typeANY {
+				qMatched = true
+				if !addedAAAA {
+					for _, ip := range ips {
+						if ip.Unmap().Is6() {
+							rt, rd := encodeAddrRData(ip)
+							answers = append(answers, dnsRecord{
+								Name:       hostFQDN,
+								Type:       rt,
+								Class:      classIN,
+								CacheFlush: false,
+								TTL:        ttl,
+								RData:      rd,
+							})
+						}
+					}
+					addedAAAA = true
+				}
+			}
+			if q.Type == typeHTTPS {
+				// Authoritative NODATA for our unique hostFQDN prevents mobile browsers
+				// and stub resolvers from stalling on HTTPS RR lookups.
+				qMatched = true
+			}
+		}
+
+		if qMatched {
+			matched = true
+			if len(msg.Questions) > maxLegacyEchoQuestions && len(matchedQuestions) < maxLegacyEchoQuestions {
+				effClass := q.Class
+				if effClass == 0 {
+					effClass = classIN
+				}
+				dup := false
+				for _, mq := range matchedQuestions {
+					mqClass := mq.Class
+					if mqClass == 0 {
+						mqClass = classIN
+					}
+					if normalizeDNSName(mq.Name) == qName && mq.Type == q.Type && mqClass == effClass {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					matchedQuestions = append(matchedQuestions, q)
+				}
+			}
+		}
+	}
+
+	if !matched {
+		return dnsMessage{}, false
+	}
+
+	var echoed []dnsQuestion
+	if len(msg.Questions) <= maxLegacyEchoQuestions {
+		echoed = append([]dnsQuestion(nil), msg.Questions...)
+	} else {
+		echoed = matchedQuestions
+	}
+	return dnsMessage{
+		ID:        msg.ID,
+		Flags:     flagResponseAA,
+		Questions: echoed,
+		Answers:   answers,
+	}, true
 }
 
 // Browse queries all active LAN/VPN interfaces for active mDNS services (default _goshare._tcp)

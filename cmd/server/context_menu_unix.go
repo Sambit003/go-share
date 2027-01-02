@@ -41,7 +41,7 @@ func installOSContextMenu(opts contextMenuOptions, out io.Writer) error {
 		if strings.TrimSpace(opts.Target) != "" {
 			flagPart = fmt.Sprintf(`--to "%s"`, strings.TrimSpace(opts.Target))
 		}
-		script := fmt.Sprintf("#!/bin/sh\nset -eu\nfor f in \"$@\"; do\n  \"%s\" send %s \"$f\"\ndone\n", opts.ExePath, flagPart)
+		script := fmt.Sprintf("#!/bin/sh\nset -eu\nfor f in \"$@\"; do\n  [ -L \"$f\" ] && continue\n  [ -f \"$f\" ] || [ -d \"$f\" ] || continue\n  \"%s\" send %s -- \"$f\"\ndone\n", opts.ExePath, flagPart)
 		if err := os.WriteFile(macScript, []byte(script), 0o700); err != nil {
 			return fmt.Errorf("write macOS Quick Action helper script: %w", err)
 		}

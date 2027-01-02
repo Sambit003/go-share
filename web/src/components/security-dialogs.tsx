@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { APIError } from "@/lib/api";
+import { friendlyErrorMessage } from "@/lib/friendly-error";
 import { cn } from "@/lib/utils";
 
 export const PasswordInput = React.forwardRef<
@@ -93,7 +94,7 @@ export function SudoConfirmDialog({
       } else if (err instanceof APIError && err.status === 401) {
         setError("Incorrect password. Please try again.");
       } else {
-        setError(err instanceof Error ? err.message : "Password verification failed");
+        setError(friendlyErrorMessage(err, "Couldn't verify your password. Please try again.", "auth"));
       }
     } finally {
       setBusy(false);
@@ -115,7 +116,7 @@ export function SudoConfirmDialog({
           </DialogTitle>
           <DialogDescription className="text-xs">
             {state.description ||
-              "Re-enter your Go-Share password to authorize this sensitive action. Verification stays active for 3 minutes."}
+              "Enter your password to confirm this change. You won't be asked again for 3 minutes."}
           </DialogDescription>
         </DialogHeader>
 
@@ -199,7 +200,7 @@ export function VaultLockScreen({
       } else if (err instanceof APIError && err.status === 401) {
         setError("Incorrect password.");
       } else {
-        setError(err instanceof Error ? err.message : "Could not unlock vault");
+        setError(friendlyErrorMessage(err, "Couldn't unlock right now. Please try again.", "auth"));
       }
     } finally {
       setBusy(false);
@@ -210,7 +211,7 @@ export function VaultLockScreen({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Vault Locked"
+      aria-label="Go-Share is Locked"
       className="fixed inset-0 z-50 flex min-h-[100dvh] flex-col items-center justify-center bg-background/95 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[calc(1.5rem+env(safe-area-inset-top,0px))] backdrop-blur-xl"
     >
       <div className="w-full max-w-[360px] space-y-6">
@@ -221,7 +222,7 @@ export function VaultLockScreen({
               <Lock className="h-3 w-3" />
             </span>
           </div>
-          <h1 className="mt-5 font-display text-2xl font-semibold tracking-[-0.035em]">Vault Locked</h1>
+          <h1 className="mt-5 font-display text-2xl font-semibold tracking-[-0.035em]">Go-Share is Locked</h1>
           <p
             className="mt-1.5 max-w-full truncate text-xs text-muted-foreground"
             title={`${userEmail}${nodeName ? ` · ${nodeName}` : ""}`}
@@ -268,7 +269,7 @@ export function VaultLockScreen({
 
         {activeUploadCount > 0 && (
           <p className="text-center text-xs text-muted-foreground tabular-nums">
-            {activeUploadCount} encrypted upload{activeUploadCount === 1 ? "" : "s"} continuing in the background.
+            {activeUploadCount} upload{activeUploadCount === 1 ? "" : "s"} continuing safely in the background.
           </p>
         )}
 

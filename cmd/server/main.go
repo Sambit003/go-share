@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -51,18 +52,30 @@ import (
 	"go-share/internal/storage"
 	"go-share/internal/termui"
 	"go-share/internal/tlsutil"
+	"go-share/internal/updater"
 	"go-share/internal/wan"
 	"go-share/migrations"
 )
 
 func main() {
 	if err := runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 		termui.New(os.Stderr).ErrorWithHint(err)
 		os.Exit(1)
 	}
 }
 
 func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
+	err := runCLIDispatch(args, in, out, errOut)
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
+	return err
+}
+
+func runCLIDispatch(args []string, in io.Reader, out, errOut io.Writer) error {
 	if len(args) == 0 {
 		return runServe(nil, out, errOut)
 	}
@@ -84,6 +97,8 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runLogoutIO(args[1:], out, errOut)
 	case "qr":
 		return runQR(args[1:], out, errOut)
+	case "setup", "guide", "welcome":
+		return runGuideIO(args[1:], in, out, errOut)
 	case "init":
 		return runInit(args[1:], in, out, errOut)
 	case "doctor":
@@ -98,8 +113,10 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runTLS(args[1:], out, errOut)
 	case "discover":
 		return runDiscover(args[1:], out, errOut)
+	case "devices":
+		return runDevicesIO(args[1:], in, out, errOut)
 	case "mesh":
-		return runMesh(args[1:], out, errOut)
+		return runMeshIO(args[1:], in, out, errOut)
 	case "send":
 		return runSend(args[1:], out, errOut)
 	case "watch":
@@ -122,6 +139,8 @@ func runCLI(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runRestore(args[1:], out, errOut)
 	case "update":
 		return runUpdate(args[1:], out, errOut)
+	case "__update-restart":
+		return runUpdateRestartHelper(args[1:], out, errOut)
 	case "tray":
 		return runTray(args[1:], out, errOut)
 	case "context-menu":
@@ -149,13 +168,19 @@ func printUsage(w io.Writer) {
 		sep = " - "
 	}
 
-	fmt.Fprintf(w, "\n  %s %s %s  %s  %s\n\n",
+	fmt.Fprintf(w, "\n  %s %s %s %s %s\n\n",
 		ui.BrandMark(),
 		ui.Bold("Go-Share"),
 		ui.Muted(buildinfo.Version),
 		ui.Muted(strings.TrimSpace(sep)),
-		ui.Muted("Zero-cloud encrypted LAN file mesh"),
+		ui.Muted("Private Wi-Fi file sharing"),
 	)
+
+	fmt.Fprintf(w, "  %s\n", ui.Bold("Quick Start"))
+	fmt.Fprintf(w, "    %-21s %s\n", "go-share", ui.Muted("Start sharing & show QR code for your phone"))
+	fmt.Fprintf(w, "    %-21s %s\n", "go-share --quick", ui.Muted("Instant guest link + 6-digit PIN (no setup)"))
+	fmt.Fprintf(w, "    %-21s %s\n", "go-share send <file>", ui.Muted("Send a file straight from this terminal"))
+	fmt.Fprintf(w, "    %-21s %s\n\n", "go-share setup", ui.Muted("Resumable first-time setup wizard (alias: guide)"))
 
 	type helpItem struct {
 		cmd  string
@@ -174,56 +199,58 @@ func printUsage(w io.Writer) {
 		{
 			title: "Server & Lifecycle",
 			items: []helpItem{
-				{"serve", "Start HTTPS server (-d, --quick, --wan, --compat localsend)"},
-				{"start", "Start detached in background with rotating JSONL logs"},
-				{"stop", "Gracefully stop a running detached server"},
-				{"restart", "Gracefully restart a running server"},
-				{"status", "Inspect node health, URLs, and TLS posture (--qr)"},
-				{"qr", "Print scannable QR code (--trust, --portal, --mdns)"},
-				{"open", "Open the running Go-Share web portal in your browser"},
-				{"logs", "Tail structured logs locally or over SSE (-f, --json)"},
+				{"serve", "Start server (-d, --quick, --wan, --compat localsend)"},
+				{"start", "Run in the background"},
+				{"stop", "Stop the background server"},
+				{"restart", "Restart the background server"},
+				{"status", "Check if Go-Share is running (--qr, --verbose)"},
+				{"qr", "Show phone QR code (--ip, --trust, --portal, --verbose)"},
+				{"open", "Open Go-Share in your web browser (--no-login)"},
+				{"logs", "View live activity logs (-f, --json)"},
 			},
 		},
 		{
 			title: "Transfer & Sync",
 			items: []helpItem{
-				{"send <path>", "Upload file or folder via SHA-384 chunks (--to | --all)"},
-				{"watch <dir>", "Watch a directory and auto-upload changes (--to | --all)"},
-				{"sync <dir>", "Two-way folder sync with .goshareignore & conflicts"},
-				{"clip", "Get, set, or live-sync OS clipboard across paired nodes"},
-				{"beam <target>", "Beam a URL or note to a paired device (1-click toast)"},
+				{"send <path>", "Send a file or folder (--to | --all)"},
+				{"watch <dir>", "Auto-send files as they change in a folder"},
+				{"sync <dir>", "Keep a folder in sync across your devices"},
+				{"clip", "Share your clipboard (get, set, sync)"},
+				{"beam <target>", "Send a link or note to a paired device"},
 			},
 		},
 		{
-			title: "Mesh, Auth & TLS",
+			title: "Devices, Sign-In & Security",
 			items: []helpItem{
-				{"login", "Authenticate and save local CLI credentials (0600)"},
-				{"logout", "Clear saved local CLI credentials (--all)"},
-				{"discover", "Browse the LAN for active nodes via mDNS/DNS-SD"},
-				{"mesh", "Manage Dual-CA PKI & peers (status, peers, pair, unpair)"},
-				{"tls", "Enable LAN HTTPS or rotate Root CA (enable, --overlay)"},
-				{"trust-ca", "Install local or peer Root CA into OS trust store"},
+				{"login", "Sign in once for terminal commands"},
+				{"logout", "Sign out and remove saved login (--all)"},
+				{"discover", "Find other Go-Share devices on this Wi-Fi"},
+				{"devices", "List or rename connected phones and paired computers"},
+				{"mesh", "Pair & manage devices (peers, pair, rename, unpair, update)"},
+				{"tls", "Turn on HTTPS or rotate certs (enable, --overlay)"},
+				{"trust-ca", "Remove browser warnings on this computer"},
 			},
 		},
 		{
-			title: "Setup, Verification & Backup",
+			title: "Setup, Checks & Backup",
 			items: []helpItem{
-				{"init", "Generate first-run config with random 256-bit secrets"},
-				{"doctor", "Audit config, permissions, CA trust, and mDNS"},
-				{"verify", "Verify a file against its ML-DSA-87 manifest offline"},
-				{"audit-verify", "Verify a hash-chained ML-DSA-87 audit log offline"},
-				{"sign-file", "Sign a local file with ML-DSA-87 (FIPS 204)"},
-				{"backup", "Create a SHA-256 verified tar.gz backup archive"},
-				{"restore", "Extract and verify a go-share backup archive"},
+				{"setup", "Resumable first-time setup wizard (aliases: guide, welcome)"},
+				{"init", "Create a fresh config file with secure keys"},
+				{"doctor", "Check setup, browser trust, firewall & discovery"},
+				{"verify", "Verify a file's signature offline"},
+				{"audit-verify", "Verify the tamper-evident activity log offline"},
+				{"sign-file", "Sign a local file"},
+				{"backup", "Save a verified backup archive"},
+				{"restore", "Restore from a backup archive"},
 			},
 		},
 		{
-			title: "Desktop & Utilities",
+			title: "Desktop & Updates",
 			items: []helpItem{
-				{"tray", "Launch native system tray (--install-autostart)"},
-				{"context-menu", "Manage right-click 'Send with Go-Share' menu"},
-				{"update", "Download, SHA-384 verify, and install latest release"},
-				{"version", "Print version, commit, and Go toolchain metadata"},
+				{"tray", "Run the menu bar / system tray app"},
+				{"context-menu", "Add right-click 'Send with Go-Share'"},
+				{"update", "Install updates or configure auto-update (--auto, --restart)"},
+				{"version", "Show version info"},
 			},
 		},
 	}
@@ -237,10 +264,10 @@ func printUsage(w io.Writer) {
 	}
 
 	fmt.Fprintf(w, "  %s\n", ui.Bold("Key Flags"))
-	fmt.Fprintf(w, "    %-38s %s\n", "--wan off|overlay|tsnet|guest-funnel", ui.Muted("WAN mode (default: off, pure LAN)"))
-	fmt.Fprintf(w, "    %-38s %s\n", "--compat localsend", ui.Muted("Enable opt-in LocalSend LAN bridge"))
-	fmt.Fprintf(w, "    %-38s %s\n", "--quick [--quick-ttl 30m]", ui.Muted("Zero-CA LAN Quick Drop PIN session"))
-	fmt.Fprintf(w, "    %s\n\n", ui.Muted("-d, --detach  ·  --no-qr  ·  --no-banner  ·  --insecure-http  ·  --config"))
+	fmt.Fprintf(w, "    %-37s %s\n", "--wan off|overlay|tsnet|guest-funnel", ui.Muted("Remote access (default: Wi-Fi only)"))
+	fmt.Fprintf(w, "    %-37s %s\n", "--compat localsend", ui.Muted("Accept files from LocalSend apps"))
+	fmt.Fprintf(w, "    %-37s %s\n", "--quick [--quick-ttl 30m]", ui.Muted("Temporary Wi-Fi Instant Drop PIN"))
+	fmt.Fprintf(w, "    %s\n\n", ui.Muted("-d, --detach · --no-qr · --no-banner · --insecure-http · --config"))
 
 	ui.Hint("run `go-share <command> --help` for full flag details.")
 }
@@ -296,8 +323,12 @@ func runDoctor(args []string, out, errOut io.Writer) error {
 	var passed, warnings, failed int
 	nameW := 20
 	for _, c := range report.Checks {
-		if len(c.Name) > nameW {
-			nameW = len(c.Name)
+		label := c.Name
+		if ui.Caps.IsTTY {
+			label = doctorFriendlyLabel(c.Name)
+		}
+		if len(label) > nameW {
+			nameW = len(label)
 		}
 		switch c.Status {
 		case bootstrap.StatusOK:
@@ -323,7 +354,7 @@ func runDoctor(args []string, out, errOut io.Writer) error {
 
 	if ui.Caps.IsTTY {
 		fmt.Fprintln(out)
-		ui.Header("Configuration Doctor", "")
+		ui.Header("Health Check", "Checks your settings, browser trust, firewall, and Wi-Fi discovery")
 		for _, c := range report.Checks {
 			var badge string
 			switch c.Status {
@@ -336,7 +367,7 @@ func runDoctor(args []string, out, errOut io.Writer) error {
 			default:
 				badge = ui.BadgeMuted(fmt.Sprintf("%-4s", c.Status))
 			}
-			paddedName := fmt.Sprintf("%-*s", nameW, c.Name)
+			paddedName := fmt.Sprintf("%-*s", nameW, doctorFriendlyLabel(c.Name))
 			fmt.Fprintf(out, "  %s  %s  %s\n", badge, ui.Muted(paddedName), termui.Sanitize(c.Message))
 		}
 	} else {
@@ -371,11 +402,47 @@ func runDoctor(args []string, out, errOut io.Writer) error {
 		failPart = ui.Muted(failPart)
 	}
 	fmt.Fprintf(out, "  %s%s%s%s%s\n", passPart, ui.Muted(sep), warnPart, ui.Muted(sep), failPart)
+	if ui.Caps.IsTTY {
+		if warnings > 0 && failed == 0 {
+			ui.Hint("follow the WARN lines above for the smoothest experience, or run `go-share status --verbose` for technical details.")
+		} else {
+			ui.Hint("run `go-share status --verbose` for certificates, Node ID, and log paths.")
+		}
+	}
 
 	if !report.Healthy {
 		return errors.New("one or more health checks failed")
 	}
 	return nil
+}
+
+func doctorFriendlyLabel(name string) string {
+	switch name {
+	case "config_file":
+		return "Settings file"
+	case "config_permissions":
+		return "Settings privacy"
+	case "config_validation":
+		return "Settings check"
+	case "jwt_secret":
+		return "Sign-in security"
+	case "storage_master_key":
+		return "File encryption"
+	case "placeholder_secrets":
+		return "Default passwords"
+	case "localdb_writability":
+		return "App data folder"
+	case "storage_writability":
+		return "Uploads folder"
+	case "ca_trust":
+		return "Browser trust"
+	case "mdns_advertise":
+		return "Nearby discovery"
+	case "macos_firewall":
+		return "macOS firewall"
+	default:
+		return name
+	}
 }
 
 func runDoctorHealthcheck(configPath string, timeout time.Duration) error {
@@ -419,6 +486,36 @@ func runDoctorHealthcheck(configPath string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return probeLocalHealthz(ctx, cfg, timeout)
+}
+
+func buildLocalHealthTarget(cfg config.Config, listenAddr string) (healthURL, caFile string) {
+	scheme := "http"
+	if cfg.TLSMode == tlsutil.ModeAuto || cfg.TLSMode == tlsutil.ModeCustom {
+		scheme = "https"
+	}
+	host := "127.0.0.1"
+	port := "8080"
+	if scheme == "https" {
+		port = "8443"
+	}
+	addr := strings.TrimSpace(listenAddr)
+	if addr == "" {
+		addr = strings.TrimSpace(cfg.HTTPAddr)
+	}
+	if h, p, err := net.SplitHostPort(addr); err == nil {
+		if h != "" && h != "0.0.0.0" && h != "::" {
+			host = strings.Trim(h, "[]")
+		}
+		if p != "" {
+			port = p
+		}
+	}
+	if cfg.TLSMode == tlsutil.ModeAuto && strings.TrimSpace(cfg.TLSCertsDir) != "" {
+		caFile = filepath.Join(cfg.TLSCertsDir, "ca.crt")
+	} else if cfg.TLSMode == tlsutil.ModeCustom && strings.TrimSpace(cfg.TLSCertFile) != "" {
+		caFile = cfg.TLSCertFile
+	}
+	return fmt.Sprintf("%s://%s/healthz", scheme, net.JoinHostPort(host, port)), caFile
 }
 
 func probeLocalHealthz(ctx context.Context, cfg config.Config, timeout time.Duration) error {
@@ -650,6 +747,45 @@ func renderTSNetAuthQR(w io.Writer, authURL string, noQR, detached, quiet bool) 
 	ui.SideBySideQR(lines, qrWidth, infoLines, allowSideBySide)
 }
 
+func shouldQuietForegroundTTY(detached, quiet, verbose, explicitLogLevel, isTTY bool, logFormat string) bool {
+	return !detached && !quiet && !verbose &&
+		isTTY &&
+		!explicitLogLevel &&
+		!strings.EqualFold(strings.TrimSpace(logFormat), "json")
+}
+
+func buildServeLogger(
+	cfg config.Config,
+	detached, quiet, verbose, explicitLogLevel bool,
+	termOut, fileWriter io.Writer,
+	isTTY bool,
+	logHub *logging.Hub,
+) (*slog.Logger, bool) {
+	quietForegroundTTY := shouldQuietForegroundTTY(detached, quiet, verbose, explicitLogLevel, isTTY, cfg.LogFormat)
+	if quietForegroundTTY {
+		// Keep full INFO/DEBUG structured JSONL logs flowing to disk & logHub while
+		// keeping the foreground TTY clean so the Smart Connect QR stays pinned in view.
+		bgLogger := logging.NewLogger(logging.BuildLoggerOptions{
+			Level:      cfg.LogLevel,
+			FileWriter: fileWriter,
+			Hub:        logHub,
+		})
+		termHandler := logging.NewPrettySlogHandler(termOut, slog.LevelWarn, termui.Detect(termOut).Profile)
+		return slog.New(logging.NewMultiHandler(termHandler, bgLogger.Handler())), true
+	}
+	var termWriter io.Writer
+	if !detached && !quiet {
+		termWriter = termOut
+	}
+	return logging.NewLogger(logging.BuildLoggerOptions{
+		Level:          cfg.LogLevel,
+		TerminalFormat: cfg.LogFormat,
+		TerminalWriter: termWriter,
+		FileWriter:     fileWriter,
+		Hub:            logHub,
+	}), false
+}
+
 func runServe(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(errOut)
@@ -662,6 +798,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		insecureHTTP    bool
 		detach          bool
 		quiet           bool
+		verbose         bool
 		noQR            bool
 		noBanner        bool
 		clipSync        bool
@@ -681,13 +818,14 @@ func runServe(args []string, out, errOut io.Writer) error {
 	fs.BoolVar(&detach, "detach", false, "Run server detached in the background")
 	fs.BoolVar(&quiet, "q", false, "Suppress terminal log output while still writing to the rotating log file")
 	fs.BoolVar(&quiet, "quiet", false, "Suppress terminal log output while still writing to the rotating log file")
+	fs.BoolVar(&verbose, "verbose", false, "Show detailed startup logs and technical QR metadata in the terminal")
 	fs.BoolVar(&noQR, "no-qr", false, "Suppress startup terminal QR code")
 	fs.BoolVar(&noBanner, "no-banner", false, "Suppress startup ASCII brand banner")
-	fs.BoolVar(&clipSync, "clip-sync", strings.EqualFold(strings.TrimSpace(os.Getenv("CLIPBOARD_SYNC")), "true"), "Enable live native OS clipboard sync in-process (can also be toggled in Web UI)")
+	fs.BoolVar(&clipSync, "clip-sync", true, "Enable live native OS clipboard sync in-process (default true; pass --clip-sync=false to disable)")
 	fs.StringVar(&logFileOverride, "log-file", "", "Override rotating JSONL log file path (use 'off' to disable)")
 	fs.StringVar(&wanFlag, "wan", "", "WAN exposure mode: off (pure-LAN default), overlay (Tailscale/Headscale/NetBird), tsnet (embedded -tags tsnet), or guest-funnel (public /s & /drop only)")
 	fs.StringVar(&compatFlag, "compat", "", "Opt-in LAN compatibility bridges (comma-separated, e.g. localsend)")
-	fs.BoolVar(&quickMode, "quick", false, "Enable Zero-CA Quick Drop TOFU PIN mode on the local LAN (strictly LAN-only)")
+	fs.BoolVar(&quickMode, "quick", false, "Enable Zero-CA Instant Drop TOFU PIN mode on the local LAN (strictly LAN-only)")
 	fs.DurationVar(&quickTTL, "quick-ttl", service.DefaultQuickTTL, "Lifetime of the ephemeral --quick TOFU PIN session (default 30m)")
 	fs.Var(&quickFiles, "quick-file", "Pre-stage a local file for instant download during --quick mode (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -704,9 +842,13 @@ func runServe(args []string, out, errOut io.Writer) error {
 	}
 
 	autoInitExplicit := false
+	clipSyncExplicit := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "auto-init" {
 			autoInitExplicit = true
+		}
+		if f.Name == "clip-sync" {
+			clipSyncExplicit = true
 		}
 	})
 	if noAutoInit {
@@ -715,8 +857,12 @@ func runServe(args []string, out, errOut io.Writer) error {
 	}
 
 	if detach && !isDetachedChild() {
-		return spawnDetachedServe(configPath, dataDir, autoInit, autoInitExplicit, insecureHTTP, logFileOverride, wanFlag, noQR, noBanner, quiet, out, errOut)
+		return spawnDetachedServe(configPath, dataDir, autoInit, autoInitExplicit, insecureHTTP, logFileOverride, wanFlag, clipSync, clipSyncExplicit, noQR, noBanner, quiet, out, errOut)
 	}
+
+	// Capture BEFORE config.Load(...) loads go-share.env into the process environment
+	// (bootstrap writes LOG_LEVEL=info, which must not defeat quietForegroundTTY).
+	explicitLogLevel := strings.TrimSpace(os.Getenv("LOG_LEVEL")) != ""
 
 	cfgFile, bootstrapCreated, err := prepareServeConfigWithOptions(configPath, dataDir, autoInit, autoInitExplicit, insecureHTTP)
 	if err != nil {
@@ -787,21 +933,21 @@ func runServe(args []string, out, errOut io.Writer) error {
 		}
 	}
 
-	var termWriter io.Writer
-	if !detached && !quiet {
-		termWriter = os.Stdout
-	}
 	var fileWriter io.Writer
 	if rotWriter != nil {
 		fileWriter = rotWriter
 	}
-	logger := logging.NewLogger(logging.BuildLoggerOptions{
-		Level:          cfg.LogLevel,
-		TerminalFormat: cfg.LogFormat,
-		TerminalWriter: termWriter,
-		FileWriter:     fileWriter,
-		Hub:            logHub,
-	})
+	logger, quietForegroundTTY := buildServeLogger(
+		cfg,
+		detached,
+		quiet,
+		verbose,
+		explicitLogLevel,
+		os.Stdout,
+		fileWriter,
+		isInteractiveTTY(os.Stdout),
+		logHub,
+	)
 	slog.SetDefault(logger)
 
 	if bootstrapCreated {
@@ -966,7 +1112,12 @@ func runServe(args []string, out, errOut io.Writer) error {
 
 	stagingDir := filepath.Join(cfg.StorageBasePath, ".staging")
 	if cfg.StorageDriver != "local" {
-		stagingDir = filepath.Join(os.TempDir(), "go-share-staging")
+		if strings.TrimSpace(cfg.DBLocalDir) != "" {
+			stagingDir = filepath.Join(filepath.Dir(filepath.Clean(cfg.DBLocalDir)), ".upload-staging")
+		} else if tmpDir, mkErr := os.MkdirTemp("", "go-share-staging-*"); mkErr == nil {
+			stagingDir = tmpDir
+			defer func() { _ = os.RemoveAll(tmpDir) }()
+		}
 	}
 	uploadMgr, err := service.NewUploadSessionManager(stagingDir, fileSvc, cfg.MaxUploadBytes, cfg.UploadSessionTTL)
 	if err != nil {
@@ -1224,13 +1375,18 @@ func runServe(args []string, out, errOut io.Writer) error {
 
 	var meshPKI *mesh.PKIService
 	meshRegistry := mesh.NewPeerRegistry(localNode, logger)
+	if cfg.DBDriver == "local" && strings.TrimSpace(cfg.DBLocalDir) != "" {
+		if err := meshRegistry.SetNicknameStorePath(filepath.Join(cfg.DBLocalDir, "peer-names.json")); err != nil {
+			logger.Warn("failed to load persisted peer nicknames", "error", err)
+		}
+	}
 	if mdnsAdv != nil {
 		mdnsAdv.SetOnPeerEvent(meshRegistry.IngestPassiveEvent)
 	}
 	meshRegistry.SetOnPeerOnline(func(n mesh.NodeInfo) {
 		eventBroker.Publish(events.Event{
 			Type: events.TypeMeshPeerOnline,
-			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "urls": n.URLs, "paired": n.Paired, "online": true},
+			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "custom_name": n.CustomName, "urls": n.URLs, "paired": n.Paired, "online": true},
 		})
 		if meshPKI != nil {
 			go meshPKI.RenewIfNeeded(ctx)
@@ -1239,13 +1395,13 @@ func runServe(args []string, out, errOut io.Writer) error {
 	meshRegistry.SetOnPeerOffline(func(n mesh.NodeInfo) {
 		eventBroker.Publish(events.Event{
 			Type: events.TypeMeshPeerOffline,
-			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "urls": n.URLs, "paired": n.Paired, "online": false},
+			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "custom_name": n.CustomName, "urls": n.URLs, "paired": n.Paired, "online": false},
 		})
 	})
 	meshRegistry.SetOnPeerUpdated(func(n mesh.NodeInfo) {
 		eventBroker.Publish(events.Event{
 			Type: events.TypeMeshPeerUpdated,
-			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "urls": n.URLs, "paired": n.Paired, "online": n.Online},
+			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "custom_name": n.CustomName, "urls": n.URLs, "paired": n.Paired, "online": n.Online},
 		})
 	})
 	meshRegistry.SetOnCloneDetected(func(remote mesh.NodeInfo) {
@@ -1324,15 +1480,27 @@ func runServe(args []string, out, errOut io.Writer) error {
 	meshTransfers := mesh.NewTransferQueue(transferRepo, meshCatalog, meshPairing, meshRegistry, fileRepo, logger)
 	meshTransfers.Start(ctx)
 
-	// Built-in native OS clipboard bridge (0% CPU while paused; toggleable live from Web UI or --clip-sync).
+	// Built-in native OS clipboard bridge: enabled by default on fresh installs, while respecting
+	// explicit CLI (--clip-sync), env (CLIPBOARD_SYNC), or persisted WebUI pause/resume preference.
+	var clipPrefStore *clipbridge.PrefStore
+	if cfg.DBDriver == "local" && strings.TrimSpace(cfg.DBLocalDir) != "" {
+		clipPrefStore = clipbridge.NewPrefStore(filepath.Join(cfg.DBLocalDir, clipbridge.SyncPrefFilename))
+	}
+	effectiveClipSync, preferredOwnerID := resolveInitialClipboardSync(clipSync, clipSyncExplicit, cfg.ClipboardSync, cfg.ClipboardSyncExplicit, clipPrefStore, logger)
+
 	clipBridge := clipbridge.NewBridge(nil, 0, nil)
-	clipBridge.SetPaused(!clipSync)
-	if users, err := userRepo.ListAll(ctx); err == nil && len(users) == 1 && users[0].IsAdmin() {
-		clipBridge.SetOwner(users[0].ID)
-		if clipSync {
-			logger.Info("enabled built-in native OS clipboard bridge", "adapter", clipBridge.Status().Adapter, "owner", users[0].Email)
+	clipBridge.SetPrefStore(clipPrefStore)
+	clipBridge.SetPaused(!effectiveClipSync)
+	if users, err := userRepo.ListAll(ctx); err == nil {
+		if primaryAdmin, ok := selectPrimaryClipboardAdmin(users, preferredOwnerID); ok {
+			clipBridge.SetOwner(primaryAdmin.ID)
+			if effectiveClipSync {
+				logger.Info("enabled built-in native OS clipboard bridge", "adapter", clipBridge.Status().Adapter, "owner", primaryAdmin.Email)
+			}
+		} else if effectiveClipSync {
+			logger.Info("built-in native OS clipboard bridge ready (will auto-bind on first admin signup or toggle in Web UI /clipboard)", "adapter", clipBridge.Status().Adapter)
 		}
-	} else if clipSync {
+	} else if effectiveClipSync {
 		logger.Info("built-in native OS clipboard bridge ready (will auto-bind on first admin signup or toggle in Web UI /clipboard)", "adapter", clipBridge.Status().Adapter)
 	}
 	go func() {
@@ -1450,6 +1618,11 @@ func runServe(args []string, out, errOut io.Writer) error {
 	}
 	clipTokens := clipboard.NewShortcutTokenStore(clipTokenPath)
 	presenceReg := presence.NewRegistry(presence.DefaultDisconnectGrace)
+	if cfg.DBDriver == "local" && strings.TrimSpace(cfg.DBLocalDir) != "" {
+		if err := presenceReg.SetNameStorePath(filepath.Join(cfg.DBLocalDir, "device-names.json")); err != nil {
+			logger.Warn("failed to load persisted device names", "error", err)
+		}
+	}
 	defer presenceReg.Close()
 	mobileQRSvc := service.NewMobileQRService()
 
@@ -1582,6 +1755,100 @@ func runServe(args []string, out, errOut io.Writer) error {
 		)
 	}
 
+	// Orchestrated Auto-Update engine (pure-LAN default: AUTO_UPDATE_MODE=off -> zero outbound requests).
+	var (
+		activeTransfers atomic.Int64
+		ctrlMetaMu      sync.RWMutex
+		liveCtrlAddr    string
+		liveCtrlToken   string
+		livePIDFile     = cfg.ResolvedPIDFile()
+	)
+	exePath, _ := os.Executable()
+	if exePath != "" {
+		if resolvedExe, rErr := filepath.EvalSymlinks(exePath); rErr == nil {
+			exePath = resolvedExe
+		}
+	}
+	preservedServeArgs := buildDetachedServeArgsWithOptions(
+		cfgFile, dataDir, autoInit, autoInitExplicit, insecureHTTP, effectiveLogFile, wanFlag, clipSync, clipSyncExplicit,
+	)
+	if noQR {
+		preservedServeArgs = append(preservedServeArgs, "--no-qr")
+	}
+	if noBanner {
+		preservedServeArgs = append(preservedServeArgs, "--no-banner")
+	}
+	localHealthURL, localHealthCAFile := buildLocalHealthTarget(cfg, listenAddr)
+
+	meshResolver := mesh.NewLocalFirstResolver(meshDirectoryStore)
+	meshUpdateClient := mesh.NewUpdatePeerClient(meshRegistry, meshPairing, meshResolver)
+
+	updateOrch, uErr := updater.New(updater.Options{
+		CurrentVersion:     buildinfo.Version,
+		GOOS:               runtime.GOOS,
+		GOARCH:             runtime.GOARCH,
+		NodeID:             localNode.NodeID,
+		NodeName:           localNode.Name,
+		ExePath:            exePath,
+		StateDir:           cfg.DBLocalDir,
+		Repo:               cfg.AutoUpdateRepo,
+		Mode:               cfg.AutoUpdateMode,
+		Interval:           cfg.AutoUpdateInterval,
+		VerifyKeySource:    cfg.AutoUpdatePubKey,
+		AllowMesh:          cfg.AutoUpdateAllowMesh,
+		AllowUnpinnedRelay: cfg.AutoUpdateAllowUnpinnedRelay,
+		Broker:             eventBroker,
+		PeerClient:         meshUpdateClient,
+		ActiveTransfersFn: func() int {
+			return int(activeTransfers.Load())
+		},
+		DrainFn: func(dCtx context.Context) error {
+			if activeTransfers.Load() <= 0 {
+				return nil
+			}
+			ticker := time.NewTicker(100 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				if activeTransfers.Load() <= 0 {
+					return nil
+				}
+				select {
+				case <-dCtx.Done():
+					if activeTransfers.Load() <= 0 {
+						return nil
+					}
+					return fmt.Errorf("timed out draining %d active transfer(s): %w", activeTransfers.Load(), dCtx.Err())
+				case <-ticker.C:
+				}
+			}
+		},
+		RestartFn: func(_ context.Context, _ string, backupPath string) error {
+			ctrlMetaMu.RLock()
+			cAddr := liveCtrlAddr
+			cToken := liveCtrlToken
+			pFile := livePIDFile
+			ctrlMetaMu.RUnlock()
+			return spawnUpdateRestartHelper(updateRestartConfig{
+				OldPID:       os.Getpid(),
+				ExePath:      exePath,
+				BackupPath:   backupPath,
+				PIDFile:      pFile,
+				HealthURL:    localHealthURL,
+				CAFile:       localHealthCAFile,
+				ControlAddr:  cAddr,
+				ControlToken: cToken,
+				ServeArgs:    preservedServeArgs,
+			})
+		},
+		RestartAsync: true,
+	})
+	if uErr != nil {
+		logger.Warn("auto-update orchestrator initialization skipped", "error", uErr)
+	} else {
+		updateOrch.Start(ctx)
+		defer updateOrch.Stop()
+	}
+
 	// Wire HTTP API
 	handler := httpapi.NewHandler(httpapi.Dependencies{
 		Logger:               logger,
@@ -1661,6 +1928,9 @@ func runServe(args []string, out, errOut io.Writer) error {
 		LocalSend:          localSendBridge,
 		AuditLog:           auditLog,
 		LogHub:             logHub,
+		Updater:            updateOrch,
+		ActiveTransfers:    activeTransfers.Load,
+		TransferCounter:    &activeTransfers,
 	})
 
 	srv := &http.Server{
@@ -1693,72 +1963,138 @@ func runServe(args []string, out, errOut io.Writer) error {
 		}()
 	}
 
-	var redirectSrv *http.Server
+	// Bind the primary listener BEFORE printing the Smart Connect QR card so a port conflict
+	// fails fast with a clear error instead of printing a dead QR code first.
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+
+	// Confirm healthy boot if a previous update left a pending rollback marker.
+	if confirmed, cErr := updater.ConfirmHealthyStart(cfg.DBLocalDir, buildinfo.Version); cErr != nil {
+		logger.Warn("failed to confirm healthy startup after software update", "error", cErr)
+	} else if confirmed {
+		logger.Info("confirmed healthy startup after software update", "version", buildinfo.Version)
+	}
+
+	var (
+		redirectSrv       *http.Server
+		redirectLn        net.Listener
+		redirectAddrForQR = cfg.HTTPRedirectAddr
+	)
 	if tlsConfig != nil && strings.TrimSpace(cfg.HTTPRedirectAddr) != "" {
-		_, httpsPort, _ := net.SplitHostPort(listenAddr)
-		redirectHandler := newHTTPRedirectHandlerWithOptions(httpRedirectOptions{
-			HTTPSPort: httpsPort,
-			NodeName:  localNode.Name,
-			GetCA: func() ([]byte, *tlsutil.CertInfo) {
-				if tlsMgr != nil {
-					info := tlsMgr.Info()
-					return tlsMgr.CACertPEM(), &info
-				}
-				return caCertPEM, tlsCertInfo
-			},
-			OnExported: onCAExported,
-			QuickActive: func() bool {
-				return quickSvc != nil && !quickSvc.IsExpired()
-			},
-			QuickDropPath: func() string {
-				if quickSvc == nil {
-					return ""
-				}
-				return "/quick?s=" + quickSvc.Nonce()
-			},
-			QuickHandler: handler,
-		})
-		if len(allowedCIDRs) > 0 {
-			redirectHandler = lan.AllowlistMiddleware(allowedCIDRs, cfg.TrustedProxies, logger)(redirectHandler)
-		}
-		readTimeout := 10 * time.Second
-		writeTimeout := 10 * time.Second
-		if quickSvc != nil {
-			readTimeout = 5 * time.Minute
-			writeTimeout = 5 * time.Minute
-		}
-		redirectSrv = &http.Server{
-			Addr:              cfg.HTTPRedirectAddr,
-			ReadHeaderTimeout: 15 * time.Second,
-			ReadTimeout:       readTimeout,
-			WriteTimeout:      writeTimeout,
-			IdleTimeout:       2 * time.Minute,
-			Handler:           redirectHandler,
-		}
-		go func() {
-			logger.Info("starting HTTP->HTTPS redirect & /trust CA onboarding listener",
-				"addr", cfg.HTTPRedirectAddr,
-				"trust_path", "/trust",
-				"ca_path", "/ca.crt",
-			)
-			if err := redirectSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Warn("HTTP redirect listener stopped", "error", err)
+		rLn, rErr := net.Listen("tcp", cfg.HTTPRedirectAddr)
+		if rErr != nil {
+			if quickMode {
+				return fmt.Errorf("bind quick drop HTTP listener %s: %w", cfg.HTTPRedirectAddr, rErr)
 			}
-		}()
+			logger.Warn("HTTP redirect listener unavailable (port busy); QR will point directly to HTTPS",
+				"addr", cfg.HTTPRedirectAddr,
+				"error", rErr,
+			)
+			redirectAddrForQR = ""
+		} else {
+			redirectLn = rLn
+			defer redirectLn.Close()
+			_, httpsPort, _ := net.SplitHostPort(listenAddr)
+			redirectHandler := newHTTPRedirectHandlerWithOptions(httpRedirectOptions{
+				HTTPSPort: httpsPort,
+				NodeName:  localNode.Name,
+				GetCA: func() ([]byte, *tlsutil.CertInfo) {
+					if tlsMgr != nil {
+						info := tlsMgr.Info()
+						return tlsMgr.CACertPEM(), &info
+					}
+					return caCertPEM, tlsCertInfo
+				},
+				GetMDNSURL: func() string {
+					if mdnsAdv != nil && mdnsAdv.Status().MDNSActive {
+						return mdnsURL
+					}
+					return ""
+				},
+				OnExported: onCAExported,
+				QuickActive: func() bool {
+					return quickSvc != nil && !quickSvc.IsExpired()
+				},
+				QuickDropPath: func() string {
+					if quickSvc == nil {
+						return ""
+					}
+					return "/quick?s=" + quickSvc.Nonce()
+				},
+				QuickHandler: handler,
+			})
+			if len(allowedCIDRs) > 0 {
+				redirectHandler = lan.AllowlistMiddleware(allowedCIDRs, cfg.TrustedProxies, logger)(redirectHandler)
+			}
+			readTimeout := 10 * time.Second
+			writeTimeout := 10 * time.Second
+			if quickSvc != nil {
+				readTimeout = 5 * time.Minute
+				writeTimeout = 5 * time.Minute
+			}
+			redirectSrv = &http.Server{
+				Addr:              cfg.HTTPRedirectAddr,
+				ReadHeaderTimeout: 15 * time.Second,
+				ReadTimeout:       readTimeout,
+				WriteTimeout:      writeTimeout,
+				IdleTimeout:       2 * time.Minute,
+				Handler:           redirectHandler,
+			}
+			go func() {
+				logger.Info("starting HTTP->HTTPS redirect & /trust CA onboarding listener",
+					"addr", cfg.HTTPRedirectAddr,
+					"trust_path", "/trust",
+					"ca_path", "/ca.crt",
+				)
+				if err := redirectSrv.Serve(redirectLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+					logger.Warn("HTTP redirect listener stopped", "error", err)
+				}
+			}()
+		}
 	}
 
 	// Start loopback-only authenticated control listener so `go-share stop` / `restart`
-	// can trigger graceful shutdown on Windows, Linux, and macOS.
-	pidFile := cfg.ResolvedPIDFile()
-	ctrlAddr, ctrlToken, closeCtrl, ctrlErr := startLoopbackControlServer(cancelRun)
+	// can trigger graceful shutdown on Windows, Linux, and macOS, and local CLI commands
+	// can obtain a short-lived access token or one-time local web claim when CLI_LOCAL_AUTH=true.
+	pidFile := livePIDFile
+	var issueCLISessionFn func(context.Context) (*cliLocalSessionResponse, int, error)
+	var issueCLIWebClaimFn func(context.Context) (*cliWebClaimResponse, int, error)
+	if cfg.CLILocalAuth {
+		issueCLISessionFn = newCLILocalSessionIssuer(userRepo, tokens, auditLog)
+		issueCLIWebClaimFn = newCLIWebClaimIssuer(userRepo, mobileQRSvc, auditLog)
+	}
+	ctrlAddr, ctrlToken, closeCtrl, ctrlErr := startLoopbackControlServerWithCallbacks(loopbackControlCallbacks{
+		OnShutdown: cancelRun,
+		UpdateStatus: func() any {
+			if updateOrch == nil {
+				return nil
+			}
+			return updateOrch.Status()
+		},
+		IssueCLISession:  issueCLISessionFn,
+		IssueCLIWebClaim: issueCLIWebClaimFn,
+	})
 	if ctrlErr != nil {
 		logger.Warn("loopback daemon control listener unavailable", "error", ctrlErr)
 	} else {
 		defer closeCtrl()
+		ctrlMetaMu.Lock()
+		liveCtrlAddr = ctrlAddr
+		liveCtrlToken = ctrlToken
+		ctrlMetaMu.Unlock()
 	}
 	primaryURL := ""
 	if len(reachableURLs) > 0 {
 		primaryURL = reachableURLs[0]
+	}
+	listenPort := 0
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+		listenPort = tcpAddr.Port
+	} else if p, ok := parsePortUint16(listenAddr); ok {
+		listenPort = int(p)
 	}
 	if err := writeDaemonState(pidFile, daemonState{
 		PID:          os.Getpid(),
@@ -1766,6 +2102,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 		StartedAt:    time.Now().UTC(),
 		ConfigPath:   cfgFile,
 		URL:          primaryURL,
+		ListenPort:   listenPort,
 		LogFile:      effectiveLogFile,
 		ControlAddr:  ctrlAddr,
 		ControlToken: ctrlToken,
@@ -1784,7 +2121,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 			ConfigPath:      cfgFile,
 			TLSMode:         string(cfg.TLSMode),
 			PQCProfile:      string(posture.Profile),
-			RedirectAddr:    cfg.HTTPRedirectAddr,
+			RedirectAddr:    redirectAddrForQR,
 			WANMode:         effWANMode,
 			CompatLocalSend: cfg.CompatLocalSend,
 			PID:             os.Getpid(),
@@ -1792,6 +2129,9 @@ func runServe(args []string, out, errOut io.Writer) error {
 		}
 		if tlsCertInfo != nil {
 			details.CASHA256 = tlsCertInfo.CAFingerprintSHA256
+		}
+		if cfg.TLSMode == tlsutil.ModeAuto && cfg.TLSCertsDir != "" {
+			details.CATrusted = bootstrap.IsLocalCATrusted(cfg.TLSCertsDir)
 		}
 		populateDerivedURLs(&details, reachableURLs)
 		if quickSvc != nil {
@@ -1803,12 +2143,19 @@ func runServe(args []string, out, errOut io.Writer) error {
 		}
 		title, qrURL, pickErr := pickQRTargetURLWithOptions(details, false, false, false)
 		if pickErr != nil {
-			title = "Go-Share LAN Portal"
+			title = "Go-Share on Wi-Fi"
 			qrURL = details.PortalURL
 		}
 		style, _ := resolveQRStyle("", false, errOut)
 		useColor := shouldUseColor(errOut) && style != qr.TerminalASCII
-		_ = renderConnectionCard(errOut, title, qrURL, details, style, useColor)
+		_ = renderConnectionCardWithVerbose(errOut, title, qrURL, details, style, useColor, verbose)
+	} else if quietForegroundTTY && primaryURL != "" {
+		ui := termui.New(errOut)
+		fmt.Fprintf(errOut, "\n  %s Go-Share is ready at %s  %s\n",
+			ui.Signal("✓"),
+			ui.Bold(termui.Sanitize(primaryURL)),
+			ui.Muted("(Ctrl+C to stop · go-share logs -f for live logs)"),
+		)
 	}
 	go func() {
 		logger.Info("starting go-share server",
@@ -1828,11 +2175,11 @@ func runServe(args []string, out, errOut io.Writer) error {
 		)
 		var serveErr error
 		if tlsConfig != nil {
-			serveErr = srv.ListenAndServeTLS("", "")
+			serveErr = srv.ServeTLS(ln, "", "")
 		} else {
-			serveErr = srv.ListenAndServe()
+			serveErr = srv.Serve(ln)
 		}
-		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) && !errors.Is(serveErr, net.ErrClosed) {
 			errCh <- serveErr
 			return
 		}
@@ -1937,6 +2284,7 @@ var goShareSpecificEnvKeys = map[string]struct{}{
 	"PREFERRED_INTERFACE":     {},
 	"STARTUP_QR":         {},
 	"CLIPBOARD_SYNC":     {},
+	"CLI_LOCAL_AUTH":     {},
 	"STORAGE_BASE_PATH":  {},
 	"AUDIT_LOG_PATH":     {},
 	"UPLOAD_SESSION_TTL": {},
@@ -2065,7 +2413,6 @@ var explicitServerEnvKeys = []string{
 	"DB_DRIVER",
 	"TLS_MODE",
 	"STORAGE_MASTER_KEY",
-	"HTTP_ADDR",
 }
 
 func hasExplicitServerEnv() bool {
@@ -2125,6 +2472,7 @@ func prepareServeConfigWithOptions(explicit, dataDir string, autoInit, autoInitE
 		}
 		res, err := bootstrap.EnsureConfig(bootstrap.InitOptions{
 			DataDir:        dataDir,
+			HTTPAddr:       strings.TrimSpace(os.Getenv("HTTP_ADDR")),
 			InsecureHTTP:   insecureHTTP,
 			NonInteractive: true,
 		})
@@ -2296,5 +2644,174 @@ func selectMDNSIPs(endpoints []lan.Endpoint, listenAddr string, opts lan.Adverti
 		out = append(out, ep.Addr)
 	}
 	return out
+}
+
+// resolveInitialClipboardSync determines whether the native OS clipboard bridge starts active,
+// following strict precedence:
+//  1. Explicit CLI flag (--clip-sync=true/false)
+//  2. Explicit environment variable (CLIPBOARD_SYNC=true/false)
+//  3. Persisted WebUI pause/resume preference (clipboard-sync-pref.json)
+//  4. Fresh-install default: true (enabled out-of-the-box)
+func resolveInitialClipboardSync(
+	cliVal, cliExplicit bool,
+	envVal, envExplicit bool,
+	prefStore *clipbridge.PrefStore,
+	logger *slog.Logger,
+) (enabled bool, preferredOwnerID string) {
+	var (
+		hasPref bool
+		pref    clipbridge.SyncPref
+	)
+	if prefStore != nil {
+		var err error
+		pref, hasPref, err = prefStore.Load()
+		if err != nil && logger != nil {
+			logger.Warn("failed to read persisted clipboard sync preference; using default", "path", prefStore.Path(), "error", err)
+		}
+		if hasPref {
+			preferredOwnerID = strings.TrimSpace(pref.OwnerID)
+		}
+	}
+	if cliExplicit {
+		return cliVal, preferredOwnerID
+	}
+	if envExplicit {
+		return envVal, preferredOwnerID
+	}
+	if hasPref {
+		return pref.Enabled, preferredOwnerID
+	}
+	return true, preferredOwnerID
+}
+
+// selectPrimaryClipboardAdmin selects the active administrator user to bind to the host OS
+// clipboard bridge on boot. If preferredOwnerID matches an active admin, it wins; otherwise
+// the earliest-created admin user is selected so adding additional users never breaks auto-sync.
+func selectPrimaryClipboardAdmin(users []domain.User, preferredOwnerID string) (domain.User, bool) {
+	preferredOwnerID = strings.TrimSpace(preferredOwnerID)
+	var (
+		chosen    domain.User
+		hasChosen bool
+	)
+	for _, u := range users {
+		if !u.IsAdmin() {
+			continue
+		}
+		if preferredOwnerID != "" && u.ID == preferredOwnerID {
+			return u, true
+		}
+		if !hasChosen || u.CreatedAt.Before(chosen.CreatedAt) || (u.CreatedAt.Equal(chosen.CreatedAt) && u.ID < chosen.ID) {
+			chosen = u
+			hasChosen = true
+		}
+	}
+	return chosen, hasChosen
+}
+
+// newCLILocalSessionIssuer builds the loopback control server callback for POST /cli-session.
+// It selects the earliest active administrator (deterministic tie-break by ID), mints a
+// short-lived access token ONLY (no refresh token, no sudo claim), and records an audit event.
+func newCLILocalSessionIssuer(
+	userRepo repository.UserRepository,
+	tokens *auth.TokenManager,
+	auditLog *audit.Logger,
+) func(context.Context) (*cliLocalSessionResponse, int, error) {
+	return func(ctx context.Context) (*cliLocalSessionResponse, int, error) {
+		if userRepo == nil || tokens == nil {
+			return nil, http.StatusServiceUnavailable, &controlAPIError{
+				Code:    "unavailable",
+				Message: "authentication service unavailable",
+			}
+		}
+		users, err := userRepo.ListAll(ctx)
+		if err != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("list users: %w", err)
+		}
+		admin, ok := selectPrimaryClipboardAdmin(users, "")
+		if !ok {
+			return nil, http.StatusConflict, &controlAPIError{
+				Code:    "setup_required",
+				Message: "no account created yet",
+			}
+		}
+		// Mint a short-lived access token ONLY (never return or persist a refresh token; never a sudo token).
+		pair, err := tokens.IssuePair(admin.ID, admin.Email, admin.Role)
+		if err != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("issue access token: %w", err)
+		}
+		pair.RefreshToken = ""
+		if auditLog != nil {
+			_, _ = auditLog.Record(audit.RecordInput{
+				ActorID:  admin.ID,
+				Action:   "auth.cli_local_session",
+				TargetID: admin.ID,
+				RemoteIP: "127.0.0.1",
+				Detail:   admin.Email,
+			})
+		}
+		return &cliLocalSessionResponse{
+			AccessToken: pair.AccessToken,
+			ExpiresIn:   pair.ExpiresIn,
+			User: cliLocalSessionUser{
+				ID:    admin.ID,
+				Email: admin.Email,
+				Role:  admin.Role,
+			},
+		}, http.StatusOK, nil
+	}
+}
+
+// newCLIWebClaimIssuer builds the loopback control server callback for POST /cli-web-claim.
+// It selects the earliest active administrator (deterministic tie-break by ID), mints a
+// single-use, 30-second, strictly loopback-only web sign-in claim token in MobileQRService,
+// and records an audit event as auth.cli_web_claim_issued.
+func newCLIWebClaimIssuer(
+	userRepo repository.UserRepository,
+	mobileQR *service.MobileQRService,
+	auditLog *audit.Logger,
+) func(context.Context) (*cliWebClaimResponse, int, error) {
+	return func(ctx context.Context) (*cliWebClaimResponse, int, error) {
+		if userRepo == nil || mobileQR == nil {
+			return nil, http.StatusServiceUnavailable, &controlAPIError{
+				Code:    "unavailable",
+				Message: "authentication service unavailable",
+			}
+		}
+		users, err := userRepo.ListAll(ctx)
+		if err != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("list users: %w", err)
+		}
+		admin, ok := selectPrimaryClipboardAdmin(users, "")
+		if !ok {
+			return nil, http.StatusConflict, &controlAPIError{
+				Code:    "setup_required",
+				Message: "no account created yet",
+			}
+		}
+		handoff, err := mobileQR.CreateLocalClaim(admin.ID, service.DefaultLocalClaimTTL)
+		if err != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("create local web claim: %w", err)
+		}
+		if auditLog != nil {
+			_, _ = auditLog.Record(audit.RecordInput{
+				ActorID:  admin.ID,
+				Action:   "auth.cli_web_claim_issued",
+				TargetID: handoff.HandoffID,
+				RemoteIP: "127.0.0.1",
+				Detail:   admin.Email,
+			})
+		}
+		return &cliWebClaimResponse{
+			Token:      handoff.Token,
+			HandoffID:  handoff.HandoffID,
+			ExpiresAt:  handoff.ExpiresAt,
+			TTLSeconds: int(service.DefaultLocalClaimTTL.Seconds()),
+			User: cliLocalSessionUser{
+				ID:    admin.ID,
+				Email: admin.Email,
+				Role:  admin.Role,
+			},
+		}, http.StatusOK, nil
+	}
 }
 

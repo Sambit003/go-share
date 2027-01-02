@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go-share/internal/audit"
@@ -22,19 +24,22 @@ import (
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/presence"
+	"go-share/internal/service"
 )
 
 type eventsHandler struct {
-	broker            *events.Broker
-	tokens            *auth.TokenManager
-	presence          *presence.Registry
-	trustedProxies    []netip.Prefix
-	recordDeviceOwner func(deviceID, userID string)
-	logger            *slog.Logger
+	broker           *events.Broker
+	tokens           *auth.TokenManager
+	authSvc          *service.AuthService
+	presence         *presence.Registry
+	trustedProxies   []netip.Prefix
+	claimDeviceOwner func(deviceID, userID string) bool
+	logger           *slog.Logger
 }
 
 // stream serves GET /api/v1/events as a pure-stdlib Server-Sent Events (SSE) stream.
-// Accepts standard Authorization: Bearer <jwt> or ?access_token=<jwt> for browser EventSource compatibility.
+// Accepts Authorization: Bearer <jwt>, HttpOnly SameSite=Strict goshare_access cookie
+// (for zero-URL-JWT browser EventSource), or ?access_token=<jwt> for legacy compatibility.
 func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 	if h.broker == nil || h.tokens == nil {
 		writeError(w, r, http.StatusNotImplemented, "events_unavailable", "real-time event stream is not configured", "")
@@ -49,6 +54,11 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if rawToken == "" {
+		if cookieTok, ok := readAccessCookie(r); ok {
+			rawToken = cookieTok
+		}
+	}
+	if rawToken == "" {
 		rawToken = strings.TrimSpace(r.URL.Query().Get("access_token"))
 	}
 	if rawToken == "" {
@@ -60,9 +70,20 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusUnauthorized, "unauthorized", "invalid or expired access token", "")
 		return
 	}
-	if claims.DeviceID != "" && h.tokens.IsDeviceRevoked(claims.DeviceID) {
+	if claims.DeviceID != "" && (h.tokens.IsDeviceRevoked(claims.DeviceID) || h.tokens.IsUserDeviceRevoked(claims.Subject, claims.DeviceID)) {
 		writeError(w, r, http.StatusUnauthorized, "unauthorized", "device session has been revoked", "")
 		return
+	}
+	subRole := domain.NormalizeRole(claims.Role)
+	if h.authSvc != nil {
+		if liveUser, uErr := h.authSvc.ResolveLiveUser(r.Context(), claims.Subject, claims.Email); uErr != nil {
+			if errors.Is(uErr, domain.ErrNotFound) {
+				writeError(w, r, http.StatusUnauthorized, "unauthorized", "account is no longer active", "")
+				return
+			}
+		} else if liveUser != nil {
+			subRole = domain.NormalizeRole(liveUser.Role)
+		}
 	}
 
 	flusher, ok := w.(http.Flusher)
@@ -70,6 +91,39 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusInternalServerError, "streaming_unsupported", "streaming not supported by response writer", "")
 		return
 	}
+
+	q := r.URL.Query()
+	// F-03: Signed JWT claims.DeviceID (mobile QR session) is ALWAYS authoritative;
+	// never allow ?device_id= query overrides to hide from revocation or hijack another user's device!
+	deviceID := strings.TrimSpace(claims.DeviceID)
+	fromSignedClaim := deviceID != ""
+	if !fromSignedClaim {
+		deviceID = sanitizeClientDeviceID(q.Get("device_id"))
+		if deviceID != "" && h.claimDeviceOwner != nil && !h.claimDeviceOwner(deviceID, claims.Subject) {
+			deviceID = ""
+		}
+	}
+	if deviceID == "" {
+		if genID, idErr := domain.NewUUID(); idErr == nil {
+			deviceID = genID
+		}
+	}
+	if h.claimDeviceOwner != nil {
+		h.claimDeviceOwner(deviceID, claims.Subject)
+	}
+
+	// F-09: Enforce per-user and global concurrent SSE subscriber caps BEFORE writing 200 OK headers.
+	ch, cancel, subErr := h.broker.TrySubscribeDevice(claims.Subject, deviceID)
+	if subErr != nil {
+		if errors.Is(subErr, events.ErrSubscriberLimitReached) {
+			writeError(w, r, http.StatusTooManyRequests, "sse_limit_reached", "too many concurrent event streams", "")
+			return
+		}
+		writeError(w, r, http.StatusServiceUnavailable, "events_unavailable", "real-time event stream unavailable", "")
+		return
+	}
+	defer cancel()
+
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
 
@@ -82,36 +136,32 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 	streamCtx, streamCancel := context.WithCancel(r.Context())
 	defer streamCancel()
 
-	q := r.URL.Query()
-	deviceID := strings.TrimSpace(q.Get("device_id"))
-	if deviceID == "" {
-		deviceID = strings.TrimSpace(claims.DeviceID)
-	}
-	deviceName := strings.TrimSpace(q.Get("device_name"))
-	platform := strings.TrimSpace(q.Get("platform"))
-	if deviceName == "" || platform == "" {
-		parsedName, parsedPlatform := presence.ParseDeviceLabel(r.UserAgent())
-		if deviceName == "" {
-			deviceName = parsedName
-		}
-		if platform == "" {
-			platform = parsedPlatform
-		}
-	}
+	deviceName, deviceModel, platform := resolveRequestDeviceIdentity(
+		r,
+		q.Get("device_name"),
+		q.Get("device_model"),
+		q.Get("platform"),
+	)
 
 	effectiveDeviceID := deviceID
 	if h.presence != nil {
 		clientIP := lan.ClientIPString(r, h.trustedProxies)
-		connID, dev, _ := h.presence.Connect(claims.Subject, deviceID, deviceName, platform, clientIP, r.UserAgent(), streamCancel)
+		connID, dev, _ := h.presence.ConnectWithInput(presence.ConnectInput{
+			UserID:      claims.Subject,
+			DeviceID:    deviceID,
+			DeviceName:  deviceName,
+			DeviceModel: deviceModel,
+			Platform:    platform,
+			IP:          clientIP,
+			UserAgent:   r.UserAgent(),
+			CancelFn:    streamCancel,
+		})
 		effectiveDeviceID = dev.DeviceID
-		if h.recordDeviceOwner != nil {
-			h.recordDeviceOwner(dev.DeviceID, claims.Subject)
+		if h.claimDeviceOwner != nil {
+			h.claimDeviceOwner(dev.DeviceID, claims.Subject)
 		}
 		defer h.presence.Disconnect(claims.Subject, dev.DeviceID, connID)
 	}
-
-	ch, cancel := h.broker.SubscribeDevice(claims.Subject, effectiveDeviceID)
-	defer cancel()
 
 	// Emit initial handshake event immediately so clients know stream is live.
 	_, _ = fmt.Fprintf(w, "event: connected\ndata: {\"user_id\":%q,\"device_id\":%q}\n\n", claims.Subject, effectiveDeviceID)
@@ -131,6 +181,18 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
+			if strings.HasPrefix(ev.Type, "update.") {
+				if h.authSvc != nil {
+					if liveUser, uErr := h.authSvc.ResolveLiveUser(streamCtx, claims.Subject, claims.Email); uErr == nil && liveUser != nil {
+						subRole = domain.NormalizeRole(liveUser.Role)
+					} else if errors.Is(uErr, domain.ErrNotFound) {
+						subRole = domain.RoleMember
+					}
+				}
+				if subRole != domain.RoleAdmin {
+					continue
+				}
+			}
 			payload, err := json.Marshal(ev)
 			if err != nil {
 				continue
@@ -145,6 +207,7 @@ type clipboardHandler struct {
 	store          *clipboard.Store
 	shortcutTokens *clipboard.ShortcutTokenStore
 	tokens         *auth.TokenManager
+	authSvc        *service.AuthService
 	bridge         *clipbridge.Bridge
 	broker         *events.Broker
 	pairing        *mesh.PairingService
@@ -182,7 +245,12 @@ func (h *clipboardHandler) selfNodeName() string {
 }
 
 func (h *clipboardHandler) resolveOriginDeviceName(r *http.Request, explicit string) string {
-	if clean := strings.TrimSpace(explicit); clean != "" {
+	if clean := sanitizeDeviceLabel(explicit); clean != "" {
+		if presence.IsGenericDeviceName(clean) && r != nil {
+			if resolved, model, _ := resolveRequestDeviceIdentity(r, clean, "", ""); model != "" && resolved != "" {
+				return resolved
+			}
+		}
 		return clean
 	}
 	if r != nil {
@@ -191,26 +259,36 @@ func (h *clipboardHandler) resolveOriginDeviceName(r *http.Request, explicit str
 				return dev.DeviceName
 			}
 		}
-		if parsed, _ := presence.ParseDeviceLabel(r.UserAgent()); parsed != "" && parsed != "Unknown Device" {
-			return parsed
+		if resolved, _, _ := resolveRequestDeviceIdentity(r, "", "", ""); resolved != "" && resolved != "Unknown Device" {
+			return resolved
 		}
 	}
 	return h.selfNodeName()
 }
+
+const (
+	eventTypeClipboardBridgeUpdated = "clipboard.bridge_updated"
+	maxGossipConcurrency            = 8
+)
 
 func (h *clipboardHandler) attachBridge(b *clipbridge.Bridge) {
 	if b == nil {
 		return
 	}
 	h.bridge = b
+	b.SetOnStatusChange(func(st clipbridge.Status) {
+		if st.OwnerID != "" {
+			h.publishBridgeStatus(st.OwnerID, st)
+		}
+	})
 	b.SetOnLocal(func(_ context.Context, p clipbridge.Payload) error {
 		ownerID := b.OwnerID()
 		if ownerID == "" || h.store == nil {
-			return nil
+			return clipbridge.ErrUnbound
 		}
 		originID := h.selfNodeID()
 		originDev := h.selfNodeName()
-		snip, deduped, err := h.store.SetItem(ownerID, clipboard.SetInput{
+		snip, _, err := h.store.SetItem(ownerID, clipboard.SetInput{
 			Kind:             p.Kind,
 			MimeType:         p.MimeType,
 			Text:             p.Text,
@@ -221,28 +299,27 @@ func (h *clipboardHandler) attachBridge(b *clipbridge.Bridge) {
 		if err != nil || snip == nil {
 			return err
 		}
-		h.publishUpdate(ownerID, snip)
-		if !deduped {
-			syncPayload := clipboardSyncPayload{
-				Action:           "set",
-				OwnerID:          ownerID,
-				ItemID:           snip.ID,
-				Kind:             snip.Kind,
-				MimeType:         snip.MimeType,
-				Text:             p.Text,
-				SHA256:           snip.SHA256,
-				Sensitive:        snip.Sensitive,
-				TTLSeconds:       int64(time.Until(snip.ExpiresAt).Seconds()),
-				Seq:              snip.Seq,
-				UpdatedAtMs:      snip.UpdatedAtMs,
-				OriginNodeID:     originID,
-				OriginDeviceName: originDev,
-			}
-			if p.Kind == clipboard.KindImage && len(p.Data) > 0 {
-				syncPayload.ImageB64 = base64.StdEncoding.EncodeToString(p.Data)
-			}
-			go h.gossipToPeers(syncPayload, "")
+		h.publishUpdateWithSource(ownerID, snip, "bridge")
+		// Gossip both brand-new items and promoted history re-copies so A -> B -> A stays synced across peers.
+		syncPayload := clipboardSyncPayload{
+			Action:           "set",
+			OwnerID:          ownerID,
+			ItemID:           snip.ID,
+			Kind:             snip.Kind,
+			MimeType:         snip.MimeType,
+			Text:             p.Text,
+			SHA256:           snip.SHA256,
+			Sensitive:        snip.Sensitive,
+			TTLSeconds:       int64(time.Until(snip.ExpiresAt).Seconds()),
+			Seq:              snip.Seq,
+			UpdatedAtMs:      snip.UpdatedAtMs,
+			OriginNodeID:     originID,
+			OriginDeviceName: originDev,
 		}
+		if p.Kind == clipboard.KindImage && len(p.Data) > 0 {
+			syncPayload.ImageB64 = base64.StdEncoding.EncodeToString(p.Data)
+		}
+		go h.gossipToPeers(syncPayload, "")
 		return nil
 	})
 }
@@ -255,23 +332,43 @@ func (h *clipboardHandler) selfNodeID() string {
 }
 
 func (h *clipboardHandler) publishUpdate(ownerID string, snip *clipboard.Snippet) {
+	h.publishUpdateWithSource(ownerID, snip, "api")
+}
+
+func (h *clipboardHandler) publishUpdateWithSource(ownerID string, snip *clipboard.Snippet, source string) {
 	if h.broker == nil || snip == nil {
 		return
+	}
+	data := map[string]any{
+		"id":                 snip.ID,
+		"kind":               snip.Kind,
+		"category":           snip.Category,
+		"sensitive":          snip.Sensitive,
+		"size":               snip.Size,
+		"sha256":             snip.SHA256,
+		"origin_node_id":     snip.OriginNodeID,
+		"origin_device_name": snip.OriginDeviceName,
+		"expires_at":         snip.ExpiresAt,
+	}
+	if source != "" {
+		data["source"] = source
 	}
 	h.broker.Publish(events.Event{
 		Type:   events.TypeClipboardUpdated,
 		UserID: ownerID,
-		Data: map[string]any{
-			"id":                 snip.ID,
-			"kind":               snip.Kind,
-			"category":           snip.Category,
-			"sensitive":          snip.Sensitive,
-			"size":               snip.Size,
-			"sha256":             snip.SHA256,
-			"origin_node_id":     snip.OriginNodeID,
-			"origin_device_name": snip.OriginDeviceName,
-			"expires_at":         snip.ExpiresAt,
-		},
+		Data:   data,
+	})
+}
+
+func (h *clipboardHandler) publishBridgeStatus(ownerID string, st clipbridge.Status) {
+	if h.broker == nil || ownerID == "" {
+		return
+	}
+	st.OwnerID = ""
+	h.broker.Publish(events.Event{
+		Type:   eventTypeClipboardBridgeUpdated,
+		UserID: ownerID,
+		Data:   st,
 	})
 }
 
@@ -320,12 +417,13 @@ func (h *clipboardHandler) set(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, r, h.logger, err)
 		return
 	}
-	h.publishUpdate(ownerID, snip)
+	h.publishUpdateWithSource(ownerID, snip, "api")
 	h.applyToLocalBridge(ownerID, clipbridge.Payload{
 		Kind:     clipboard.KindText,
 		MimeType: snip.MimeType,
 		Text:     in.Text,
 		SHA256:   snip.SHA256,
+		Origin:   originDev,
 	})
 
 	shouldGossip := in.Gossip == nil || *in.Gossip
@@ -429,12 +527,13 @@ func (h *clipboardHandler) setImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.publishUpdate(ownerID, snip)
+	h.publishUpdateWithSource(ownerID, snip, "api")
 	h.applyToLocalBridge(ownerID, clipbridge.Payload{
 		Kind:     clipboard.KindImage,
 		MimeType: snip.MimeType,
 		Data:     append([]byte(nil), data...),
 		SHA256:   snip.SHA256,
+		Origin:   originDev,
 	})
 
 	if gossip {
@@ -591,22 +690,28 @@ func (h *clipboardHandler) delete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func maskBridgeStatusForCaller(st clipbridge.Status, callerID string) clipbridge.Status {
+	// Do not leak another user's owner_id; show bound status relative to caller.
+	if st.OwnerID != "" && st.OwnerID != callerID {
+		st.OwnerID = ""
+		st.Bound = false
+		st.Paused = true
+		st.Enabled = false
+	}
+	return st
+}
+
 func (h *clipboardHandler) bridgeStatus(w http.ResponseWriter, r *http.Request) {
 	if UserRoleFromContext(r.Context()) != domain.RoleAdmin {
-		writeJSON(w, http.StatusOK, clipbridge.Status{Available: false, Running: false, Paused: true})
+		writeJSON(w, http.StatusOK, clipbridge.Status{Available: false, Running: false, Paused: true, Enabled: false, Bound: false})
 		return
 	}
 	if h.bridge == nil {
-		writeJSON(w, http.StatusOK, clipbridge.Status{Available: false, Running: false, Paused: true})
+		writeJSON(w, http.StatusOK, clipbridge.Status{Available: false, Running: false, Paused: true, Enabled: false, Bound: false})
 		return
 	}
-	st := h.bridge.Status()
 	ownerID := UserIDFromContext(r.Context())
-	// Do not leak another user's owner_id; show bound status relative to caller.
-	if st.OwnerID != "" && st.OwnerID != ownerID {
-		st.OwnerID = ""
-		st.Paused = true
-	}
+	st := maskBridgeStatusForCaller(h.bridge.Status(), ownerID)
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -627,21 +732,38 @@ func (h *clipboardHandler) toggleBridge(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	ownerID := UserIDFromContext(r.Context())
+	prevOwner := h.bridge.OwnerID()
+	prevPaused := h.bridge.Status().Paused
 	if in.Enabled {
 		h.bridge.SetOwner(ownerID)
 		h.bridge.SetPaused(false)
+		if err := h.bridge.PersistPref(true, ownerID); err != nil && h.logger != nil {
+			h.logger.Warn("failed to persist clipboard sync preference", "error", err)
+		}
 	} else {
-		if h.bridge.OwnerID() == ownerID || h.bridge.OwnerID() == "" {
+		if prevOwner == ownerID || prevOwner == "" {
 			h.bridge.SetPaused(true)
+			if err := h.bridge.PersistPref(false, ownerID); err != nil && h.logger != nil {
+				h.logger.Warn("failed to persist clipboard sync preference", "error", err)
+			}
 		}
 	}
-	writeJSON(w, http.StatusOK, h.bridge.Status())
+	rawSt := h.bridge.Status()
+	st := maskBridgeStatusForCaller(rawSt, ownerID)
+	// Ensure WebUI receives a real-time bridge_updated event even when neither SetOwner nor SetPaused fired one.
+	if rawSt.Paused == prevPaused && rawSt.OwnerID == prevOwner {
+		h.publishBridgeStatus(ownerID, st)
+	}
+	if prevOwner != "" && prevOwner != rawSt.OwnerID {
+		h.publishBridgeStatus(prevOwner, maskBridgeStatusForCaller(rawSt, prevOwner))
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 // requireClipboardAuth accepts either a normal access JWT OR a scoped revocable "gsc_..." shortcut token
 // (via X-Clipboard-Token or Authorization: Bearer gsc_...) ONLY on clipboard data endpoints.
 func (h *clipboardHandler) requireClipboardAuth(next http.Handler) http.Handler {
-	standardAuth := AuthMiddleware(h.tokens)(next)
+	standardAuth := AuthMiddlewareWithUsers(h.tokens, h.authSvc)(next)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rawShortcut := strings.TrimSpace(r.Header.Get("X-Clipboard-Token"))
 		if rawShortcut == "" {
@@ -818,7 +940,7 @@ func (h *clipboardHandler) syncFromPeer(w http.ResponseWriter, r *http.Request) 
 			in.Data = raw
 		}
 
-		snip, ignored, err := h.store.SetItem(payload.OwnerID, in)
+		snip, _, err := h.store.SetItem(payload.OwnerID, in)
 		if err != nil {
 			writeDomainError(w, r, h.logger, err)
 			return
@@ -827,16 +949,21 @@ func (h *clipboardHandler) syncFromPeer(w http.ResponseWriter, r *http.Request) 
 			writeJSON(w, http.StatusOK, map[string]any{"status": "ignored_stale"})
 			return
 		}
-		h.publishUpdate(payload.OwnerID, snip)
-		if !ignored {
-			h.applyToLocalBridge(payload.OwnerID, clipbridge.Payload{
-				Kind:     snip.Kind,
-				MimeType: snip.MimeType,
-				Text:     payload.Text,
-				Data:     in.Data,
-				SHA256:   snip.SHA256,
-			})
+		h.publishUpdateWithSource(payload.OwnerID, snip, "peer")
+		// Apply both new items and promoted history re-copies to the local OS clipboard
+		// (wipe-tombstone stale drops already returned snip == nil above).
+		peerOrigin := strings.TrimSpace(payload.OriginDeviceName)
+		if peerOrigin == "" {
+			peerOrigin = strings.TrimSpace(payload.OriginNodeID)
 		}
+		h.applyToLocalBridge(payload.OwnerID, clipbridge.Payload{
+			Kind:     snip.Kind,
+			MimeType: snip.MimeType,
+			Text:     payload.Text,
+			Data:     in.Data,
+			SHA256:   snip.SHA256,
+			Origin:   peerOrigin,
+		})
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "id": snip.ID})
 		return
 
@@ -849,25 +976,47 @@ func (h *clipboardHandler) gossipToPeers(payload clipboardSyncPayload, targetNod
 	if h.pairing == nil || h.pairing.Peers() == nil || h.pairing.Signer() == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	peers, err := h.pairing.Peers().List(ctx)
+	listCtx, listCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	peers, err := h.pairing.Peers().List(listCtx)
+	listCancel()
 	if err != nil || len(peers) == 0 {
+		return
+	}
+	targets := make([]domain.TrustedPeer, 0, len(peers))
+	for _, peer := range peers {
+		if targetNodeID != "" && peer.NodeID != targetNodeID {
+			continue
+		}
+		targets = append(targets, peer)
+	}
+	if len(targets) == 0 {
 		return
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return
 	}
-	for _, peer := range peers {
-		if targetNodeID != "" && peer.NodeID != targetNodeID {
-			continue
-		}
-		resp, err := mesh.DoSignedPeerJSON(ctx, h.pairing.Signer(), peer, http.MethodPost, "/api/v1/mesh/sync/clipboard", body, h.pairing.Now())
-		if err != nil {
-			continue
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
+	perPeerTimeout := 5 * time.Second
+	if payload.Kind == clipboard.KindImage {
+		perPeerTimeout = 15 * time.Second
 	}
+	sem := make(chan struct{}, maxGossipConcurrency)
+	var wg sync.WaitGroup
+	for _, peer := range targets {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(p domain.TrustedPeer) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			pCtx, cancel := context.WithTimeout(context.Background(), perPeerTimeout)
+			defer cancel()
+			resp, err := mesh.DoSignedPeerJSON(pCtx, h.pairing.Signer(), p, http.MethodPost, "/api/v1/mesh/sync/clipboard", body, h.pairing.Now())
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}(peer)
+	}
+	wg.Wait()
 }

@@ -3,10 +3,14 @@ package mesh
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -165,11 +169,24 @@ func TestFilterRemotePeerURLsAndDialOrder(t *testing.T) {
 		t.Fatalf("orderedDialURLs = %v, want %v", gotDial, wantDial)
 	}
 
-	// Loopback-only URLs (e.g. local tests) must be preserved.
-	loopOnly := []string{"http://127.0.0.1:45678"}
-	if got := filterRemotePeerURLs(loopOnly); !reflect.DeepEqual(got, loopOnly) {
-		t.Fatalf("loopback-only URLs should be preserved, got %v", got)
+	// Loopback-only URLs MUST be dropped unconditionally by default (FINDING-04).
+	loopOnly := []string{"http://127.0.0.1:45678", "http://localhost:8080", "http://[::1]:8443"}
+	if got := filterRemotePeerURLs(loopOnly); len(got) != 0 {
+		t.Fatalf("loopback-only URLs must be rejected by default, got %v", got)
 	}
+	for _, lu := range loopOnly {
+		if IsSafePeerBaseURL(lu) {
+			t.Fatalf("expected IsSafePeerBaseURL(%q) == false by default", lu)
+		}
+	}
+
+	// Explicit test hook SetAllowLoopbackPeersForTest allows in-process httptest loopback peers when opted in.
+	restore := SetAllowLoopbackPeersForTest(true)
+	if got := filterRemotePeerURLs([]string{"http://127.0.0.1:45678"}); !reflect.DeepEqual(got, []string{"http://127.0.0.1:45678"}) {
+		restore()
+		t.Fatalf("SetAllowLoopbackPeersForTest(true) should allow loopback test URL, got %v", got)
+	}
+	restore()
 
 	// Cloud metadata (169.254.169.254), link-local IPv6, unspecified, multicast, userinfo, and non-root paths must be rejected.
 	unsafe := []string{
@@ -222,6 +239,7 @@ func TestPeerRegistryHTTPProbeMarksPairedPeerOnlineWhenMDNSBlocked(t *testing.T)
 	defer remoteSrv.Close()
 
 	reg := NewPeerRegistry(self, nil)
+	reg.SetAllowLoopbackForTest(true)
 	now := time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC)
 	reg.SetClock(func() time.Time { return now })
 	reg.SetProbeTimeout(time.Second)
@@ -463,4 +481,218 @@ func TestPeerRegistryScanNowAndConcurrentHooksRace(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestPeerRegistryRenamePersistenceProbeImmunityResetAndSymlink(t *testing.T) {
+	ctx := context.Background()
+	signer, err := crypto.GenerateMLDSASigner(crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("GenerateMLDSASigner: %v", err)
+	}
+	self := BuildLocalNodeInfo(signer, "Linux-Desktop", "goshare-linux", []string{"http://192.168.0.105:8080"}, false)
+
+	remoteNodeID := "aa11bb22cc33dd44"
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/mesh/self" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(NodeInfo{
+			NodeID:   remoteNodeID,
+			Name:     "SAMBIT_AVB_S14O",
+			Hostname: "goshare-sambit-avb-s14o.local",
+			OS:       "windows",
+			Arch:     "amd64",
+			Version:  "v0.5.0",
+			URLs:     []string{"http://goshare-sambit-avb-s14o.local:8080"},
+			Online:   true,
+		})
+	}))
+	defer remoteSrv.Close()
+
+	storeDir := t.TempDir()
+	nickPath := filepath.Join(storeDir, "peer-names.json")
+
+	reg := NewPeerRegistry(self, nil)
+	reg.SetAllowLoopbackForTest(true)
+	if err := reg.SetNicknameStorePath(nickPath); err != nil {
+		t.Fatalf("SetNicknameStorePath: %v", err)
+	}
+
+	trustedPeer := domain.TrustedPeer{
+		NodeID:   remoteNodeID,
+		Name:     "SAMBIT_AVB_S14O",
+		Hostname: "goshare-sambit-avb-s14o.local",
+		OS:       "windows",
+		Arch:     "amd64",
+		BaseURLs: []string{remoteSrv.URL},
+		PairedAt: time.Now().UTC().Add(-time.Hour),
+	}
+	var (
+		tpMu         sync.Mutex
+		storedPeer   = trustedPeer
+		updatedHooks []NodeInfo
+	)
+	reg.LoadTrustedPeers([]domain.TrustedPeer{storedPeer})
+	reg.SetTrustedPeerLister(func(context.Context) ([]domain.TrustedPeer, error) {
+		tpMu.Lock()
+		defer tpMu.Unlock()
+		return []domain.TrustedPeer{storedPeer.Clone()}, nil
+	})
+	reg.SetTrustedPeerUpserter(func(_ context.Context, p *domain.TrustedPeer) error {
+		tpMu.Lock()
+		storedPeer = p.Clone()
+		tpMu.Unlock()
+		return nil
+	})
+	reg.SetOnPeerUpdated(func(n NodeInfo) {
+		tpMu.Lock()
+		updatedHooks = append(updatedHooks, n)
+		tpMu.Unlock()
+	})
+
+	// 1. Unknown peer returns domain.ErrNotFound.
+	if _, err := reg.RenamePeer(ctx, "nonexistent-peer", "Ghost", false); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("RenamePeer unknown peer err = %v, want domain.ErrNotFound", err)
+	}
+
+	// 2. Rename peer with whitespace/control chars -> sanitized, persisted, TrustedPeer updated, hook fired.
+	renamed, err := reg.RenamePeer(ctx, strings.ToUpper(remoteNodeID), "  Living\x00\r\n   Room   PC  ", false)
+	if err != nil {
+		t.Fatalf("RenamePeer: %v", err)
+	}
+	if renamed.Name != "Living Room PC" || renamed.CustomName != "Living Room PC" {
+		t.Fatalf("unexpected renamed NodeInfo: %+v", renamed)
+	}
+	tpMu.Lock()
+	gotStoredName := storedPeer.Name
+	hookCount := len(updatedHooks)
+	tpMu.Unlock()
+	if gotStoredName != "Living Room PC" {
+		t.Fatalf("expected TrustedPeerUpserter to persist Name='Living Room PC', got %q", gotStoredName)
+	}
+	if hookCount != 1 {
+		t.Fatalf("expected 1 onPeerUpdated hook after rename, got %d", hookCount)
+	}
+
+	if runtime.GOOS != "windows" {
+		fi, err := os.Lstat(nickPath)
+		if err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 permissions on peer-names.json, got err=%v mode=%v", err, fi.Mode())
+		}
+	}
+
+	// 3. Background mDNS discovery AND HTTP probe MUST NOT overwrite custom nickname!
+	reg.UpsertDiscovered(NodeInfo{
+		NodeID:   remoteNodeID,
+		Name:     "SAMBIT_AVB_S14O",
+		Hostname: "goshare-sambit-avb-s14o.local",
+		URLs:     []string{remoteSrv.URL},
+	})
+	reg.SetBrowseFunc(func(context.Context, string, time.Duration) ([]mdns.DiscoveredPeer, error) {
+		return nil, nil
+	})
+	if err := reg.ScanOnce(ctx, 100*time.Millisecond, 30*time.Second); err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+	peers := reg.ListPeers()
+	if len(peers) != 1 || peers[0].Name != "Living Room PC" || peers[0].CustomName != "Living Room PC" || !peers[0].Online {
+		t.Fatalf("mDNS/HTTP probe overwrote custom nickname: %+v", peers)
+	}
+
+	// 4. Full restart: new PeerRegistry loads peer-names.json + LoadTrustedPeers + HTTP probe -> still "Living Room PC".
+	reg2 := NewPeerRegistry(self, nil)
+	reg2.SetAllowLoopbackForTest(true)
+	if err := reg2.SetNicknameStorePath(nickPath); err != nil {
+		t.Fatalf("reg2 SetNicknameStorePath: %v", err)
+	}
+	reg2.LoadTrustedPeers([]domain.TrustedPeer{trustedPeer}) // original unmodified Name in DB
+	reg2.SetTrustedPeerLister(func(context.Context) ([]domain.TrustedPeer, error) {
+		return []domain.TrustedPeer{trustedPeer}, nil
+	})
+	reg2.SetBrowseFunc(func(context.Context, string, time.Duration) ([]mdns.DiscoveredPeer, error) {
+		return nil, nil
+	})
+	if err := reg2.ScanOnce(ctx, 100*time.Millisecond, 30*time.Second); err != nil {
+		t.Fatalf("reg2 ScanOnce: %v", err)
+	}
+	peers2 := reg2.ListPeers()
+	if len(peers2) != 1 || peers2[0].Name != "Living Room PC" || peers2[0].CustomName != "Living Room PC" {
+		t.Fatalf("custom nickname did not survive restart + probe: %+v", peers2)
+	}
+
+	// 5. reset: true clears CustomName, removes from peer-names.json, and restores advertised name "SAMBIT_AVB_S14O".
+	resetInfo, err := reg2.RenamePeer(ctx, remoteNodeID, "", true)
+	if err != nil {
+		t.Fatalf("RenamePeer reset: %v", err)
+	}
+	if resetInfo.Name != "SAMBIT_AVB_S14O" || resetInfo.CustomName != "" {
+		t.Fatalf("expected reset to restore SAMBIT_AVB_S14O and clear CustomName, got %+v", resetInfo)
+	}
+	rawJSON, err := os.ReadFile(nickPath)
+	if err != nil {
+		t.Fatalf("ReadFile peer-names.json: %v", err)
+	}
+	var diskMap map[string]string
+	if err := json.Unmarshal(rawJSON, &diskMap); err != nil {
+		t.Fatalf("Unmarshal peer-names.json: %v", err)
+	}
+	if len(diskMap) != 0 {
+		t.Fatalf("expected empty peer-names.json after reset, got %+v", diskMap)
+	}
+
+	// 6. Unpairing (SetPaired false) also cleans up custom nickname from memory and disk.
+	if _, err := reg2.RenamePeer(ctx, remoteNodeID, "Temp Alias", false); err != nil {
+		t.Fatalf("RenamePeer before unpair: %v", err)
+	}
+	reg2.SetPaired(remoteNodeID, false)
+	peersAfterUnpair := reg2.ListPeers()
+	if len(peersAfterUnpair) != 1 || peersAfterUnpair[0].CustomName != "" || peersAfterUnpair[0].Name != "SAMBIT_AVB_S14O" {
+		t.Fatalf("expected SetPaired(false) to clear custom nickname, got %+v", peersAfterUnpair)
+	}
+	rawJSON, _ = os.ReadFile(nickPath)
+	diskMap = nil
+	_ = json.Unmarshal(rawJSON, &diskMap)
+	if len(diskMap) != 0 {
+		t.Fatalf("expected peer-names.json cleaned on unpair, got %+v", diskMap)
+	}
+
+	// 7. Symlink refusal on both load and save, and >64 KiB read cap refusal.
+	if runtime.GOOS != "windows" {
+		canary := filepath.Join(storeDir, "canary.json")
+		if err := os.WriteFile(canary, []byte(`{"aa11bb22cc33dd44":"Hijacked"}`), 0o600); err != nil {
+			t.Fatalf("write canary: %v", err)
+		}
+		symPath := filepath.Join(storeDir, "symlink-peer-names.json")
+		if err := os.Symlink(canary, symPath); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		regSym := NewPeerRegistry(self, nil)
+		if err := regSym.SetNicknameStorePath(symPath); err == nil {
+			t.Fatal("expected SetNicknameStorePath to refuse symlink")
+		}
+
+		// Replace existing nickPath with symlink after init -> RenamePeer must refuse to overwrite canary.
+		_ = os.Remove(nickPath)
+		if err := os.Symlink(canary, nickPath); err != nil {
+			t.Fatalf("Symlink replace: %v", err)
+		}
+		if _, err := reg2.RenamePeer(ctx, remoteNodeID, "Should Fail", false); err == nil {
+			t.Fatal("expected RenamePeer to refuse writing through symlink")
+		}
+		gotCanary, _ := os.ReadFile(canary)
+		if string(gotCanary) != `{"aa11bb22cc33dd44":"Hijacked"}` {
+			t.Fatalf("canary file was modified through symlink: %q", string(gotCanary))
+		}
+	}
+
+	bigPath := filepath.Join(storeDir, "oversized-peer-names.json")
+	if err := os.WriteFile(bigPath, []byte(strings.Repeat(" ", (64<<10)+16)), 0o600); err != nil {
+		t.Fatalf("write oversized: %v", err)
+	}
+	regBig := NewPeerRegistry(self, nil)
+	if err := regBig.SetNicknameStorePath(bigPath); err == nil {
+		t.Fatal("expected SetNicknameStorePath to refuse file > 64 KiB")
+	}
 }

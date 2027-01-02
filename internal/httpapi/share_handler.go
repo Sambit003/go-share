@@ -1,16 +1,28 @@
 package httpapi
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"go-share/internal/domain"
+	"go-share/internal/lan"
 	"go-share/internal/service"
 	"go-share/internal/wan"
+)
+
+const (
+	shareMaxPasswordFailures     = 5
+	sharePasswordLockoutDuration = 5 * time.Minute
+	maxTrackedShareFailEntries   = 4096
 )
 
 type shareHandler struct {
@@ -22,6 +34,10 @@ type shareHandler struct {
 	reachableURLs  func() []string
 	wanMode        string
 	guestFunnel    *wan.GuestFunnelController
+	pwLimiter      *RateLimiter
+
+	failMu  sync.Mutex
+	pwFails map[string]stepUpAttempt
 }
 
 type shareLinkListItem struct {
@@ -62,8 +78,15 @@ func resolveShareScope(wanMode string) string {
 func effectiveShareBaseAndScope(r *http.Request, reachableURLs []string, publicBaseURL string, trustedProxies []netip.Prefix, configuredWANMode string, funnel *wan.GuestFunnelController) (baseURL string, scope string) {
 	mode, funnelURL := effectiveRuntimeWANMode(configuredWANMode, funnel)
 	scope = resolveShareScope(mode)
-	if mode == "guest-funnel" && funnelURL != "" {
-		return funnelURL, scope
+	if mode == "guest-funnel" {
+		if funnelURL != "" {
+			return funnelURL, scope
+		}
+		for _, raw := range reachableURLs {
+			if u, _, ok := parseValidPublicBaseURL(raw); ok {
+				return u, scope
+			}
+		}
 	}
 	return preferredShareBaseURL(r, reachableURLs, publicBaseURL, trustedProxies), scope
 }
@@ -148,6 +171,73 @@ func (h *shareHandler) inspectPublicLink(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, preview)
 }
 
+func shareFailKey(token, clientIP string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:16]) + "|" + clientIP
+}
+
+func (h *shareHandler) isShareLockedOut(key string, now time.Time) bool {
+	h.failMu.Lock()
+	defer h.failMu.Unlock()
+	if h.pwFails == nil {
+		return false
+	}
+	att, ok := h.pwFails[key]
+	return ok && now.Before(att.lockedUntil)
+}
+
+func (h *shareHandler) recordSharePasswordFailure(key string, now time.Time) bool {
+	h.failMu.Lock()
+	defer h.failMu.Unlock()
+	if h.pwFails == nil {
+		h.pwFails = make(map[string]stepUpAttempt)
+	}
+	att := h.pwFails[key]
+	if !att.lastSeen.IsZero() && now.Sub(att.lastSeen) > 15*time.Minute && now.After(att.lockedUntil) {
+		att = stepUpAttempt{}
+	}
+	att.failures++
+	att.lastSeen = now
+	locked := false
+	if att.failures >= shareMaxPasswordFailures {
+		shift := att.tier
+		if shift > 3 {
+			shift = 3
+		}
+		att.lockedUntil = now.Add(sharePasswordLockoutDuration << shift)
+		att.failures = 0
+		att.tier++
+		locked = true
+	}
+	h.pwFails[key] = att
+	if len(h.pwFails) > maxTrackedShareFailEntries {
+		var oldestKey string
+		var oldestSeen time.Time
+		for k, v := range h.pwFails {
+			if now.Sub(v.lastSeen) > 15*time.Minute && now.After(v.lockedUntil) {
+				delete(h.pwFails, k)
+				continue
+			}
+			if oldestKey == "" || v.lastSeen.Before(oldestSeen) {
+				oldestKey = k
+				oldestSeen = v.lastSeen
+			}
+		}
+		if len(h.pwFails) > maxTrackedShareFailEntries && oldestKey != "" {
+			delete(h.pwFails, oldestKey)
+		}
+	}
+	return locked
+}
+
+func (h *shareHandler) clearSharePasswordFailures(key string) {
+	h.failMu.Lock()
+	if h.pwFails != nil {
+		delete(h.pwFails, key)
+	}
+	h.failMu.Unlock()
+}
+
 func (h *shareHandler) downloadPublicLink(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	token := PathParam(r, "token")
@@ -171,6 +261,27 @@ func (h *shareHandler) downloadPublicLink(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	if len(linkPassword) > service.MaxLoginPasswordBytes || len(filePassphrase) > service.MaxLoginPasswordBytes {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "password exceeds maximum allowed length", "password")
+		return
+	}
+
+	clientIP := lan.ClientIPString(r, h.trustedProxies)
+	failKey := shareFailKey(token, clientIP)
+	now := time.Now().UTC()
+	if h.isShareLockedOut(failKey, now) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many incorrect password attempts, please retry shortly", "password")
+		return
+	}
+
+	hasSuppliedSecret := strings.TrimSpace(linkPassword) != "" || strings.TrimSpace(filePassphrase) != ""
+	if hasSuppliedSecret && h.pwLimiter != nil && !h.pwLimiter.Allow(clientIP) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many password attempts, please retry shortly", "")
+		return
+	}
+
 	isPreview := r.URL.Query().Get("preview") == "1" || strings.EqualFold(r.URL.Query().Get("preview"), "true")
 
 	// Pre-inspect active state & remaining downloads (enforces expiry/revocation/remaining>0).
@@ -178,6 +289,15 @@ func (h *shareHandler) downloadPublicLink(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)
 		return
+	}
+
+	// Enforce strict per-IP password rate limit whenever the share link requires a password or passphrase.
+	if !hasSuppliedSecret && (preview.RequiresLinkPassword || preview.RequiresFilePassphrase) && r.Method == http.MethodPost {
+		if h.pwLimiter != nil && !h.pwLimiter.Allow(clientIP) {
+			w.Header().Set("Retry-After", "60")
+			writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many password attempts, please retry shortly", "")
+			return
+		}
 	}
 
 	// Skip decrement ONLY for previewable inline views when no link password gate requires verification
@@ -190,8 +310,18 @@ func (h *shareHandler) downloadPublicLink(w http.ResponseWriter, r *http.Request
 		}
 		res, dErr := h.fileSvc.Download(r.Context(), file.OwnerID, file.ID, filePassphrase)
 		if dErr != nil {
+			if strings.TrimSpace(filePassphrase) != "" && errors.Is(dErr, domain.ErrInvalidPassphrase) {
+				if h.recordSharePasswordFailure(failKey, now) {
+					w.Header().Set("Retry-After", "60")
+					writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many incorrect password attempts, please retry shortly", "passphrase")
+					return
+				}
+			}
 			writeDomainError(w, r, h.logger, dErr)
 			return
+		}
+		if strings.TrimSpace(filePassphrase) != "" {
+			h.clearSharePasswordFailures(failKey)
 		}
 		if preview.RemainingDownloads != nil {
 			w.Header().Set("X-GoShare-Remaining-Downloads", strconv.Itoa(*preview.RemainingDownloads))
@@ -202,8 +332,18 @@ func (h *shareHandler) downloadPublicLink(w http.ResponseWriter, r *http.Request
 
 	res, err := h.svc.DownloadPublicLink(r.Context(), token, linkPassword, filePassphrase)
 	if err != nil {
+		if errors.Is(err, domain.ErrInvalidPassphrase) || ((strings.TrimSpace(linkPassword) != "" || strings.TrimSpace(filePassphrase) != "") && errors.Is(err, domain.ErrPassphraseRequired)) {
+			if h.recordSharePasswordFailure(failKey, now) {
+				w.Header().Set("Retry-After", "60")
+				writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many incorrect password attempts, please retry shortly", "password")
+				return
+			}
+		}
 		writeDomainError(w, r, h.logger, err)
 		return
+	}
+	if preview.RequiresLinkPassword || preview.RequiresFilePassphrase {
+		h.clearSharePasswordFailures(failKey)
 	}
 	if preview != nil && preview.RemainingDownloads != nil {
 		rem := *preview.RemainingDownloads - 1

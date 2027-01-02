@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -28,10 +29,26 @@ const (
 	linuxClipXsel
 )
 
+const linuxBackendReprobeCooldown = 10 * time.Second
+
 var (
-	linuxBackendOnce   sync.Once
-	linuxBackendCached linuxClipBackend
+	linuxBackendMu             sync.Mutex
+	linuxBackendCached         linuxClipBackend
+	linuxBackendWLDataControl  bool
+	linuxBackendProbed         bool
+	linuxBackendLastProbe      time.Time
+	linuxBackendNow            = time.Now
+	linuxDetectBackendOverride func() linuxClipBackend
 )
+
+func resetLinuxBackendCacheForTest() {
+	linuxBackendMu.Lock()
+	linuxBackendCached = linuxClipNone
+	linuxBackendWLDataControl = false
+	linuxBackendProbed = false
+	linuxBackendLastProbe = time.Time{}
+	linuxBackendMu.Unlock()
+}
 
 // selectLinuxClipboardBackend chooses the safest clipboard backend for the active Linux session.
 // On Wayland compositors that lack zwlr_data_control_v1 (such as GNOME Mutter), invoking wl-paste
@@ -63,12 +80,16 @@ func selectLinuxClipboardBackend(waylandDisplay, x11Display string, hasWlPaste, 
 }
 
 func probeWLDataControl() bool {
-	if !hasCmd("wl-paste") {
+	if !linuxHasCmd("wl-paste") {
 		return false
+	}
+	trueBin, err := exec.LookPath("true")
+	if err != nil || trueBin == "" {
+		trueBin = "true"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "wl-paste", "--watch", "/bin/true").CombinedOutput()
+	out, err := exec.CommandContext(ctx, "wl-paste", "--watch", trueBin).CombinedOutput()
 	if err == nil {
 		return true
 	}
@@ -82,26 +103,44 @@ func probeWLDataControl() bool {
 }
 
 func detectLinuxClipboardBackend() linuxClipBackend {
-	linuxBackendOnce.Do(func() {
-		waylandDisplay := strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY"))
-		x11Display := strings.TrimSpace(os.Getenv("DISPLAY"))
-		hasWlPaste := hasCmd("wl-paste")
-		hasXclip := hasCmd("xclip")
-		hasXsel := hasCmd("xsel")
-		wlDataControl := false
-		if waylandDisplay != "" && hasWlPaste {
-			wlDataControl = probeWLDataControl()
-		}
-		linuxBackendCached = selectLinuxClipboardBackend(
-			waylandDisplay,
-			x11Display,
-			hasWlPaste,
-			hasXclip,
-			hasXsel,
-			wlDataControl,
-		)
-	})
-	return linuxBackendCached
+	backend, _ := detectLinuxClipboardBackendWithWatch()
+	return backend
+}
+
+func detectLinuxClipboardBackendWithWatch() (linuxClipBackend, bool) {
+	if linuxDetectBackendOverride != nil {
+		return linuxDetectBackendOverride(), false
+	}
+	linuxBackendMu.Lock()
+	defer linuxBackendMu.Unlock()
+
+	// Once a real backend is detected, cache it; if linuxClipNone was seen, re-probe after cooldown
+	// so installing wl-clipboard/xclip or attaching a display session recovers automatically.
+	if linuxBackendProbed && (linuxBackendCached != linuxClipNone || linuxBackendNow().Sub(linuxBackendLastProbe) < linuxBackendReprobeCooldown) {
+		return linuxBackendCached, linuxBackendWLDataControl
+	}
+
+	waylandDisplay := strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY"))
+	x11Display := strings.TrimSpace(os.Getenv("DISPLAY"))
+	hasWlPaste := linuxHasCmd("wl-paste")
+	hasXclip := linuxHasCmd("xclip")
+	hasXsel := linuxHasCmd("xsel")
+	wlDataControl := false
+	if waylandDisplay != "" && hasWlPaste {
+		wlDataControl = probeWLDataControl()
+	}
+	linuxBackendCached = selectLinuxClipboardBackend(
+		waylandDisplay,
+		x11Display,
+		hasWlPaste,
+		hasXclip,
+		hasXsel,
+		wlDataControl,
+	)
+	linuxBackendWLDataControl = wlDataControl && linuxBackendCached == linuxClipWayland
+	linuxBackendProbed = true
+	linuxBackendLastProbe = linuxBackendNow()
+	return linuxBackendCached, linuxBackendWLDataControl
 }
 
 const (
@@ -361,13 +400,23 @@ func (w *darwinSeqWatcher) Close() error {
 	return nil
 }
 
-// Package-level exec hooks allow deterministic unit tests for darwin clipboard helpers on all OSes.
+// Package-level exec hooks allow deterministic unit tests for darwin & linux clipboard helpers on all OSes.
 var (
 	darwinHasCmd     = hasCmd
 	darwinExecOutput = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		return exec.CommandContext(ctx, name, args...).Output()
 	}
 	darwinExecRun = func(ctx context.Context, stdin io.Reader, name string, args ...string) error {
+		cmd := exec.CommandContext(ctx, name, args...)
+		cmd.Stdin = stdin
+		return cmd.Run()
+	}
+
+	linuxHasCmd     = hasCmd
+	linuxExecOutput = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return exec.CommandContext(ctx, name, args...).Output()
+	}
+	linuxExecRun = func(ctx context.Context, stdin io.Reader, name string, args ...string) error {
 		cmd := exec.CommandContext(ctx, name, args...)
 		cmd.Stdin = stdin
 		return cmd.Run()
@@ -396,7 +445,31 @@ func (a *unixAdapter) Name() string {
 	case linuxClipXsel:
 		return "Linux X11 (xsel)"
 	default:
-		return "Unix clipboard"
+		return "Unix clipboard (unavailable)"
+	}
+}
+
+func (a *unixAdapter) Available() bool {
+	if runtime.GOOS == "darwin" {
+		return darwinHasCmd("osascript") && darwinHasCmd("pbpaste") && darwinHasCmd("pbcopy")
+	}
+	return detectLinuxClipboardBackend() != linuxClipNone
+}
+
+func (a *unixAdapter) SafetyStatus() (passwordSafe bool, warning string, reason string) {
+	if runtime.GOOS == "darwin" {
+		if !darwinHasCmd("osascript") {
+			return false, "osascript unavailable; macOS auto-sync disabled to prevent password-manager leaks", "missing_osascript"
+		}
+		return true, "", ""
+	}
+	switch detectLinuxClipboardBackend() {
+	case linuxClipWayland, linuxClipXclip:
+		return true, "", ""
+	case linuxClipXsel:
+		return false, "xsel cannot inspect password-manager concealed hints; install xclip or wl-clipboard for secret protection", "xsel_limited"
+	default:
+		return false, "", "Install wl-clipboard (Wayland) or xclip (X11) on this host to enable clipboard auto-sync"
 	}
 }
 
@@ -411,6 +484,46 @@ func (a *unixAdapter) SequenceNumber() (uint32, bool) {
 	w := a.darwinSeq
 	a.mu.Unlock()
 	return w.Query()
+}
+
+// Watch provides push-based clipboard change wakeups on Wayland compositors supporting
+// zwlr_data_control_v1 (via `wl-paste --watch <echo> 1`) with zero shell invocation.
+func (a *unixAdapter) Watch(ctx context.Context, onChange func()) error {
+	if runtime.GOOS == "darwin" || onChange == nil {
+		return ErrWatchUnsupported
+	}
+	backend, wlDataControl := detectLinuxClipboardBackendWithWatch()
+	if backend != linuxClipWayland || !wlDataControl {
+		return ErrWatchUnsupported
+	}
+	echoBin, err := exec.LookPath("echo")
+	if err != nil || echoBin == "" {
+		return ErrWatchUnsupported
+	}
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		cmd := exec.CommandContext(ctx, "wl-paste", "--watch", echoBin, "1")
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			return ErrWatchUnsupported
+		}
+		if err := cmd.Start(); err != nil {
+			return ErrWatchUnsupported
+		}
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			onChange()
+		}
+		_ = cmd.Wait()
+		// Back off gently before restarting watch subprocess if Wayland compositor restarted.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
 
 // Close releases any persistent OS helper process (e.g., macOS changeCount probe).
@@ -477,7 +590,8 @@ func classifyDarwinTypes(typesRaw string) darwinPasteboardAction {
 		if strings.Contains(t, "org.nspasteboard.ConcealedType") ||
 			strings.Contains(t, "org.nspasteboard.TransientType") ||
 			strings.Contains(t, "org.nspasteboard.AutoGeneratedType") ||
-			strings.Contains(t, "com.agilebits.onepassword") {
+			strings.Contains(t, "com.agilebits.onepassword") ||
+			strings.Contains(t, "de.petermaurer.TransientPasteboardType") {
 			return darwinActionConcealed
 		}
 		switch t {
@@ -517,40 +631,51 @@ func darwinImageUTI(mimeType string) string {
 }
 
 func readDarwin(ctx context.Context) (*Payload, error) {
-	// Check NSPasteboard concealed/transient markers (1Password, Bitwarden, KeePassXC, Apple Passwords),
-	// ignore Finder file copies (public.file-url), and capture PNG or TIFF (converted via NSBitmapImageRep).
-	if darwinHasCmd("osascript") {
-		if typesRaw, err := darwinExecOutput(ctx, "osascript", "-l", "JavaScript", "-e", darwinListTypesScript); err == nil {
-			switch classifyDarwinTypes(string(typesRaw)) {
-			case darwinActionConcealed:
-				return nil, ErrConcealed
-			case darwinActionIgnore:
-				return nil, ErrEmpty
-			case darwinActionPNG:
-				if b64Out, err := darwinExecOutput(ctx, "osascript", "-l", "JavaScript", "-e", darwinReadPNGScript); err == nil {
-					if data, ok := decodeBase64Image(string(b64Out)); ok {
-						p := &Payload{Kind: clipboard.KindImage, MimeType: "image/png", Data: data}
-						p.ComputeHash()
-						return p, nil
-					}
-				}
-			case darwinActionTIFF:
-				if b64Out, err := darwinExecOutput(ctx, "osascript", "-l", "JavaScript", "-e", darwinReadTIFFAsPNGScript); err == nil {
-					if data, ok := decodeBase64Image(string(b64Out)); ok {
-						p := &Payload{Kind: clipboard.KindImage, MimeType: "image/png", Data: data}
-						p.ComputeHash()
-						return p, nil
-					}
-				}
-			}
+	// FAIL CLOSED: Always inspect NSPasteboard types via osascript/JXA before reading pbpaste
+	// so concealed/transient password-manager secrets (1Password, Bitwarden, KeePassXC, Apple Passwords)
+	// can NEVER leak if osascript is missing or fails.
+	if !darwinHasCmd("osascript") {
+		return nil, errors.New("osascript unavailable; refusing raw pbpaste read to protect password-manager secrets")
+	}
+	typesRaw, err := darwinExecOutput(ctx, "osascript", "-l", "JavaScript", "-e", darwinListTypesScript)
+	if err != nil {
+		return nil, fmt.Errorf("macOS pasteboard type inspection failed (fail-closed): %w", err)
+	}
+
+	switch classifyDarwinTypes(string(typesRaw)) {
+	case darwinActionConcealed:
+		return nil, ErrConcealed
+	case darwinActionIgnore:
+		return nil, ErrEmpty
+	case darwinActionPNG:
+		b64Out, err := darwinExecOutput(ctx, "osascript", "-l", "JavaScript", "-e", darwinReadPNGScript)
+		if err != nil {
+			return nil, fmt.Errorf("macOS PNG clipboard read failed: %w", err)
 		}
+		if data, ok := decodeBase64Image(string(b64Out)); ok {
+			p := &Payload{Kind: clipboard.KindImage, MimeType: "image/png", Data: data}
+			p.ComputeHash()
+			return p, nil
+		}
+		return nil, ErrEmpty
+	case darwinActionTIFF:
+		b64Out, err := darwinExecOutput(ctx, "osascript", "-l", "JavaScript", "-e", darwinReadTIFFAsPNGScript)
+		if err != nil {
+			return nil, fmt.Errorf("macOS TIFF clipboard read failed: %w", err)
+		}
+		if data, ok := decodeBase64Image(string(b64Out)); ok {
+			p := &Payload{Kind: clipboard.KindImage, MimeType: "image/png", Data: data}
+			p.ComputeHash()
+			return p, nil
+		}
+		return nil, ErrEmpty
 	}
 
 	out, err := darwinExecOutput(ctx, "pbpaste")
 	if err != nil {
 		return nil, err
 	}
-	// Preserve exact trailing newlines so code snippets stay intact and cross-OS hashes match without echo loops.
+	// Preserve exact trailing newlines so code snippets stay intact.
 	text := string(out)
 	if text == "" || len(text) > clipboard.MaxSnippetBytes {
 		return nil, ErrEmpty
@@ -589,31 +714,150 @@ func writeDarwin(ctx context.Context, p Payload) error {
 	return darwinExecRun(ctx, strings.NewReader(p.Text), "pbcopy")
 }
 
+type linuxPasteboardAction int
+
+const (
+	linuxActionText linuxPasteboardAction = iota
+	linuxActionCheckPasswordHint
+	linuxActionIgnore
+	linuxActionImage
+)
+
+func classifyLinuxTypes(typesRaw string) (action linuxPasteboardAction, imageMIME string) {
+	var (
+		hasPasswordHint bool
+		hasFileURI      bool
+		hasRTF          bool
+		hasPNG          bool
+		hasJPEG         bool
+		hasWebP         bool
+	)
+	for _, line := range strings.Split(typesRaw, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		lower := strings.ToLower(t)
+		switch {
+		case t == "x-kde-passwordManagerHint" || lower == "x-kde-passwordmanagerhint":
+			hasPasswordHint = true
+		case lower == "text/uri-list" ||
+			lower == "x-special/gnome-copied-files" ||
+			lower == "x-special/kde-cutselection" ||
+			lower == "application/x-kde-cutselection":
+			hasFileURI = true
+		case lower == "text/rtf" || lower == "application/rtf":
+			hasRTF = true
+		case lower == "image/png":
+			hasPNG = true
+		case lower == "image/jpeg":
+			hasJPEG = true
+		case lower == "image/webp":
+			hasWebP = true
+		}
+	}
+	if hasPasswordHint {
+		return linuxActionCheckPasswordHint, ""
+	}
+	if hasFileURI {
+		return linuxActionIgnore, ""
+	}
+	// Prioritize raster images (PNG > JPEG > WebP) even when browsers also advertise
+	// text/plain, UTF8_STRING, STRING, or text/html alongside a copied image.
+	if !hasRTF {
+		if hasPNG {
+			return linuxActionImage, "image/png"
+		}
+		if hasJPEG {
+			return linuxActionImage, "image/jpeg"
+		}
+		if hasWebP {
+			return linuxActionImage, "image/webp"
+		}
+	}
+	return linuxActionText, ""
+}
+
+// sanitizeLinuxImageMIME strictly allowlists raster image MIME types passed to wl-copy / xclip.
+func sanitizeLinuxImageMIME(mimeType string) string {
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	case "image/png":
+		return "image/png"
+	case "image/jpeg":
+		return "image/jpeg"
+	case "image/webp":
+		return "image/webp"
+	default:
+		return "image/png"
+	}
+}
+
+func isLinuxEmptyClipboardErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		stderr := strings.ToLower(string(exitErr.Stderr))
+		// wl-paste prints "Nothing is copied" / "No selection"; xclip prints "Error: target ... not available"
+		// or exits 1 with empty stderr when clipboard has no owner.
+		if strings.Contains(stderr, "nothing is copied") ||
+			strings.Contains(stderr, "no selection") ||
+			strings.Contains(stderr, "target") && strings.Contains(stderr, "not available") ||
+			strings.TrimSpace(stderr) == "" {
+			return true
+		}
+	}
+	return false
+}
+
 func readLinux(ctx context.Context) (*Payload, error) {
 	switch detectLinuxClipboardBackend() {
 	case linuxClipWayland:
-		if typesRaw, err := exec.CommandContext(ctx, "wl-paste", "--list-types").Output(); err == nil {
-			typesStr := string(typesRaw)
-			if strings.Contains(typesStr, "x-kde-passwordManagerHint") {
-				if hint, err := exec.CommandContext(ctx, "wl-paste", "--type", "x-kde-passwordManagerHint").Output(); err == nil &&
-					strings.Contains(strings.ToLower(string(hint)), "secret") {
-					return nil, ErrConcealed
-				}
-			}
-			if strings.Contains(typesStr, "image/png") && !strings.Contains(typesStr, "text/plain") {
-				if img, err := exec.CommandContext(ctx, "wl-paste", "--type", "image/png").Output(); err == nil &&
-					len(img) > 0 && len(img) <= clipboard.MaxImageBytes {
-					if mime, ok := clipboard.DetectImageMIME(img); ok {
-						p := &Payload{Kind: clipboard.KindImage, MimeType: mime, Data: img}
-						p.ComputeHash()
-						return p, nil
-					}
-				}
-			}
-		}
-		out, err := exec.CommandContext(ctx, "wl-paste", "--no-newline").Output()
+		typesRaw, err := linuxExecOutput(ctx, "wl-paste", "--list-types")
 		if err != nil {
+			if isLinuxEmptyClipboardErr(err) {
+				return nil, ErrEmpty
+			}
+			return nil, fmt.Errorf("wayland clipboard list-types failed: %w", err)
+		}
+		action, imgMIME := classifyLinuxTypes(string(typesRaw))
+		if action == linuxActionCheckPasswordHint {
+			hint, hErr := linuxExecOutput(ctx, "wl-paste", "--type", "x-kde-passwordManagerHint")
+			// Fail closed if reading the password-manager hint fails or reports secret.
+			if hErr != nil || strings.Contains(strings.ToLower(string(hint)), "secret") {
+				return nil, ErrConcealed
+			}
+			// Hint was non-secret; re-classify without password-hint line.
+			cleaned := strings.ReplaceAll(string(typesRaw), "x-kde-passwordManagerHint", "")
+			action, imgMIME = classifyLinuxTypes(cleaned)
+		}
+		switch action {
+		case linuxActionIgnore:
 			return nil, ErrEmpty
+		case linuxActionImage:
+			img, imgErr := linuxExecOutput(ctx, "wl-paste", "--type", imgMIME)
+			if imgErr != nil {
+				if isLinuxEmptyClipboardErr(imgErr) {
+					return nil, ErrEmpty
+				}
+				return nil, fmt.Errorf("wayland clipboard image read failed: %w", imgErr)
+			}
+			if len(img) > 0 && len(img) <= clipboard.MaxImageBytes {
+				if mime, ok := clipboard.DetectImageMIME(img); ok {
+					p := &Payload{Kind: clipboard.KindImage, MimeType: mime, Data: img}
+					p.ComputeHash()
+					return p, nil
+				}
+			}
+			return nil, ErrEmpty
+		}
+		out, err := linuxExecOutput(ctx, "wl-paste", "--no-newline")
+		if err != nil {
+			if isLinuxEmptyClipboardErr(err) {
+				return nil, ErrEmpty
+			}
+			return nil, fmt.Errorf("wayland clipboard read failed: %w", err)
 		}
 		text := string(out)
 		if text == "" || len(text) > clipboard.MaxSnippetBytes {
@@ -624,28 +868,48 @@ func readLinux(ctx context.Context) (*Payload, error) {
 		return p, nil
 
 	case linuxClipXclip:
-		if targets, err := exec.CommandContext(ctx, "xclip", "-o", "-selection", "clipboard", "-t", "TARGETS").Output(); err == nil {
-			tStr := string(targets)
-			if strings.Contains(tStr, "x-kde-passwordManagerHint") {
-				if hint, err := exec.CommandContext(ctx, "xclip", "-o", "-selection", "clipboard", "-t", "x-kde-passwordManagerHint").Output(); err == nil &&
-					strings.Contains(strings.ToLower(string(hint)), "secret") {
-					return nil, ErrConcealed
-				}
-			}
-			if strings.Contains(tStr, "image/png") && !strings.Contains(tStr, "UTF8_STRING") && !strings.Contains(tStr, "STRING") {
-				if img, err := exec.CommandContext(ctx, "xclip", "-o", "-selection", "clipboard", "-t", "image/png").Output(); err == nil &&
-					len(img) > 0 && len(img) <= clipboard.MaxImageBytes {
-					if mime, ok := clipboard.DetectImageMIME(img); ok {
-						p := &Payload{Kind: clipboard.KindImage, MimeType: mime, Data: img}
-						p.ComputeHash()
-						return p, nil
-					}
-				}
-			}
-		}
-		out, err := exec.CommandContext(ctx, "xclip", "-o", "-selection", "clipboard").Output()
+		targets, err := linuxExecOutput(ctx, "xclip", "-o", "-selection", "clipboard", "-t", "TARGETS")
 		if err != nil {
+			if isLinuxEmptyClipboardErr(err) {
+				return nil, ErrEmpty
+			}
+			return nil, fmt.Errorf("xclip TARGETS inspection failed: %w", err)
+		}
+		action, imgMIME := classifyLinuxTypes(string(targets))
+		if action == linuxActionCheckPasswordHint {
+			hint, hErr := linuxExecOutput(ctx, "xclip", "-o", "-selection", "clipboard", "-t", "x-kde-passwordManagerHint")
+			if hErr != nil || strings.Contains(strings.ToLower(string(hint)), "secret") {
+				return nil, ErrConcealed
+			}
+			cleaned := strings.ReplaceAll(string(targets), "x-kde-passwordManagerHint", "")
+			action, imgMIME = classifyLinuxTypes(cleaned)
+		}
+		switch action {
+		case linuxActionIgnore:
 			return nil, ErrEmpty
+		case linuxActionImage:
+			img, imgErr := linuxExecOutput(ctx, "xclip", "-o", "-selection", "clipboard", "-t", imgMIME)
+			if imgErr != nil {
+				if isLinuxEmptyClipboardErr(imgErr) {
+					return nil, ErrEmpty
+				}
+				return nil, fmt.Errorf("xclip image read failed: %w", imgErr)
+			}
+			if len(img) > 0 && len(img) <= clipboard.MaxImageBytes {
+				if mime, ok := clipboard.DetectImageMIME(img); ok {
+					p := &Payload{Kind: clipboard.KindImage, MimeType: mime, Data: img}
+					p.ComputeHash()
+					return p, nil
+				}
+			}
+			return nil, ErrEmpty
+		}
+		out, err := linuxExecOutput(ctx, "xclip", "-o", "-selection", "clipboard")
+		if err != nil {
+			if isLinuxEmptyClipboardErr(err) {
+				return nil, ErrEmpty
+			}
+			return nil, fmt.Errorf("xclip read failed: %w", err)
 		}
 		text := string(out)
 		if text == "" || len(text) > clipboard.MaxSnippetBytes {
@@ -656,9 +920,12 @@ func readLinux(ctx context.Context) (*Payload, error) {
 		return p, nil
 
 	case linuxClipXsel:
-		out, err := exec.CommandContext(ctx, "xsel", "-ob").Output()
+		out, err := linuxExecOutput(ctx, "xsel", "-ob")
 		if err != nil {
-			return nil, ErrEmpty
+			if isLinuxEmptyClipboardErr(err) {
+				return nil, ErrEmpty
+			}
+			return nil, fmt.Errorf("xsel read failed: %w", err)
 		}
 		text := string(out)
 		if text == "" || len(text) > clipboard.MaxSnippetBytes {
@@ -676,53 +943,40 @@ func readLinux(ctx context.Context) (*Payload, error) {
 func writeLinux(ctx context.Context, p Payload) error {
 	backend := detectLinuxClipboardBackend()
 	if p.Kind == clipboard.KindImage && len(p.Data) > 0 {
-		if backend == linuxClipWayland && hasCmd("wl-copy") {
-			cmd := exec.CommandContext(ctx, "wl-copy", "--type", p.MimeType)
-			cmd.Stdin = bytes.NewReader(p.Data)
-			return cmd.Run()
+		safeMIME := sanitizeLinuxImageMIME(p.MimeType)
+		if backend == linuxClipWayland && linuxHasCmd("wl-copy") {
+			return linuxExecRun(ctx, bytes.NewReader(p.Data), "wl-copy", "--type", safeMIME)
 		}
-		if hasCmd("xclip") {
-			cmd := exec.CommandContext(ctx, "xclip", "-i", "-selection", "clipboard", "-t", p.MimeType)
-			cmd.Stdin = bytes.NewReader(p.Data)
-			return cmd.Run()
+		if linuxHasCmd("xclip") {
+			return linuxExecRun(ctx, bytes.NewReader(p.Data), "xclip", "-i", "-selection", "clipboard", "-t", safeMIME)
 		}
-		if hasCmd("wl-copy") {
-			cmd := exec.CommandContext(ctx, "wl-copy", "--type", p.MimeType)
-			cmd.Stdin = bytes.NewReader(p.Data)
-			return cmd.Run()
+		if linuxHasCmd("wl-copy") {
+			return linuxExecRun(ctx, bytes.NewReader(p.Data), "wl-copy", "--type", safeMIME)
 		}
 		return errors.New("image clipboard write requires wl-copy or xclip")
 	}
 	switch backend {
 	case linuxClipWayland:
-		if hasCmd("wl-copy") {
-			cmd := exec.CommandContext(ctx, "wl-copy")
-			cmd.Stdin = strings.NewReader(p.Text)
-			return cmd.Run()
+		if linuxHasCmd("wl-copy") {
+			return linuxExecRun(ctx, strings.NewReader(p.Text), "wl-copy")
 		}
 	case linuxClipXclip:
-		cmd := exec.CommandContext(ctx, "xclip", "-i", "-selection", "clipboard")
-		cmd.Stdin = strings.NewReader(p.Text)
-		return cmd.Run()
+		if linuxHasCmd("xclip") {
+			return linuxExecRun(ctx, strings.NewReader(p.Text), "xclip", "-i", "-selection", "clipboard")
+		}
 	case linuxClipXsel:
-		cmd := exec.CommandContext(ctx, "xsel", "-ib")
-		cmd.Stdin = strings.NewReader(p.Text)
-		return cmd.Run()
+		if linuxHasCmd("xsel") {
+			return linuxExecRun(ctx, strings.NewReader(p.Text), "xsel", "-ib")
+		}
 	}
-	if hasCmd("xclip") {
-		cmd := exec.CommandContext(ctx, "xclip", "-i", "-selection", "clipboard")
-		cmd.Stdin = strings.NewReader(p.Text)
-		return cmd.Run()
+	if linuxHasCmd("xclip") {
+		return linuxExecRun(ctx, strings.NewReader(p.Text), "xclip", "-i", "-selection", "clipboard")
 	}
-	if hasCmd("xsel") {
-		cmd := exec.CommandContext(ctx, "xsel", "-ib")
-		cmd.Stdin = strings.NewReader(p.Text)
-		return cmd.Run()
+	if linuxHasCmd("xsel") {
+		return linuxExecRun(ctx, strings.NewReader(p.Text), "xsel", "-ib")
 	}
-	if hasCmd("wl-copy") {
-		cmd := exec.CommandContext(ctx, "wl-copy")
-		cmd.Stdin = strings.NewReader(p.Text)
-		return cmd.Run()
+	if linuxHasCmd("wl-copy") {
+		return linuxExecRun(ctx, strings.NewReader(p.Text), "wl-copy")
 	}
 	return errors.New("no clipboard utility found (install wl-clipboard, xclip, or xsel)")
 }
@@ -732,7 +986,6 @@ func decodeBase64Image(raw string) ([]byte, bool) {
 	if clean == "" {
 		return nil, false
 	}
-	// Minimal stdlib base64 decode without extra imports at top: use encoding/base64 helper below.
 	data, err := stdBase64Decode(clean)
 	if err != nil || len(data) == 0 || len(data) > clipboard.MaxImageBytes {
 		return nil, false

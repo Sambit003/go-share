@@ -2899,3 +2899,148 @@ func TestSmartStorageSummaryAndEvictLocalCopy(t *testing.T) {
 		t.Fatalf("transparent mesh proxy download after eviction failed: status=%d len=%d", proxyDL.StatusCode, len(gotBytes))
 	}
 }
+
+func TestHighBandwidthUploadChunkRateLimiterStreamingMultipartAndFastDownload(t *testing.T) {
+	// Tight control rate limit (5 RPS / 5 burst) while upload PATCH/HEAD gets high-bandwidth bucket (200 RPS / 400 burst).
+	env := newTestEnv(t, 5, 5)
+	_, aliceToken, _ := env.registerUser(t, "fast@example.com", "Fast", "Password123!")
+
+	// 1. Send 25 rapid resumable PATCH chunks + HEAD status without hitting 429, then Complete.
+	const totalChunks = 25
+	const chunkBytes = 64 * 1024
+	totalPayload := make([]byte, totalChunks*chunkBytes)
+	if _, err := rand.Read(totalPayload); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	wantSum256 := sha256.Sum256(totalPayload)
+	wantHex256 := hex.EncodeToString(wantSum256[:])
+	wantSum384 := sha512.Sum384(totalPayload)
+	wantHex384 := hex.EncodeToString(wantSum384[:])
+
+	createResp := env.doJSON(t, http.MethodPost, "/api/v1/uploads", aliceToken, service.CreateUploadRequest{
+		FileName:       "burst-upload.bin",
+		ContentType:    "application/octet-stream",
+		EncryptionMode: domain.EncryptionManaged,
+		TotalSize:      int64(len(totalPayload)),
+	}, nil)
+	var sess service.UploadSession
+	_ = json.NewDecoder(createResp.Body).Decode(&sess)
+	_ = createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create upload failed: status=%d", createResp.StatusCode)
+	}
+
+	for i := 0; i < totalChunks; i++ {
+		off := int64(i * chunkBytes)
+		req, err := http.NewRequest(http.MethodPatch, env.server.URL+"/api/v1/uploads/"+sess.ID, bytes.NewReader(totalPayload[off:off+chunkBytes]))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+aliceToken)
+		req.Header.Set("Content-Type", "application/offset+octet-stream")
+		req.Header.Set("Upload-Offset", strconv.FormatInt(off, 10))
+		resp, err := env.server.Client().Do(req)
+		if err != nil {
+			t.Fatalf("PATCH %d: %v", i, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PATCH %d expected 200 on high-bandwidth chunk bucket, got %d", i, resp.StatusCode)
+		}
+	}
+
+	headResp := env.doJSON(t, http.MethodHead, "/api/v1/uploads/"+sess.ID, aliceToken, nil, nil)
+	_ = headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK || headResp.Header.Get("Upload-Offset") != strconv.Itoa(len(totalPayload)) {
+		t.Fatalf("HEAD status failed: status=%d offset=%q", headResp.StatusCode, headResp.Header.Get("Upload-Offset"))
+	}
+
+	compResp := env.doJSON(t, http.MethodPost, "/api/v1/uploads/"+sess.ID+"/complete", aliceToken, nil, nil)
+	var completed domain.File
+	_ = json.NewDecoder(compResp.Body).Decode(&completed)
+	_ = compResp.Body.Close()
+	if compResp.StatusCode != http.StatusCreated || completed.SHA256 != wantHex256 || completed.SHA384 != wantHex384 {
+		t.Fatalf("complete failed: status=%d sha256=%s sha384=%s", compResp.StatusCode, completed.SHA256, completed.SHA384)
+	}
+
+	// 2. Verify fast full-file download sets exact security/caching/range headers and streams exact bytes.
+	dlResp := env.doJSON(t, http.MethodGet, "/api/v1/files/"+completed.ID+"/download", aliceToken, nil, nil)
+	gotDL, _ := io.ReadAll(dlResp.Body)
+	_ = dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK || !bytes.Equal(gotDL, totalPayload) {
+		t.Fatalf("fast download mismatch: status=%d len=%d", dlResp.StatusCode, len(gotDL))
+	}
+	if dlResp.Header.Get("Accept-Ranges") != "bytes" ||
+		dlResp.Header.Get("Content-Length") != strconv.Itoa(len(totalPayload)) ||
+		dlResp.Header.Get("ETag") != `"`+wantHex256+`"` ||
+		dlResp.Header.Get("Last-Modified") == "" ||
+		dlResp.Header.Get("Cache-Control") != "no-store" ||
+		dlResp.Header.Get("X-Content-Type-Options") != "nosniff" ||
+		dlResp.Header.Get("Content-Security-Policy") == "" {
+		t.Fatalf("fast download missing expected headers: %+v", dlResp.Header)
+	}
+
+	// 3. Verify conditional If-None-Match still routes through http.ServeContent (304 Not Modified).
+	condResp := env.doJSON(t, http.MethodGet, "/api/v1/files/"+completed.ID+"/download", aliceToken, nil, map[string]string{
+		"If-None-Match": `"` + wantHex256 + `"`,
+	})
+	_ = condResp.Body.Close()
+	if condResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified on matching ETag, got %d", condResp.StatusCode)
+	}
+
+	// 4. Verify zero-spill streaming multipart POST /api/v1/files (> 4 MiB, metadata fields before file).
+	streamEnv := newTestEnv(t, 0, 0)
+	_, streamToken, _ := streamEnv.registerUser(t, "stream@example.com", "Stream", "Password123!")
+	streamPayload := make([]byte, (4<<20)+(256<<10)) // 4.25 MiB (> 4 MiB streaming threshold, <= 5 MiB test limit)
+	if _, err := rand.Read(streamPayload); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	wantS256 := sha256.Sum256(streamPayload)
+	wantS384 := sha512.Sum384(streamPayload)
+
+	var mpBody bytes.Buffer
+	mw := multipart.NewWriter(&mpBody)
+	_ = mw.WriteField("encryption_mode", "managed")
+	_ = mw.WriteField("description", "zero-spill-stream")
+	_ = mw.WriteField("folder_path", "bench/large")
+	part, err := mw.CreateFormFile("file", "streamed.bin")
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	if _, err := part.Write(streamPayload); err != nil {
+		t.Fatalf("part.Write: %v", err)
+	}
+	_ = mw.Close()
+
+	req, err := http.NewRequest(http.MethodPost, streamEnv.server.URL+"/api/v1/files", &mpBody)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+streamToken)
+	upResp, err := streamEnv.server.Client().Do(req)
+	if err != nil {
+		t.Fatalf("streaming multipart POST: %v", err)
+	}
+	var streamed domain.File
+	_ = json.NewDecoder(upResp.Body).Decode(&streamed)
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusCreated {
+		t.Fatalf("streaming multipart POST failed: status=%d", upResp.StatusCode)
+	}
+	if streamed.SHA256 != hex.EncodeToString(wantS256[:]) ||
+		streamed.SHA384 != hex.EncodeToString(wantS384[:]) ||
+		streamed.Description != "zero-spill-stream" ||
+		streamed.FolderPath != "bench/large" ||
+		streamed.EncryptionMode != domain.EncryptionManaged {
+		t.Fatalf("streaming multipart metadata mismatch: %+v", streamed)
+	}
+
+	dlStream := streamEnv.doJSON(t, http.MethodGet, "/api/v1/files/"+streamed.ID+"/download", streamToken, nil, nil)
+	gotStream, _ := io.ReadAll(dlStream.Body)
+	_ = dlStream.Body.Close()
+	if dlStream.StatusCode != http.StatusOK || !bytes.Equal(gotStream, streamPayload) {
+		t.Fatalf("streaming multipart download mismatch: status=%d len=%d", dlStream.StatusCode, len(gotStream))
+	}
+}

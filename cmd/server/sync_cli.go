@@ -148,11 +148,34 @@ func saveSyncState(dir string, st *syncStateFile) error {
 		return err
 	}
 	target := filepath.Join(dir, syncStateFileName)
-	tmp := target + ".goshare-tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".goshare-sync-state-*.goshare-tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, target)
+	tmp := tmpFile.Name()
+	keepTmp := false
+	defer func() {
+		if !keepTmp {
+			_ = os.Remove(tmp)
+		}
+	}()
+	_ = tmpFile.Chmod(0o600)
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		return err
+	}
+	keepTmp = true
+	return nil
 }
 
 func runSync(args []string, out, errOut io.Writer) error {
@@ -160,13 +183,12 @@ func runSync(args []string, out, errOut io.Writer) error {
 	fs.SetOutput(errOut)
 
 	var (
-		opts       meshCLIOptions
-		configPath string
-		interval   time.Duration
-		once       bool
+		opts     meshCLIOptions
+		interval time.Duration
+		once     bool
 	)
 	fs.StringVar(&opts.target, "to", "", "Target Go-Share URL or mDNS node name (defaults to local node if omitted)")
-	fs.StringVar(&configPath, "config", "", "Path to go-share.env configuration file")
+	fs.StringVar(&opts.configPath, "config", "", "Path to go-share.env configuration file")
 	fs.BoolVar(&opts.broadcastAll, "all", false, "Broadcast newly uploaded files to all paired LAN nodes")
 	fs.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN)")
 	fs.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token is not set")
@@ -207,7 +229,7 @@ func runSync(args []string, out, errOut io.Writer) error {
 
 	var baseURL string
 	if strings.TrimSpace(opts.target) == "" {
-		baseURL, _ = resolveLocalServerURL("", configPath)
+		baseURL, _ = resolveLocalServerURL("", opts.configPath)
 	} else {
 		baseURL, err = resolveSendTarget(ctx, opts.target, opts.discoverTimeout)
 		if err != nil {

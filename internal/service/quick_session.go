@@ -227,12 +227,18 @@ func loadStagedQuickFiles(paths []string) ([]StagedQuickFile, error) {
 		if err != nil {
 			return nil, fmt.Errorf("resolve quick file %q: %w", raw, err)
 		}
-		fi, err := os.Stat(abs)
+		fi, err := os.Lstat(abs)
 		if err != nil {
 			return nil, fmt.Errorf("stat quick file %q: %w", raw, err)
 		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return nil, domain.NewValidationError("quick_file", fmt.Sprintf("%q is a symbolic link; only regular files can be staged", raw))
+		}
 		if fi.IsDir() {
 			return nil, domain.NewValidationError("quick_file", fmt.Sprintf("%q is a directory; only regular files can be staged", raw))
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, domain.NewValidationError("quick_file", fmt.Sprintf("%q is not a regular file; only regular files can be staged", raw))
 		}
 		id, err := domain.NewUUID()
 		if err != nil {

@@ -23,7 +23,6 @@ import {
   Users,
 } from "lucide-react";
 import { toast } from "sonner";
-import { AppShell } from "@/components/app-shell";
 import { BrandLogo } from "@/components/brand-logo";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -147,7 +146,7 @@ const RoomFeedItem = React.memo(function RoomFeedItem({
   }`;
 
   return (
-    <div className="gs-bar-enter flex flex-col justify-between gap-3 rounded-xl border border-border/80 bg-card px-4 py-3.5 sm:flex-row sm:items-start">
+    <div className="gs-bar-enter gs-card-hover flex flex-col justify-between gap-3 rounded-xl border border-border/80 bg-card px-4 py-3.5 sm:flex-row sm:items-start">
       <div className="min-w-0 flex-1 space-y-2">
         <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
           <span className="max-w-[160px] truncate font-medium text-foreground">{item.author}</span>
@@ -210,9 +209,9 @@ const RoomFeedItem = React.memo(function RoomFeedItem({
 
       <div className="flex shrink-0 items-center gap-1.5">
         {item.kind === "file" ? (
-          <Button size="sm" variant="outline" asChild>
+          <Button size="sm" variant="outline" className="group" asChild>
             <a href={downloadHref} download={item.file_name || true}>
-              <Download className="h-3.5 w-3.5" /> Download
+              <Download className="gs-nudge-down h-3.5 w-3.5" /> Download
             </a>
           </Button>
         ) : safeItemUrl ? (
@@ -414,7 +413,7 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
       })
       .catch((err) => {
         if (err instanceof DOMException && err.name === "AbortError") return;
-        setClosedMsg(err instanceof Error ? err.message : "Broadcast room not found or expired");
+        setClosedMsg(err instanceof Error ? err.message : "Room not found or expired");
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
@@ -462,7 +461,7 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
       });
       source.addEventListener("room.closed", () => {
         if (disposed) return;
-        setClosedMsg("This broadcast room was closed by the host.");
+        setClosedMsg("This room was closed by the host.");
         source.close();
         es = null;
       });
@@ -555,8 +554,8 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
     if (!room) return;
     try {
       await api.closeRoom(room.code);
-      setClosedMsg("Broadcast room closed and ephemeral files wiped.");
-      toast.success("Broadcast room closed");
+      setClosedMsg("Room closed and temporary files deleted.");
+      toast.success("Room closed");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to close room");
     }
@@ -603,7 +602,7 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
               href="/room"
               className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary hover:text-foreground active:scale-[0.95]"
               title="All Rooms"
-              aria-label="Back to Broadcast Rooms"
+              aria-label="Back to Live Rooms"
             >
               <ArrowLeft className="h-4 w-4" />
             </Link>
@@ -662,14 +661,14 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
 
       <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-6 py-6 pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] sm:px-6">
         {loading ? (
-          <p className="py-16 text-center text-sm text-muted-foreground">Connecting to broadcast room…</p>
+          <p className="py-16 text-center text-sm text-muted-foreground">Joining live room…</p>
         ) : closedMsg || !room ? (
           <div className="my-auto flex flex-col items-center justify-center rounded-xl border border-border/80 bg-card px-6 py-14 text-center">
             <Radio className="h-8 w-8 text-muted-foreground" />
             <h2 className="mt-3 font-display text-base font-semibold tracking-tight">Room Unavailable</h2>
             <p className="mt-1 max-w-sm text-xs text-muted-foreground">{closedMsg}</p>
             <Button variant="outline" size="sm" className="mt-5" asChild>
-              <Link href="/room">Back to Broadcast Rooms</Link>
+              <Link href="/room">Back to Live Rooms</Link>
             </Button>
           </div>
         ) : room.locked ? (
@@ -706,9 +705,9 @@ function LiveRoomSession({ initialCode }: { initialCode: string }) {
                   className="h-36 w-36 shrink-0 rounded-lg border border-border bg-white p-2"
                 />
                 <div className="min-w-0 space-y-1.5">
-                  <p className="text-sm font-semibold">Scan to join on any LAN device</p>
+                  <p className="text-sm font-semibold">Scan to join on any device nearby</p>
                   <p className="text-xs text-muted-foreground">
-                    No login or pairing needed. Files and links stream live to everyone in this room and auto-wipe when closed.
+                    No account needed. Files and links appear live for everyone in this room and delete automatically when it closes.
                   </p>
                   <p className="break-all font-mono text-xs text-foreground">{room.share_url}</p>
                 </div>
@@ -779,7 +778,7 @@ function BroadcastRoomsHub() {
       window.location.href = `/room/${encodeURIComponent(code)}`;
       return;
     }
-    toast.error("QR code did not contain a Broadcast Room link or code");
+    toast.error("QR code did not contain a Live Room link or code");
   }, []);
 
   const loadRooms = React.useCallback(async () => {
@@ -807,7 +806,7 @@ function BroadcastRoomsHub() {
       });
       setName("");
       setRoomPassphrase("");
-      toast.success(`Broadcast room ${created.code} created`);
+      toast.success(`Live room ${created.code} created`);
       window.location.href = `/room/${encodeURIComponent(created.code)}`;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to create room");
@@ -830,9 +829,9 @@ function BroadcastRoomsHub() {
     <div className="space-y-10">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-5">
         <div className="min-w-0">
-          <h1 className="font-display text-2xl font-semibold tracking-[-0.035em]">Broadcast Room</h1>
+          <h1 className="font-display text-2xl font-semibold tracking-[-0.035em]">Live Room</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Ephemeral 1-to-many LAN sessions — scan a QR to stream files and links live without accounts or pairing
+            Temporary live rooms for sharing files and links with everyone nearby — no account needed.
           </p>
         </div>
       </div>
@@ -840,9 +839,9 @@ function BroadcastRoomsHub() {
       <section className="grid grid-cols-1 gap-8 border-b border-border/60 pb-8 lg:grid-cols-2 lg:gap-12">
         <form onSubmit={handleCreate} className="min-w-0 space-y-4">
           <div>
-            <h2 className="font-display text-sm font-semibold tracking-tight">Start a Live Broadcast Room</h2>
+            <h2 className="font-display text-sm font-semibold tracking-tight">Start a Live Room</h2>
             <p className="mt-1 text-xs text-muted-foreground">
-              Generates a 6-character code &amp; QR. Ephemeral files auto-wipe when the room closes or expires.
+              Creates a short code &amp; QR. All files delete automatically when the room closes.
             </p>
           </div>
           <Input
@@ -925,12 +924,12 @@ function BroadcastRoomsHub() {
         <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
           {rooms.length === 0 ? (
             <p className="px-6 py-12 text-center text-sm text-muted-foreground">
-              No active broadcast rooms right now.
+              No active live rooms right now.
             </p>
           ) : (
             <div className="divide-y divide-border/60">
               {rooms.map((r) => (
-                <div key={r.code} className="flex flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-5">
+                <div key={r.code} className="flex flex-wrap items-center justify-between gap-3 px-4 py-4 transition-colors duration-150 hover:bg-secondary/25 sm:px-5">
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="shrink-0 font-mono text-sm font-semibold tracking-wider">{r.code}</span>
@@ -981,8 +980,8 @@ function BroadcastRoomsHub() {
         <QRScannerDialog
           open={scannerOpen}
           onOpenChange={setScannerOpen}
-          title="Scan Broadcast Room QR"
-          description="Point your camera at a Broadcast Room QR code to join live."
+          title="Scan Live Room QR"
+          description="Point your camera at a Live Room QR code to join."
           onScan={handleScannedRoomQR}
         />
       )}
@@ -1005,9 +1004,5 @@ export default function RoomPage() {
     return <LiveRoomSession initialCode={roomCode} />;
   }
 
-  return (
-    <AppShell>
-      <BroadcastRoomsHub />
-    </AppShell>
-  );
+  return <BroadcastRoomsHub />;
 }

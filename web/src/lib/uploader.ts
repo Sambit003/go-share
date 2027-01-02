@@ -1,12 +1,83 @@
 "use client";
 
 import { apiFetch, EncryptionMode, FileRecord, SyncPolicy } from "./api";
+import { translateAPIError } from "./friendly-error";
 
-// Large enough that a fast LAN upload stays inside a node's request limit (20 a second by default)
+// Base chunk size kept exported for compatibility; runResumableUpload adapts 4 → 8 → 16 → 32 MiB.
 export const CHUNK_SIZE = 4 * 1024 * 1024;
+const ADAPTIVE_CHUNK_TIERS = [
+  4 * 1024 * 1024,
+  8 * 1024 * 1024,
+  16 * 1024 * 1024,
+  32 * 1024 * 1024,
+] as const;
+const LARGE_FILE_START_THRESHOLD = 16 * 1024 * 1024;
 const MAX_RATE_LIMIT_WAITS = 30;
 const PROGRESS_THROTTLE_MS = 100; // Cap React state updates to ~10 Hz on gigabit LAN
 const MAX_OFFSET_RETRIES = 8;
+const EWMA_ALPHA = 0.35; // Responsive smoothing without jitter on live LAN speed readouts
+
+/**
+ * Formats a transfer rate in decimal SI units (e.g. `986 MB/s`, `18.4 MB/s`, `850 KB/s`)
+ * to match the Go-Share Brand Book v0.3.3 live speed readout.
+ */
+export function formatSpeedDecimal(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return "0 B/s";
+  if (bps < 1000) return `${Math.round(bps)} B/s`;
+  const units = ["KB/s", "MB/s", "GB/s", "TB/s"] as const;
+  let value = bps / 1000;
+  let idx = 0;
+  while (value >= 1000 && idx < units.length - 1) {
+    value /= 1000;
+    idx++;
+  }
+  if (value >= 99.95 && value < 1000) {
+    return `${Math.round(value)} ${units[idx]}`;
+  }
+  if (value >= 1000 && idx < units.length - 1) {
+    return `${(value / 1000).toFixed(1)} ${units[idx + 1]}`;
+  }
+  return `${value.toFixed(1)} ${units[idx]}`;
+}
+
+function initialChunkSize(totalSize: number): number {
+  return totalSize >= LARGE_FILE_START_THRESHOLD
+    ? ADAPTIVE_CHUNK_TIERS[1]
+    : ADAPTIVE_CHUNK_TIERS[0];
+}
+
+function stepDownChunkSize(currentSize: number): number {
+  const idx = ADAPTIVE_CHUNK_TIERS.findIndex((tier) => tier >= currentSize);
+  const currentIdx = idx === -1 ? ADAPTIVE_CHUNK_TIERS.length - 1 : idx;
+  return ADAPTIVE_CHUNK_TIERS[Math.max(0, currentIdx - 1)];
+}
+
+// Scales chunk size cleanly toward ~150-300 ms per chunk (clamped 4 MiB..32 MiB).
+function nextAdaptiveChunkSize(currentSize: number, ewmaBps: number, chunkDurationSec: number): number {
+  const idx = ADAPTIVE_CHUNK_TIERS.findIndex((tier) => tier >= currentSize);
+  const currentIdx = idx === -1 ? ADAPTIVE_CHUNK_TIERS.length - 1 : idx;
+
+  let targetIdx = 0;
+  if (ewmaBps > 160_000_000) {
+    targetIdx = 3; // 32 MiB for 10GbE / Wi-Fi 6E+
+  } else if (ewmaBps > 80_000_000) {
+    targetIdx = 2; // 16 MiB for 1GbE+ / fast LAN
+  } else if (ewmaBps > 30_000_000) {
+    targetIdx = 1; // 8 MiB for Wi-Fi / mid-speed LAN
+  }
+
+  if (targetIdx > currentIdx) {
+    // Ramp one tier per chunk so transient bursts don't overshoot.
+    return ADAPTIVE_CHUNK_TIERS[Math.min(currentIdx + 1, ADAPTIVE_CHUNK_TIERS.length - 1)];
+  }
+  if (targetIdx < currentIdx) {
+    // Drop directly on very slow chunks (> 1s); otherwise step down smoothly by one tier.
+    return chunkDurationSec > 1
+      ? ADAPTIVE_CHUNK_TIERS[targetIdx]
+      : ADAPTIVE_CHUNK_TIERS[Math.max(targetIdx, currentIdx - 1)];
+  }
+  return ADAPTIVE_CHUNK_TIERS[currentIdx];
+}
 
 // When the node's rate limiter turns a request away, waits as long as it asks and sends it again.
 async function uploadFetch(path: string, init: RequestInit): Promise<Response> {
@@ -49,7 +120,7 @@ export async function runResumableUpload(
 ): Promise<FileRecord | null> {
   const fileObj = item.file;
   if (!fileObj) {
-    throw new Error("File handle is no longer available");
+    throw new Error("Please pick this file again to retry uploading.");
   }
 
   // If sync_policy is "replicate", use multipart POST /api/v1/files directly
@@ -59,11 +130,12 @@ export async function runResumableUpload(
       return null;
     }
     const fd = new FormData();
-    fd.append("file", fileObj, fileObj.name);
+    // Append metadata BEFORE file so Go's streaming MultipartReader captures it before reading the file stream.
     fd.append("encryption_mode", item.encryptionMode);
     fd.append("sync_policy", "replicate");
     if (item.folderPath) fd.append("folder_path", item.folderPath);
     if (item.description) fd.append("description", item.description);
+    fd.append("file", fileObj, fileObj.name);
     const headers: Record<string, string> = {};
     if (item.passphrase) headers["X-File-Passphrase"] = item.passphrase;
 
@@ -81,7 +153,7 @@ export async function runResumableUpload(
     }
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      throw new Error(data.error || `Upload failed (HTTP ${resp.status})`);
+      throw new Error(translateAPIError(resp.status, data.code, data.error, "upload").message);
     }
     const elapsedSec = Math.max(0.05, (performance.now() - started) / 1000);
     onProgress({
@@ -123,7 +195,14 @@ export async function runResumableUpload(
     }
     const sess = await createResp.json().catch(() => ({}));
     if (!createResp.ok) {
-      throw new Error(sess.error || `Could not start upload (HTTP ${createResp.status})`);
+      throw new Error(
+        translateAPIError(
+          createResp.status,
+          sess.code,
+          sess.error || "Couldn't start the upload. Check your Wi-Fi and try again.",
+          "upload"
+        ).message
+      );
     }
     sessionId = sess.id as string;
     offset = 0;
@@ -133,10 +212,10 @@ export async function runResumableUpload(
   }
 
   const encodedSessionId = encodeURIComponent(sessionId);
-  const startedAt = performance.now();
-  const baseOffset = offset;
   let lastProgressEmit = 0;
   let offsetRetries = 0;
+  let chunkSize = initialChunkSize(fileObj.size);
+  let ewmaBps = 0;
 
   while (offset < fileObj.size) {
     if (isCancelled() || signal?.aborted) {
@@ -149,8 +228,10 @@ export async function runResumableUpload(
       return null;
     }
 
-    const end = Math.min(offset + CHUNK_SIZE, fileObj.size);
+    const end = Math.min(offset + chunkSize, fileObj.size);
+    const chunkBytes = end - offset;
     const slice = fileObj.slice(offset, end);
+    const chunkStart = performance.now();
     let resp: Response;
     try {
       resp = await uploadFetch(`/api/v1/uploads/${encodedSessionId}`, {
@@ -178,9 +259,30 @@ export async function runResumableUpload(
     if (resp.status === 409) {
       offsetRetries++;
       if (offsetRetries > MAX_OFFSET_RETRIES) {
-        throw new Error("Upload offset repeatedly conflicted with server; please retry.");
+        throw new Error("Upload got out of sync. Tap Retry to finish sending.");
       }
-      const serverOff = parseInt(resp.headers.get("Upload-Offset") || "0", 10);
+      chunkSize = stepDownChunkSize(chunkSize);
+      const rawHeader = resp.headers.get("Upload-Offset");
+      let serverOff = rawHeader !== null ? parseInt(rawHeader, 10) : NaN;
+      if (!Number.isFinite(serverOff) || serverOff < 0) {
+        // Fallback HEAD re-sync if the 409 response omitted Upload-Offset.
+        try {
+          const headResp = await uploadFetch(`/api/v1/uploads/${encodedSessionId}`, {
+            method: "HEAD",
+            signal,
+          });
+          const headOff = parseInt(headResp.headers.get("Upload-Offset") || "", 10);
+          if (headResp.ok && Number.isFinite(headOff) && headOff >= 0) {
+            serverOff = headOff;
+          }
+        } catch (err) {
+          if (isCancelled() || signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+            await apiFetch(`/api/v1/uploads/${encodedSessionId}`, { method: "DELETE" }).catch(() => {});
+            onProgress({ status: "cancelled", passphrase: "", file: undefined });
+            return null;
+          }
+        }
+      }
       offset = Number.isFinite(serverOff) && serverOff >= 0 ? serverOff : offset;
       onProgress({ offset });
       continue;
@@ -189,14 +291,26 @@ export async function runResumableUpload(
 
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({}));
-      throw new Error(err.error || `Chunk upload failed (HTTP ${resp.status})`);
+      throw new Error(
+        translateAPIError(
+          resp.status,
+          err.code,
+          err.error || "Part of the upload was interrupted. Tap Retry to continue.",
+          "upload"
+        ).message
+      );
     }
-    offset = end;
+
     const now = performance.now();
+    const chunkDurationSec = Math.max(0.005, (now - chunkStart) / 1000);
+    const instBps = chunkBytes / chunkDurationSec;
+    ewmaBps = ewmaBps > 0 ? ewmaBps * (1 - EWMA_ALPHA) + instBps * EWMA_ALPHA : instBps;
+    chunkSize = nextAdaptiveChunkSize(chunkSize, ewmaBps, chunkDurationSec);
+
+    offset = end;
     if (now - lastProgressEmit >= PROGRESS_THROTTLE_MS || offset >= fileObj.size) {
       lastProgressEmit = now;
-      const elapsedSec = Math.max(0.05, (now - startedAt) / 1000);
-      onProgress({ offset, speedBps: (offset - baseOffset) / elapsedSec });
+      onProgress({ offset, speedBps: ewmaBps });
     }
   }
 
@@ -209,7 +323,14 @@ export async function runResumableUpload(
   });
   const file = await doneResp.json().catch(() => ({}));
   if (!doneResp.ok) {
-    throw new Error(file.error || `Finalizing upload failed (HTTP ${doneResp.status})`);
+    throw new Error(
+      translateAPIError(
+        doneResp.status,
+        file.code,
+        file.error || "Almost done, but saving the file failed. Please retry.",
+        "upload"
+      ).message
+    );
   }
   onProgress({
     status: "completed",

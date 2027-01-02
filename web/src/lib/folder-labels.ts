@@ -30,7 +30,7 @@ export function formatFolderDisplay(folderPath: string): FolderDisplay {
 
   if (firstLower === "beamed" || firstLower === "sent to devices") {
     return {
-      label: subPath ? `Sent to ${subPath}` : "Sent to device",
+      label: subPath ? `Sent to ${subPath}` : "Sent to Devices",
       kind: "sent",
     };
   }
@@ -65,7 +65,7 @@ export function formatFolderDisplay(folderPath: string): FolderDisplay {
 
   if (firstLower === "clipboard") {
     return {
-      label: subPath ? `Clipboard › ${subPath}` : "Clipboard",
+      label: subPath ? `Shared Clipboard › ${subPath}` : "Shared Clipboard",
       kind: "folder",
     };
   }
@@ -87,6 +87,6 @@ export function formatFolderName(segment: string): string {
   if (lower === "localsend inbox") return "Received via LocalSend";
   if (lower === "localsend outbox") return "Sent via LocalSend";
   if (lower === "camera roll") return "Camera Roll";
-  if (lower === "clipboard") return "Clipboard";
+  if (lower === "clipboard") return "Shared Clipboard";
   return trimmed;
 }

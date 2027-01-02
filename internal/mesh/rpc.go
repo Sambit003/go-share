@@ -11,7 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -182,31 +184,114 @@ func VerifyPeerRequest(peer *domain.TrustedPeer, r *http.Request, body []byte, n
 	return nil
 }
 
-// NewPeerHTTPClient builds an HTTP client configured with optional pinned peer Root CA PEM
-// and Hybrid PQC TLS 1.3 preferences (strict TLS verification, never InsecureSkipVerify).
+func refusePeerRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func newSafePeerDialContext(allowLoopback bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid peer dial address %q: %w", addr, err)
+		}
+		cleanHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+		if cleanHost == "" {
+			return nil, errors.New("empty peer dial host")
+		}
+		if !allowLoopback && (cleanHost == "localhost" || strings.HasSuffix(cleanHost, ".localhost")) {
+			return nil, fmt.Errorf("mesh SSRF guard blocked loopback hostname %q", host)
+		}
+		if ip, err := netip.ParseAddr(cleanHost); err == nil {
+			if !isSafePeerResolvedIP(ip, allowLoopback) {
+				return nil, fmt.Errorf("mesh SSRF guard blocked unsafe peer IP %s", ip)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		}
+
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", cleanHost)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("no IP addresses resolved for peer %q", host)
+		}
+		for _, ip := range ips {
+			if !isSafePeerResolvedIP(ip, allowLoopback) {
+				return nil, fmt.Errorf("mesh SSRF guard blocked peer %q resolving to unsafe IP %s", host, ip)
+			}
+		}
+		var lastErr error
+		for _, ip := range ips {
+			conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			if dErr == nil {
+				return conn, nil
+			}
+			lastErr = dErr
+		}
+		if lastErr == nil {
+			lastErr = fmt.Errorf("failed to dial resolved addresses for %q", host)
+		}
+		return nil, lastErr
+	}
+}
+
+type httpsEnforcingRoundTripper struct {
+	base    http.RoundTripper
+	validCA bool
+}
+
+func (rt *httpsEnforcingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
+		return nil, errors.New("refusing cleartext HTTP request for TLS-pinned mesh peer")
+	}
+	if !rt.validCA {
+		return nil, errors.New("invalid pinned peer Root CA PEM")
+	}
+	return rt.base.RoundTrip(req)
+}
+
+// NewPeerHTTPClient builds an HTTP client configured with optional pinned peer Root CA PEM,
+// DNS-rebinding/SSRF IP dial guards, redirect refusal, and strict HTTPS enforcement when caCertPEM is present.
 func NewPeerHTTPClient(caCertPEM []byte, timeout time.Duration) *http.Client {
+	return newPeerHTTPClientWithLoopback(caCertPEM, timeout, isLoopbackTestAllowed())
+}
+
+func newPeerHTTPClientWithLoopback(caCertPEM []byte, timeout time.Duration, allowLoopback bool) *http.Client {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
 	tr := &http.Transport{
-		Proxy: nil, // Direct LAN peer-to-peer communication bypasses corporate/system HTTP proxies.
+		Proxy:       nil, // Direct LAN peer-to-peer communication bypasses corporate/system HTTP proxies.
+		DialContext: newSafePeerDialContext(allowLoopback),
 	}
-	if len(caCertPEM) > 0 {
+	var rt http.RoundTripper = tr
+	if len(bytes.TrimSpace(caCertPEM)) > 0 {
 		pool := x509.NewCertPool()
-		if pool.AppendCertsFromPEM(caCertPEM) {
+		validCA := pool.AppendCertsFromPEM(caCertPEM)
+		if validCA {
 			tr.TLSClientConfig = &tls.Config{
 				MinVersion: tls.VersionTLS13,
 				RootCAs:    pool,
 			}
 		}
+		rt = &httpsEnforcingRoundTripper{
+			base:    tr,
+			validCA: validCA,
+		}
 	}
 	return &http.Client{
-		Transport: tr,
-		Timeout:   timeout,
+		Transport:     rt,
+		Timeout:       timeout,
+		CheckRedirect: refusePeerRedirects,
 	}
 }
 
 // DoSignedPeerJSON sends a signed JSON POST/GET RPC to a paired peer, trying each BaseURL until one responds.
+// When peer has a pinned Root CA or established HTTPS URL, cleartext http:// URLs are strictly rejected.
 func DoSignedPeerJSON(
 	ctx context.Context,
 	signer crypto.Signer,
@@ -216,14 +301,26 @@ func DoSignedPeerJSON(
 	body []byte,
 	now time.Time,
 ) (*http.Response, error) {
-	dialURLs := orderedDialURLs(peer.BaseURLs)
+	var signerID string
+	if signer != nil {
+		signerID = signer.KeyID()
+	}
+	allowLoopback := isLoopbackTestAllowed(signerID, peer.NodeID)
+	requireHTTPS := peerRequiresHTTPS(peer)
+	dialURLs := orderedDialURLsForPeer(peer, allowLoopback)
 	if len(dialURLs) == 0 {
+		if requireHTTPS {
+			return nil, fmt.Errorf("peer %s requires HTTPS (pinned TLS/CA) and has no valid https:// URLs", peer.NodeID)
+		}
 		return nil, fmt.Errorf("peer %s has no reachable URLs", peer.NodeID)
 	}
-	client := NewPeerHTTPClient(peer.CACertPEM, 15*time.Second)
+	client := newPeerHTTPClientWithLoopback(peer.CACertPEM, 15*time.Second, allowLoopback)
 
 	var lastErr error
 	for _, base := range dialURLs {
+		if requireHTTPS && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(base)), "https://") {
+			continue
+		}
 		target := strings.TrimRight(base, "/") + endpointPath
 		req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(body))
 		if err != nil {

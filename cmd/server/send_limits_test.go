@@ -262,3 +262,24 @@ func TestUploadFileResumableWithUITTYProgressAndAbort(t *testing.T) {
 		t.Fatalf("aborted upload must not print verified summary: %q", abortBuf.String())
 	}
 }
+
+func TestAdaptiveUploadChunkSize(t *testing.T) {
+	cases := []struct {
+		total     int64
+		requested int64
+		want      int64
+	}{
+		{total: 1 << 20, requested: 0, want: defaultUploadChunkSize},
+		{total: 31 << 20, requested: 0, want: defaultUploadChunkSize},
+		{total: 32 << 20, requested: 0, want: mediumUploadChunkSize},
+		{total: 127 << 20, requested: 0, want: mediumUploadChunkSize},
+		{total: 128 << 20, requested: 0, want: largeUploadChunkSize},
+		{total: 512 << 20, requested: 0, want: largeUploadChunkSize},
+		{total: 512 << 20, requested: 2 << 20, want: 2 << 20},
+	}
+	for _, tc := range cases {
+		if got := adaptiveUploadChunkSize(tc.total, tc.requested); got != tc.want {
+			t.Fatalf("adaptiveUploadChunkSize(%d, %d) = %d, want %d", tc.total, tc.requested, got, tc.want)
+		}
+	}
+}

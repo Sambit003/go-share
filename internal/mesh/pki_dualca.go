@@ -351,7 +351,12 @@ func (s *PKIService) PromoteToStandbyFromPeer(ctx context.Context, founderPeer d
 	if !s.tlsMgr.CanSignSubCA() {
 		return nil, errors.New("local Root CA must be v2 (MaxPathLen >= 1) to act as Standby CA2")
 	}
-	dialURLs := orderedHTTPSDialURLs(founderPeer.BaseURLs)
+	var signerID string
+	if s.pairing != nil && s.pairing.Signer() != nil {
+		signerID = s.pairing.Signer().KeyID()
+	}
+	allowLoopback := (s.registry != nil && s.registry.allowLoopback()) || isLoopbackTestAllowed(signerID, founderPeer.NodeID)
+	dialURLs := orderedHTTPSDialURLsWithLoopback(founderPeer.BaseURLs, allowLoopback)
 	if len(dialURLs) == 0 {
 		return nil, fmt.Errorf("founder peer %s has no HTTPS endpoints", founderPeer.NodeID)
 	}
@@ -385,8 +390,14 @@ func (s *PKIService) promoteStandbySingleURL(
 	baseURL string,
 	pool *x509.CertPool,
 ) (*PKIStandbyResponse, error) {
+	var signerID string
+	if s.pairing != nil && s.pairing.Signer() != nil {
+		signerID = s.pairing.Signer().KeyID()
+	}
+	allowLoopback := (s.registry != nil && s.registry.allowLoopback()) || isLoopbackTestAllowed(signerID, founderPeer.NodeID)
 	tr := &http.Transport{
-		Proxy: nil,
+		Proxy:       nil,
+		DialContext: newSafePeerDialContext(allowLoopback),
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS13,
 			RootCAs:    pool,
@@ -398,7 +409,11 @@ func (s *PKIService) promoteStandbySingleURL(
 		ForceAttemptHTTP2:   true,
 	}
 	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr, Timeout: 20 * time.Second}
+	client := &http.Client{
+		Transport:     tr,
+		Timeout:       20 * time.Second,
+		CheckRedirect: refusePeerRedirects,
+	}
 
 	selfID := s.pairing.Signer().KeyID()
 	chalBody, _ := json.Marshal(PKIChallengeRequest{NodeID: selfID})
@@ -515,12 +530,7 @@ func (s *PKIService) promoteStandbySingleURL(
 
 	// Persist standby_crosscert.crt atomically and update role -> standby.
 	if p := s.standbyCrossCertPath(); p != "" {
-		_ = os.MkdirAll(filepath.Dir(p), 0o700)
-		tmp := p + ".tmp"
-		if err := os.WriteFile(tmp, out.StandbyCrossCertPEM, 0o644); err == nil {
-			_ = os.Remove(p)
-			_ = os.Rename(tmp, p)
-		}
+		_ = writeMeshAtomicFile(p, out.StandbyCrossCertPEM, 0o644)
 	}
 
 	s.mu.Lock()
