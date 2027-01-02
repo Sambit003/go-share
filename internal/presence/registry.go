@@ -1,8 +1,15 @@
 package presence
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,10 +22,12 @@ import (
 // DefaultDisconnectGrace keeps a device present briefly across page reloads or brief
 // mobile background transitions so laptop UIs never flap on SSE reconnects.
 const (
-	DefaultDisconnectGrace = 5 * time.Second
-	maxDeviceLabelRunes    = 64
-	maxDevicePlatformRunes = 32
-	maxDeviceHints         = 8192
+	DefaultDisconnectGrace  = 5 * time.Second
+	maxDeviceLabelRunes     = 64
+	maxDevicePlatformRunes  = 32
+	maxDeviceHints          = 8192
+	maxDeviceNameStoreBytes = 64 << 10
+	maxPersistedDeviceNames = 256
 )
 
 // Device represents a live connected browser/mobile/CLI client session for a user.
@@ -74,16 +83,29 @@ type trackedDevice struct {
 // Registry is a concurrency-safe in-memory registry of live connected client devices
 // keyed by (userID, deviceID) with multi-tab ref-counting and disconnect grace timers.
 type Registry struct {
-	mu           sync.Mutex
-	devices      map[deviceKey]*trackedDevice
-	hints        map[deviceKey]deviceHint
-	nextConnID   uint64
-	gracePeriod  time.Duration
-	now          func() time.Time
-	onConnect    func(userID string, dev Device)
-	onDisconnect func(userID string, dev Device)
-	onUpdate     func(userID string, dev Device)
-	closed       bool
+	storeMu       sync.Mutex
+	mu            sync.Mutex
+	devices       map[deviceKey]*trackedDevice
+	hints         map[deviceKey]deviceHint
+	nameStorePath string
+	nextConnID    uint64
+	gracePeriod   time.Duration
+	now           func() time.Time
+	onConnect     func(userID string, dev Device)
+	onDisconnect  func(userID string, dev Device)
+	onUpdate      func(userID string, dev Device)
+	closed        bool
+}
+
+type persistedDeviceName struct {
+	UserID     string    `json:"user_id"`
+	DeviceID   string    `json:"device_id"`
+	DeviceName string    `json:"device_name"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+type persistedDeviceNamesFile struct {
+	Entries []persistedDeviceName `json:"entries"`
 }
 
 // NewRegistry creates a connected-device presence registry. If gracePeriod <= 0,
@@ -130,6 +152,218 @@ func (r *Registry) SetOnUpdate(fn func(userID string, dev Device)) {
 	r.mu.Lock()
 	r.onUpdate = fn
 	r.mu.Unlock()
+}
+
+// SetNameStorePath configures durable persistence for custom-renamed connected devices
+// (e.g. "<stateDir>/device-names.json"). If the file exists, its sanitized entries are
+// loaded into r.hints with customRenamed=true so custom names survive server restarts
+// and immediately apply on reconnect. Refuses symlinks, non-regular files, and files > 64 KiB.
+func (r *Registry) SetNameStorePath(path string) error {
+	cleanPath := strings.TrimSpace(path)
+	r.storeMu.Lock()
+	defer r.storeMu.Unlock()
+
+	if cleanPath == "" {
+		r.mu.Lock()
+		r.nameStorePath = ""
+		r.mu.Unlock()
+		return nil
+	}
+
+	entries, err := loadDeviceNameStore(cleanPath)
+	if err != nil {
+		return err
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.nameStorePath = cleanPath
+	now := r.now().UTC()
+	for i, entry := range entries {
+		if i >= maxPersistedDeviceNames {
+			break
+		}
+		uid := strings.TrimSpace(entry.UserID)
+		did := strings.TrimSpace(entry.DeviceID)
+		cleanName := SanitizeDeviceLabel(entry.DeviceName)
+		if uid == "" || did == "" || cleanName == "" {
+			continue
+		}
+		ts := entry.UpdatedAt.UTC()
+		if ts.IsZero() {
+			ts = now
+		}
+		key := deviceKey{userID: uid, deviceID: did}
+		existingHint := r.hints[key]
+		existingHint.deviceName = cleanName
+		existingHint.customRenamed = true
+		existingHint.updatedAt = ts
+		r.setHintLocked(key, existingHint)
+		if tracked, ok := r.devices[key]; ok {
+			tracked.dev.DeviceName = cleanName
+			tracked.customRenamed = true
+		}
+	}
+	return nil
+}
+
+func loadDeviceNameStore(path string) ([]persistedDeviceName, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read non-regular device name store %s", path)
+	}
+	if fi.Size() > maxDeviceNameStoreBytes {
+		return nil, fmt.Errorf("device name store %s exceeds maximum size (%d bytes)", path, maxDeviceNameStoreBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+
+	openFI, statErr := f.Stat()
+	if statErr != nil {
+		return nil, statErr
+	}
+	if !openFI.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read non-regular device name store %s", path)
+	}
+	if openFI.Size() > maxDeviceNameStoreBytes {
+		return nil, fmt.Errorf("device name store %s exceeds maximum size (%d bytes)", path, maxDeviceNameStoreBytes)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxDeviceNameStoreBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxDeviceNameStoreBytes {
+		return nil, fmt.Errorf("device name store %s exceeds maximum size (%d bytes)", path, maxDeviceNameStoreBytes)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, nil
+	}
+
+	var parsed persistedDeviceNamesFile
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("parse device name store: %w", err)
+	}
+	return parsed.Entries, nil
+}
+
+func writeDeviceNameStore(path string, entries []persistedDeviceName) error {
+	if fi, err := os.Lstat(path); err == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular()) {
+		return fmt.Errorf("refusing to overwrite non-regular device name store %s", path)
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		if !entries[i].UpdatedAt.Equal(entries[j].UpdatedAt) {
+			return entries[i].UpdatedAt.After(entries[j].UpdatedAt)
+		}
+		if entries[i].UserID != entries[j].UserID {
+			return entries[i].UserID < entries[j].UserID
+		}
+		return entries[i].DeviceID < entries[j].DeviceID
+	})
+	if len(entries) > maxPersistedDeviceNames {
+		entries = entries[:maxPersistedDeviceNames]
+	}
+
+	var raw []byte
+	for {
+		var err error
+		raw, err = json.MarshalIndent(persistedDeviceNamesFile{Entries: entries}, "", "  ")
+		if err != nil {
+			return err
+		}
+		raw = append(raw, '\n')
+		if int64(len(raw)) <= maxDeviceNameStoreBytes || len(entries) == 0 {
+			break
+		}
+		entries = entries[:len(entries)-1]
+	}
+	if int64(len(raw)) > maxDeviceNameStoreBytes {
+		return fmt.Errorf("device name store exceeds maximum size (%d bytes)", maxDeviceNameStoreBytes)
+	}
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create device name store directory: %w", err)
+	}
+	f, err := os.CreateTemp(dir, ".device-names-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp device name store: %w", err)
+	}
+	tmpPath := f.Name()
+	closed := false
+	cleanup := true
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(0o600); err != nil {
+			return fmt.Errorf("chmod temp device name store: %w", err)
+		}
+	}
+	if _, err := f.Write(raw); err != nil {
+		return fmt.Errorf("write temp device name store: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync temp device name store: %w", err)
+	}
+	closed = true
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close temp device name store: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("commit device name store: %w", err)
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(path, 0o600)
+	}
+	cleanup = false
+	return nil
+}
+
+func (r *Registry) persistDeviceNames() error {
+	r.storeMu.Lock()
+	defer r.storeMu.Unlock()
+
+	r.mu.Lock()
+	path := r.nameStorePath
+	if path == "" {
+		r.mu.Unlock()
+		return nil
+	}
+	entries := make([]persistedDeviceName, 0)
+	for k, h := range r.hints {
+		if !h.customRenamed || h.deviceName == "" || k.userID == "" || k.deviceID == "" {
+			continue
+		}
+		entries = append(entries, persistedDeviceName{
+			UserID:     k.userID,
+			DeviceID:   k.deviceID,
+			DeviceName: h.deviceName,
+			UpdatedAt:  h.updatedAt.UTC(),
+		})
+	}
+	r.mu.Unlock()
+
+	return writeDeviceNameStore(path, entries)
 }
 
 // Connect registers an active SSE tab/connection for (userID, deviceID).
@@ -193,9 +427,7 @@ func (r *Registry) ConnectWithInput(in ConnectInput) (connID uint64, dev Device,
 
 	resolvedName := rawName
 	if hasHint && hint.customRenamed && hint.deviceName != "" {
-		if resolvedName == "" || IsGenericDeviceName(resolvedName) || (cleanModel != "" && strings.EqualFold(resolvedName, cleanModel)) {
-			resolvedName = hint.deviceName
-		}
+		resolvedName = hint.deviceName
 	} else if (resolvedName == "" || IsGenericDeviceName(resolvedName)) && hasHint && hint.deviceName != "" && !IsGenericDeviceName(hint.deviceName) {
 		resolvedName = hint.deviceName
 	}
@@ -265,21 +497,9 @@ func (r *Registry) ConnectWithInput(in ConnectInput) (connID uint64, dev Device,
 		}
 
 		// Update display name carefully: upgrade generic labels to real models/custom names,
-		// and never overwrite an explicit Rename or custom name with a generic fallback.
+		// and never overwrite an explicit Rename or custom name on tab reconnect.
 		if existing.customRenamed {
-			if rawName != "" && !IsGenericDeviceName(rawName) &&
-				(existing.dev.DeviceModel == "" || !strings.EqualFold(rawName, existing.dev.DeviceModel)) &&
-				rawName != existing.dev.DeviceName {
-				existing.dev.DeviceName = rawName
-				r.setHintLocked(key, deviceHint{
-					deviceName:    rawName,
-					deviceModel:   existing.dev.DeviceModel,
-					platform:      existing.dev.Platform,
-					customRenamed: true,
-					updatedAt:     now,
-				})
-				updated = true
-			}
+			// Preserve explicit custom name across additional tabs and reconnects.
 		} else if IsGenericDeviceName(existing.dev.DeviceName) {
 			if resolvedName != "" && resolvedName != existing.dev.DeviceName {
 				existing.dev.DeviceName = resolvedName
@@ -453,6 +673,8 @@ func (r *Registry) Rename(userID, deviceID, name string) (*DeviceSession, bool) 
 	cb := r.onUpdate
 	r.mu.Unlock()
 
+	_ = r.persistDeviceNames()
+
 	if cb != nil {
 		cb(uid, dev)
 	}
@@ -598,9 +820,14 @@ func (r *Registry) ForceDisconnect(userID, deviceID string) bool {
 	dev := tracked.dev
 	dev.TabCount = 0
 	cb := r.onDisconnect
+	hadCustomHint := r.hints[key].customRenamed
 	delete(r.devices, key)
 	delete(r.hints, key)
 	r.mu.Unlock()
+
+	if hadCustomHint {
+		_ = r.persistDeviceNames()
+	}
 
 	for _, cancel := range cancels {
 		cancel()

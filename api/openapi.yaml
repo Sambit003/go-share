@@ -139,6 +139,7 @@ components:
       properties:
         node_id: { type: string }
         name: { type: string }
+        custom_name: { type: string, description: "Optional locally persisted custom display name for this peer" }
         hostname: { type: string }
         os: { type: string }
         arch: { type: string }
@@ -553,6 +554,32 @@ paths:
       responses:
         "200": { description: Mutual pairing response with ML-DSA-87 public key }
   /api/v1/mesh/peers/{nodeId}:
+    patch:
+      summary: Rename or reset the locally persisted display nickname for a LAN peer node (admin-only; broadcasts mesh.peer_updated over SSE)
+      parameters:
+        - name: nodeId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, maxLength: 64, description: "Custom peer display name (required unless reset is true)" }
+                reset: { type: boolean, description: "Clear custom nickname and restore peer's advertised/default name" }
+      responses:
+        "200":
+          description: Updated peer NodeInfo
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NodeInfo" }
+        "400": { description: Invalid or empty peer name }
+        "401": { description: Unauthorized }
+        "403": { description: Admin role required }
+        "404": { description: Peer not found }
     delete:
       summary: Unpair and revoke local cryptographic trust for a peer node
       parameters:

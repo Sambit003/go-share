@@ -591,6 +591,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodDelete, "/api/v1/mesh/pair/start", limitMW(requireAdmin(http.HandlerFunc(meshH.cancelPairing))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/pair/accept", limitMW(requireAdmin(http.HandlerFunc(meshH.acceptPairing))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/pair/complete", limitMW(http.HandlerFunc(meshH.completePairing)))
+	rt.handle(http.MethodPatch, "/api/v1/mesh/peers/{nodeId}", limitMW(requireAdmin(http.HandlerFunc(meshH.renamePeer))))
 	rt.handle(http.MethodDelete, "/api/v1/mesh/peers/{nodeId}", limitMW(requireAdmin(http.HandlerFunc(meshH.unpairPeer))))
 	rt.handle(http.MethodGet, "/api/v1/mesh/pki/status", limitMW(requireAuth(http.HandlerFunc(meshH.pkiStatus))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/pki/challenge", limitMW(http.HandlerFunc(meshH.pkiChallenge)))

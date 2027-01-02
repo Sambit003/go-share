@@ -3,6 +3,9 @@ package presence
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -390,5 +393,148 @@ func TestRegistryDeviceModelUpgradeAndRename(t *testing.T) {
 	})
 	if hintedDev.DeviceName != "RMX3851" || hintedDev.DeviceModel != "RMX3851" {
 		t.Fatalf("expected RememberHint to upgrade device to RMX3851, got %+v", hintedDev)
+	}
+}
+
+func TestRegistryNameStorePersistenceReconnectAndSymlinkRefusal(t *testing.T) {
+	storeDir := t.TempDir()
+	storePath := filepath.Join(storeDir, "device-names.json")
+
+	reg1 := NewRegistry(40 * time.Millisecond)
+	if err := reg1.SetNameStorePath(storePath); err != nil {
+		t.Fatalf("SetNameStorePath (absent file): %v", err)
+	}
+
+	// Connect an iPhone (UA-derived label "iPhone · Safari") and an Android phone with model.
+	_, devIOS, _ := reg1.ConnectWithInput(ConnectInput{
+		UserID:     "u1",
+		DeviceID:   "ios-1",
+		DeviceName: "iPhone · Safari",
+		Platform:   "ios",
+		IP:         "192.168.1.40",
+		UserAgent:  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Version/18.1 Mobile/15E148 Safari/604.1",
+	})
+	if devIOS.DeviceName != "iPhone · Safari" {
+		t.Fatalf("unexpected initial iOS name: %+v", devIOS)
+	}
+	_, _, _ = reg1.ConnectWithInput(ConnectInput{
+		UserID:      "u1",
+		DeviceID:    "android-1",
+		DeviceName:  "Android · Chrome",
+		DeviceModel: `"Pixel 9 Pro"`,
+		Platform:    "android",
+		IP:          "192.168.1.41",
+	})
+
+	if renamed, ok := reg1.Rename("u1", "ios-1", "  Sambit's iPhone 16  "); !ok || renamed.DeviceName != "Sambit's iPhone 16" {
+		t.Fatalf("Rename ios-1 failed: dev=%+v ok=%v", renamed, ok)
+	}
+	if renamed, ok := reg1.Rename("u1", "android-1", "Work Pixel"); !ok || renamed.DeviceName != "Work Pixel" {
+		t.Fatalf("Rename android-1 failed: dev=%+v ok=%v", renamed, ok)
+	}
+
+	// Verify 0600 permissions on persisted file.
+	if runtime.GOOS != "windows" {
+		fi, err := os.Lstat(storePath)
+		if err != nil {
+			t.Fatalf("Lstat device-names.json: %v", err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 perms on device-names.json, got %v", fi.Mode().Perm())
+		}
+	}
+
+	// Second tab connecting on same registry must not clobber custom name even with UA-derived label.
+	_, tab2, _ := reg1.ConnectWithInput(ConnectInput{
+		UserID:     "u1",
+		DeviceID:   "ios-1",
+		DeviceName: "iPhone · Safari",
+		Platform:   "ios",
+		IP:         "192.168.1.40",
+		UserAgent:  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Version/18.1 Mobile/15E148 Safari/604.1",
+	})
+	if tab2.DeviceName != "Sambit's iPhone 16" {
+		t.Fatalf("second tab overwrote custom name: %+v", tab2)
+	}
+
+	// Simulate full server restart: close reg1 and construct a fresh reg2 pointing at same storePath.
+	reg1.Close()
+
+	reg2 := NewRegistry(40 * time.Millisecond)
+	defer reg2.Close()
+	if err := reg2.SetNameStorePath(storePath); err != nil {
+		t.Fatalf("SetNameStorePath reload: %v", err)
+	}
+
+	// Reconnecting both devices immediately restores their persisted custom names.
+	_, reIOS, firstIOS := reg2.ConnectWithInput(ConnectInput{
+		UserID:     "u1",
+		DeviceID:   "ios-1",
+		DeviceName: "iPhone · Safari",
+		Platform:   "ios",
+		IP:         "192.168.1.40",
+		UserAgent:  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Version/18.1 Mobile/15E148 Safari/604.1",
+	})
+	if !firstIOS || reIOS.DeviceName != "Sambit's iPhone 16" {
+		t.Fatalf("expected persisted custom iOS name after restart, got %+v first=%v", reIOS, firstIOS)
+	}
+	_, reAndroid, _ := reg2.ConnectWithInput(ConnectInput{
+		UserID:      "u1",
+		DeviceID:    "android-1",
+		DeviceName:  "Android · Chrome",
+		DeviceModel: `"Pixel 9 Pro"`,
+		Platform:    "android",
+		IP:          "192.168.1.41",
+	})
+	if reAndroid.DeviceName != "Work Pixel" || reAndroid.DeviceModel != "Pixel 9 Pro" {
+		t.Fatalf("expected persisted custom Android name + model after restart, got %+v", reAndroid)
+	}
+
+	// ForceDisconnect revokes the device and clears its persisted custom name.
+	if !reg2.ForceDisconnect("u1", "android-1") {
+		t.Fatal("expected ForceDisconnect to return true")
+	}
+	reg3 := NewRegistry(40 * time.Millisecond)
+	defer reg3.Close()
+	if err := reg3.SetNameStorePath(storePath); err != nil {
+		t.Fatalf("SetNameStorePath reg3: %v", err)
+	}
+	_, reAndroidAfterRevoke, _ := reg3.ConnectWithInput(ConnectInput{
+		UserID:      "u1",
+		DeviceID:    "android-1",
+		DeviceName:  "Android · Chrome",
+		DeviceModel: `"Pixel 9 Pro"`,
+		Platform:    "android",
+	})
+	if reAndroidAfterRevoke.DeviceName != "Pixel 9 Pro" {
+		t.Fatalf("expected revoked device to fall back to hardware model, got %+v", reAndroidAfterRevoke)
+	}
+
+	// Symlink refusal on SetNameStorePath load.
+	if runtime.GOOS != "windows" {
+		canary := filepath.Join(storeDir, "canary.json")
+		if err := os.WriteFile(canary, []byte(`{"entries":[{"user_id":"u1","device_id":"d1","device_name":"Evil"}]}`), 0o600); err != nil {
+			t.Fatalf("write canary: %v", err)
+		}
+		symPath := filepath.Join(storeDir, "symlink-device-names.json")
+		if err := os.Symlink(canary, symPath); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		regSym := NewRegistry(40 * time.Millisecond)
+		defer regSym.Close()
+		if err := regSym.SetNameStorePath(symPath); err == nil {
+			t.Fatal("expected SetNameStorePath to refuse symlink")
+		}
+	}
+
+	// Oversized file (> 64 KiB) refusal.
+	bigPath := filepath.Join(storeDir, "oversized-device-names.json")
+	if err := os.WriteFile(bigPath, []byte(strings.Repeat(" ", (64<<10)+16)), 0o600); err != nil {
+		t.Fatalf("write oversized file: %v", err)
+	}
+	regBig := NewRegistry(40 * time.Millisecond)
+	defer regBig.Close()
+	if err := regBig.SetNameStorePath(bigPath); err == nil {
+		t.Fatal("expected SetNameStorePath to refuse file > 64 KiB")
 	}
 }

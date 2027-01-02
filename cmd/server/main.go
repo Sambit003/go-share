@@ -1372,13 +1372,18 @@ func runServe(args []string, out, errOut io.Writer) error {
 
 	var meshPKI *mesh.PKIService
 	meshRegistry := mesh.NewPeerRegistry(localNode, logger)
+	if cfg.DBDriver == "local" && strings.TrimSpace(cfg.DBLocalDir) != "" {
+		if err := meshRegistry.SetNicknameStorePath(filepath.Join(cfg.DBLocalDir, "peer-names.json")); err != nil {
+			logger.Warn("failed to load persisted peer nicknames", "error", err)
+		}
+	}
 	if mdnsAdv != nil {
 		mdnsAdv.SetOnPeerEvent(meshRegistry.IngestPassiveEvent)
 	}
 	meshRegistry.SetOnPeerOnline(func(n mesh.NodeInfo) {
 		eventBroker.Publish(events.Event{
 			Type: events.TypeMeshPeerOnline,
-			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "urls": n.URLs, "paired": n.Paired, "online": true},
+			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "custom_name": n.CustomName, "urls": n.URLs, "paired": n.Paired, "online": true},
 		})
 		if meshPKI != nil {
 			go meshPKI.RenewIfNeeded(ctx)
@@ -1387,13 +1392,13 @@ func runServe(args []string, out, errOut io.Writer) error {
 	meshRegistry.SetOnPeerOffline(func(n mesh.NodeInfo) {
 		eventBroker.Publish(events.Event{
 			Type: events.TypeMeshPeerOffline,
-			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "urls": n.URLs, "paired": n.Paired, "online": false},
+			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "custom_name": n.CustomName, "urls": n.URLs, "paired": n.Paired, "online": false},
 		})
 	})
 	meshRegistry.SetOnPeerUpdated(func(n mesh.NodeInfo) {
 		eventBroker.Publish(events.Event{
 			Type: events.TypeMeshPeerUpdated,
-			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "urls": n.URLs, "paired": n.Paired, "online": n.Online},
+			Data: map[string]any{"node_id": n.NodeID, "name": n.Name, "custom_name": n.CustomName, "urls": n.URLs, "paired": n.Paired, "online": n.Online},
 		})
 	})
 	meshRegistry.SetOnCloneDetected(func(remote mesh.NodeInfo) {
@@ -1610,6 +1615,11 @@ func runServe(args []string, out, errOut io.Writer) error {
 	}
 	clipTokens := clipboard.NewShortcutTokenStore(clipTokenPath)
 	presenceReg := presence.NewRegistry(presence.DefaultDisconnectGrace)
+	if cfg.DBDriver == "local" && strings.TrimSpace(cfg.DBLocalDir) != "" {
+		if err := presenceReg.SetNameStorePath(filepath.Join(cfg.DBLocalDir, "device-names.json")); err != nil {
+			logger.Warn("failed to load persisted device names", "error", err)
+		}
+	}
 	defer presenceReg.Close()
 	mobileQRSvc := service.NewMobileQRService()
 

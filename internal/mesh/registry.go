@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -11,6 +12,9 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +22,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"go-share/internal/discovery/mdns"
 	"go-share/internal/domain"
@@ -29,8 +35,11 @@ const (
 	DefaultPeerTTL        = 45 * time.Second
 	DefaultProbeTimeout   = 2 * time.Second
 
-	probeFreshnessWindow = 5 * time.Second
-	maxConcurrentProbes  = 8
+	probeFreshnessWindow      = 5 * time.Second
+	maxConcurrentProbes       = 8
+	maxPeerNicknameRunes      = 64
+	maxPeerNicknameStoreBytes = 64 << 10
+	maxPeerNicknames          = 512
 )
 
 // BrowseFunc queries the local network for active Go-Share mDNS peers.
@@ -98,9 +107,13 @@ func allURLsAreLoopback(urls []string) bool {
 
 // PeerRegistry maintains a live, thread-safe view of discovered and paired Go-Share LAN nodes.
 type PeerRegistry struct {
+	nickStoreMu             sync.Mutex
 	mu                      sync.RWMutex
 	self                    NodeInfo
 	peers                   map[string]*NodeInfo // keyed by NodeID (or fallback URL/instance key for legacy v0.1.0 peers)
+	nicknames               map[string]string    // lowercase nodeID -> user-assigned custom display name
+	defaultNames            map[string]string    // lowercase nodeID -> last advertised/default name
+	nicknameStorePath       string
 	now                     func() time.Time
 	browseFn                BrowseFunc
 	mdnsEnabled             bool
@@ -123,6 +136,8 @@ func NewPeerRegistry(self NodeInfo, logger *slog.Logger) *PeerRegistry {
 	reg := &PeerRegistry{
 		self:         self,
 		peers:        make(map[string]*NodeInfo),
+		nicknames:    make(map[string]string),
+		defaultNames: make(map[string]string),
 		now:          time.Now,
 		browseFn:     mdns.Browse,
 		mdnsEnabled:  true,
@@ -283,6 +298,410 @@ func (r *PeerRegistry) SetOnPeerUpdated(fn func(NodeInfo)) {
 	r.mu.Unlock()
 }
 
+// HasOnPeerUpdated reports whether at least one onPeerUpdated hook has been registered.
+func (r *PeerRegistry) HasOnPeerUpdated() bool {
+	r.mu.RLock()
+	has := len(r.onPeerUpdatedHooks) > 0
+	r.mu.RUnlock()
+	return has
+}
+
+func isDisallowedPeerControlRune(r rune) bool {
+	if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+		return true
+	}
+	switch {
+	case r >= 0x202A && r <= 0x202E,
+		r >= 0x2066 && r <= 0x2069,
+		r == 0x200E, r == 0x200F, r == 0xFEFF:
+		return true
+	}
+	return false
+}
+
+// SanitizePeerName cleans a peer display nickname by stripping control characters,
+// bidi overrides, and HTML angle brackets, collapsing whitespace, and capping length to 64 runes.
+func SanitizePeerName(raw string) string {
+	if !utf8.ValidString(raw) {
+		raw = strings.ToValidUTF8(raw, "")
+	}
+	var out []rune
+	prevSpace := false
+	for _, r := range raw {
+		if isDisallowedPeerControlRune(r) || r == '<' || r == '>' {
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if len(out) == 0 || prevSpace {
+				continue
+			}
+			out = append(out, ' ')
+			prevSpace = true
+			continue
+		}
+		prevSpace = false
+		out = append(out, r)
+	}
+	clean := strings.TrimSpace(string(out))
+	if clean == "" {
+		return ""
+	}
+	runes := []rune(clean)
+	if len(runes) > maxPeerNicknameRunes {
+		clean = strings.TrimSpace(string(runes[:maxPeerNicknameRunes]))
+	}
+	return clean
+}
+
+// SetNicknameStorePath configures durable persistence for custom peer nicknames
+// (e.g. "<stateDir>/peer-names.json", a JSON object mapping lowercase nodeID -> custom name).
+// Refuses symlinks, non-regular files, and files larger than 64 KiB.
+func (r *PeerRegistry) SetNicknameStorePath(path string) error {
+	cleanPath := strings.TrimSpace(path)
+	r.nickStoreMu.Lock()
+	defer r.nickStoreMu.Unlock()
+
+	if cleanPath == "" {
+		r.mu.Lock()
+		r.nicknameStorePath = ""
+		r.mu.Unlock()
+		return nil
+	}
+
+	loaded, err := loadPeerNicknameStore(cleanPath)
+	if err != nil {
+		return err
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.nicknameStorePath = cleanPath
+	if r.nicknames == nil {
+		r.nicknames = make(map[string]string)
+	}
+	if r.defaultNames == nil {
+		r.defaultNames = make(map[string]string)
+	}
+	count := len(r.nicknames)
+	for rawID, rawName := range loaded {
+		normID := strings.ToLower(strings.TrimSpace(rawID))
+		cleanName := SanitizePeerName(rawName)
+		if normID == "" || cleanName == "" {
+			continue
+		}
+		if _, exists := r.nicknames[normID]; !exists && count >= maxPeerNicknames {
+			continue
+		}
+		if _, exists := r.nicknames[normID]; !exists {
+			count++
+		}
+		r.nicknames[normID] = cleanName
+		if p, ok := r.peers["id:"+normID]; ok {
+			if r.defaultNames[normID] == "" && p.Name != "" && p.Name != cleanName {
+				r.defaultNames[normID] = p.Name
+			}
+			p.Name = cleanName
+			p.CustomName = cleanName
+		}
+	}
+	return nil
+}
+
+func loadPeerNicknameStore(path string) (map[string]string, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read non-regular peer nickname store %s", path)
+	}
+	if fi.Size() > maxPeerNicknameStoreBytes {
+		return nil, fmt.Errorf("peer nickname store %s exceeds maximum size (%d bytes)", path, maxPeerNicknameStoreBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+
+	openFI, statErr := f.Stat()
+	if statErr != nil {
+		return nil, statErr
+	}
+	if !openFI.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read non-regular peer nickname store %s", path)
+	}
+	if openFI.Size() > maxPeerNicknameStoreBytes {
+		return nil, fmt.Errorf("peer nickname store %s exceeds maximum size (%d bytes)", path, maxPeerNicknameStoreBytes)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxPeerNicknameStoreBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxPeerNicknameStoreBytes {
+		return nil, fmt.Errorf("peer nickname store %s exceeds maximum size (%d bytes)", path, maxPeerNicknameStoreBytes)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, nil
+	}
+
+	var parsed map[string]string
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("parse peer nickname store: %w", err)
+	}
+	return parsed, nil
+}
+
+func writePeerNicknameStore(path string, nicknames map[string]string) error {
+	if fi, err := os.Lstat(path); err == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular()) {
+		return fmt.Errorf("refusing to overwrite non-regular peer nickname store %s", path)
+	}
+
+	outMap := nicknames
+	if outMap == nil {
+		outMap = map[string]string{}
+	}
+	raw, err := json.MarshalIndent(outMap, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	if int64(len(raw)) > maxPeerNicknameStoreBytes {
+		return fmt.Errorf("peer nickname store exceeds maximum size (%d bytes)", maxPeerNicknameStoreBytes)
+	}
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create peer nickname store directory: %w", err)
+	}
+	f, err := os.CreateTemp(dir, ".peer-names-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp peer nickname store: %w", err)
+	}
+	tmpPath := f.Name()
+	closed := false
+	cleanup := true
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(0o600); err != nil {
+			return fmt.Errorf("chmod temp peer nickname store: %w", err)
+		}
+	}
+	if _, err := f.Write(raw); err != nil {
+		return fmt.Errorf("write temp peer nickname store: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync temp peer nickname store: %w", err)
+	}
+	closed = true
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close temp peer nickname store: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("commit peer nickname store: %w", err)
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(path, 0o600)
+	}
+	cleanup = false
+	return nil
+}
+
+func (r *PeerRegistry) persistNicknames() error {
+	r.nickStoreMu.Lock()
+	defer r.nickStoreMu.Unlock()
+
+	r.mu.RLock()
+	path := r.nicknameStorePath
+	if path == "" {
+		r.mu.RUnlock()
+		return nil
+	}
+	cp := make(map[string]string, len(r.nicknames))
+	for k, v := range r.nicknames {
+		cp[k] = v
+	}
+	r.mu.RUnlock()
+
+	return writePeerNicknameStore(path, cp)
+}
+
+func (r *PeerRegistry) restoredPeerNameLocked(normID string, p *NodeInfo, trusted *domain.TrustedPeer, prevCustom string) string {
+	if def := strings.TrimSpace(r.defaultNames[normID]); def != "" && def != prevCustom {
+		return def
+	}
+	if trusted != nil {
+		if tName := strings.TrimSpace(trusted.Name); tName != "" && tName != prevCustom {
+			return tName
+		}
+	}
+	if p != nil && strings.TrimSpace(p.Hostname) != "" {
+		if hostName := nodeNameFromHost(p.Hostname); hostName != "" && hostName != "Go-Share" {
+			return hostName
+		}
+		return strings.TrimSuffix(strings.TrimSpace(p.Hostname), ".")
+	}
+	if p != nil && strings.TrimSpace(p.NodeID) != "" {
+		return p.NodeID
+	}
+	return normID
+}
+
+// RenamePeer assigns or clears a persistent local custom nickname for a discovered or paired peer.
+// If reset is true or the sanitized name is empty, the custom nickname is cleared and the peer's
+// advertised/default name (or hostname) is restored.
+func (r *PeerRegistry) RenamePeer(ctx context.Context, nodeID, name string, reset bool) (NodeInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return NodeInfo{}, err
+	}
+	normID := strings.ToLower(strings.TrimSpace(nodeID))
+	if normID == "" {
+		return NodeInfo{}, domain.ErrNotFound
+	}
+	cleanName := SanitizePeerName(name)
+	clearing := reset || cleanName == ""
+
+	r.mu.RLock()
+	lister := r.trustedPeerLister
+	upserter := r.trustedPeerUpserter
+	_, inReg := r.peers["id:"+normID]
+	r.mu.RUnlock()
+
+	var foundTrusted *domain.TrustedPeer
+	if lister != nil {
+		if trustedList, err := lister(ctx); err == nil {
+			for i := range trustedList {
+				if strings.EqualFold(strings.TrimSpace(trustedList[i].NodeID), normID) {
+					cp := trustedList[i].Clone()
+					foundTrusted = &cp
+					break
+				}
+			}
+		}
+	}
+	if !inReg && foundTrusted == nil {
+		return NodeInfo{}, domain.ErrNotFound
+	}
+
+	r.nickStoreMu.Lock()
+
+	r.mu.Lock()
+	key := "id:" + normID
+	if _, exists := r.peers[key]; !exists && foundTrusted == nil {
+		r.mu.Unlock()
+		r.nickStoreMu.Unlock()
+		return NodeInfo{}, domain.ErrNotFound
+	}
+	storePath := r.nicknameStorePath
+	nextNicknames := make(map[string]string, len(r.nicknames)+1)
+	for k, v := range r.nicknames {
+		nextNicknames[k] = v
+	}
+	if clearing {
+		delete(nextNicknames, normID)
+	} else {
+		if _, exists := nextNicknames[normID]; !exists && len(nextNicknames) >= maxPeerNicknames {
+			r.mu.Unlock()
+			r.nickStoreMu.Unlock()
+			return NodeInfo{}, domain.NewValidationError("name", "maximum number of custom peer nicknames reached")
+		}
+		nextNicknames[normID] = cleanName
+	}
+	r.mu.Unlock()
+
+	if storePath != "" {
+		if err := writePeerNicknameStore(storePath, nextNicknames); err != nil {
+			r.nickStoreMu.Unlock()
+			return NodeInfo{}, err
+		}
+	}
+
+	r.mu.Lock()
+	p, exists := r.peers[key]
+	if !exists && foundTrusted != nil {
+		allowLoop := r.allowLoopbackLocked()
+		reqHTTPS := peerRequiresHTTPS(*foundTrusted)
+		sanitizedURLs := filterPeerURLsForTLS(filterRemotePeerURLsWithLoopback(foundTrusted.BaseURLs, allowLoop), reqHTTPS)
+		p = &NodeInfo{
+			NodeID:       foundTrusted.NodeID,
+			Name:         foundTrusted.Name,
+			Hostname:     foundTrusted.Hostname,
+			OS:           foundTrusted.OS,
+			Arch:         foundTrusted.Arch,
+			URLs:         sanitizedURLs,
+			TLS:          reqHTTPS,
+			SigningKeyFP: foundTrusted.FingerprintSHA384,
+			Paired:       true,
+			Online:       false,
+			LastSeenAt:   foundTrusted.PairedAt,
+		}
+		r.peers[key] = p
+	}
+	if p == nil {
+		r.mu.Unlock()
+		r.nickStoreMu.Unlock()
+		return NodeInfo{}, domain.ErrNotFound
+	}
+
+	if r.nicknames == nil {
+		r.nicknames = make(map[string]string)
+	}
+	if r.defaultNames == nil {
+		r.defaultNames = make(map[string]string)
+	}
+	prevCustom := r.nicknames[normID]
+	if r.defaultNames[normID] == "" && p.Name != "" && p.Name != prevCustom {
+		r.defaultNames[normID] = p.Name
+	}
+
+	if clearing {
+		delete(r.nicknames, normID)
+		p.CustomName = ""
+		p.Name = r.restoredPeerNameLocked(normID, p, foundTrusted, prevCustom)
+	} else {
+		r.nicknames[normID] = cleanName
+		p.Name = cleanName
+		p.CustomName = cleanName
+	}
+
+	snapshot := cloneNodeInfo(*p)
+	var updatedFns []func(NodeInfo)
+	if len(r.onPeerUpdatedHooks) > 0 {
+		updatedFns = make([]func(NodeInfo), len(r.onPeerUpdatedHooks))
+		copy(updatedFns, r.onPeerUpdatedHooks)
+	}
+	r.mu.Unlock()
+	r.nickStoreMu.Unlock()
+
+	if upserter != nil && foundTrusted != nil {
+		tpUpd := foundTrusted.Clone()
+		tpUpd.Name = snapshot.Name
+		if err := upserter(ctx, &tpUpd); err != nil && r.logger != nil {
+			r.logger.Warn("failed to update trusted peer name after rename", "node_id", snapshot.NodeID, "error", err)
+		}
+	}
+
+	for _, fn := range updatedFns {
+		fn(cloneNodeInfo(snapshot))
+	}
+	return snapshot, nil
+}
+
 // SetOnCloneDetected registers a security callback fired if another host on the LAN announces
 // this node's exact NodeID with a different ephemeral BootNonce (cloned VM / copied ML-DSA key).
 func (r *PeerRegistry) SetOnCloneDetected(fn func(NodeInfo)) {
@@ -372,9 +791,24 @@ func (r *PeerRegistry) upsertPeer(info NodeInfo, verified bool) {
 	now := r.now().UTC()
 	allowLoop := r.allowLoopbackLocked()
 	sanitizedURLs := filterRemotePeerURLsWithLoopback(info.URLs, allowLoop)
+	normID := strings.ToLower(strings.TrimSpace(info.NodeID))
+	customNick, hasCustom := "", false
+	if normID != "" && r.nicknames != nil {
+		customNick, hasCustom = r.nicknames[normID]
+	}
 	existing, ok := r.peers[key]
 	if !ok {
 		cp := cloneNodeInfo(info)
+		if normID != "" && cp.Name != "" {
+			if r.defaultNames == nil {
+				r.defaultNames = make(map[string]string)
+			}
+			r.defaultNames[normID] = cp.Name
+		}
+		if hasCustom {
+			cp.Name = customNick
+			cp.CustomName = customNick
+		}
 		cp.URLs = sanitizedURLs
 		cp.Online = true
 		cp.LastSeenAt = now
@@ -385,6 +819,11 @@ func (r *PeerRegistry) upsertPeer(info NodeInfo, verified bool) {
 		wasOnline := existing.Online
 		if info.Version != "" && info.Version != existing.Version {
 			existing.Version = info.Version
+			updated = true
+		}
+		if hasCustom && (existing.Name != customNick || existing.CustomName != customNick) {
+			existing.Name = customNick
+			existing.CustomName = customNick
 			updated = true
 		}
 		// Never trust unauthenticated mDNS to overwrite existing.URLs, existing.TLS,
@@ -413,9 +852,27 @@ func (r *PeerRegistry) upsertPeer(info NodeInfo, verified bool) {
 		}
 	} else {
 		wasOnline := existing.Online
-		if info.Name != "" && info.Name != existing.Name {
-			existing.Name = info.Name
-			updated = true
+		if normID != "" && info.Name != "" {
+			if r.defaultNames == nil {
+				r.defaultNames = make(map[string]string)
+			}
+			r.defaultNames[normID] = info.Name
+		}
+		if hasCustom {
+			if existing.Name != customNick || existing.CustomName != customNick {
+				existing.Name = customNick
+				existing.CustomName = customNick
+				updated = true
+			}
+		} else {
+			if info.Name != "" && info.Name != existing.Name {
+				existing.Name = info.Name
+				updated = true
+			}
+			if existing.CustomName != "" {
+				existing.CustomName = ""
+				updated = true
+			}
 		}
 		if info.Hostname != "" && info.Hostname != existing.Hostname {
 			existing.Hostname = info.Hostname
@@ -563,6 +1020,7 @@ func (r *PeerRegistry) MarkStaleOffline(ttl time.Duration) int {
 	r.mu.Lock()
 	now := r.now().UTC()
 	changed := 0
+	nickRemoved := false
 	for k, p := range r.peers {
 		age := now.Sub(p.LastSeenAt)
 		if age >= ttl && p.Online {
@@ -571,6 +1029,14 @@ func (r *PeerRegistry) MarkStaleOffline(ttl time.Duration) int {
 			wentOff = append(wentOff, cloneNodeInfo(*p))
 		}
 		if !p.Paired && age >= 3*ttl {
+			normID := strings.ToLower(strings.TrimSpace(p.NodeID))
+			if normID != "" {
+				if _, ok := r.nicknames[normID]; ok {
+					delete(r.nicknames, normID)
+					nickRemoved = true
+				}
+				delete(r.defaultNames, normID)
+			}
 			delete(r.peers, k)
 		}
 	}
@@ -579,6 +1045,10 @@ func (r *PeerRegistry) MarkStaleOffline(ttl time.Duration) int {
 		copy(offlineFns, r.onPeerOfflineHooks)
 	}
 	r.mu.Unlock()
+
+	if nickRemoved {
+		_ = r.persistNicknames()
+	}
 
 	for _, snap := range wentOff {
 		for _, fn := range offlineFns {
@@ -589,24 +1059,48 @@ func (r *PeerRegistry) MarkStaleOffline(ttl time.Duration) int {
 }
 
 // SetPaired updates the paired status of a peer in the registry.
+// When unpairing (paired == false), any custom nickname stored for the peer is cleared.
 func (r *PeerRegistry) SetPaired(nodeID string, paired bool) {
 	var (
-		updatedFns []func(NodeInfo)
-		snapshot   NodeInfo
-		changed    bool
+		updatedFns  []func(NodeInfo)
+		snapshot    NodeInfo
+		changed     bool
+		nickRemoved bool
 	)
 	r.mu.Lock()
-	key := "id:" + strings.ToLower(nodeID)
-	if p, ok := r.peers[key]; ok && p.Paired != paired {
-		p.Paired = paired
-		changed = true
-		snapshot = cloneNodeInfo(*p)
-		if len(r.onPeerUpdatedHooks) > 0 {
-			updatedFns = make([]func(NodeInfo), len(r.onPeerUpdatedHooks))
-			copy(updatedFns, r.onPeerUpdatedHooks)
+	normID := strings.ToLower(strings.TrimSpace(nodeID))
+	key := "id:" + normID
+	prevCustom := ""
+	if !paired && normID != "" && r.nicknames != nil {
+		if nick, ok := r.nicknames[normID]; ok {
+			prevCustom = nick
+			delete(r.nicknames, normID)
+			nickRemoved = true
+		}
+	}
+	if p, ok := r.peers[key]; ok {
+		if p.Paired != paired {
+			p.Paired = paired
+			changed = true
+		}
+		if !paired && (nickRemoved || p.CustomName != "") {
+			p.CustomName = ""
+			p.Name = r.restoredPeerNameLocked(normID, p, nil, prevCustom)
+			changed = true
+		}
+		if changed {
+			snapshot = cloneNodeInfo(*p)
+			if len(r.onPeerUpdatedHooks) > 0 {
+				updatedFns = make([]func(NodeInfo), len(r.onPeerUpdatedHooks))
+				copy(updatedFns, r.onPeerUpdatedHooks)
+			}
 		}
 	}
 	r.mu.Unlock()
+
+	if nickRemoved {
+		_ = r.persistNicknames()
+	}
 
 	if changed {
 		for _, fn := range updatedFns {
@@ -626,10 +1120,23 @@ func (r *PeerRegistry) MarkTrustedPeer(tp domain.TrustedPeer) {
 	)
 
 	r.mu.Lock()
-	key := "id:" + strings.ToLower(tp.NodeID)
+	normID := strings.ToLower(strings.TrimSpace(tp.NodeID))
+	key := "id:" + normID
 	allowLoop := r.allowLoopbackLocked()
 	reqHTTPS := peerRequiresHTTPS(tp)
 	sanitizedURLs := filterPeerURLsForTLS(filterRemotePeerURLsWithLoopback(tp.BaseURLs, allowLoop), reqHTTPS)
+	customNick, hasCustom := "", false
+	if normID != "" && r.nicknames != nil {
+		customNick, hasCustom = r.nicknames[normID]
+	}
+	if normID != "" && tp.Name != "" && (!hasCustom || tp.Name != customNick) {
+		if r.defaultNames == nil {
+			r.defaultNames = make(map[string]string)
+		}
+		if r.defaultNames[normID] == "" {
+			r.defaultNames[normID] = tp.Name
+		}
+	}
 	if existing, ok := r.peers[key]; ok {
 		wasOnline := existing.Online
 		if !existing.Paired {
@@ -640,7 +1147,13 @@ func (r *PeerRegistry) MarkTrustedPeer(tp domain.TrustedPeer) {
 			existing.TLS = true
 			updated = true
 		}
-		if tp.Name != "" && tp.Name != existing.Name {
+		if hasCustom {
+			if existing.Name != customNick || existing.CustomName != customNick {
+				existing.Name = customNick
+				existing.CustomName = customNick
+				updated = true
+			}
+		} else if tp.Name != "" && tp.Name != existing.Name {
 			existing.Name = tp.Name
 			updated = true
 		}
@@ -670,9 +1183,16 @@ func (r *PeerRegistry) MarkTrustedPeer(tp domain.TrustedPeer) {
 			updated = false
 		}
 	} else {
+		displayName := tp.Name
+		customField := ""
+		if hasCustom {
+			displayName = customNick
+			customField = customNick
+		}
 		np := &NodeInfo{
 			NodeID:       tp.NodeID,
-			Name:         tp.Name,
+			Name:         displayName,
+			CustomName:   customField,
 			Hostname:     tp.Hostname,
 			OS:           tp.OS,
 			Arch:         tp.Arch,
@@ -711,9 +1231,22 @@ func (r *PeerRegistry) LoadTrustedPeers(peers []domain.TrustedPeer) {
 	defer r.mu.Unlock()
 	allowLoop := r.allowLoopbackLocked()
 	for _, tp := range peers {
-		key := "id:" + strings.ToLower(tp.NodeID)
+		normID := strings.ToLower(strings.TrimSpace(tp.NodeID))
+		key := "id:" + normID
 		reqHTTPS := peerRequiresHTTPS(tp)
 		sanitizedURLs := filterPeerURLsForTLS(filterRemotePeerURLsWithLoopback(tp.BaseURLs, allowLoop), reqHTTPS)
+		customNick, hasCustom := "", false
+		if normID != "" && r.nicknames != nil {
+			customNick, hasCustom = r.nicknames[normID]
+		}
+		if normID != "" && tp.Name != "" && (!hasCustom || tp.Name != customNick) {
+			if r.defaultNames == nil {
+				r.defaultNames = make(map[string]string)
+			}
+			if r.defaultNames[normID] == "" {
+				r.defaultNames[normID] = tp.Name
+			}
+		}
 		if existing, ok := r.peers[key]; ok {
 			existing.Paired = true
 			if reqHTTPS {
@@ -726,11 +1259,22 @@ func (r *PeerRegistry) LoadTrustedPeers(peers []domain.TrustedPeer) {
 			if tp.FingerprintSHA384 != "" {
 				existing.SigningKeyFP = tp.FingerprintSHA384
 			}
+			if hasCustom {
+				existing.Name = customNick
+				existing.CustomName = customNick
+			}
 			continue
+		}
+		displayName := tp.Name
+		customField := ""
+		if hasCustom {
+			displayName = customNick
+			customField = customNick
 		}
 		r.peers[key] = &NodeInfo{
 			NodeID:       tp.NodeID,
-			Name:         tp.Name,
+			Name:         displayName,
+			CustomName:   customField,
 			Hostname:     tp.Hostname,
 			OS:           tp.OS,
 			Arch:         tp.Arch,
