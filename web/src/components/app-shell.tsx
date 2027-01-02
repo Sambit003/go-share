@@ -1071,44 +1071,62 @@ export function AppShell({
     storage && storage.user_quota_bytes > 0
       ? Math.min(1, Math.max(0, storage.user_used_bytes / storage.user_quota_bytes))
       : 0;
+  const activeNavIndex = NAV_ITEMS.findIndex(
+    (item) => pathname === item.href || (item.href === "/" && pathname === "/app")
+  );
+  const mobileActiveIndex = adminOpen && user ? 3 : activeNavIndex;
 
   return (
     <div className="flex min-h-[100dvh] bg-background">
       {/* Desktop Minimal Brand-Aligned Sidebar (3 Core Actions + Admin) */}
       <aside className="sticky top-0 hidden h-[100dvh] w-56 shrink-0 flex-col border-r border-border/60 bg-background px-3 py-4 lg:flex">
-        <Link href="/" className="mb-6 px-2">
+        <Link href="/" className="group mb-6 inline-flex w-fit px-2">
           <BrandWordmark size={24} />
         </Link>
 
         <nav className="flex-1 space-y-1">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = pathname === item.href || (item.href === "/" && pathname === "/app");
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                data-tour={
-                  item.href === "/drop"
-                    ? "nav-drop"
-                    : item.href === "/clipboard"
-                    ? "nav-clipboard"
-                    : undefined
-                }
-                className={cn(
-                  "flex select-none items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98] [-webkit-touch-callout:none]",
-                  active
-                    ? "bg-secondary text-foreground"
-                    : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground"
-                )}
-              >
-                <span className="flex items-center gap-2.5">
-                  <Icon className={cn("h-4 w-4", active ? "text-foreground" : "text-muted-foreground")} />
-                  {item.label}
-                </span>
-              </Link>
-            );
-          })}
+          <div className="relative space-y-1">
+            {activeNavIndex >= 0 && (
+              <span
+                aria-hidden="true"
+                className="gs-nav-indicator pointer-events-none absolute left-0 top-2 z-10 h-5 w-[2.5px] rounded-full bg-signal"
+                style={{ transform: `translateY(${activeNavIndex * 40}px)` }}
+              />
+            )}
+            {NAV_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const active = pathname === item.href || (item.href === "/" && pathname === "/app");
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  data-tour={
+                    item.href === "/drop"
+                      ? "nav-drop"
+                      : item.href === "/clipboard"
+                      ? "nav-clipboard"
+                      : undefined
+                  }
+                  className={cn(
+                    "group flex h-9 select-none items-center justify-between rounded-lg pl-3 pr-2.5 text-[13px] font-medium transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.98] [-webkit-touch-callout:none]",
+                    active
+                      ? "bg-secondary text-foreground"
+                      : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground"
+                  )}
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Icon
+                      className={cn(
+                        "gs-nudge-scale h-4 w-4",
+                        active ? "text-foreground" : "text-muted-foreground group-hover:text-foreground"
+                      )}
+                    />
+                    {item.label}
+                  </span>
+                </Link>
+              );
+            })}
+          </div>
 
           {user && (
             <SidebarPhoneSection onConnectPhone={() => setConnectPhoneOpen(true)} />
@@ -1192,7 +1210,7 @@ export function AppShell({
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="glass-chrome sticky top-0 z-30 flex min-h-14 items-center justify-between gap-2 border-b border-border/60 pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[env(safe-area-inset-top,0px)] lg:px-8">
           <div className="flex min-w-0 items-center gap-2 sm:gap-3">
-            <Link href="/" className="shrink-0 lg:hidden">
+            <Link href="/" className="group shrink-0 lg:hidden">
               <BrandWordmark size={22} />
             </Link>
 
@@ -1426,7 +1444,9 @@ export function AppShell({
               </div>
             </section>
           )}
-          {children}
+          <div key={pathname} className="gs-page-enter">
+            {children}
+          </div>
         </main>
       </div>
 
@@ -1435,7 +1455,19 @@ export function AppShell({
         aria-label="Primary navigation"
         className="glass-chrome fixed inset-x-0 bottom-0 z-30 border-t border-border/60 pb-[env(safe-area-inset-bottom,0px)] pl-[max(0.5rem,env(safe-area-inset-left,0px))] pr-[max(0.5rem,env(safe-area-inset-right,0px))] pt-1 lg:hidden"
       >
-        <div className={cn("mx-auto grid max-w-md gap-1", user ? "grid-cols-4" : "grid-cols-3")}>
+        <div className={cn("relative mx-auto grid max-w-md gap-1", user ? "grid-cols-4" : "grid-cols-3")}>
+          {mobileActiveIndex >= 0 && (
+            <span
+              aria-hidden="true"
+              className={cn(
+                "gs-nav-indicator pointer-events-none absolute -top-1 left-0 flex justify-center",
+                user ? "w-1/4" : "w-1/3"
+              )}
+              style={{ transform: `translateX(${mobileActiveIndex * 100}%)` }}
+            >
+              <span className="h-[2px] w-7 rounded-full bg-signal" />
+            </span>
+          )}
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = pathname === item.href || (item.href === "/" && pathname === "/app");
@@ -1451,11 +1483,11 @@ export function AppShell({
                     : undefined
                 }
                 className={cn(
-                  "relative flex min-h-[48px] select-none flex-col items-center justify-center gap-0.5 rounded-lg px-1 py-1.5 text-[11px] font-medium transition-[transform,color] duration-150 ease-out-quint active:scale-[0.94] [-webkit-touch-callout:none]",
+                  "group relative flex min-h-[48px] select-none flex-col items-center justify-center gap-0.5 rounded-lg px-1 py-1.5 text-[11px] font-medium transition-[transform,color] duration-150 ease-out-quint active:scale-[0.94] [-webkit-touch-callout:none]",
                   active ? "text-foreground" : "text-muted-foreground"
                 )}
               >
-                <Icon className={cn("h-5 w-5", active && "stroke-[2.25]")} />
+                <Icon className={cn("gs-nudge-scale h-5 w-5", active && "stroke-[2.25]")} />
                 <span className="truncate">{item.shortLabel}</span>
               </Link>
             );
@@ -1465,11 +1497,11 @@ export function AppShell({
               type="button"
               onClick={() => setAdminOpen(true)}
               className={cn(
-                "relative flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-lg px-1 py-1.5 text-[11px] font-medium transition-[transform,color] duration-150 ease-out-quint active:scale-[0.94]",
+                "group relative flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-lg px-1 py-1.5 text-[11px] font-medium transition-[transform,color] duration-150 ease-out-quint active:scale-[0.94]",
                 adminOpen ? "text-foreground" : "text-muted-foreground"
               )}
             >
-              <ShieldCheck className={cn("h-5 w-5", adminOpen && "stroke-[2.25]")} />
+              <ShieldCheck className={cn("gs-nudge-scale h-5 w-5", adminOpen && "stroke-[2.25]")} />
               <span className="truncate">{isAdmin ? "Settings" : "Setup"}</span>
             </button>
           )}

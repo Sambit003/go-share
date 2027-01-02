@@ -200,7 +200,7 @@ export const FileThumbnail = React.memo(function FileThumbnail({
       )}
 
       {(video || audio) && (
-        <span className="pointer-events-none absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-full bg-background/85 px-2 py-0.5 text-[10px] font-medium text-foreground shadow-sm backdrop-blur-sm">
+        <span className="pointer-events-none absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-full border border-border/60 bg-background/85 px-2 py-0.5 text-[10px] font-medium text-foreground backdrop-blur-sm">
           <Play className="h-2.5 w-2.5 fill-current" /> {video ? "Stream" : "Audio"}
         </span>
       )}

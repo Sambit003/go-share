@@ -334,9 +334,9 @@ export function SidebarPhoneSection({
         <button
           type="button"
           onClick={onConnectPhone}
-          className="flex w-full items-center gap-2.5 rounded-lg border border-border/80 bg-card px-2.5 py-2 text-[13px] font-medium text-foreground transition-[background-color,border-color,transform] duration-150 ease-out-quint hover:bg-secondary/60 active:scale-[0.98]"
+          className="group gs-interactive-card flex w-full items-center gap-2.5 rounded-lg border border-border/80 bg-card px-2.5 py-2 text-[13px] font-medium text-foreground hover:border-foreground/30 hover:bg-secondary/60"
         >
-          <Smartphone className="h-4 w-4 text-muted-foreground" />
+          <Smartphone className="gs-nudge-scale h-4 w-4 text-muted-foreground group-hover:text-foreground" />
           <span>Connect Phone</span>
         </button>
       </div>
@@ -409,10 +409,10 @@ export function SidebarPhoneSection({
               }}
               onDrop={(e) => void handleDropOnCard(e, dev)}
               className={cn(
-                "gs-bar-enter relative overflow-hidden rounded-xl border bg-card p-2.5 transition-[border-color,background-color] duration-150 ease-out",
+                "gs-bar-enter gs-interactive-card relative overflow-hidden rounded-xl border bg-card p-2.5",
                 isDragOver
                   ? "border-signal bg-signal/10 ring-1 ring-signal/40"
-                  : "border-border/80 hover:border-border"
+                  : "border-border/80 hover:border-foreground/25"
               )}
             >
               {/* Identity Row: Icon + Name + Model + Inline Rename */}
@@ -562,9 +562,9 @@ export function SidebarPhoneSection({
                   type="button"
                   disabled={isBusy}
                   onClick={() => handlePickFiles(dev)}
-                  className="inline-flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md bg-secondary/80 px-2 text-[11px] font-medium text-foreground transition-[background-color,transform] duration-150 ease-out-quint hover:bg-secondary active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50"
+                  className="group inline-flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md bg-secondary/80 px-2 text-[11px] font-medium text-foreground transition-[background-color,transform] duration-150 ease-out-quint hover:bg-secondary active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50"
                 >
-                  <Send className="h-3 w-3 shrink-0 text-muted-foreground" />
+                  <Send className="gs-nudge-diag h-3 w-3 shrink-0 text-muted-foreground group-hover:text-foreground" />
                   <span className="truncate">
                     {transfer && !transfer.done ? "Sending…" : "Send File"}
                   </span>

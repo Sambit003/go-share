@@ -236,7 +236,7 @@ export const FileGridCard = React.memo(function FileGridCard({
       }}
       data-state={isSelected ? "selected" : undefined}
       className={cn(
-        "group relative flex flex-col overflow-hidden rounded-xl border bg-background transition-[border-color,box-shadow] duration-150 ease-out-quint",
+        "group gs-interactive-card relative flex flex-col overflow-hidden rounded-xl border bg-background",
         isSelected
           ? "border-foreground ring-1 ring-foreground/20"
           : "border-border/80 [@media(hover:hover)_and_(pointer:fine)]:hover:border-foreground/35"
@@ -454,32 +454,32 @@ export const FileTableRow = React.memo(function FileTableRow({
           <Button
             variant="ghost"
             size="icon"
-            className="hidden h-8 w-8 text-muted-foreground hover:text-foreground sm:inline-flex"
+            className="group/act hidden h-8 w-8 text-muted-foreground hover:text-foreground sm:inline-flex"
             onClick={() => onQuickLook(index)}
             title="Quick Look"
             aria-label={`Quick Look ${file.name}`}
           >
-            <Eye className="h-3.5 w-3.5" />
+            <Eye className="h-3.5 w-3.5 transition-transform duration-150 ease-out-quint motion-reduce:transform-none [@media(hover:hover)_and_(pointer:fine)]:group-hover/act:scale-110" />
           </Button>
           <Button
             variant="ghost"
             size="icon"
-            className="hidden h-8 w-8 text-muted-foreground hover:text-foreground sm:inline-flex"
+            className="group/act hidden h-8 w-8 text-muted-foreground hover:text-foreground sm:inline-flex"
             onClick={() => onDownload(file)}
             title="Download"
             aria-label={`Download ${file.name}`}
           >
-            <Download className="h-3.5 w-3.5" />
+            <Download className="h-3.5 w-3.5 transition-transform duration-150 ease-out-quint motion-reduce:transform-none [@media(hover:hover)_and_(pointer:fine)]:group-hover/act:translate-y-[1.5px]" />
           </Button>
           <Button
             variant="ghost"
             size="icon"
-            className="hidden h-8 w-8 text-muted-foreground hover:text-foreground sm:inline-flex"
+            className="group/act hidden h-8 w-8 text-muted-foreground hover:text-foreground sm:inline-flex"
             onClick={() => onShare(file)}
             title="Share & QR"
             aria-label={`Share ${file.name}`}
           >
-            <Share2 className="h-3.5 w-3.5" />
+            <Share2 className="h-3.5 w-3.5 transition-transform duration-150 ease-out-quint motion-reduce:transform-none [@media(hover:hover)_and_(pointer:fine)]:group-hover/act:translate-x-[1px] [@media(hover:hover)_and_(pointer:fine)]:group-hover/act:-translate-y-[1px]" />
           </Button>
           <FileRowMenu
             file={file}

@@ -384,7 +384,7 @@ export function UploadDock() {
       )}
 
       {!collapsed && (
-        <div className="max-h-[40dvh] divide-y divide-border/60 overflow-y-auto overscroll-contain lg:max-h-72">
+        <div className="gs-bar-enter max-h-[40dvh] divide-y divide-border/60 overflow-y-auto overscroll-contain lg:max-h-72">
           {uploads.map((item) => (
             <UploadRow
               key={item.clientId}

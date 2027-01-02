@@ -147,7 +147,7 @@ const RoomFeedItem = React.memo(function RoomFeedItem({
   }`;
 
   return (
-    <div className="gs-bar-enter flex flex-col justify-between gap-3 rounded-xl border border-border/80 bg-card px-4 py-3.5 sm:flex-row sm:items-start">
+    <div className="gs-bar-enter gs-interactive-card flex flex-col justify-between gap-3 rounded-xl border border-border/80 bg-card px-4 py-3.5 hover:border-foreground/25 sm:flex-row sm:items-start">
       <div className="min-w-0 flex-1 space-y-2">
         <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
           <span className="max-w-[160px] truncate font-medium text-foreground">{item.author}</span>
@@ -210,9 +210,9 @@ const RoomFeedItem = React.memo(function RoomFeedItem({
 
       <div className="flex shrink-0 items-center gap-1.5">
         {item.kind === "file" ? (
-          <Button size="sm" variant="outline" asChild>
+          <Button size="sm" variant="outline" className="group" asChild>
             <a href={downloadHref} download={item.file_name || true}>
-              <Download className="h-3.5 w-3.5" /> Download
+              <Download className="gs-nudge-down h-3.5 w-3.5" /> Download
             </a>
           </Button>
         ) : safeItemUrl ? (
@@ -930,7 +930,7 @@ function BroadcastRoomsHub() {
           ) : (
             <div className="divide-y divide-border/60">
               {rooms.map((r) => (
-                <div key={r.code} className="flex flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-5">
+                <div key={r.code} className="flex flex-wrap items-center justify-between gap-3 px-4 py-4 transition-colors duration-150 hover:bg-secondary/25 sm:px-5">
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="shrink-0 font-mono text-sm font-semibold tracking-wider">{r.code}</span>

@@ -569,15 +569,15 @@ function SecurityAuditWorkspace() {
                 </Button>
               </>
             )}
-            <Button size="sm" asChild>
+            <Button size="sm" className="group" asChild>
               <a href="/ca.crt">
-                <Download className="h-3.5 w-3.5" /> Download Certificate (.crt)
+                <Download className="gs-nudge-down h-3.5 w-3.5" /> Download Certificate (.crt)
               </a>
             </Button>
             {isTLSAuto && (
-              <Button variant="outline" size="sm" asChild>
+              <Button variant="outline" size="sm" className="group" asChild>
                 <a href="/ca.mobileconfig">
-                  <Download className="h-3.5 w-3.5" /> iOS Profile (.mobileconfig)
+                  <Download className="gs-nudge-down h-3.5 w-3.5" /> iOS Profile (.mobileconfig)
                 </a>
               </Button>
             )}

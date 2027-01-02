@@ -1202,15 +1202,15 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
               }
             }}
             className={cn(
-              "flex flex-col items-center justify-center rounded-xl border border-dashed bg-card px-5 py-8 text-center transition-[border-color,background-color,opacity,transform] duration-150 ease-out-quint",
+              "group flex flex-col items-center justify-center rounded-xl border border-dashed bg-card px-5 py-8 text-center transition-[border-color,background-color,opacity,transform] duration-150 ease-out-quint",
               canDropFiles
                 ? dropActive
-                  ? "cursor-pointer border-signal bg-signal/10"
+                  ? "scale-[1.005] cursor-pointer border-signal bg-signal/10"
                   : "cursor-pointer border-border hover:border-foreground/40 active:scale-[0.99]"
                 : "cursor-not-allowed border-border/60 opacity-60"
             )}
           >
-            <UploadCloud className="h-7 w-7 text-foreground" />
+            <UploadCloud className="gs-nudge-up h-7 w-7 text-foreground" />
             <p className="mt-2.5 text-sm font-medium text-foreground">
               {!pinVerified
                 ? "Verify the 6-digit PIN above to drop files"
@@ -1794,7 +1794,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                     ? `/?folder=${encodeURIComponent(f.folder_path)}`
                     : "/";
                   return (
-                    <div key={f.id} className="gs-bar-enter flex items-start justify-between gap-2 px-3.5 py-2.5 text-xs">
+                    <div key={f.id} className="gs-bar-enter flex items-start justify-between gap-2 px-3.5 py-2.5 text-xs transition-colors duration-150 hover:bg-secondary/25">
                       <div className="flex min-w-0 flex-1 items-start gap-2.5">
                         <FileIcon className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
                         <div className="min-w-0 flex-1 space-y-0.5">
@@ -1894,7 +1894,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                   const sessionPin = s.pin || extractPinFromDropURL(s.drop_url);
                   const rowLabel = s.description || s.id.slice(0, 8);
                   return (
-                    <div key={s.id} className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 text-xs">
+                    <div key={s.id} className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 text-xs transition-colors duration-150 hover:bg-secondary/25">
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex min-w-0 flex-wrap items-center gap-1.5 font-mono tabular-nums">
                           <span

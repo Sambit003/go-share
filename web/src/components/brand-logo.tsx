@@ -51,19 +51,21 @@ export function BrandLogo({ className, size = 28, variant = "obsidian" }: BrandL
           strokeWidth="1.2"
         />
       )}
-      <path
-        d="M11.5 11.5H20.5V20.5"
-        stroke={palette.beam}
-        strokeWidth="2.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M20.5 11.5L11.5 20.5"
-        stroke={palette.beam}
-        strokeWidth="2.5"
-        strokeLinecap="round"
-      />
+      <g className="gs-brand-arrow">
+        <path
+          d="M11.5 11.5H20.5V20.5"
+          stroke={palette.beam}
+          strokeWidth="2.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M20.5 11.5L11.5 20.5"
+          stroke={palette.beam}
+          strokeWidth="2.5"
+          strokeLinecap="round"
+        />
+      </g>
       <circle cx="11.5" cy="20.5" r="2.2" fill={palette.dot} />
     </svg>
   );

@@ -1137,19 +1137,19 @@ function FilesWorkspace() {
             </PopoverContent>
           </Popover>
 
-          <Button variant="outline" size="sm" className="h-9 sm:h-8" onClick={() => setPhotoBackupOpen(true)}>
-            <ImageUp className="h-4 w-4" /> Photos
+          <Button variant="outline" size="sm" className="group h-9 sm:h-8" onClick={() => setPhotoBackupOpen(true)}>
+            <ImageUp className="gs-nudge-scale h-4 w-4" /> Photos
           </Button>
-          <Button variant="outline" size="sm" className="h-9 sm:h-8" onClick={() => folderInputRef.current?.click()}>
-            <FolderUp className="h-4 w-4" /> Folder
+          <Button variant="outline" size="sm" className="group h-9 sm:h-8" onClick={() => folderInputRef.current?.click()}>
+            <FolderUp className="gs-nudge-up h-4 w-4" /> Folder
           </Button>
           <Button
             size="sm"
-            className="h-9 sm:h-8"
+            className="group h-9 sm:h-8"
             data-tour="vault-upload"
             onClick={() => fileInputRef.current?.click()}
           >
-            <UploadCloud className="h-4 w-4" /> Upload
+            <UploadCloud className="gs-nudge-up h-4 w-4" /> Upload
           </Button>
         </div>
       </div>
@@ -1572,9 +1572,9 @@ function FilesWorkspace() {
                   window.dispatchEvent(new Event("goshare:open-connect-phone"));
                 }
               }}
-              className="flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-card p-4 text-left transition-[border-color,background-color,transform] duration-150 ease-out-quint hover:border-foreground/35 hover:bg-secondary/35 active:scale-[0.99]"
+              className="group gs-interactive-card gs-stagger-item flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-card p-4 text-left hover:border-foreground/35 hover:bg-secondary/35"
             >
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
+              <span className="gs-nudge-scale flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
                 <Smartphone className="h-4 w-4" />
               </span>
               <div>
@@ -1588,9 +1588,9 @@ function FilesWorkspace() {
             <button
               type="button"
               onClick={() => setPhotoBackupOpen(true)}
-              className="flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-card p-4 text-left transition-[border-color,background-color,transform] duration-150 ease-out-quint hover:border-foreground/35 hover:bg-secondary/35 active:scale-[0.99]"
+              className="group gs-interactive-card gs-stagger-item flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-card p-4 text-left hover:border-foreground/35 hover:bg-secondary/35"
             >
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
+              <span className="gs-nudge-scale flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
                 <ImageUp className="h-4 w-4" />
               </span>
               <div>
@@ -1608,9 +1608,9 @@ function FilesWorkspace() {
                   window.dispatchEvent(new Event("goshare:start-tour"));
                 }
               }}
-              className="flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-card p-4 text-left transition-[border-color,background-color,transform] duration-150 ease-out-quint hover:border-foreground/35 hover:bg-secondary/35 active:scale-[0.99]"
+              className="group gs-interactive-card gs-stagger-item flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-card p-4 text-left hover:border-foreground/35 hover:bg-secondary/35"
             >
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
+              <span className="gs-nudge-scale flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
                 <Compass className="h-4 w-4" />
               </span>
               <div>
@@ -1758,7 +1758,7 @@ function FilesWorkspace() {
                 {filteredTrashFiles.map((f) => {
                   const folderDisplay = f.folder_path ? formatFolderDisplay(f.folder_path) : null;
                   return (
-                    <div key={f.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                    <div key={f.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors duration-150 hover:bg-secondary/25">
                       <div className="flex min-w-0 flex-1 items-center gap-3">
                         <FileTypeIcon file={f} />
                         <div className="min-w-0 flex-1">

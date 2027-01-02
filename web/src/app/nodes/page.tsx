@@ -523,7 +523,7 @@ function MeshNodesWorkspace() {
                 return (
                   <div
                     key={p.node_id}
-                    className="flex flex-col justify-between gap-3 px-4 py-4 sm:flex-row sm:items-center sm:px-5"
+                    className="flex flex-col justify-between gap-3 px-4 py-4 transition-colors duration-150 hover:bg-secondary/25 sm:flex-row sm:items-center sm:px-5"
                   >
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
@@ -676,7 +676,7 @@ function MeshNodesWorkspace() {
                 return (
                   <div
                     key={p.node_id}
-                    className="flex flex-col justify-between gap-3 px-4 py-4 sm:flex-row sm:items-center sm:px-5"
+                    className="flex flex-col justify-between gap-3 px-4 py-4 transition-colors duration-150 hover:bg-secondary/25 sm:flex-row sm:items-center sm:px-5"
                   >
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
@@ -979,7 +979,7 @@ function MeshNodesWorkspace() {
                       : "warning";
                   const canCancel = j.status === "pending" || j.status === "failed";
                   return (
-                    <div key={j.id} className="space-y-2 px-4 py-3.5">
+                    <div key={j.id} className="space-y-2 px-4 py-3.5 transition-colors duration-150 hover:bg-secondary/25">
                       <div className="flex items-start justify-between gap-2">
                         <p
                           className="min-w-0 flex-1 break-words line-clamp-2 text-sm font-medium text-foreground [overflow-wrap:anywhere]"

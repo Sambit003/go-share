@@ -351,7 +351,7 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
   return (
     <div
       className={cn(
-        "space-y-2.5 rounded-xl border border-border/80 bg-card p-3.5 transition-colors hover:border-border",
+        "gs-interactive-card space-y-2.5 rounded-xl border border-border/80 bg-card p-3.5 hover:border-foreground/25",
         isNewArrival && "gs-bar-enter"
       )}
     >
@@ -1596,8 +1596,8 @@ function ClipboardWorkspace() {
       {/* Instant Composer (Text + Paste / Drag-Drop Image + Cmd/Ctrl+Enter submit) */}
       <div
         className={cn(
-          "overflow-hidden rounded-xl border bg-card transition-colors",
-          dragActive ? "border-signal ring-1 ring-signal/30" : "border-border/80"
+          "overflow-hidden rounded-xl border bg-card transition-[border-color,transform,background-color] duration-150 ease-out-quint",
+          dragActive ? "scale-[1.005] border-signal ring-1 ring-signal/30" : "border-border/80"
         )}
       >
         {stagedImage ? (

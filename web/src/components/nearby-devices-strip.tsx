@@ -358,7 +358,7 @@ function DeviceTile({
             onDragLeave={canDrop ? onDragLeaveTile : undefined}
             onDrop={canDrop ? (e) => onDropFiles(e, device) : undefined}
             className={cn(
-              "group flex h-[116px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border px-2.5 py-3 text-center transition-[border-color,background-color,transform,opacity] duration-150 ease-out-quint active:scale-[0.97]",
+              "group gs-interactive-card gs-stagger-item flex h-[116px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border px-2.5 py-3 text-center",
               dragTarget
                 ? "scale-[1.03] border-signal bg-signal/10 ring-1 ring-signal/40"
                 : device.online
@@ -366,7 +366,7 @@ function DeviceTile({
                 : "border-border/60 bg-card/60 opacity-60 hover:border-foreground/25 hover:opacity-85"
             )}
           >
-            <div className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-border/80 bg-secondary/70 text-foreground">
+            <div className="gs-nudge-scale relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-border/80 bg-secondary/70 text-foreground">
               {progressPct !== null && <CircularProgressRing pct={progressPct} />}
               {isPhone ? <Smartphone className="h-5 w-5" /> : <Laptop className="h-5 w-5" />}
             </div>
@@ -1206,11 +1206,18 @@ export function NearbyDevicesStrip({
           type="button"
           variant="ghost"
           size="sm"
-          className="h-8 shrink-0 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground sm:h-7"
+          className="group h-8 shrink-0 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground sm:h-7"
           disabled={scanning}
           onClick={() => void handleScanNow()}
         >
-          <RefreshCw className={cn("h-3 w-3 shrink-0", scanning && "animate-spin motion-reduce:animate-none")} />
+          <RefreshCw
+            className={cn(
+              "h-3 w-3 shrink-0 transition-transform duration-200 ease-out-quint motion-reduce:transform-none",
+              scanning
+                ? "animate-spin motion-reduce:animate-none"
+                : "[@media(hover:hover)_and_(pointer:fine)]:group-hover:rotate-45"
+            )}
+          />
           <span>{scanning ? "Scanning…" : "Scan Now"}</span>
         </Button>
       </div>
@@ -1258,9 +1265,9 @@ export function NearbyDevicesStrip({
               <button
                 type="button"
                 onClick={handleConnectClick}
-                className="flex h-[116px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border border-dashed border-border/90 bg-background/40 px-2.5 py-3 text-center transition-[border-color,background-color,transform] duration-150 ease-out-quint hover:border-foreground/40 hover:bg-secondary/40 active:scale-[0.97]"
+                className="group gs-interactive-card flex h-[116px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border border-dashed border-border/90 bg-background/40 px-2.5 py-3 text-center hover:border-foreground/40 hover:bg-secondary/40"
               >
-                <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-dashed border-border text-muted-foreground">
+                <span className="gs-nudge-scale flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-dashed border-border text-muted-foreground group-hover:text-foreground">
                   <Plus className="h-5 w-5" />
                 </span>
                 <div className="flex w-full flex-col items-center gap-0.5">
