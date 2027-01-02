@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -51,6 +52,7 @@ import (
 	"go-share/internal/storage"
 	"go-share/internal/termui"
 	"go-share/internal/tlsutil"
+	"go-share/internal/updater"
 	"go-share/internal/wan"
 	"go-share/migrations"
 )
@@ -135,6 +137,8 @@ func runCLIDispatch(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runRestore(args[1:], out, errOut)
 	case "update":
 		return runUpdate(args[1:], out, errOut)
+	case "__update-restart":
+		return runUpdateRestartHelper(args[1:], out, errOut)
 	case "tray":
 		return runTray(args[1:], out, errOut)
 	case "context-menu":
@@ -219,7 +223,7 @@ func printUsage(w io.Writer) {
 				{"login", "Sign in once for terminal commands"},
 				{"logout", "Sign out and remove saved login (--all)"},
 				{"discover", "Find other Go-Share devices on this Wi-Fi"},
-				{"mesh", "Pair or manage devices (status, peers, pair, unpair)"},
+				{"mesh", "Pair or manage devices (status, peers, pair, unpair, update)"},
 				{"tls", "Turn on HTTPS or rotate certs (enable, --overlay)"},
 				{"trust-ca", "Remove browser warnings on this computer"},
 			},
@@ -242,7 +246,7 @@ func printUsage(w io.Writer) {
 			items: []helpItem{
 				{"tray", "Run the menu bar / system tray app"},
 				{"context-menu", "Add right-click 'Send with Go-Share'"},
-				{"update", "Install the latest Go-Share release"},
+				{"update", "Install updates or configure auto-update (--auto, --restart)"},
 				{"version", "Show version info"},
 			},
 		},
@@ -479,6 +483,36 @@ func runDoctorHealthcheck(configPath string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return probeLocalHealthz(ctx, cfg, timeout)
+}
+
+func buildLocalHealthTarget(cfg config.Config, listenAddr string) (healthURL, caFile string) {
+	scheme := "http"
+	if cfg.TLSMode == tlsutil.ModeAuto || cfg.TLSMode == tlsutil.ModeCustom {
+		scheme = "https"
+	}
+	host := "127.0.0.1"
+	port := "8080"
+	if scheme == "https" {
+		port = "8443"
+	}
+	addr := strings.TrimSpace(listenAddr)
+	if addr == "" {
+		addr = strings.TrimSpace(cfg.HTTPAddr)
+	}
+	if h, p, err := net.SplitHostPort(addr); err == nil {
+		if h != "" && h != "0.0.0.0" && h != "::" {
+			host = strings.Trim(h, "[]")
+		}
+		if p != "" {
+			port = p
+		}
+	}
+	if cfg.TLSMode == tlsutil.ModeAuto && strings.TrimSpace(cfg.TLSCertsDir) != "" {
+		caFile = filepath.Join(cfg.TLSCertsDir, "ca.crt")
+	} else if cfg.TLSMode == tlsutil.ModeCustom && strings.TrimSpace(cfg.TLSCertFile) != "" {
+		caFile = cfg.TLSCertFile
+	}
+	return fmt.Sprintf("%s://%s/healthz", scheme, net.JoinHostPort(host, port)), caFile
 }
 
 func probeLocalHealthz(ctx context.Context, cfg config.Config, timeout time.Duration) error {
@@ -1708,6 +1742,99 @@ func runServe(args []string, out, errOut io.Writer) error {
 		)
 	}
 
+	// Orchestrated Auto-Update engine (pure-LAN default: AUTO_UPDATE_MODE=off -> zero outbound requests).
+	var (
+		activeTransfers atomic.Int64
+		ctrlMetaMu      sync.RWMutex
+		liveCtrlAddr    string
+		liveCtrlToken   string
+		livePIDFile     = cfg.ResolvedPIDFile()
+	)
+	exePath, _ := os.Executable()
+	if exePath != "" {
+		if resolvedExe, rErr := filepath.EvalSymlinks(exePath); rErr == nil {
+			exePath = resolvedExe
+		}
+	}
+	preservedServeArgs := buildDetachedServeArgsWithOptions(
+		cfgFile, dataDir, autoInit, autoInitExplicit, insecureHTTP, effectiveLogFile, wanFlag, clipSync, clipSyncExplicit,
+	)
+	if noQR {
+		preservedServeArgs = append(preservedServeArgs, "--no-qr")
+	}
+	if noBanner {
+		preservedServeArgs = append(preservedServeArgs, "--no-banner")
+	}
+	localHealthURL, localHealthCAFile := buildLocalHealthTarget(cfg, listenAddr)
+
+	meshResolver := mesh.NewLocalFirstResolver(meshDirectoryStore)
+	meshUpdateClient := mesh.NewUpdatePeerClient(meshRegistry, meshPairing, meshResolver)
+
+	updateOrch, uErr := updater.New(updater.Options{
+		CurrentVersion:     buildinfo.Version,
+		GOOS:               runtime.GOOS,
+		GOARCH:             runtime.GOARCH,
+		NodeID:             localNode.NodeID,
+		NodeName:           localNode.Name,
+		ExePath:            exePath,
+		StateDir:           cfg.DBLocalDir,
+		Repo:               cfg.AutoUpdateRepo,
+		Mode:               cfg.AutoUpdateMode,
+		Interval:           cfg.AutoUpdateInterval,
+		VerifyKeySource:    cfg.AutoUpdatePubKey,
+		AllowMesh:          cfg.AutoUpdateAllowMesh,
+		AllowUnpinnedRelay: cfg.AutoUpdateAllowUnpinnedRelay,
+		Broker:             eventBroker,
+		PeerClient:         meshUpdateClient,
+		ActiveTransfersFn: func() int {
+			return int(activeTransfers.Load())
+		},
+		DrainFn: func(dCtx context.Context) error {
+			if activeTransfers.Load() <= 0 {
+				return nil
+			}
+			ticker := time.NewTicker(100 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				if activeTransfers.Load() <= 0 {
+					return nil
+				}
+				select {
+				case <-dCtx.Done():
+					if activeTransfers.Load() <= 0 {
+						return nil
+					}
+					return fmt.Errorf("timed out draining %d active transfer(s): %w", activeTransfers.Load(), dCtx.Err())
+				case <-ticker.C:
+				}
+			}
+		},
+		RestartFn: func(_ context.Context, _ string, backupPath string) error {
+			ctrlMetaMu.RLock()
+			cAddr := liveCtrlAddr
+			cToken := liveCtrlToken
+			pFile := livePIDFile
+			ctrlMetaMu.RUnlock()
+			return spawnUpdateRestartHelper(updateRestartConfig{
+				OldPID:       os.Getpid(),
+				ExePath:      exePath,
+				BackupPath:   backupPath,
+				PIDFile:      pFile,
+				HealthURL:    localHealthURL,
+				CAFile:       localHealthCAFile,
+				ControlAddr:  cAddr,
+				ControlToken: cToken,
+				ServeArgs:    preservedServeArgs,
+			})
+		},
+	})
+	if uErr != nil {
+		logger.Warn("auto-update orchestrator initialization skipped", "error", uErr)
+	} else {
+		updateOrch.Start(ctx)
+		defer updateOrch.Stop()
+	}
+
 	// Wire HTTP API
 	handler := httpapi.NewHandler(httpapi.Dependencies{
 		Logger:               logger,
@@ -1787,6 +1914,9 @@ func runServe(args []string, out, errOut io.Writer) error {
 		LocalSend:          localSendBridge,
 		AuditLog:           auditLog,
 		LogHub:             logHub,
+		Updater:            updateOrch,
+		ActiveTransfers:    activeTransfers.Load,
+		TransferCounter:    &activeTransfers,
 	})
 
 	srv := &http.Server{
@@ -1826,6 +1956,13 @@ func runServe(args []string, out, errOut io.Writer) error {
 		return err
 	}
 	defer ln.Close()
+
+	// Confirm healthy boot if a previous update left a pending rollback marker.
+	if confirmed, cErr := updater.ConfirmHealthyStart(cfg.DBLocalDir, buildinfo.Version); cErr != nil {
+		logger.Warn("failed to confirm healthy startup after software update", "error", cErr)
+	} else if confirmed {
+		logger.Info("confirmed healthy startup after software update", "version", buildinfo.Version)
+	}
 
 	var (
 		redirectSrv       *http.Server
@@ -1907,12 +2044,21 @@ func runServe(args []string, out, errOut io.Writer) error {
 
 	// Start loopback-only authenticated control listener so `go-share stop` / `restart`
 	// can trigger graceful shutdown on Windows, Linux, and macOS.
-	pidFile := cfg.ResolvedPIDFile()
-	ctrlAddr, ctrlToken, closeCtrl, ctrlErr := startLoopbackControlServer(cancelRun)
+	pidFile := livePIDFile
+	ctrlAddr, ctrlToken, closeCtrl, ctrlErr := startLoopbackControlServerWithStatus(cancelRun, func() any {
+		if updateOrch == nil {
+			return nil
+		}
+		return updateOrch.Status()
+	})
 	if ctrlErr != nil {
 		logger.Warn("loopback daemon control listener unavailable", "error", ctrlErr)
 	} else {
 		defer closeCtrl()
+		ctrlMetaMu.Lock()
+		liveCtrlAddr = ctrlAddr
+		liveCtrlToken = ctrlToken
+		ctrlMetaMu.Unlock()
 	}
 	primaryURL := ""
 	if len(reachableURLs) > 0 {

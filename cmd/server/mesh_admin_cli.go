@@ -37,6 +37,8 @@ func runMesh(args []string, out, errOut io.Writer) error {
 		return runMeshUnpair(args[1:], out, errOut)
 	case "rotate-root":
 		return runMeshRotateRoot(args[1:], out, errOut)
+	case "update":
+		return runMeshUpdate(args[1:], out, errOut)
 	case "help", "-h", "--help":
 		printMeshUsage(out)
 		return nil
@@ -58,6 +60,7 @@ func printMeshUsage(w io.Writer) {
 		{Key: "go-share mesh pair accept", Value: "Join another device (--peer-url URL --code 123456)"},
 		{Key: "go-share mesh unpair <id>", Value: "Remove a paired device"},
 		{Key: "go-share mesh rotate-root", Value: "Renew this device's security key with zero downtime [--verbose] [--json]"},
+		{Key: "go-share mesh update", Value: "Roll out a verified update across paired devices [--version vX.Y.Z] [--peer NAME] [--dry-run] [--force]"},
 	})
 	fmt.Fprintln(w)
 	ui.Hint("auth flags: [--url URL] [--config PATH] [--token JWT | --email E --password P]")

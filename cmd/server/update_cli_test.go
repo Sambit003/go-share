@@ -15,9 +15,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"go-share/internal/mesh"
 	"go-share/internal/termui"
+	"go-share/internal/updater"
 )
 
 func buildTestReleaseArchive(t *testing.T, tag, goos, goarch string, binContent []byte) (assetName string, archiveBytes []byte) {
@@ -249,4 +253,336 @@ func TestUpdateDownloadProgressBarTTYAndNonTTY(t *testing.T) {
 		t.Fatal("expected error on HTTP 500")
 	}
 }
+
+func TestUpdateCLIAutoAndIntervalPersistsAndUpdatesLiveDaemon(t *testing.T) {
+	var patched updater.ConfigUpdate
+	var patchCalled atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch && r.URL.Path == "/api/v1/system/update/config" {
+			if r.Header.Get("Authorization") != "Bearer test-admin-jwt" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewDecoder(r.Body).Decode(&patched)
+			patchCalled.Store(true)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(updater.StatusSnapshot{
+				CurrentVersion:  "v0.4.0",
+				Mode:            updater.ModeCheck,
+				IntervalSeconds: 3600,
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	var out bytes.Buffer
+	if err := applyCLIAutoUpdatePrefs(t.Context(), autoUpdatePrefsOptions{
+		Mode:        "check",
+		ModeSet:     true,
+		Interval:    time.Hour,
+		IntervalSet: true,
+		StateDir:    stateDir,
+		BaseURL:     srv.URL,
+		Token:       "test-admin-jwt",
+		HTTPClient:  srv.Client(),
+	}, &out); err != nil {
+		t.Fatalf("applyCLIAutoUpdatePrefs failed: %v", err)
+	}
+
+	if !patchCalled.Load() {
+		t.Fatal("expected live PATCH /api/v1/system/update/config call")
+	}
+	if patched.Mode == nil || *patched.Mode != updater.ModeCheck || patched.IntervalSeconds == nil || *patched.IntervalSeconds != 3600 {
+		t.Fatalf("unexpected PATCH payload: %+v", patched)
+	}
+	prefs, err := updater.LoadPrefs(stateDir)
+	if err != nil || prefs == nil || prefs.Mode != updater.ModeCheck || prefs.IntervalSeconds != 3600 {
+		t.Fatalf("expected persisted prefs, got prefs=%+v err=%v", prefs, err)
+	}
+	if !strings.Contains(out.String(), "updated live") {
+		t.Fatalf("expected live update confirmation in output, got:\n%s", out.String())
+	}
+
+	// Reject invalid mode and below-minimum interval.
+	if err := applyCLIAutoUpdatePrefs(t.Context(), autoUpdatePrefsOptions{
+		Mode:     "invalid",
+		ModeSet:  true,
+		StateDir: stateDir,
+	}, &out); err == nil {
+		t.Fatal("expected invalid --auto mode error")
+	}
+	if err := applyCLIAutoUpdatePrefs(t.Context(), autoUpdatePrefsOptions{
+		Interval:    5 * time.Minute,
+		IntervalSet: true,
+		StateDir:    stateDir,
+	}, &out); err == nil {
+		t.Fatal("expected below-minimum --interval error")
+	}
+}
+
+func TestMeshUpdateCLIDryRunRolloutAndCoordinatorRestart(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	origPoll := meshUpdatePollInterval
+	origReconn := meshUpdateReconnectDeadline
+	meshUpdatePollInterval = 15 * time.Millisecond
+	meshUpdateReconnectDeadline = 2 * time.Second
+	t.Cleanup(func() {
+		meshUpdatePollInterval = origPoll
+		meshUpdateReconnectDeadline = origReconn
+	})
+
+	var (
+		rolloutCalls atomic.Int32
+		pollCount    atomic.Int32
+		lastRollReq  updater.RolloutRequest
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-jwt" {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/mesh/peers":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"self": mesh.NodeInfo{NodeID: "node-self", Name: "Studio-Mac", OS: "darwin", Arch: "arm64", Version: "v0.4.0"},
+				"peers": []mesh.NodeInfo{
+					{NodeID: "node-peer-1", Name: "Laptop-B", OS: "linux", Arch: "amd64", Version: "v0.4.0", Paired: true, Online: true},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/system/update":
+			n := pollCount.Add(1)
+			if rolloutCalls.Load() == 0 {
+				_ = json.NewEncoder(w).Encode(updater.StatusSnapshot{
+					CurrentVersion:  "v0.4.0",
+					GOOS:            "darwin",
+					GOARCH:          "arm64",
+					Mode:            updater.ModeOff,
+					LatestVersion:   "v0.4.1",
+					UpdateAvailable: true,
+				})
+				return
+			}
+			switch n {
+			case 2:
+				_ = json.NewEncoder(w).Encode(updater.StatusSnapshot{
+					CurrentVersion: "v0.4.0",
+					Rollout: &updater.RolloutStatus{
+						ID:            "roll-1",
+						State:         updater.RolloutStateRunning,
+						TargetVersion: "v0.4.1",
+						Scope:         updater.ScopeMesh,
+						Nodes: []updater.NodeRolloutStatus{
+							{NodeID: "node-peer-1", Name: "Laptop-B", GOOS: "linux", GOARCH: "amd64", FromVersion: "v0.4.0", TargetVersion: "v0.4.1", State: updater.NodeStateHealthy, Message: "updated to v0.4.1"},
+							{NodeID: "node-self", Name: "Studio-Mac", Self: true, GOOS: "darwin", GOARCH: "arm64", FromVersion: "v0.4.0", TargetVersion: "v0.4.1", State: updater.NodeStateRestarting, Message: "restarting with v0.4.1"},
+						},
+					},
+				})
+			case 3:
+				// Simulate coordinator briefly returning 503 while restarting itself.
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":"restarting"}`))
+			default:
+				// Coordinator came back up freshly on v0.4.1 (rollout=nil after fresh boot).
+				_ = json.NewEncoder(w).Encode(updater.StatusSnapshot{
+					CurrentVersion: "v0.4.1",
+					GOOS:           "darwin",
+					GOARCH:         "arm64",
+					Mode:           updater.ModeOff,
+					Rollout:        nil,
+				})
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/system/update/rollout":
+			rolloutCalls.Add(1)
+			_ = json.NewDecoder(r.Body).Decode(&lastRollReq)
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(updater.RolloutStatus{
+				ID:            "roll-1",
+				State:         updater.RolloutStateRunning,
+				TargetVersion: "v0.4.1",
+				Scope:         updater.ScopeMesh,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. --dry-run prints plan without invoking POST /rollout.
+	var dryOut, errOut bytes.Buffer
+	if err := runMesh([]string{"update", "--dry-run", "--peer", "Laptop-B", "--url", srv.URL, "--token", "test-jwt"}, &dryOut, &errOut); err != nil {
+		t.Fatalf("mesh update --dry-run failed: %v", err)
+	}
+	if rolloutCalls.Load() != 0 {
+		t.Fatalf("expected zero rollout calls on --dry-run, got %d", rolloutCalls.Load())
+	}
+	if !strings.Contains(dryOut.String(), "Laptop-B") || !strings.Contains(dryOut.String(), "v0.4.1") {
+		t.Fatalf("unexpected dry-run output:\n%s", dryOut.String())
+	}
+
+	// 2. Live rollout resolves --peer name -> node ID, survives coordinator restart disconnect, and completes!
+	pollCount.Store(0)
+	var liveOut bytes.Buffer
+	if err := runMesh([]string{"update", "--peer", "Laptop-B", "--version", "v0.4.1", "--url", srv.URL, "--token", "test-jwt"}, &liveOut, &errOut); err != nil {
+		t.Fatalf("mesh update live failed: %v\nout=%s", err, liveOut.String())
+	}
+	if rolloutCalls.Load() != 1 || len(lastRollReq.PeerIDs) != 1 || lastRollReq.PeerIDs[0] != "node-peer-1" || lastRollReq.Scope != updater.ScopeMesh {
+		t.Fatalf("unexpected rollout request: %+v calls=%d", lastRollReq, rolloutCalls.Load())
+	}
+	if !strings.Contains(liveOut.String(), "Coordinator restarting") || !strings.Contains(liveOut.String(), "v0.4.1") {
+		t.Fatalf("expected coordinator restart reconnect and completion summary, got:\n%s", liveOut.String())
+	}
+	if strings.Contains(liveOut.String(), "\x1b[36m") || strings.Contains(liveOut.String(), "\x1b[1;36m") {
+		t.Fatalf("forbidden cyan ANSI found in mesh update output:\n%q", liveOut.String())
+	}
+}
+
+func TestRunStatusShowsUpdateRowWhenAvailable(t *testing.T) {
+	t.Setenv("GOSHARE_TOKEN", "status-admin-jwt")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/mesh/self":
+			_ = json.NewEncoder(w).Encode(mesh.NodeInfo{
+				NodeID:  "9f15c03fd942b9cb",
+				Name:    "WORKSTATION",
+				OS:      "linux",
+				Arch:    "amd64",
+				Version: "v0.4.0",
+				URLs:    []string{"https://192.168.1.50:8443"},
+				Online:  true,
+			})
+		case "/api/v1/system/update":
+			if r.Header.Get("Authorization") != "Bearer status-admin-jwt" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(updater.StatusSnapshot{
+				CurrentVersion:  "v0.4.0",
+				LatestVersion:   "v0.4.1",
+				UpdateAvailable: true,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var out, errOut bytes.Buffer
+	if err := runStatus([]string{"--url", srv.URL}, &out, &errOut); err != nil {
+		t.Fatalf("runStatus failed: %v", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "Update") || !strings.Contains(got, "v0.4.0 -> v0.4.1  run go-share update") {
+		t.Fatalf("expected Update row in status output, got:\n%s", got)
+	}
+	if strings.Contains(got, "\x1b[36m") || strings.Contains(got, "\x1b[1;36m") {
+		t.Fatalf("forbidden cyan ANSI found in status output:\n%q", got)
+	}
+}
+
+func TestUpdateRestartHelperHealthVerifiedSuccessAndAutomaticRollback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake binary restart test runs on Unix")
+	}
+
+	// 1. Success path: new binary stays alive, /healthz returns 200, and GOSHARE_UPDATE_CONTROL_TOKEN is NOT leaked to child env!
+	t.Run("healthy_new_binary", func(t *testing.T) {
+		dir := t.TempDir()
+		envDumpFile := filepath.Join(dir, "child-env.txt")
+		exePath := filepath.Join(dir, "fake-goshare")
+		script := fmt.Sprintf("#!/bin/sh\nenv > %q\nsleep 2\n", envDumpFile)
+		if err := os.WriteFile(exePath, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake binary: %v", err)
+		}
+		if err := os.WriteFile(exePath+".prev", []byte("#!/bin/sh\necho old\n"), 0o755); err != nil {
+			t.Fatalf("write backup: %v", err)
+		}
+
+		healthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer healthSrv.Close()
+
+		t.Setenv(envUpdateControlToken, "super-secret-control-token")
+		err := executeUpdateRestart(t.Context(), updateRestartConfig{
+			OldPID:        0,
+			ExePath:       exePath,
+			BackupPath:    exePath + ".prev",
+			HealthURL:     healthSrv.URL + "/healthz",
+			InitialDelay:  10 * time.Millisecond,
+			StopTimeout:   1 * time.Second,
+			HealthTimeout: 3 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("expected healthy restart to succeed, got: %v", err)
+		}
+		// Give child a tiny moment to write env file.
+		time.Sleep(80 * time.Millisecond)
+		envBytes, _ := os.ReadFile(envDumpFile)
+		if strings.Contains(string(envBytes), "super-secret-control-token") {
+			t.Fatalf("SECURITY VIOLATION: %s leaked into restarted child env!", envUpdateControlToken)
+		}
+	})
+
+	// 2. Rollback path: broken new binary exits non-zero; helper restores <exe>.prev and relaunches previous binary!
+	t.Run("automatic_rollback_on_crash", func(t *testing.T) {
+		dir := t.TempDir()
+		relaunchMarker := filepath.Join(dir, "previous-relaunched.txt")
+		exePath := filepath.Join(dir, "fake-goshare")
+
+		// Known-good previous binary writes marker file when relaunched.
+		goodScript := fmt.Sprintf("#!/bin/sh\necho restored-ok > %q\n", relaunchMarker)
+		if err := os.WriteFile(exePath+".prev", []byte(goodScript), 0o755); err != nil {
+			t.Fatalf("write good backup: %v", err)
+		}
+		// Broken updated binary exits immediately with code 1.
+		badScript := "#!/bin/sh\nexit 1\n"
+		if err := os.WriteFile(exePath, []byte(badScript), 0o755); err != nil {
+			t.Fatalf("write broken new binary: %v", err)
+		}
+
+		// Health server returns 503 so even if probed it would fail.
+		healthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer healthSrv.Close()
+
+		err := executeUpdateRestart(t.Context(), updateRestartConfig{
+			OldPID:        0,
+			ExePath:       exePath,
+			BackupPath:    exePath + ".prev",
+			HealthURL:     healthSrv.URL + "/healthz",
+			InitialDelay:  10 * time.Millisecond,
+			StopTimeout:   1 * time.Second,
+			HealthTimeout: 2 * time.Second,
+		})
+		if err == nil || !strings.Contains(err.Error(), "automatically rolled back") {
+			t.Fatalf("expected automatic rollback error, got: %v", err)
+		}
+
+		// Verify exePath content was restored from .prev!
+		restoredContent, rErr := os.ReadFile(exePath)
+		if rErr != nil || string(restoredContent) != goodScript {
+			t.Fatalf("expected exePath restored to goodScript, got %q err=%v", restoredContent, rErr)
+		}
+
+		// Verify the restored previous binary was actually relaunched!
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if raw, mErr := os.ReadFile(relaunchMarker); mErr == nil && strings.Contains(string(raw), "restored-ok") {
+				return
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		t.Fatal("expected restored previous binary to be relaunched after automatic rollback")
+	})
+}
+
 

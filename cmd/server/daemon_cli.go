@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,11 +27,13 @@ import (
 	"go-share/internal/logging"
 	"go-share/internal/qr"
 	"go-share/internal/termui"
+	"go-share/internal/updater"
 )
 
 const (
-	envDetachedChild   = "GOSHARE_DETACHED"
-	controlTokenHeader = "X-GoShare-Control-Token"
+	envDetachedChild      = "GOSHARE_DETACHED"
+	envUpdateControlToken = "GOSHARE_UPDATE_CONTROL_TOKEN"
+	controlTokenHeader    = "X-GoShare-Control-Token"
 )
 
 type daemonState struct {
@@ -125,6 +130,10 @@ func removeDaemonStateIfOwned(pidFile string, pid int) {
 // so `go-share stop` / `restart` / `tray` can trigger clean graceful shutdown (WAL + mDNS + SSE drain)
 // across Windows, Linux, and macOS.
 func startLoopbackControlServer(onShutdown func()) (addr, token string, closeFn func(), err error) {
+	return startLoopbackControlServerWithStatus(onShutdown, nil)
+}
+
+func startLoopbackControlServerWithStatus(onShutdown func(), updateStatusFn func() any) (addr, token string, closeFn func(), err error) {
 	var rawTok [32]byte
 	if _, err := io.ReadFull(rand.Reader, rawTok[:]); err != nil {
 		return "", "", nil, fmt.Errorf("generate loopback control token: %w", err)
@@ -152,6 +161,26 @@ func startLoopbackControlServer(onShutdown func()) (addr, token string, closeFn 
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"status":"ok","pid":%d}`, os.Getpid())
+	})
+	mux.HandleFunc("/update-status", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !checkAuth(w, r) {
+			return
+		}
+		if updateStatusFn == nil {
+			http.NotFound(w, r)
+			return
+		}
+		st := updateStatusFn()
+		if st == nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(st)
 	})
 	mux.HandleFunc("/shutdown", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -653,4 +682,359 @@ func runRestart(args []string, out, errOut io.Writer) error {
 		serveArgs = append(serveArgs, "--log-file", logFile)
 	}
 	return runServe(serveArgs, out, errOut)
+}
+
+func fetchDaemonControlUpdateStatus(st daemonState, timeout time.Duration) (*updater.StatusSnapshot, error) {
+	if st.ControlAddr == "" || st.ControlToken == "" {
+		return nil, errors.New("pid file lacks loopback control metadata")
+	}
+	if timeout <= 0 {
+		timeout = 500 * time.Millisecond
+	}
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: &http.Transport{Proxy: nil},
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://"+st.ControlAddr+"/update-status", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set(controlTokenHeader, st.ControlToken)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("control update-status returned HTTP %d", resp.StatusCode)
+	}
+	var snap updater.StatusSnapshot
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&snap); err != nil {
+		return nil, err
+	}
+	return &snap, nil
+}
+
+type updateRestartConfig struct {
+	OldPID        int
+	ExePath       string
+	BackupPath    string
+	PIDFile       string
+	HealthURL     string
+	CAFile        string
+	ControlAddr   string
+	ControlToken  string
+	ServeArgs     []string
+	InitialDelay  time.Duration
+	StopTimeout   time.Duration
+	HealthTimeout time.Duration
+}
+
+func stripEnvKey(env []string, key string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// spawnUpdateRestartHelper spawns the detached internal `go-share __update-restart` supervisor
+// so the running server can finish flushing its HTTP 202 response before shutting down, releasing
+// its listening port, launching the swapped binary, and automatically rolling back on health failure.
+// Sensitive control tokens are passed strictly via GOSHARE_UPDATE_CONTROL_TOKEN env (never argv).
+func spawnUpdateRestartHelper(cfg updateRestartConfig) error {
+	exe := strings.TrimSpace(cfg.ExePath)
+	if exe == "" {
+		var err error
+		exe, err = os.Executable()
+		if err != nil {
+			return fmt.Errorf("resolve executable for update restart helper: %w", err)
+		}
+	}
+
+	args := []string{
+		"__update-restart",
+		"--old-pid", strconv.Itoa(cfg.OldPID),
+		"--exe", exe,
+	}
+	if strings.TrimSpace(cfg.BackupPath) != "" {
+		args = append(args, "--backup", cfg.BackupPath)
+	}
+	if strings.TrimSpace(cfg.PIDFile) != "" {
+		args = append(args, "--pid-file", cfg.PIDFile)
+	}
+	if strings.TrimSpace(cfg.HealthURL) != "" {
+		args = append(args, "--health-url", cfg.HealthURL)
+	}
+	if strings.TrimSpace(cfg.CAFile) != "" {
+		args = append(args, "--ca-file", cfg.CAFile)
+	}
+	if strings.TrimSpace(cfg.ControlAddr) != "" {
+		args = append(args, "--control-addr", cfg.ControlAddr)
+	}
+	if cfg.InitialDelay > 0 {
+		args = append(args, "--initial-delay", cfg.InitialDelay.String())
+	}
+	if cfg.StopTimeout > 0 {
+		args = append(args, "--stop-timeout", cfg.StopTimeout.String())
+	}
+	if cfg.HealthTimeout > 0 {
+		args = append(args, "--health-timeout", cfg.HealthTimeout.String())
+	}
+	if len(cfg.ServeArgs) > 0 {
+		args = append(args, "--")
+		args = append(args, cfg.ServeArgs...)
+	}
+
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", os.DevNull, err)
+	}
+	defer devNull.Close()
+
+	env := stripEnvKey(os.Environ(), envUpdateControlToken)
+	if strings.TrimSpace(cfg.ControlToken) != "" {
+		env = append(env, envUpdateControlToken+"="+cfg.ControlToken)
+	}
+
+	cmd := exec.Command(exe, args...)
+	cmd.Env = env
+	cmd.Stdin = devNull
+	cmd.Stdout = devNull
+	cmd.Stderr = devNull
+	cmd.SysProcAttr = detachSysProcAttr()
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("spawn __update-restart helper: %w", err)
+	}
+	return nil
+}
+
+func runUpdateRestartHelper(args []string, _ io.Writer, errOut io.Writer) error {
+	fs := flag.NewFlagSet("__update-restart", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+
+	var cfg updateRestartConfig
+	fs.IntVar(&cfg.OldPID, "old-pid", 0, "PID of the outgoing go-share server")
+	fs.StringVar(&cfg.ExePath, "exe", "", "Path to the swapped go-share executable")
+	fs.StringVar(&cfg.BackupPath, "backup", "", "Path to the previous executable backup for automatic rollback")
+	fs.StringVar(&cfg.PIDFile, "pid-file", "", "Path to go-share.pid for refreshed control health checks")
+	fs.StringVar(&cfg.HealthURL, "health-url", "", "Local /healthz URL to verify the restarted server")
+	fs.StringVar(&cfg.CAFile, "ca-file", "", "Optional CA certificate PEM file for HTTPS health checks")
+	fs.StringVar(&cfg.ControlAddr, "control-addr", "", "Outgoing server loopback control address")
+	fs.DurationVar(&cfg.InitialDelay, "initial-delay", 300*time.Millisecond, "Delay before requesting outgoing server shutdown")
+	fs.DurationVar(&cfg.StopTimeout, "stop-timeout", 15*time.Second, "Maximum wait for outgoing server to release its port")
+	fs.DurationVar(&cfg.HealthTimeout, "health-timeout", 15*time.Second, "Maximum wait for restarted server to pass health verification")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg.ControlToken = strings.TrimSpace(os.Getenv(envUpdateControlToken))
+	cfg.ServeArgs = fs.Args()
+
+	return executeUpdateRestart(context.Background(), cfg)
+}
+
+func executeUpdateRestart(ctx context.Context, cfg updateRestartConfig) error {
+	if strings.TrimSpace(cfg.ExePath) == "" {
+		return errors.New("update restart helper requires --exe")
+	}
+	if cfg.InitialDelay <= 0 {
+		cfg.InitialDelay = 300 * time.Millisecond
+	}
+	if cfg.StopTimeout <= 0 {
+		cfg.StopTimeout = 15 * time.Second
+	}
+	if cfg.HealthTimeout <= 0 {
+		cfg.HealthTimeout = 15 * time.Second
+	}
+
+	// 1. Give the parent HTTP server time to flush its 202 Accepted response.
+	select {
+	case <-time.After(cfg.InitialDelay):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	// 2. Gracefully shut down the outgoing server so its listening port is released cleanly.
+	if cfg.OldPID > 0 && processAlive(cfg.OldPID) {
+		stoppedByCtrl := false
+		if cfg.ControlAddr != "" && cfg.ControlToken != "" {
+			if err := requestDaemonShutdown(daemonState{
+				PID:          cfg.OldPID,
+				ControlAddr:  cfg.ControlAddr,
+				ControlToken: cfg.ControlToken,
+			}, 2*time.Second); err == nil {
+				stoppedByCtrl = true
+			}
+		}
+		if !stoppedByCtrl {
+			_ = signalGracefulOS(cfg.OldPID)
+		}
+
+		stopDeadline := time.Now().Add(cfg.StopTimeout)
+		for time.Now().Before(stopDeadline) && processAlive(cfg.OldPID) {
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if processAlive(cfg.OldPID) {
+			if proc, err := os.FindProcess(cfg.OldPID); err == nil {
+				_ = proc.Kill()
+			}
+			killDeadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(killDeadline) && processAlive(cfg.OldPID) {
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+	}
+
+	// 3. Launch the newly swapped binary with preserved serve arguments (strip old control token).
+	childEnv := append(stripEnvKey(os.Environ(), envUpdateControlToken), envDetachedChild+"=1")
+	cmd, waitCh, startErr := startDetachedBinary(cfg.ExePath, cfg.ServeArgs, childEnv)
+	if startErr != nil {
+		return rollbackAndRelaunch(cfg, childEnv, fmt.Sprintf("launch updated binary: %v", startErr))
+	}
+
+	// 4. Verify the new process stays alive and becomes healthy within HealthTimeout.
+	var caPEM []byte
+	if strings.TrimSpace(cfg.CAFile) != "" {
+		caPEM, _ = os.ReadFile(cfg.CAFile)
+	}
+
+	healthDeadline := time.Now().Add(cfg.HealthTimeout)
+	for time.Now().Before(healthDeadline) {
+		select {
+		case exitErr := <-waitCh:
+			reason := "updated binary exited before becoming healthy"
+			if exitErr != nil {
+				reason = fmt.Sprintf("updated binary exited with error: %v", exitErr)
+			}
+			return rollbackAndRelaunch(cfg, childEnv, reason)
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		healthy := false
+		if strings.TrimSpace(cfg.HealthURL) != "" {
+			healthy = probeRestartHealthURL(ctx, cfg.HealthURL, caPEM, 1*time.Second)
+		} else if strings.TrimSpace(cfg.PIDFile) != "" {
+			if st, err := readDaemonState(cfg.PIDFile); err == nil && st.PID == cmd.Process.Pid && pingDaemonControl(*st, 500*time.Millisecond) {
+				healthy = true
+			}
+		}
+		if healthy {
+			// Confirm child did not exit immediately after health probe.
+			select {
+			case exitErr := <-waitCh:
+				reason := "updated binary exited immediately after health check"
+				if exitErr != nil {
+					reason = fmt.Sprintf("updated binary exited after health check: %v", exitErr)
+				}
+				return rollbackAndRelaunch(cfg, childEnv, reason)
+			default:
+				return nil
+			}
+		}
+
+		select {
+		case <-time.After(150 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	// 5. Health check timed out: kill broken child, restore <exe>.prev, and relaunch previous binary.
+	if cmd.Process != nil {
+		_ = cmd.Process.Kill()
+		select {
+		case <-waitCh:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return rollbackAndRelaunch(cfg, childEnv, fmt.Sprintf("health check did not pass within %s", cfg.HealthTimeout))
+}
+
+func startDetachedBinary(exePath string, serveArgs, env []string) (*exec.Cmd, <-chan error, error) {
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open %s: %w", os.DevNull, err)
+	}
+	defer devNull.Close()
+
+	cmd := exec.Command(exePath, serveArgs...)
+	cmd.Env = env
+	cmd.Stdin = devNull
+	cmd.Stdout = devNull
+	cmd.Stderr = devNull
+	cmd.SysProcAttr = detachSysProcAttr()
+
+	if err := cmd.Start(); err != nil {
+		return nil, nil, err
+	}
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+	return cmd, waitCh, nil
+}
+
+func rollbackAndRelaunch(cfg updateRestartConfig, childEnv []string, reason string) error {
+	rbErr := updater.RollbackExecutable(cfg.ExePath)
+	if rbErr != nil && strings.TrimSpace(cfg.BackupPath) != "" && cfg.BackupPath != cfg.ExePath+".prev" {
+		if raw, rErr := os.ReadFile(cfg.BackupPath); rErr == nil {
+			if wErr := os.WriteFile(cfg.ExePath, raw, 0o755); wErr == nil {
+				rbErr = nil
+			}
+		}
+	}
+	if rbErr != nil {
+		return fmt.Errorf("update restart failed (%s) and rollback failed: %w", reason, rbErr)
+	}
+
+	if _, _, relaunchErr := startDetachedBinary(cfg.ExePath, cfg.ServeArgs, childEnv); relaunchErr != nil {
+		return fmt.Errorf("update restart failed (%s); binary rolled back but relaunch failed: %w", reason, relaunchErr)
+	}
+	return fmt.Errorf("update restart failed (%s); automatically rolled back and relaunched previous binary", reason)
+}
+
+func probeRestartHealthURL(ctx context.Context, healthURL string, caPEM []byte, timeout time.Duration) bool {
+	if timeout <= 0 {
+		timeout = time.Second
+	}
+	tr := &http.Transport{Proxy: nil}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(healthURL)), "https://") {
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if len(caPEM) > 0 {
+			pool.AppendCertsFromPEM(caPEM)
+		}
+		tr.TLSClientConfig = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    pool,
+		}
+	}
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
 }

@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go-share/internal/audit"
@@ -26,6 +27,7 @@ import (
 	"go-share/internal/service"
 	"go-share/internal/storage"
 	"go-share/internal/tlsutil"
+	"go-share/internal/updater"
 	"go-share/internal/wan"
 	"go-share/internal/webdav"
 	"go-share/internal/webui"
@@ -91,6 +93,9 @@ type Dependencies struct {
 	LocalSend          *localsend.Bridge
 	AuditLog           *audit.Logger
 	LogHub             *logging.Hub
+	Updater            *updater.Orchestrator
+	ActiveTransfers    func() int64
+	TransferCounter    *atomic.Int64
 }
 
 type route struct {
@@ -432,6 +437,28 @@ func NewHandler(deps Dependencies) http.Handler {
 		trustedProxies: deps.TrustedProxies,
 		logger:         deps.Logger,
 	}
+	activeTransfersFn := deps.ActiveTransfers
+	if activeTransfersFn == nil && deps.TransferCounter != nil {
+		activeTransfersFn = deps.TransferCounter.Load
+	}
+	updateH := &updateHandler{
+		updater:         deps.Updater,
+		pairing:         deps.MeshPairing,
+		activeTransfers: activeTransfersFn,
+		auditLog:        deps.AuditLog,
+		trustedProxies:  deps.TrustedProxies,
+		logger:          deps.Logger,
+	}
+	trackTransfer := func(next http.Handler) http.Handler {
+		if deps.TransferCounter == nil {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			deps.TransferCounter.Add(1)
+			defer deps.TransferCounter.Add(-1)
+			next.ServeHTTP(w, r)
+		})
+	}
 
 	requireAuth := AuthMiddlewareWithUsers(deps.Tokens, deps.AuthService)
 	requireAdmin := func(next http.Handler) http.Handler {
@@ -539,6 +566,10 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodPatch, "/api/v1/system/compat/localsend", limitMW(requireAdmin(http.HandlerFunc(compatH.updateLocalSendConfig))))
 	rt.handle(http.MethodGet, "/api/v1/system/wan/guest-funnel", limitMW(requireAdmin(http.HandlerFunc(wanH.getGuestFunnelStatus))))
 	rt.handle(http.MethodPost, "/api/v1/system/wan/guest-funnel", limitMW(requireAdmin(http.HandlerFunc(wanH.setGuestFunnelEnabled))))
+	rt.handle(http.MethodGet, "/api/v1/system/update", limitMW(requireAdmin(http.HandlerFunc(updateH.getStatus))))
+	rt.handle(http.MethodPatch, "/api/v1/system/update/config", limitMW(requireAdmin(http.HandlerFunc(updateH.updateConfig))))
+	rt.handle(http.MethodPost, "/api/v1/system/update/check", limitMW(requireAdmin(http.HandlerFunc(updateH.checkNow))))
+	rt.handle(http.MethodPost, "/api/v1/system/update/rollout", limitMW(requireAdmin(http.HandlerFunc(updateH.startRollout))))
 	rt.handle(http.MethodPost, "/api/v1/compat/localsend/sessions/{id}/decision", limitMW(requireAdmin(http.HandlerFunc(compatH.decideLocalSendSession))))
 	rt.handle(http.MethodPost, "/api/v1/compat/localsend/send", compatSendLimitMW(requireAuth(http.HandlerFunc(compatH.sendToLocalSendPeer))))
 
@@ -578,9 +609,11 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodPost, "/api/v1/mesh/sync/users", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.syncUsers))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/sync/catalog", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.syncCatalog))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/rpc/kem-key", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.rpcKEMKey))))
-	rt.handle(http.MethodPost, "/api/v1/mesh/rpc/receive-blob", limitMW(http.HandlerFunc(meshH.rpcReceiveBlob)))
-	rt.handle(http.MethodGet, "/api/v1/mesh/rpc/files/{id}/download", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.rpcDownloadFile))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/rpc/receive-blob", limitMW(trackTransfer(http.HandlerFunc(meshH.rpcReceiveBlob))))
+	rt.handle(http.MethodGet, "/api/v1/mesh/rpc/files/{id}/download", limitMW(meshH.requireSignedPeer(trackTransfer(http.HandlerFunc(meshH.rpcDownloadFile)))))
 	rt.handle(http.MethodHead, "/api/v1/mesh/rpc/files/{id}/download", limitMW(meshH.requireSignedPeer(http.HandlerFunc(meshH.rpcDownloadFile))))
+	rt.handle(http.MethodGet, "/api/v1/mesh/update/status", limitMW(meshH.requireSignedPeer(http.HandlerFunc(updateH.meshUpdateStatus))))
+	rt.handle(http.MethodPost, "/api/v1/mesh/update/apply", limitMW(http.HandlerFunc(updateH.meshUpdateApply)))
 	rt.handle(http.MethodPost, "/api/v1/mesh/push", limitMW(requireAuth(http.HandlerFunc(meshH.pushFile))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/broadcast", limitMW(requireAuth(http.HandlerFunc(meshH.broadcastFile))))
 	rt.handle(http.MethodPost, "/api/v1/mesh/beam", limitMW(requireAuth(http.HandlerFunc(meshH.beam))))
@@ -634,14 +667,14 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/users/{id}/public-key", limitMW(requireAuth(http.HandlerFunc(pqcH.getUserPublicKey))))
 
 	// File endpoints (authenticated)
-	rt.handle(http.MethodPost, "/api/v1/files", limitMW(requireAuth(http.HandlerFunc(fileH.upload))))
-	rt.handle(http.MethodPost, "/api/v1/files/archive", limitMW(requireAuth(http.HandlerFunc(fileH.downloadSelectedArchive))))
+	rt.handle(http.MethodPost, "/api/v1/files", limitMW(requireAuth(trackTransfer(http.HandlerFunc(fileH.upload)))))
+	rt.handle(http.MethodPost, "/api/v1/files/archive", limitMW(requireAuth(trackTransfer(http.HandlerFunc(fileH.downloadSelectedArchive)))))
 	rt.handle(http.MethodPost, "/api/v1/files/dedup-check", limitMW(requireAuth(http.HandlerFunc(fileH.dedupCheck))))
 	rt.handle(http.MethodGet, "/api/v1/files", limitMW(requireAuth(http.HandlerFunc(fileH.list))))
 	rt.handle(http.MethodGet, "/api/v1/files/trash", limitMW(requireAuth(http.HandlerFunc(fileH.listTrash))))
 	rt.handle(http.MethodDelete, "/api/v1/files/trash", limitMW(requireAuth(http.HandlerFunc(fileH.emptyTrash))))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}", limitMW(requireAuth(http.HandlerFunc(fileH.getMetadata))))
-	rt.handle(http.MethodGet, "/api/v1/files/{id}/download", limitMW(requireAuth(http.HandlerFunc(fileH.download))))
+	rt.handle(http.MethodGet, "/api/v1/files/{id}/download", limitMW(requireAuth(trackTransfer(http.HandlerFunc(fileH.download)))))
 	rt.handle(http.MethodHead, "/api/v1/files/{id}/download", limitMW(requireAuth(http.HandlerFunc(fileH.download))))
 	rt.handle(http.MethodPost, "/api/v1/files/{id}/stream-token", limitMW(requireAuth(http.HandlerFunc(mediaH.issueStreamToken))))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/thumbnail", limitMW(requireAuth(http.HandlerFunc(mediaH.thumbnail))))
@@ -649,7 +682,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodPost, "/api/v1/files/{id}/restore", limitMW(requireAuth(http.HandlerFunc(fileH.restoreFromTrash))))
 	rt.handle(http.MethodPost, "/api/v1/files/{id}/evict", limitMW(requireAuth(http.HandlerFunc(fileH.evictLocalCopy))))
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/versions", limitMW(requireAuth(http.HandlerFunc(fileH.listVersions))))
-	rt.handle(http.MethodGet, "/api/v1/files/{id}/versions/{versionId}/download", limitMW(requireAuth(http.HandlerFunc(fileH.downloadVersion))))
+	rt.handle(http.MethodGet, "/api/v1/files/{id}/versions/{versionId}/download", limitMW(requireAuth(trackTransfer(http.HandlerFunc(fileH.downloadVersion)))))
 	rt.handle(http.MethodPost, "/api/v1/files/{id}/versions/{versionId}/restore", limitMW(requireAuth(http.HandlerFunc(fileH.restoreVersion))))
 	rt.handle(http.MethodGet, "/api/v1/stream/{token}", limitMW(http.HandlerFunc(mediaH.streamByToken)))
 	rt.handle(http.MethodHead, "/api/v1/stream/{token}", limitMW(http.HandlerFunc(mediaH.streamByToken)))
@@ -658,14 +691,14 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/files/{id}/manifest", limitMW(requireAuth(http.HandlerFunc(manifestH.fileManifest))))
 	rt.handle(http.MethodPatch, "/api/v1/files/{id}", limitMW(requireAuth(http.HandlerFunc(fileH.updateMetadata))))
 	rt.handle(http.MethodDelete, "/api/v1/files/{id}", limitMW(requireAuth(http.HandlerFunc(fileH.delete))))
-	rt.handle(http.MethodGet, "/api/v1/folders/archive", limitMW(requireAuth(http.HandlerFunc(fileH.downloadFolderArchive))))
+	rt.handle(http.MethodGet, "/api/v1/folders/archive", limitMW(requireAuth(trackTransfer(http.HandlerFunc(fileH.downloadFolderArchive)))))
 
 	// Resumable chunked uploads (authenticated)
 	rt.handle(http.MethodPost, "/api/v1/uploads", limitMW(requireAuth(http.HandlerFunc(uploadH.create))))
 	rt.handle(http.MethodHead, "/api/v1/uploads/{id}", uploadChunkLimitMW(requireAuth(http.HandlerFunc(uploadH.status))))
 	rt.handle(http.MethodGet, "/api/v1/uploads/{id}", limitMW(requireAuth(http.HandlerFunc(uploadH.status))))
-	rt.handle(http.MethodPatch, "/api/v1/uploads/{id}", uploadChunkLimitMW(requireAuth(http.HandlerFunc(uploadH.appendChunk))))
-	rt.handle(http.MethodPost, "/api/v1/uploads/{id}/complete", limitMW(requireAuth(http.HandlerFunc(uploadH.complete))))
+	rt.handle(http.MethodPatch, "/api/v1/uploads/{id}", uploadChunkLimitMW(requireAuth(trackTransfer(http.HandlerFunc(uploadH.appendChunk)))))
+	rt.handle(http.MethodPost, "/api/v1/uploads/{id}/complete", limitMW(requireAuth(trackTransfer(http.HandlerFunc(uploadH.complete)))))
 	rt.handle(http.MethodDelete, "/api/v1/uploads/{id}", limitMW(requireAuth(http.HandlerFunc(uploadH.abort))))
 
 	// Share link management (authenticated, owner-only)
@@ -683,18 +716,18 @@ func NewHandler(deps Dependencies) http.Handler {
 	rt.handle(http.MethodGet, "/api/v1/s/{token}", limitMW(http.HandlerFunc(shareH.inspectPublicLink)))
 	rt.handle(http.MethodGet, "/api/v1/s/{token}/manifest", limitMW(http.HandlerFunc(manifestH.publicLinkManifest)))
 	rt.handle(http.MethodGet, "/api/v1/s/{token}/qr", limitMW(http.HandlerFunc(dropH.shareLinkQR)))
-	rt.handle(http.MethodGet, "/api/v1/s/{token}/download", limitMW(http.HandlerFunc(shareH.downloadPublicLink)))
-	rt.handle(http.MethodPost, "/api/v1/s/{token}/download", limitMW(http.HandlerFunc(shareH.downloadPublicLink)))
+	rt.handle(http.MethodGet, "/api/v1/s/{token}/download", limitMW(trackTransfer(http.HandlerFunc(shareH.downloadPublicLink))))
+	rt.handle(http.MethodPost, "/api/v1/s/{token}/download", limitMW(trackTransfer(http.HandlerFunc(shareH.downloadPublicLink))))
 
 	// Time-boxed 6-digit PIN Quick-Drop inbox
 	rt.handle(http.MethodPost, "/api/v1/drop-sessions", limitMW(requireAuth(http.HandlerFunc(dropH.createSession))))
 	rt.handle(http.MethodGet, "/api/v1/drop-sessions", limitMW(requireAuth(http.HandlerFunc(dropH.listSessions))))
 	rt.handle(http.MethodDelete, "/api/v1/drop-sessions/{id}", limitMW(requireAuth(http.HandlerFunc(dropH.closeSession))))
 	rt.handle(http.MethodGet, "/api/v1/drop/{pin}/info", dropLimitMW(http.HandlerFunc(dropH.verifyPINInfo)))
-	rt.handle(http.MethodPost, "/api/v1/drop/{pin}", dropLimitMW(http.HandlerFunc(dropH.uploadByPIN)))
+	rt.handle(http.MethodPost, "/api/v1/drop/{pin}", dropLimitMW(trackTransfer(http.HandlerFunc(dropH.uploadByPIN))))
 	rt.handle(http.MethodPost, "/api/v1/drop/{pin}/uploads", limitMW(http.HandlerFunc(dropH.createDropUpload)))
-	rt.handle(http.MethodPatch, "/api/v1/drop/{pin}/uploads/{uploadId}", limitMW(http.HandlerFunc(dropH.appendDropUploadChunk)))
-	rt.handle(http.MethodPost, "/api/v1/drop/{pin}/uploads/{uploadId}/complete", limitMW(http.HandlerFunc(dropH.completeDropUpload)))
+	rt.handle(http.MethodPatch, "/api/v1/drop/{pin}/uploads/{uploadId}", limitMW(trackTransfer(http.HandlerFunc(dropH.appendDropUploadChunk))))
+	rt.handle(http.MethodPost, "/api/v1/drop/{pin}/uploads/{uploadId}/complete", limitMW(trackTransfer(http.HandlerFunc(dropH.completeDropUpload))))
 	rt.handle(http.MethodDelete, "/api/v1/drop/{pin}/uploads/{uploadId}", limitMW(http.HandlerFunc(dropH.abortDropUpload)))
 	rt.handle(http.MethodPost, "/api/v1/drop/{pin}/text", dropLimitMW(http.HandlerFunc(dropH.dropText)))
 

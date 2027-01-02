@@ -1,12 +1,8 @@
 package main
 
 import (
-	"archive/tar"
-	"archive/zip"
 	"bytes"
-	"compress/gzip"
 	"context"
-	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/hex"
@@ -19,35 +15,27 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"path"
+	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
 
 	"go-share/internal/buildinfo"
-	"go-share/internal/crypto"
+	"go-share/internal/cli"
+	"go-share/internal/mesh"
 	"go-share/internal/termui"
+	"go-share/internal/updater"
 )
 
 const (
-	defaultUpdateRepo   = "Sambit003/go-share"
-	defaultGitHubAPIURL = "https://api.github.com"
-	maxUpdateBinarySize = 256 << 20 // 256 MiB safety bound
+	defaultUpdateRepo   = updater.DefaultRepo
+	defaultGitHubAPIURL = updater.DefaultGitHubAPIURL
+	maxUpdateBinarySize = updater.MaxUpdateArchiveSize
 )
 
-type githubRelease struct {
-	TagName string        `json:"tag_name"`
-	HTMLURL string        `json:"html_url"`
-	Assets  []githubAsset `json:"assets"`
-}
-
-type githubAsset struct {
-	Name               string `json:"name"`
-	BrowserDownloadURL string `json:"browser_download_url"`
-	Size               int64  `json:"size"`
-}
+type githubRelease = updater.GitHubRelease
+type githubAsset = updater.GitHubAsset
 
 type updateOptions struct {
 	repo            string
@@ -57,6 +45,8 @@ type updateOptions struct {
 	checkOnly       bool
 	force           bool
 	verbose         bool
+	restartDaemon   bool
+	configPath      string
 	goos            string
 	goarch          string
 	currentVersion  string
@@ -68,15 +58,62 @@ func runUpdate(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 
-	var opts updateOptions
+	var (
+		opts        updateOptions
+		autoMode    string
+		intervalDur time.Duration
+		baseURL     string
+		token       string
+		email       string
+		password    string
+	)
 	fs.StringVar(&opts.repo, "repo", defaultUpdateRepo, "GitHub repository (owner/repo)")
-	fs.StringVar(&opts.targetVersion, "version", "", "Specific release tag to install (e.g. v0.3.0; defaults to latest)")
+	fs.StringVar(&opts.targetVersion, "version", "", "Specific release tag to install (e.g. v0.4.1; defaults to latest)")
 	fs.StringVar(&opts.verifyKeySource, "verify-key", os.Getenv("GOSHARE_UPDATE_PUBKEY"), "Path or HTTPS URL to ML-DSA-87 release public key to verify SHA384SUMS.manifest.json")
 	fs.BoolVar(&opts.checkOnly, "check", false, "Check for updates without installing")
 	fs.BoolVar(&opts.force, "force", false, "Install even if already running the target version")
 	fs.BoolVar(&opts.verbose, "verbose", false, "Show technical signature and SHA-384 verification details")
+	fs.BoolVar(&opts.restartDaemon, "restart", true, "Automatically restart running local daemon after binary update")
+	fs.StringVar(&autoMode, "auto", "", "Configure automatic update mode: off, check, apply, or mesh")
+	fs.DurationVar(&intervalDur, "interval", 0, "Configure automatic update check interval (e.g. 6h, min 15m)")
+	fs.StringVar(&opts.configPath, "config", "", "Path to go-share.env configuration file")
+	fs.StringVar(&baseURL, "url", "", "Local Go-Share server URL (used when applying --auto/--interval to a running server)")
+	fs.StringVar(&token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token for live daemon config updates")
+	fs.StringVar(&email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for live daemon config updates")
+	fs.StringVar(&password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for live daemon config updates")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	autoExplicit := false
+	intervalExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "auto":
+			autoExplicit = true
+		case "interval":
+			intervalExplicit = true
+		}
+	})
+
+	if autoExplicit || intervalExplicit {
+		if err := applyCLIAutoUpdatePrefs(context.Background(), autoUpdatePrefsOptions{
+			Mode:             autoMode,
+			ModeSet:          autoExplicit,
+			Interval:         intervalDur,
+			IntervalSet:      intervalExplicit,
+			ConfigPath:       opts.configPath,
+			BaseURL:          baseURL,
+			Token:            token,
+			Email:            email,
+			Password:         password,
+		}, out); err != nil {
+			return err
+		}
+		// If the user only configured --auto / --interval (without requesting check/install), exit cleanly.
+		if !opts.checkOnly && strings.TrimSpace(opts.targetVersion) == "" && !opts.force {
+			return nil
+		}
 	}
 
 	exePath, err := os.Executable()
@@ -95,6 +132,142 @@ func runUpdate(args []string, out, errOut io.Writer) error {
 	opts.httpClient = &http.Client{Timeout: 2 * time.Minute}
 
 	return performSelfUpdate(context.Background(), opts, out)
+}
+
+type autoUpdatePrefsOptions struct {
+	Mode        string
+	ModeSet     bool
+	Interval    time.Duration
+	IntervalSet bool
+	ConfigPath  string
+	StateDir    string
+	BaseURL     string
+	Token       string
+	Email       string
+	Password    string
+	HTTPClient  *http.Client
+}
+
+func applyCLIAutoUpdatePrefs(ctx context.Context, opts autoUpdatePrefsOptions, out io.Writer) error {
+	var patch updater.ConfigUpdate
+	if opts.ModeSet {
+		m := strings.ToLower(strings.TrimSpace(opts.Mode))
+		if !updater.IsValidMode(m) {
+			return fmt.Errorf("invalid --auto mode %q (expected off, check, apply, or mesh)", opts.Mode)
+		}
+		patch.Mode = &m
+	}
+	if opts.IntervalSet {
+		if opts.Interval < updater.MinCheckInterval {
+			return fmt.Errorf("--interval %s is below minimum %s", opts.Interval, updater.MinCheckInterval)
+		}
+		sec := int(opts.Interval.Seconds())
+		patch.IntervalSeconds = &sec
+	}
+
+	stateDir := strings.TrimSpace(opts.StateDir)
+	if stateDir == "" {
+		_, cfg, hasCfg, pidFile, _ := resolveDaemonPaths(opts.ConfigPath)
+		if hasCfg && strings.TrimSpace(cfg.DBLocalDir) != "" {
+			stateDir = cfg.DBLocalDir
+		} else if pidFile != "" {
+			stateDir = filepath.Dir(pidFile)
+		} else {
+			stateDir = filepath.Join(".", "data", "state")
+		}
+	}
+
+	existing, err := updater.LoadPrefs(stateDir)
+	if err != nil {
+		return err
+	}
+	next := updater.Prefs{}
+	if existing != nil {
+		next = *existing
+	}
+	if patch.Mode != nil {
+		next.Mode = *patch.Mode
+	}
+	if patch.IntervalSeconds != nil {
+		next.IntervalSeconds = *patch.IntervalSeconds
+	}
+	next.UpdatedAt = time.Now().UTC()
+	if err := updater.SavePrefs(stateDir, next); err != nil {
+		return fmt.Errorf("save update preferences: %w", err)
+	}
+
+	// Best-effort live push to running local daemon if reachable and authenticated.
+	liveUpdated := false
+	targetURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+	if targetURL == "" {
+		targetURL, _ = resolveLocalServerURL("", opts.ConfigPath)
+	}
+	if targetURL != "" {
+		client := opts.HTTPClient
+		if client == nil {
+			client = newLANHTTPClientForServer(5*time.Second, targetURL)
+		}
+		tok := resolveOptionalCLIToken(ctx, client, targetURL, opts.Token, opts.Email, opts.Password)
+		if tok != "" {
+			var snap updater.StatusSnapshot
+			if err := doMeshAdminJSON(ctx, client, http.MethodPatch, targetURL+"/api/v1/system/update/config", tok, patch, &snap); err == nil {
+				liveUpdated = true
+			}
+		}
+	}
+
+	ui := termui.New(out)
+	ui.Header("Auto-Update Preferences", "")
+	fmt.Fprintln(out)
+	modeVal := next.Mode
+	if modeVal == "" {
+		modeVal = updater.ModeOff
+	}
+	rows := []termui.KVRow{
+		{Key: "Mode", Value: modeVal, Bold: true, Tone: termui.TokenSignal},
+	}
+	if next.IntervalSeconds > 0 {
+		rows = append(rows, termui.KVRow{
+			Key:   "Interval",
+			Value: (time.Duration(next.IntervalSeconds) * time.Second).String(),
+		})
+	}
+	rows = append(rows, termui.KVRow{
+		Key:   "Saved",
+		Value: filepath.Join(stateDir, updater.PrefsFileName),
+		Tone:  termui.TokenZinc,
+	})
+	if liveUpdated {
+		rows = append(rows, termui.KVRow{
+			Key:   "Daemon",
+			Value: "updated live",
+			Tone:  termui.TokenSignal,
+		})
+	}
+	ui.KV(rows)
+	return nil
+}
+
+func resolveOptionalCLIToken(ctx context.Context, client *http.Client, baseURL, explicitToken, email, password string) string {
+	if tok := strings.TrimSpace(explicitToken); tok != "" {
+		return tok
+	}
+	if strings.TrimSpace(email) != "" && password != "" {
+		if tok, err := resolveAuthToken(ctx, client, baseURL, meshCLIOptions{
+			email:    email,
+			password: password,
+		}); err == nil && tok != "" {
+			return tok
+		}
+	}
+	store, err := cli.LoadStore()
+	if err != nil {
+		return ""
+	}
+	if entry, ok := store.Get(baseURL); ok && strings.TrimSpace(entry.AccessToken) != "" {
+		return strings.TrimSpace(entry.AccessToken)
+	}
+	return ""
 }
 
 func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) error {
@@ -196,7 +369,7 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 
 	sumsSp := termui.NewSpinner(ui, "Checking release integrity…")
 	sumsSp.Start()
-	sumsBytes, err := downloadBytes(ctx, opts.httpClient, sumsAsset.BrowserDownloadURL, 1<<20)
+	sumsBytes, err := downloadBytes(ctx, opts.httpClient, sumsAsset.BrowserDownloadURL, updater.MaxUpdateMetadataSize)
 	sumsSp.Stop()
 	if err != nil {
 		return fmt.Errorf("download SHA384SUMS.txt: %w", err)
@@ -212,7 +385,6 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 		}
 		fmt.Fprintf(out, "  %s ML-DSA-87 release manifest verified\n", ui.SignalBold("✓"))
 	} else if manifestAsset != nil {
-		// Validate manifest JSON structure & digest binding when present even without an explicit pinned key.
 		if err := verifyReleaseSumsManifestDigestOnly(ctx, opts.httpClient, manifestAsset.BrowserDownloadURL, sumsBytes); err != nil {
 			return err
 		}
@@ -297,63 +469,66 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 	installSp.Stop()
 
 	fmt.Fprintf(out, "  %s Updated %s to %s\n", ui.SignalBold("✓"), ui.Bold(termui.Sanitize(opts.exePath)), ui.SignalBold(termui.Sanitize(rel.TagName)))
+
+	// If a local background daemon is running, restart it cleanly using the newly installed binary.
+	cfgFile, _, _, pidFile, _ := resolveDaemonPaths(opts.configPath)
+	if st, pErr := readDaemonState(pidFile); pErr == nil && isDaemonAlive(st) {
+		if opts.restartDaemon {
+			if rErr := restartDaemonWithNewBinary(opts.exePath, cfgFile, pidFile, st, out); rErr != nil {
+				return fmt.Errorf("binary updated to %s, but daemon restart failed: %w", rel.TagName, rErr)
+			}
+		} else {
+			ui.Hint("background server is still running the previous version — run `go-share restart` when ready.")
+		}
+	}
+
+	return nil
+}
+
+func restartDaemonWithNewBinary(newExePath, cfgFile, pidFile string, prevState *daemonState, out io.Writer) error {
+	if err := stopDaemonByPIDFile(pidFile, 15*time.Second, false, out); err != nil {
+		return err
+	}
+	if cfgFile == "" && prevState != nil {
+		cfgFile = prevState.ConfigPath
+	}
+	startArgs := []string{"start", "--no-qr", "--no-banner"}
+	if strings.TrimSpace(cfgFile) != "" {
+		startArgs = append(startArgs, "--config", cfgFile)
+	}
+	cmd := exec.Command(newExePath, startArgs...)
+	cmd.Stdout = out
+	cmd.Stderr = out
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("launch updated daemon (%s): %w", newExePath, err)
+	}
 	return nil
 }
 
 func verifyReleaseSumsManifest(ctx context.Context, client *http.Client, manifestURL, pubKeySource string, sumsBytes []byte) error {
-	raw, err := downloadBytes(ctx, client, manifestURL, 1<<20)
+	raw, err := downloadBytes(ctx, client, manifestURL, updater.MaxUpdateMetadataSize)
 	if err != nil {
 		return fmt.Errorf("download SHA384SUMS.manifest.json: %w", err)
 	}
-	var manifest crypto.FileManifest
-	if err := json.Unmarshal(raw, &manifest); err != nil {
-		return fmt.Errorf("parse SHA384SUMS.manifest.json: %w", err)
-	}
-	pubKeyBytes, err := loadPublicKeyBytes(pubKeySource, manifest.KeyID)
-	if err != nil {
-		return fmt.Errorf("load release verification key: %w", err)
-	}
-	if err := crypto.VerifyFileManifest(manifest, pubKeyBytes); err != nil {
-		return fmt.Errorf("ML-DSA-87 release signature verification FAILED: %w", err)
-	}
-	return verifySumsMatchesManifest(manifest, sumsBytes)
-}
-
-func verifyReleaseSumsManifestDigestOnly(ctx context.Context, client *http.Client, manifestURL string, sumsBytes []byte) error {
-	raw, err := downloadBytes(ctx, client, manifestURL, 1<<20)
-	if err != nil {
-		return fmt.Errorf("download SHA384SUMS.manifest.json: %w", err)
-	}
-	var manifest crypto.FileManifest
-	if err := json.Unmarshal(raw, &manifest); err != nil {
-		return fmt.Errorf("parse SHA384SUMS.manifest.json: %w", err)
-	}
-	return verifySumsMatchesManifest(manifest, sumsBytes)
-}
-
-func verifySumsMatchesManifest(manifest crypto.FileManifest, sumsBytes []byte) error {
-	if int64(len(sumsBytes)) != manifest.Size {
-		return fmt.Errorf("SHA384SUMS.txt size mismatch against manifest: got=%d manifest=%d", len(sumsBytes), manifest.Size)
-	}
-	s256 := sha256.Sum256(sumsBytes)
-	s384 := sha512.Sum384(sumsBytes)
-	got256 := hex.EncodeToString(s256[:])
-	got384 := hex.EncodeToString(s384[:])
-	if manifest.SHA256 != "" && subtle.ConstantTimeCompare([]byte(strings.ToLower(got256)), []byte(strings.ToLower(manifest.SHA256))) != 1 {
-		return errors.New("SHA384SUMS.txt SHA-256 does not match signed release manifest")
-	}
-	if manifest.SHA384 != "" && subtle.ConstantTimeCompare([]byte(strings.ToLower(got384)), []byte(strings.ToLower(manifest.SHA384))) != 1 {
-		return errors.New("SHA384SUMS.txt SHA-384 does not match signed release manifest")
+	if err := updater.VerifyReleaseSumsManifest(ctx, client, raw, pubKeySource, sumsBytes); err != nil {
+		if !strings.Contains(err.Error(), "FAILED") && strings.Contains(err.Error(), "key id") {
+			return fmt.Errorf("ML-DSA-87 release signature verification FAILED: %w", err)
+		}
+		return err
 	}
 	return nil
 }
 
-func expectedReleaseAssetName(tag, goos, goarch string) string {
-	ext := ".tar.gz"
-	if goos == "windows" {
-		ext = ".zip"
+func verifyReleaseSumsManifestDigestOnly(ctx context.Context, client *http.Client, manifestURL string, sumsBytes []byte) error {
+	raw, err := downloadBytes(ctx, client, manifestURL, updater.MaxUpdateMetadataSize)
+	if err != nil {
+		return fmt.Errorf("download SHA384SUMS.manifest.json: %w", err)
 	}
-	return fmt.Sprintf("go-share_%s_%s_%s%s", tag, goos, goarch, ext)
+	return updater.VerifyReleaseSumsManifestDigestOnly(raw, sumsBytes)
+}
+
+func expectedReleaseAssetName(tag, goos, goarch string) string {
+	return updater.ExpectedReleaseAssetName(tag, goos, goarch)
 }
 
 func validateUpdateURL(rawURL string) error {
@@ -528,150 +703,437 @@ func downloadToFileSHA384WithProgress(ctx context.Context, client *http.Client, 
 }
 
 func lookupChecksum(sumsBytes []byte, assetName string) (string, error) {
-	for _, line := range strings.Split(string(sumsBytes), "\n") {
-		fields := strings.Fields(strings.TrimSpace(line))
-		if len(fields) < 2 {
-			continue
-		}
-		digest := strings.ToLower(fields[0])
-		name := strings.TrimPrefix(fields[1], "*")
-		name = path.Base(strings.ReplaceAll(name, "\\", "/"))
-		if name == assetName {
-			if len(digest) != 96 {
-				return "", fmt.Errorf("invalid SHA-384 digest length for %s", assetName)
-			}
-			return digest, nil
-		}
-	}
-	return "", fmt.Errorf("no SHA-384 checksum entry found for %q in SHA384SUMS.txt", assetName)
+	return updater.LookupChecksum(sumsBytes, assetName)
 }
 
 func extractBinaryFromZip(zipPath, wantBase string, dst io.Writer) error {
-	zr, err := zip.OpenReader(zipPath)
-	if err != nil {
-		return err
-	}
-	defer zr.Close()
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		base := path.Base(strings.ReplaceAll(f.Name, "\\", "/"))
-		if !strings.EqualFold(base, wantBase) {
-			continue
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return err
-		}
-		n, copyErr := io.Copy(dst, io.LimitReader(rc, maxUpdateBinarySize+1))
-		_ = rc.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-		if n == 0 || n > maxUpdateBinarySize {
-			return fmt.Errorf("invalid extracted binary size: %d", n)
-		}
-		return nil
-	}
-	return fmt.Errorf("binary %q not found in zip archive", wantBase)
+	return updater.ExtractBinaryFromZip(zipPath, wantBase, dst)
 }
 
 func extractBinaryFromTarGz(tgzPath, wantBase string, dst io.Writer) error {
-	f, err := os.Open(tgzPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	gr, err := gzip.NewReader(f)
-	if err != nil {
-		return err
-	}
-	defer gr.Close()
-	tr := tar.NewReader(gr)
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		if hdr.Typeflag != tar.TypeReg {
-			continue
-		}
-		base := path.Base(strings.ReplaceAll(hdr.Name, "\\", "/"))
-		if base != wantBase {
-			continue
-		}
-		n, copyErr := io.Copy(dst, io.LimitReader(tr, maxUpdateBinarySize+1))
-		if copyErr != nil {
-			return copyErr
-		}
-		if n == 0 || n > maxUpdateBinarySize {
-			return fmt.Errorf("invalid extracted binary size: %d", n)
-		}
-		return nil
-	}
-	return fmt.Errorf("binary %q not found in tar.gz archive", wantBase)
+	return updater.ExtractBinaryFromTarGz(tgzPath, wantBase, dst)
 }
 
 func atomicReplaceExecutable(stagedPath, targetPath, goos string) error {
-	if goos == "windows" {
-		backupPath := targetPath + ".old"
-		_ = os.Remove(backupPath)
-		if _, err := os.Stat(targetPath); err == nil {
-			if err := os.Rename(targetPath, backupPath); err != nil {
-				return fmt.Errorf("move running executable aside: %w", err)
-			}
-		}
-		if err := os.Rename(stagedPath, targetPath); err != nil {
-			// Best-effort rollback
-			_ = os.Rename(backupPath, targetPath)
-			return fmt.Errorf("install updated executable: %w", err)
-		}
-		// Clean up old executable if not locked by the running process
-		_ = os.Remove(backupPath)
-		return nil
-	}
-	if err := os.Rename(stagedPath, targetPath); err != nil {
-		return fmt.Errorf("replace executable %s: %w", targetPath, err)
-	}
-	return nil
+	_, err := updater.AtomicReplaceExecutable(stagedPath, targetPath, goos)
+	return err
 }
 
 func isDevVersion(v string) bool {
-	low := strings.ToLower(strings.TrimSpace(v))
-	return low == "" || low == "dev" || strings.HasPrefix(low, "dev-")
+	return updater.IsDevVersion(v)
 }
 
 func compareSemver(a, b string) int {
-	pa := parseSemverParts(a)
-	pb := parseSemverParts(b)
-	for i := 0; i < 3; i++ {
-		if pa[i] < pb[i] {
-			return -1
-		}
-		if pa[i] > pb[i] {
-			return 1
-		}
-	}
-	return 0
+	return updater.CompareSemver(a, b)
 }
 
-func parseSemverParts(v string) [3]int {
-	var out [3]int
-	s := strings.TrimPrefix(strings.TrimSpace(v), "v")
-	if idx := strings.IndexAny(s, "-+"); idx >= 0 {
-		s = s[:idx]
+// --- `go-share mesh update` ---
+
+var (
+	meshUpdatePollInterval      = 1 * time.Second
+	meshUpdateReconnectDeadline = 40 * time.Second
+)
+
+func runMeshUpdate(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("mesh update", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+
+	var (
+		f             meshAdminFlags
+		targetVersion string
+		peerTargets   stringSliceFlag
+		dryRun        bool
+		force         bool
+	)
+	bindMeshAdminFlags(fs, &f)
+	fs.StringVar(&targetVersion, "version", "", "Target release version (e.g. v0.4.1; defaults to latest stable release)")
+	fs.Var(&peerTargets, "peer", "Limit peer updates to a specific paired node name or ID (repeatable or comma-separated)")
+	fs.BoolVar(&dryRun, "dry-run", false, "Preview the rolling update plan without applying changes")
+	fs.BoolVar(&force, "force", false, "Allow reinstalling the same version or downgrading")
+	if err := fs.Parse(reorderPositionalAfterFlags(args, fs)); err != nil {
+		return err
 	}
-	parts := strings.Split(s, ".")
-	for i := 0; i < len(parts) && i < 3; i++ {
-		n, _ := strconv.Atoi(parts[i])
-		out[i] = n
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+
+	client, baseURL, token, err := resolveMeshAdminClient(ctx, f)
+	if err != nil {
+		return err
 	}
-	return out
+
+	// Fetch current update status and paired peers for target resolution & dry-run / restart tracking.
+	var initialSnap updater.StatusSnapshot
+	if err := doMeshAdminJSON(ctx, client, http.MethodGet, baseURL+"/api/v1/system/update", token, nil, &initialSnap); err != nil {
+		return fmt.Errorf("fetch update status: %w", err)
+	}
+
+	var peersResp struct {
+		Self  mesh.NodeInfo   `json:"self"`
+		Peers []mesh.NodeInfo `json:"peers"`
+	}
+	if err := doMeshAdminJSON(ctx, client, http.MethodGet, baseURL+"/api/v1/mesh/peers", token, nil, &peersResp); err != nil {
+		return fmt.Errorf("fetch mesh peers: %w", err)
+	}
+
+	peerIDs, matchedPeers, err := resolveMeshUpdatePeerTargets(peerTargets, peersResp.Peers)
+	if err != nil {
+		return err
+	}
+
+	ui := termui.New(out)
+
+	if dryRun {
+		resolvedTarget := strings.TrimSpace(targetVersion)
+		if resolvedTarget == "" {
+			if initialSnap.LatestVersion == "" {
+				var checked updater.StatusSnapshot
+				if cErr := doMeshAdminJSON(ctx, client, http.MethodPost, baseURL+"/api/v1/system/update/check", token, nil, &checked); cErr == nil {
+					initialSnap = checked
+				}
+			}
+			resolvedTarget = initialSnap.LatestVersion
+		}
+		if resolvedTarget == "" {
+			resolvedTarget = "latest"
+		}
+
+		planPeers := matchedPeers
+		if len(peerTargets) == 0 {
+			for _, p := range peersResp.Peers {
+				if p.Paired {
+					planPeers = append(planPeers, p)
+				}
+			}
+		}
+
+		if f.jsonOut {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return enc.Encode(map[string]any{
+				"dry_run":         true,
+				"scope":           updater.ScopeMesh,
+				"target_version":  resolvedTarget,
+				"force":           force,
+				"current_version": initialSnap.CurrentVersion,
+				"peers":           planPeers,
+				"self":            peersResp.Self,
+			})
+		}
+
+		ui.Header("Mesh Update Plan (Dry Run)", fmt.Sprintf("Target %s", resolvedTarget))
+		fmt.Fprintln(out)
+		tableRows := make([][]termui.Cell, 0, len(planPeers)+1)
+		step := 1
+		for _, p := range planPeers {
+			stateText := "planned (online)"
+			stateTone := termui.TokenSignal
+			if !p.Online {
+				stateText = "offline (skipped)"
+				stateTone = termui.TokenZinc
+			}
+			ver := p.Version
+			if ver == "" {
+				ver = "-"
+			}
+			tableRows = append(tableRows, []termui.Cell{
+				{Text: fmt.Sprintf("%d", step), Tone: termui.TokenZinc},
+				{Text: p.Name, Bold: true},
+				{Text: fmt.Sprintf("%s/%s", p.OS, p.Arch), Tone: termui.TokenZinc},
+				{Text: fmt.Sprintf("%s -> %s", ver, resolvedTarget)},
+				{Text: stateText, Tone: stateTone},
+			})
+			step++
+		}
+		tableRows = append(tableRows, []termui.Cell{
+			{Text: fmt.Sprintf("%d", step), Tone: termui.TokenZinc},
+			{Text: peersResp.Self.Name + " (this device)", Bold: true},
+			{Text: fmt.Sprintf("%s/%s", initialSnap.GOOS, initialSnap.GOARCH), Tone: termui.TokenZinc},
+			{Text: fmt.Sprintf("%s -> %s", initialSnap.CurrentVersion, resolvedTarget)},
+			{Text: "planned (last)", Tone: termui.TokenSignal},
+		})
+		ui.TableStyled([]string{"WAVE", "NODE", "PLATFORM", "VERSION", "ACTION"}, tableRows)
+		fmt.Fprintln(out)
+		ui.Hint("re-run without --dry-run to execute this rolling update.")
+		return nil
+	}
+
+	rollReq := updater.RolloutRequest{
+		Scope:         updater.ScopeMesh,
+		TargetVersion: strings.TrimSpace(targetVersion),
+		Force:         force,
+		PeerIDs:       peerIDs,
+	}
+	var initialRollout updater.RolloutStatus
+	if err := doMeshAdminJSON(ctx, client, http.MethodPost, baseURL+"/api/v1/system/update/rollout", token, rollReq, &initialRollout); err != nil {
+		return fmt.Errorf("start mesh rollout: %w", err)
+	}
+
+	if !f.jsonOut {
+		sub := "Updating paired devices one by one, then this device last"
+		ui.Header("Mesh Rolling Update", sub)
+		fmt.Fprintln(out)
+	}
+
+	return watchMeshRollout(ctx, client, baseURL, token, initialSnap.CurrentVersion, initialRollout, f.jsonOut, ui, out)
 }
 
-// bytesReader is a helper used in tests; keep bytes imported cleanly via check.
+func resolveMeshUpdatePeerTargets(rawTargets []string, peers []mesh.NodeInfo) ([]string, []mesh.NodeInfo, error) {
+	if len(rawTargets) == 0 {
+		return nil, nil, nil
+	}
+	tokens := make([]string, 0, len(rawTargets))
+	for _, raw := range rawTargets {
+		for _, part := range strings.Split(raw, ",") {
+			if t := strings.TrimSpace(part); t != "" {
+				tokens = append(tokens, t)
+			}
+		}
+	}
+	if len(tokens) == 0 {
+		return nil, nil, nil
+	}
+
+	seen := make(map[string]struct{}, len(tokens))
+	ids := make([]string, 0, len(tokens))
+	matched := make([]mesh.NodeInfo, 0, len(tokens))
+	for _, q := range tokens {
+		ql := strings.ToLower(q)
+		var found *mesh.NodeInfo
+		for i := range peers {
+			p := &peers[i]
+			if !p.Paired {
+				continue
+			}
+			if strings.EqualFold(p.NodeID, q) || strings.EqualFold(p.Name, q) || strings.HasPrefix(strings.ToLower(p.NodeID), ql) {
+				found = p
+				break
+			}
+		}
+		if found == nil {
+			var avail []string
+			for _, p := range peers {
+				if p.Paired {
+					avail = append(avail, fmt.Sprintf("%s (%s)", p.Name, p.NodeID))
+				}
+			}
+			if len(avail) == 0 {
+				return nil, nil, fmt.Errorf("paired peer %q not found (no paired peers configured)", q)
+			}
+			return nil, nil, fmt.Errorf("paired peer %q not found (paired peers: %s)", q, strings.Join(avail, ", "))
+		}
+		if _, dup := seen[found.NodeID]; !dup {
+			seen[found.NodeID] = struct{}{}
+			ids = append(ids, found.NodeID)
+			matched = append(matched, *found)
+		}
+	}
+	return ids, matched, nil
+}
+
+func watchMeshRollout(
+	ctx context.Context,
+	client *http.Client,
+	baseURL, token, initialVersion string,
+	currentRollout updater.RolloutStatus,
+	jsonOut bool,
+	ui *termui.Renderer,
+	out io.Writer,
+) error {
+	lastRendered := make(map[string]string)
+	targetVersion := strings.TrimSpace(currentRollout.TargetVersion)
+	sawDisconnect := false
+	var disconnectSince time.Time
+
+	emitChanges := func(r *updater.RolloutStatus) {
+		if r == nil || jsonOut {
+			return
+		}
+		if r.TargetVersion != "" {
+			targetVersion = r.TargetVersion
+		}
+		for _, n := range r.Nodes {
+			sig := n.State + "|" + n.Message
+			if lastRendered[n.NodeID] == sig {
+				continue
+			}
+			lastRendered[n.NodeID] = sig
+			renderMeshUpdateNodeLine(ui, out, n)
+		}
+	}
+
+	emitChanges(&currentRollout)
+
+	pollInterval := meshUpdatePollInterval
+	if pollInterval <= 0 {
+		pollInterval = time.Second
+	}
+	reconnectBudget := meshUpdateReconnectDeadline
+	if reconnectBudget <= 0 {
+		reconnectBudget = 40 * time.Second
+	}
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		var snap updater.StatusSnapshot
+		err := doMeshAdminJSON(ctx, client, http.MethodGet, baseURL+"/api/v1/system/update", token, nil, &snap)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// Coordinator may be restarting itself as the final step in the wave.
+			if !sawDisconnect {
+				sawDisconnect = true
+				disconnectSince = time.Now()
+				if !jsonOut {
+					fmt.Fprintf(out, "  %s Coordinator restarting to finish update; waiting to reconnect…\n", ui.Muted("->"))
+				}
+			}
+			if time.Since(disconnectSince) > reconnectBudget {
+				return fmt.Errorf("lost connection to coordinator during update and it did not return within %s: %w", reconnectBudget, err)
+			}
+		} else {
+			if snap.Rollout == nil {
+				// Coordinator restarted cleanly (either after a brief disconnect or between poll ticks).
+				if targetVersion != "" && updater.VersionsEqual(snap.CurrentVersion, targetVersion) {
+					if jsonOut {
+						enc := json.NewEncoder(out)
+						enc.SetIndent("", "  ")
+						return enc.Encode(snap)
+					}
+					fmt.Fprintf(out, "\n  %s Mesh rollout complete — coordinator restarted cleanly on %s\n",
+						ui.SignalBold("✓"),
+						ui.SignalBold(termui.Sanitize(snap.CurrentVersion)),
+					)
+					return nil
+				}
+				if sawDisconnect && initialVersion != "" && updater.VersionsEqual(snap.CurrentVersion, initialVersion) {
+					if jsonOut {
+						enc := json.NewEncoder(out)
+						enc.SetIndent("", "  ")
+						_ = enc.Encode(snap)
+					}
+					return fmt.Errorf("coordinator restarted back on %s (automatic rollback likely occurred)", snap.CurrentVersion)
+				}
+			}
+			sawDisconnect = false
+
+			if snap.Rollout != nil {
+				currentRollout = *snap.Rollout
+				emitChanges(snap.Rollout)
+				switch snap.Rollout.State {
+				case updater.RolloutStateCompleted:
+					if jsonOut {
+						enc := json.NewEncoder(out)
+						enc.SetIndent("", "  ")
+						return enc.Encode(snap.Rollout)
+					}
+					fmt.Fprintln(out)
+					renderMeshRolloutSummaryTable(ui, snap.Rollout)
+					fmt.Fprintf(out, "\n  %s Rolling update to %s completed.\n",
+						ui.SignalBold("✓"),
+						ui.SignalBold(termui.Sanitize(snap.Rollout.TargetVersion)),
+					)
+					return nil
+				case updater.RolloutStateHalted, updater.RolloutStateFailed:
+					if jsonOut {
+						enc := json.NewEncoder(out)
+						enc.SetIndent("", "  ")
+						_ = enc.Encode(snap.Rollout)
+					} else {
+						fmt.Fprintln(out)
+						renderMeshRolloutSummaryTable(ui, snap.Rollout)
+						fmt.Fprintln(out)
+						ui.WarningBox("ROLLOUT "+strings.ToUpper(snap.Rollout.State), snap.Rollout.Error)
+					}
+					if snap.Rollout.Error != "" {
+						return fmt.Errorf("mesh update %s: %s", snap.Rollout.State, snap.Rollout.Error)
+					}
+					return fmt.Errorf("mesh update %s", snap.Rollout.State)
+				}
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func renderMeshUpdateNodeLine(ui *termui.Renderer, out io.Writer, n updater.NodeRolloutStatus) {
+	name := termui.Sanitize(n.Name)
+	if name == "" {
+		name = termui.Sanitize(n.NodeID)
+	}
+	if n.Self {
+		name += " (self)"
+	}
+	stateBadge := formatNodeStateStyled(ui, n.State)
+	msg := termui.Sanitize(n.Message)
+	if msg != "" {
+		fmt.Fprintf(out, "  %-24s  %-14s  %s\n", ui.Bold(name), stateBadge, ui.Muted(msg))
+	} else {
+		fmt.Fprintf(out, "  %-24s  %s\n", ui.Bold(name), stateBadge)
+	}
+}
+
+func formatNodeStateStyled(ui *termui.Renderer, state string) string {
+	switch state {
+	case updater.NodeStateHealthy:
+		return ui.SignalBold("healthy")
+	case updater.NodeStateSkipped:
+		return ui.Muted("skipped")
+	case updater.NodeStateRolledBack:
+		return ui.WarnBold("rolled back")
+	case updater.NodeStateFailed:
+		return ui.DangerBold("failed")
+	case updater.NodeStatePending:
+		return ui.Muted("pending")
+	default:
+		return ui.Bold(termui.Sanitize(state))
+	}
+}
+
+func renderMeshRolloutSummaryTable(ui *termui.Renderer, r *updater.RolloutStatus) {
+	if r == nil || len(r.Nodes) == 0 {
+		return
+	}
+	rows := make([][]termui.Cell, 0, len(r.Nodes))
+	for _, n := range r.Nodes {
+		name := n.Name
+		if n.Self {
+			name += " (self)"
+		}
+		tone := termui.TokenDefault
+		bold := false
+		switch n.State {
+		case updater.NodeStateHealthy:
+			tone = termui.TokenSignal
+			bold = true
+		case updater.NodeStateRolledBack:
+			tone = termui.TokenAmber
+			bold = true
+		case updater.NodeStateFailed:
+			tone = termui.TokenRed
+			bold = true
+		case updater.NodeStateSkipped, updater.NodeStatePending:
+			tone = termui.TokenZinc
+		}
+		ver := fmt.Sprintf("%s -> %s", n.FromVersion, n.TargetVersion)
+		rows = append(rows, []termui.Cell{
+			{Text: name, Bold: true},
+			{Text: fmt.Sprintf("%s/%s", n.GOOS, n.GOARCH), Tone: termui.TokenZinc},
+			{Text: ver},
+			{Text: n.State, Tone: tone, Bold: bold},
+			{Text: n.Message, Tone: termui.TokenZinc},
+		})
+	}
+	ui.TableStyled([]string{"NODE", "PLATFORM", "VERSION", "STATE", "DETAIL"}, rows)
+}
+
+// Keep bytes import cleanly referenced.
 var _ = bytes.NewReader

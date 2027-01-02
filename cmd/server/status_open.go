@@ -19,12 +19,14 @@ import (
 	"strings"
 	"time"
 
+	"go-share/internal/cli"
 	"go-share/internal/config"
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
 	"go-share/internal/qr"
 	"go-share/internal/termui"
 	"go-share/internal/tlsutil"
+	"go-share/internal/updater"
 )
 
 type setupStatusResponse struct {
@@ -194,6 +196,9 @@ func runStatus(args []string, out, errOut io.Writer) error {
 	}
 	if details.LogFile != "" {
 		rows = append(rows, termui.KVRow{Key: "Log File", Value: details.LogFile})
+	}
+	if updRow, ok := buildStatusUpdateRow(details, configPath, info.Version, timeout); ok {
+		rows = append(rows, updRow)
 	}
 	ui.KV(rows)
 
@@ -378,6 +383,92 @@ func probeLocalServerHealth(ctx context.Context, baseURL string, caPEM []byte, t
 		}
 	}
 	return false
+}
+
+func buildStatusUpdateRow(details nodeRuntimeDetails, configPath, fallbackVersion string, timeout time.Duration) (termui.KVRow, bool) {
+	probeTimeout := timeout
+	if probeTimeout <= 0 || probeTimeout > 500*time.Millisecond {
+		probeTimeout = 500 * time.Millisecond
+	}
+
+	var snap *updater.StatusSnapshot
+
+	// 1. Prefer authenticated local loopback control socket when inspecting a local daemon.
+	if details.PID > 0 {
+		_, _, _, pidFile, _ := resolveDaemonPaths(configPath)
+		if st, err := readDaemonState(pidFile); err == nil && st.PID == details.PID && st.ControlAddr != "" && st.ControlToken != "" {
+			if s, sErr := fetchDaemonControlUpdateStatus(*st, probeTimeout); sErr == nil && s != nil {
+				snap = s
+			}
+		}
+	}
+
+	// 2. Fallback: query /api/v1/system/update if the CLI has a saved token or GOSHARE_TOKEN.
+	if snap == nil && strings.TrimSpace(details.TargetURL) != "" {
+		tok := strings.TrimSpace(os.Getenv("GOSHARE_TOKEN"))
+		if tok == "" {
+			if store, err := cli.LoadStore(); err == nil {
+				if entry, ok := store.Get(details.TargetURL); ok {
+					tok = strings.TrimSpace(entry.AccessToken)
+				}
+			}
+		}
+		if tok != "" {
+			var caPEM []byte
+			if details.ConfigPath != "" {
+				if cfg, cErr := config.Load(details.ConfigPath); cErr == nil && cfg.TLSCertsDir != "" {
+					caPEM, _ = os.ReadFile(filepath.Join(cfg.TLSCertsDir, "ca.crt"))
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+			s, sErr := fetchUpdateStatusAPI(ctx, details.TargetURL, tok, caPEM, probeTimeout)
+			cancel()
+			if sErr == nil && s != nil {
+				snap = s
+			}
+		}
+	}
+
+	if snap == nil || !snap.UpdateAvailable || strings.TrimSpace(snap.LatestVersion) == "" {
+		return termui.KVRow{}, false
+	}
+
+	cur := updater.NormalizeVersion(snap.CurrentVersion)
+	if cur == "" {
+		cur = updater.NormalizeVersion(fallbackVersion)
+	}
+	if cur == "" {
+		cur = "current"
+	}
+	lat := updater.NormalizeVersion(snap.LatestVersion)
+	return termui.KVRow{
+		Key:   "Update",
+		Value: fmt.Sprintf("%s -> %s  run go-share update", cur, lat),
+		Tone:  termui.TokenSignal,
+		Bold:  true,
+	}, true
+}
+
+func fetchUpdateStatusAPI(ctx context.Context, baseURL, token string, caPEM []byte, timeout time.Duration) (*updater.StatusSnapshot, error) {
+	client := newLocalProbeHTTPClient(caPEM, timeout)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/v1/system/update", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected HTTP %d", resp.StatusCode)
+	}
+	var snap updater.StatusSnapshot
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&snap); err != nil {
+		return nil, err
+	}
+	return &snap, nil
 }
 
 func openBrowser(targetURL string) error {
