@@ -1085,7 +1085,7 @@ export function AppShell({
         </Link>
 
         <nav className="flex-1 space-y-1">
-          <div className="relative space-y-1">
+          <div className="relative flex flex-col gap-1">
             {activeNavIndex >= 0 && (
               <span
                 aria-hidden="true"
