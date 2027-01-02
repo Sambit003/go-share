@@ -2,7 +2,7 @@
 
 > **Single-binary, post-quantum encrypted LAN/mesh file vault, WebDAV drive, and RAM clipboard—zero cloud.** Built in pure Go (`CGO_ENABLED=0`, zero third-party core dependencies) with an embedded air-gapped Next.js Web UI, Dual-CA Post-Quantum TLS 1.3, Universal RAM Clipboard, WebDAV network drive, and Live Broadcast Rooms.
 >
-> **Prefer an offline / printable manual?** Download the branded **[Go-Share v0.3.x PDF Guidebook](Go-Share-Guidebook-v0.3.x.pdf)** (13 pages, including architecture diagram, all 27 CLI commands & flags, REST API reference, and full troubleshooting playbook).
+> **Prefer an offline / printable manual?** Download the branded **[Go-Share v0.4.x PDF Guidebook](Go-Share-Guidebook-v0.4.x.pdf)** covering all 31 CLI commands & flags, architecture diagram, guided desktop & mobile onboarding, Dual-CA Mesh PKI, high-bandwidth transfers, default-ON Universal Clipboard, orchestrated rolling auto-updates, REST API reference, and full troubleshooting playbook.
 
 ---
 
@@ -23,15 +23,19 @@
 
 ### Option A: Verified One-Line Installers & Package Managers (Recommended)
 
-The official installers download both the release archive and `SHA256SUMS.txt`, verify the SHA-256 digest before extracting (aborting on any mismatch), place `go-share` on your `PATH`, clear `com.apple.quarantine` on macOS, and offer optional desktop Root CA trust:
+The official installers download both the release archive and **`SHA384SUMS.txt`**, verify the **SHA-384** digest before extracting (with a safe fallback to `SHA256SUMS.txt` if SHA-384 is unavailable, aborting on any mismatch), place `go-share` on your `PATH`, clear `com.apple.quarantine` on macOS, and offer optional desktop Root CA trust:
 
 ```bash
 # macOS & Linux (POSIX sh — supports GOSHARE_VERSION, GOSHARE_INSTALL_DIR, GOSHARE_TRUST_CA=1)
+curl -fsSL https://go-share.sambitchakraborty.com/install.sh | sh
+# or directly from GitHub:
 curl -fsSL https://raw.githubusercontent.com/Sambit003/go-share/main/scripts/install.sh | sh
 ```
 
 ```powershell
 # Windows (PowerShell 5.1+ / 7+ — installs to %LOCALAPPDATA%\go-share\bin and updates User PATH)
+irm https://go-share.sambitchakraborty.com/install.ps1 | iex
+# or directly from GitHub:
 irm https://raw.githubusercontent.com/Sambit003/go-share/main/scripts/install.ps1 | iex
 ```
 
@@ -54,11 +58,13 @@ winget install Sambit003.GoShare
 
 Download the latest archive for your OS/architecture (`windows/amd64`, `windows/arm64`, `darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`) from [GitHub Releases](https://github.com/Sambit003/go-share/releases), verify against `SHA256SUMS.txt` / `SHA384SUMS.txt` (see [Verifying Binaries & OS Security Prompts](#verifying-binaries--os-security-prompts)), extract `go-share`, and place it on your `PATH`. Every release archive also bundles `README.md`, `LICENSE`, `docs/GUIDE.md`, and `deploy/` OS service templates.
 
-To upgrade an existing installation later with automatic SHA-384 verification:
+To upgrade an existing installation later with automatic SHA-384 verification (or enable scheduled / mesh rolling updates — see [Orchestrated Rolling Auto-Update](#orchestrated-rolling-auto-update)):
 
 ```bash
 go-share update --check
-go-share update
+go-share update                                       # Downloads, verifies SHA-384, smoke-tests & restarts daemon
+go-share update --auto check --interval 6h            # Opt-in background checks (off by default)
+go-share mesh update --dry-run                        # Preview 1-by-1 LAN-relayed rolling wave across peers
 ```
 
 ### Option C: Build From Source (Go 1.27+ & Node 22+)
@@ -97,11 +103,17 @@ docker compose -f docker-compose.desktop.yml up -d
 docker compose up -d --build
 ```
 
-### First-Run Bootstrap
+### First-Run Bootstrap & Guided Setup
 
-Go-Share needs **zero manual config** — running `go-share serve --quick` starts an instant zero-CA LAN Quick Drop inbox in seconds, while running bare `go-share` **auto-initializes on first run**. It writes a `0600` `go-share.env` with `JWT_ALG=MLDSA87` (FIPS 204 asymmetric JWT + node identity), a random 256-bit `STORAGE_MASTER_KEY`, an absolute `AUDIT_LOG_PATH`, a `10 GiB` default `MAX_UPLOAD_BYTES`, and a **3-tier Name-Constrained LAN PKI Root CA**, then prints a scannable terminal QR code:
+Go-Share needs **zero manual config** — run **`go-share setup`** (aliases: `guide`, `welcome`) for a **full-screen resumable interactive setup wizard** that walks through config initialization, background server startup, desktop Root CA trust, and phone pairing with a live `.local` → IP QR fallback (persisting non-sensitive progress in `onboarding-state.json` so you can stop and resume anytime; pass `--status` to inspect or `--reset` to restart).
+
+Alternatively, `go-share serve --quick` starts an instant zero-CA LAN Quick Drop inbox in seconds, while running bare `go-share` **auto-initializes on first run** — writing a `0600` `go-share.env` with `JWT_ALG=MLDSA87` (FIPS 204 asymmetric JWT + node identity), a random 256-bit `STORAGE_MASTER_KEY`, an absolute `AUDIT_LOG_PATH`, a `10 GiB` default `MAX_UPLOAD_BYTES`, and a **3-tier Name-Constrained LAN PKI Root CA**, then printing a scannable terminal QR code defaulting to `.local`. Opening the embedded Web Portal guides new users through an in-browser **WebUI Setup Wizard** and an interactive **5-step Product Tour**.
 
 ```bash
+# Full-screen resumable interactive setup wizard (with live .local -> IP QR fallback)
+go-share setup
+go-share setup --status           # Print current onboarding checklist without prompts
+
 # Instant zero-CA LAN Quick Drop (QR + 6-digit PIN, zero cert install on guest phones)
 go-share serve --quick
 
@@ -109,9 +121,10 @@ go-share serve --quick
 go-share
 
 # Or customize explicitly before starting:
-go-share init                     # Interactive setup (or pass --non-interactive)
+go-share init                     # Interactive config generation (or pass --non-interactive)
 go-share doctor                   # Audit config permissions, CA trust, firewall, mDNS, and directories
 go-share serve                    # Start foreground server (pass --insecure-http for plain HTTP :8080,
+                                  # --clip-sync=false to disable default-ON OS clipboard sync,
                                   # or --auto-init=false in strict IaC/container setups)
 ```
 
@@ -156,17 +169,22 @@ This installs the local Root CA into your OS trust store:
 
 > **Firefox users:** Firefox uses its own certificate store by default. Enable `security.enterprise_roots.enabled = true` in `about:config` so Firefox trusts your OS keychain / trust store.
 
-### Step 2: Trust Once on iPhone / Android
+### Step 2: Trust Once on iPhone / Android (`.local` mDNS QR & Smart `/trust`)
+
+Go-Share runs an **RFC 6762 §6.7 / IPv6 mDNS responder** (`_goshare._tcp.local.`), so `go-share qr` now **defaults to your `.local` mDNS URL** (keeping your phone bookmark valid even when your laptop's Wi-Fi IP changes) and supports `--ip` as a direct LAN IP fallback on networks where mDNS multicast is blocked.
 
 1. Print the onboarding QR code in your terminal (or open **Security → Local HTTPS Root CA** in the Web UI):
    ```bash
-   go-share qr --trust
+   go-share qr              # Default .local smart QR (auto-probes HTTPS or redirects to /trust)
+   go-share qr --trust      # Direct /trust CA onboarding QR
+   go-share qr --ip         # Fallback direct LAN IP QR if your network blocks mDNS
    ```
-2. Scan the QR code with your phone camera to open `http://<your-lan-ip>:8080/trust`.
+2. Scan the QR code with your phone camera to open `http://<node>.local:8080/trust` (or `http://<your-lan-ip>:8080/trust` — `/trust` performs a **smart IP → `.local` auto-upgrade** whenever your phone can resolve `.local`, so your final HTTPS bookmark stays stable across DHCP renewals).
 3. **Verify the Root CA SHA-256 fingerprint** displayed on `/trust` matches the `CA SHA256: XXXX XXXX … XXXX XXXX` shown in your server terminal or **Security** tab (`/security`) (anti-MITM check).
 4. Install the certificate:
    * **iOS / iPadOS (open `/trust` in Safari):** Tap **Download iOS Profile (`.mobileconfig`)** → **Settings → Profile Downloaded → Install** → **Settings → General → About → Certificate Trust Settings** → enable full trust for **Go-Share Local Root CA**.
    * **Android:** Tap **Download Root CA (`.cer` / `/ca.der` or `.crt` / `/ca.crt`)** → **Settings → Security → Encryption & credentials → Install a certificate → CA certificate** → select the downloaded CA file.
+5. Once your phone signs in (or scans the Mobile QR handoff), it appears in the **Connected Phone sidebar card** with **real mobile Name + Model detection** (`Sec-CH-UA-Model` & User-Agent model extraction) so you can rename, beam files to, or revoke devices in 1 click.
 
 > **Upgrading an older HTTP-only setup:** Run `go-share tls enable && go-share trust-ca`.
 
@@ -227,9 +245,10 @@ go-share mesh unpair <NODE_ID>
 
 ## 4. File Vault, Camera Roll Backup, WebDAV & Desktop Integration
 
-### Encrypted File Vault (`/`)
+### Encrypted File Vault & High-Bandwidth Transfer Pipeline (`/`)
 
-* **Drag & Drop Anywhere:** Drop individual files or entire nested folders onto the Web UI. Uploads stream in **4 MiB resumable chunks** (`10 GiB` default `MAX_UPLOAD_BYTES`, configurable to `0` for unlimited) with pause/resume/cancel and real-time throughput in the Upload Dock.
+* **Drag & Drop Anywhere (Adaptive LAN Chunking):** Drop individual files or entire nested folders onto the Web UI. Resumable uploads automatically scale across **adaptive `4 → 8 → 16 → 32 MiB` LAN upload chunks** (`10 GiB` default `MAX_UPLOAD_BYTES`, configurable to `0` for unlimited) with pause/resume/cancel and a live **`Doto` pixel-font speed readout** in the Upload Dock.
+* **Sustained Multi-Gigabit Throughput in `O(1)` RAM:** Powered by **`1 MiB` pooled AEAD streaming**, Go-Share achieves up to **`1.27 GB/s` encrypted reads**, **`1.71 GB/s` unencrypted reads**, and **`522 MB/s` encrypted uploads** over local HTTPS TLS 1.3 while maintaining constant **`O(1)` RAM** (`~15 MiB` idle / `~22–32 MiB` active peak) regardless of file size.
 * **Three Encryption Modes:**
   * **Managed (Default):** Streaming `GSHR` v2 chunked `AES-256-GCM + HKDF-SHA384` with random 256-bit DEK wrapped by `STORAGE_MASTER_KEY`.
   * **Zero-Knowledge Passphrase:** DEK wrapped with your per-file passphrase (never stored on the server); prompts with a masked decrypt dialog on download.
@@ -283,7 +302,7 @@ On Windows, this installs a multi-resolution `go-share.ico` into `%LOCALAPPDATA%
 go-share tray
 go-share tray --install-autostart
 
-# One-shot verified upload (file or directory) to a peer or --all paired nodes
+# One-shot verified upload (file or directory) using fast adaptive 16/32 MiB chunks
 go-share send ./report.pdf --all
 go-share send ./assets --to macbook
 
@@ -294,11 +313,13 @@ go-share watch ./exports --all --interval 2s
 go-share sync ./notes --folder notes --all
 ```
 
-### Mobile PWA Share Sheet (Android / Chrome PWA)
+### Connected Phones & Full Progressive Web App (PWA)
 
-On **Android** (Chrome / Edge), install Go-Share to your phone's Home Screen as a PWA. Whenever you tap **Share → Go-Share** from Photos, Files, or your browser, Go-Share opens `/share-target` where you can **Upload to Vault**, **Beam to Paired Nodes**, or **Send directly to LAN Clipboard** (including screenshots!).
+* **Real Mobile Name + Model Detection:** Go-Share detects real phone hardware models via `Sec-CH-UA-Model` Client Hints and User-Agent parsing and displays active sessions in the **Connected Phone sidebar card** (managed via `/api/v1/devices` and `/api/v1/nearby`), where you can rename devices, beam files directly, or revoke a device session instantaneously.
+* **Full PWA Capabilities:** Installing Go-Share to your phone or desktop Home Screen enables **offline recovery**, **Screen Wake Lock** during long uploads/downloads, **native Web Share**, **App Badging** for incoming transfers, and **Android Share Target**.
+* **Android / Chrome PWA Share Sheet:** Whenever you tap **Share → Go-Share** from Photos, Files, or your browser on Android, Go-Share opens `/share-target` where you can **Upload to Vault**, **Beam to Paired Nodes**, or **1-click Send to LAN Clipboard** (including screenshots!).
 
-> **iOS / iPadOS note:** Apple Safari does not implement the Web Share Target API, so PWAs cannot register in the native iOS Share Sheet. On iPhone/iPad, upload directly via the Go-Share Web UI, mount your vault in the native **Apple Files** app via WebDAV (`/dav/`), or use **Apple Shortcuts** with a scoped `gsc_...` token to push clipboard items via Back-Tap.
+> **iOS / iPadOS note:** Apple Safari does not implement the Web Share Target API, so PWAs cannot register in the native iOS Share Sheet. On iPhone/iPad, upload directly via the Go-Share Web UI (with full Wake Lock & offline recovery), mount your vault in the native **Apple Files** app via WebDAV (`/dav/`), or use **Apple Shortcuts** with a scoped `gsc_...` token to push clipboard items via Back-Tap.
 
 ---
 
@@ -314,16 +335,21 @@ Go-Share's clipboard is **100% volatile RAM-only** — encrypted with a fresh pe
 * **Pin in RAM & Save to Vault:** Pin an important snippet until server restart, or click **Save to Vault** to permanently archive a screenshot or note into `/clipboard`.
 * **Mesh-Wide Wipe Tombstones:** Holding **Hold to Wipe All** (or deleting a single card) gossips a signed tombstone so paired LAN nodes zero the secret from RAM simultaneously.
 
-### Native Zero-Subprocess OS Clipboard Auto-Sync
+### Native Zero-Subprocess OS Clipboard Auto-Sync (Default-ON in v0.4.0)
 
-Go-Share includes a native OS bridge (`Windows user32.dll`, `macOS Pasteboard`, `Linux Wayland/X11`) that syncs `Ctrl+C` and `Win+Shift+S` screenshots automatically with **0% idle CPU** and **zero PowerShell spawning**.
+In Go-Share `v0.4.0`, **Universal Clipboard Auto-Sync is enabled by default (`CLIPBOARD_SYNC=true`)** so `Ctrl+C` and `Win+Shift+S` screenshots sync across your devices out of the box with **0% idle CPU** and **zero PowerShell spawning**.
 
-**Password-Manager Safe:** Automatically detects and skips concealed secrets from 1Password, Bitwarden, KeePassXC, Apple Passwords, and Windows Cloud Clipboard (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory=0`, `org.nspasteboard.ConcealedType`, `x-kde-passwordManagerHint=secret`).
+* **Native OS Bridges:** Windows `user32.dll`, macOS Pasteboard, and Linux Wayland (`wl-paste --watch` with zero shell invocation) / X11.
+* **Safety & Reliability Guards:**
+  * **`0600` Persisted Pause/Resume Preference:** Pausing or resuming OS Auto-Sync in the Web UI is saved with `0600` permissions so your choice persists across restarts.
+  * **`A → B → A` Echo-Loop Prevention:** Content hashing and origin suppression prevent infinite re-broadcast loops between paired nodes.
+  * **Password-Manager & Explorer Safe:** Automatically detects and skips concealed secrets from 1Password, Bitwarden, KeePassXC, Apple Passwords, and Windows Cloud Clipboard (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory=0`, **`CanUploadToCloudClipboard=0`**, `org.nspasteboard.ConcealedType`, `x-kde-passwordManagerHint=secret`), and ignores Windows Explorer file drops (**`CF_HDROP`**) so copying files never overwrites your clipboard with paths or icons.
+  * **`ValidateImageDimensions` OOM Guard:** Inspects raster image headers without decoding full pixel buffers to reject decompression bombs before allocating memory.
 
-Enable it in any of three ways:
+Control or override it in any of three ways:
 
-1. **Web UI Toggle (Easiest):** Open **Universal Clipboard (`/clipboard`)** and flip **OS Auto-Sync** on/off anytime without restarting the server.
-2. **Server Flag / Env:** Start with `go-share serve --clip-sync` (or set `CLIPBOARD_SYNC=true` in `go-share.env`).
+1. **Web UI Toggle (Easiest):** Open **Universal Clipboard (`/clipboard`)** and flip **OS Auto-Sync** on/off anytime without restarting the server (persisted `0600`).
+2. **Server Flag / Env (Override Default-ON):** Pass `go-share serve --clip-sync=false` (or set `CLIPBOARD_SYNC=false` in `go-share.env`) on headless servers or machines where you do not want local OS clipboard bridging.
 3. **Standalone CLI Bridge** (auto-refreshes JWT indefinitely):
    ```bash
    go-share clip sync --email you@lan.local --password "your-password"
@@ -383,7 +409,7 @@ go-share beam "deploy token note" --to macbook
 | :--- | :--- | :--- |
 | **Privacy / Screen-Share Mode** | `Ctrl/⌘ + Shift + P` or Header Eye icon | Globally blurs filenames, thumbnails, folders, clipboard, PINs, share URLs, peer IPs, sidebar email, Audit details/IPs, and Network JSON while keeping public Root CA SHA-256 visible |
 | **Vault Lock + Idle Auto-Lock** | `Ctrl/⌘ + Shift + L` or Header Lock icon | Unmounts all sensitive page trees behind a password-protected lock screen while background uploads keep running. Configure `Off / 5m / 15m / 30m` idle timeout in **Security (`/security`)** |
-| **Password Step-Up ("Sudo Mode")** | Automatic 3-min grace window | Requires password confirmation (`POST /api/v1/auth/verify-password`, 5-attempt lockout) before **Rotate Root CA**, **Generate Pairing Code**, **Unpair Node**, **Empty Trash**, and **Mint Shortcut Token**. The server enforces this, so `go-share mesh pair start`, `unpair` and `rotate-root` also need `--password` (or `GOSHARE_PASSWORD`), even with `--token` |
+| **Password Step-Up ("Sudo Mode")** | Automatic 3-min grace window | Requires password confirmation (`POST /api/v1/auth/verify-password`, 5-attempt lockout) before **Rotate Root CA**, **Generate Pairing Code**, **Unpair Node**, **Start Update Rollout**, **Empty Trash**, and **Mint Shortcut Token**. The server enforces this, so `go-share mesh pair start`, `unpair`, `rotate-root`, and `update` also need `--password` (or `GOSHARE_PASSWORD`), even with `--token` |
 | **HttpOnly Refresh Cookies** | Automatic on Web UI | 7-day refresh tokens live strictly in `HttpOnly; SameSite=Strict; Path=/api/v1/auth` cookies (`Secure` over HTTPS); short-lived access tokens stay in JS memory only (**zero tokens in `localStorage`**) |
 
 ### Offline Post-Quantum Verification (FIPS 204 ML-DSA-87)
@@ -446,6 +472,43 @@ gh attestation verify oci://ghcr.io/sambit003/go-share:latest --repo Sambit003/g
 
 ## 8. Operations, Backups, OS Services & Troubleshooting
 
+### Orchestrated Rolling Auto-Update
+
+Go-Share supports verified self-updates and **1-by-1 LAN-relayed rolling mesh updates** while preserving our strict pure-LAN default: **`AUTO_UPDATE_MODE=off` by default**, guaranteeing **zero outbound network traffic under `--wan=off`** until you explicitly opt in.
+
+#### Modes & Verification Guarantees
+
+* **`off` (Default):** Scheduler parks silently and makes zero outbound network requests.
+* **`check`:** Periodically checks GitHub Releases (default every `6h`, minimum `15m`) and surfaces available updates in the Web UI without installing.
+* **`apply`:** Automatically downloads, verifies, smoke-tests, and updates this node with automatic health-verified rollback.
+* **`mesh`:** Coordinates a **1-by-1 LAN-relayed rolling wave** across paired peers — downloading each target platform's archive once on the coordinator and streaming it over ML-DSA-87 signed LAN RPC (`/api/v1/mesh/update/apply`) so peers without direct internet access can still update safely.
+
+Every rollout enforces:
+1. **Cryptographic Integrity:** Verifies **ML-DSA-87** signed `SHA384SUMS.manifest.json` (when `AUTO_UPDATE_PUBKEY` / `GOSHARE_UPDATE_PUBKEY` is pinned) or direct GitHub **SHA-384** (`SHA384SUMS.txt`). Relayed updates without a pinned ML-DSA-87 key are rejected by default (`AUTO_UPDATE_ALLOW_UNPINNED_RELAY=false`).
+2. **Unconditional Remote Anti-Downgrade:** Paired peers unconditionally reject downgrades from remote coordinators.
+3. **Staged Smoke Test & Graceful Drain:** Stages the new binary, executes a bounded smoke test (`version` check), drains active transfers, and preserves the prior binary as `.prev`.
+4. **Sudo Confirmation, Circuit-Breaker Halt & Automatic Rollback:** Manual rollouts require Admin role plus **`X-GoShare-Sudo`** password step-up confirmation. During a mesh wave, each peer must report healthy on the target version before the next node starts; any failure triggers an immediate **circuit-breaker halt** and **automatic health-verified rollback to `.prev`**.
+
+#### CLI & Web UI Controls
+
+* **Web UI:** Open the **Software Updates** card in **LAN Mesh (`/nodes#software-updates`)** or the **Settings drawer** to configure mode/interval, check now, or launch a self/mesh rollout with live per-node progress.
+* **CLI:**
+  ```bash
+  # Configure persisted auto-update policy (and live-update running daemon)
+  go-share update --auto check --interval 6h
+  go-share update --auto apply --interval 6h --restart
+  go-share update --auto mesh --interval 6h --restart
+  go-share update --auto off
+
+  # Trigger or preview a 1-by-1 rolling mesh update wave
+  go-share mesh update --dry-run
+  go-share mesh update --version v0.4.1
+  go-share mesh update --peer macbook --peer nas-01
+  go-share mesh update --force
+  ```
+
+---
+
 ### Verified Encrypted Backups & Restore
 
 ```bash
@@ -485,7 +548,13 @@ See [`.env.example`](../.env.example) for the complete reference. Environment va
 | `MAX_TOTAL_STORAGE_BYTES` | `0` *(unlimited)* | Node-wide total storage cap in bytes (`0` = unlimited) |
 | `AUDIT_LOG_PATH` | `<dataDir>/audit/audit.jsonl` | SHA-384 hash-chained, ML-DSA-87 signed audit log path (absolute path emitted by `go-share init`) |
 | `LOG_FILE` | `<dataDir>/logs/server.log` | Rotating JSONL server log path (set `off` or `none` to disable) |
-| `CLIPBOARD_SYNC` | `false` | Start built-in native OS clipboard bridge active on boot (`--clip-sync`) |
+| `CLIPBOARD_SYNC` | `true` | Start built-in native OS clipboard bridge active on boot (`--clip-sync=false` to disable) |
+| `AUTO_UPDATE_MODE` | `off` | `off` (zero outbound traffic under `--wan=off`), `check`, `apply`, or `mesh` |
+| `AUTO_UPDATE_INTERVAL` | `6h` | Background release check cadence when enabled (minimum `15m`) |
+| `AUTO_UPDATE_REPO` | `Sambit003/go-share` | GitHub release repository in strict `owner/repo` format |
+| `AUTO_UPDATE_PUBKEY` | *(empty)* | Optional path or HTTPS URL to pinned ML-DSA-87 release public key (falls back to `GOSHARE_UPDATE_PUBKEY`) |
+| `AUTO_UPDATE_ALLOW_MESH` | `true` | Allow this node to accept 1-by-1 LAN-relayed updates from paired mesh admins |
+| `AUTO_UPDATE_ALLOW_UNPINNED_RELAY` | `false` | Permit mesh-relayed archives without a pinned ML-DSA-87 key (`false` recommended) |
 | `DB_DRIVER` | `local` | `local` (embedded CRC32C WAL), `postgres` (`make build-postgres`), or `memory` |
 | `STORAGE_DRIVER` | `local` | `local` filesystem or `s3` (AWS S3 / MinIO / Cloudflare R2) |
 

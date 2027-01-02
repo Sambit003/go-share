@@ -1,14 +1,18 @@
 openapi: 3.1.0
 info:
   title: Go-Share API
-  version: 0.1.0
+  version: 0.4.0
   description: >
-    Production-grade encrypted file-sharing REST API with streaming chunked AES-256-GCM
-    encryption, envelope & passphrase key management, expiring/one-time/password-protected
-    public share links, user-to-user collaboration permissions, and pluggable local/S3 storage.
+    Single-binary, post-quantum encrypted LAN/mesh file-sharing REST API with adaptive
+    chunked uploads, 1 MiB pooled streaming AES-256-GCM encryption, Dual-CA Mesh PKI,
+    Universal RAM Clipboard v2, Nearby & connected client device presence, orchestrated
+    1-by-1 rolling mesh auto-updates, expiring/password-protected share links, and pluggable
+    local/S3 storage.
 servers:
+  - url: https://localhost:8443
+    description: Local HTTPS-first server (default TLS_MODE=auto)
   - url: http://localhost:8080
-    description: Local development server
+    description: Local plain HTTP server (--insecure-http or redirect port)
 security:
   - bearerAuth: []
 components:
@@ -145,6 +149,150 @@ components:
         paired: { type: boolean }
         online: { type: boolean }
         last_seen_at: { type: string, format: date-time }
+    NodeRolloutStatus:
+      type: object
+      properties:
+        node_id: { type: string }
+        name: { type: string }
+        self: { type: boolean }
+        goos: { type: string }
+        goarch: { type: string }
+        from_version: { type: string }
+        target_version: { type: string }
+        state:
+          type: string
+          enum: [pending, downloading, relaying, draining, verifying, restarting, healthy, skipped, rolled_back, failed]
+        message: { type: string }
+        updated_at: { type: string, format: date-time, nullable: true }
+    RolloutStatus:
+      type: object
+      properties:
+        id: { type: string }
+        state:
+          type: string
+          enum: [idle, running, completed, failed, halted]
+        target_version: { type: string }
+        scope:
+          type: string
+          enum: [self, mesh]
+        started_at: { type: string, format: date-time, nullable: true }
+        finished_at: { type: string, format: date-time, nullable: true }
+        error: { type: string }
+        nodes:
+          type: array
+          items: { $ref: "#/components/schemas/NodeRolloutStatus" }
+    UpdateStatusSnapshot:
+      type: object
+      properties:
+        current_version: { type: string }
+        goos: { type: string }
+        goarch: { type: string }
+        mode:
+          type: string
+          enum: [off, check, apply, mesh]
+        interval_seconds: { type: integer, minimum: 900 }
+        repo: { type: string, example: Sambit003/go-share }
+        allow_mesh: { type: boolean }
+        has_pinned_key: { type: boolean }
+        can_self_update: { type: boolean }
+        last_checked_at: { type: string, format: date-time, nullable: true }
+        latest_version: { type: string }
+        release_url: { type: string, format: uri }
+        update_available: { type: boolean }
+        check_error: { type: string }
+        rollout:
+          oneOf:
+            - $ref: "#/components/schemas/RolloutStatus"
+            - type: "null"
+    UpdateConfigRequest:
+      type: object
+      properties:
+        mode:
+          type: string
+          enum: [off, check, apply, mesh]
+        interval_seconds:
+          type: integer
+          minimum: 900
+          description: Check cadence in seconds (minimum 900 = 15m; default 21600 = 6h)
+        allow_mesh: { type: boolean }
+    RolloutRequest:
+      type: object
+      required: [scope]
+      properties:
+        scope:
+          type: string
+          enum: [self, mesh]
+        target_version:
+          type: string
+          description: Optional release tag (e.g. v0.4.1); defaults to latest stable release
+        force:
+          type: boolean
+          default: false
+          description: Explicit override for same-version reinstall (remote anti-downgrade remains enforced unconditionally)
+        peer_ids:
+          type: array
+          items: { type: string }
+          description: Optional list of paired node IDs to target during a mesh wave
+    PeerUpdateStatus:
+      type: object
+      properties:
+        node_id: { type: string }
+        name: { type: string }
+        version: { type: string }
+        goos: { type: string }
+        goarch: { type: string }
+        can_self_update: { type: boolean }
+        allow_mesh: { type: boolean }
+        has_pinned_key: { type: boolean }
+        active_transfers: { type: integer }
+        state: { type: string }
+    DeviceSession:
+      type: object
+      properties:
+        device_id: { type: string }
+        user_id: { type: string, format: uuid }
+        device_name: { type: string }
+        device_model: { type: string, description: Detected hardware model from Sec-CH-UA-Model or User-Agent }
+        platform: { type: string, example: ios }
+        ip: { type: string }
+        user_agent: { type: string }
+        connected_at: { type: string, format: date-time }
+        last_seen_at: { type: string, format: date-time }
+        tab_count: { type: integer }
+    NearbyDiscoveryStatus:
+      type: object
+      properties:
+        mdns_active: { type: boolean }
+        backend: { type: string }
+        hostname: { type: string }
+        service_type: { type: string }
+    NearbyDevice:
+      type: object
+      properties:
+        id: { type: string }
+        kind:
+          type: string
+          enum: [mesh_node, client_device, localsend_device]
+        name: { type: string }
+        device_model: { type: string }
+        platform: { type: string }
+        os: { type: string }
+        paired: { type: boolean }
+        online: { type: boolean }
+        url: { type: string }
+        ip: { type: string }
+        transport:
+          type: string
+          enum: [lan, overlay]
+        overlay_fqdn: { type: string }
+        last_seen: { type: string, format: date-time }
+    NearbyResponse:
+      type: object
+      properties:
+        discovery: { $ref: "#/components/schemas/NearbyDiscoveryStatus" }
+        devices:
+          type: array
+          items: { $ref: "#/components/schemas/NearbyDevice" }
 paths:
   /healthz:
     get:
@@ -203,6 +351,165 @@ paths:
       responses:
         "200": { description: Paginated list of signed audit entries }
         "401": { description: Unauthorized }
+  /api/v1/system/update:
+    get:
+      summary: Inspect current auto-update configuration, latest release status, and active/recent rollout progress (Admin only)
+      responses:
+        "200":
+          description: Auto-update status snapshot
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UpdateStatusSnapshot" }
+        "401": { description: Unauthorized }
+        "403": { description: Admin role required }
+        "501": { description: Auto-update service not configured }
+  /api/v1/system/update/config:
+    patch:
+      summary: Update persisted auto-update mode, check interval, or mesh-update acceptance (Admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateConfigRequest" }
+      responses:
+        "200":
+          description: Updated auto-update status snapshot
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UpdateStatusSnapshot" }
+        "400": { description: Invalid mode or interval below 15m minimum }
+        "401": { description: Unauthorized }
+        "403": { description: Admin role required }
+  /api/v1/system/update/check:
+    post:
+      summary: Trigger an immediate release check against GitHub Releases (Admin only)
+      responses:
+        "200":
+          description: Refreshed auto-update status snapshot
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UpdateStatusSnapshot" }
+        "401": { description: Unauthorized }
+        "403": { description: Admin role required }
+  /api/v1/system/update/rollout:
+    post:
+      summary: Start a verified self or 1-by-1 LAN-relayed mesh rolling update wave (Admin + X-GoShare-Sudo required)
+      parameters:
+        - name: X-GoShare-Sudo
+          in: header
+          required: true
+          schema: { type: string }
+          description: Short-lived password step-up token from POST /api/v1/auth/verify-password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RolloutRequest" }
+      responses:
+        "202":
+          description: Rollout accepted and running asynchronously
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RolloutStatus" }
+        "400": { description: Validation error, already up to date, downgrade rejected, or self-update unsupported }
+        "401": { description: Unauthorized }
+        "403": { description: Admin role or X-GoShare-Sudo step-up confirmation missing/expired }
+        "409": { description: Another rollout is already in progress }
+  /api/v1/nearby:
+    get:
+      summary: List unified nearby devices (paired/discovered mesh nodes, connected client devices, and LocalSend peers) with discovery status
+      responses:
+        "200":
+          description: Unified nearby device snapshot
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NearbyResponse" }
+        "401": { description: Unauthorized }
+  /api/v1/nearby/scan:
+    post:
+      summary: Trigger an immediate mDNS / LAN peer scan and return the refreshed nearby device list
+      responses:
+        "200":
+          description: Refreshed nearby device snapshot
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NearbyResponse" }
+        "401": { description: Unauthorized }
+        "429": { description: Scan rate limited }
+  /api/v1/devices:
+    get:
+      summary: List the authenticated user's live connected browser, mobile, and CLI client devices
+      responses:
+        "200":
+          description: Connected client devices
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  devices:
+                    type: array
+                    items: { $ref: "#/components/schemas/DeviceSession" }
+        "401": { description: Unauthorized }
+  /api/v1/devices/{deviceId}:
+    patch:
+      summary: Rename a connected client device owned by the caller (broadcasts device.updated over SSE)
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [device_name]
+              properties:
+                device_name: { type: string, maxLength: 64 }
+      responses:
+        "200":
+          description: Updated connected device session
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeviceSession" }
+        "400": { description: Invalid or empty device_name }
+        "403": { description: Cannot rename another user's device }
+        "404": { description: Device not found }
+    delete:
+      summary: Disconnect and revoke a connected client device (terminates active SSE streams and revokes its device JWTs)
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "204": { description: Device disconnected and revoked }
+        "403": { description: Cannot revoke another user's device }
+        "404": { description: Device not found }
+  /api/v1/devices/{deviceId}/beam-file:
+    post:
+      summary: Beam a file directly to one of the caller's connected client devices via a 5-minute single-use SSE download offer
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [file_id]
+              properties:
+                file_id: { type: string, format: uuid }
+      responses:
+        "200": { description: Single-use file offer pushed to target device over SSE }
+        "400": { description: Invalid file_id or passphrase-encrypted file }
+        "403": { description: Forbidden }
+        "404": { description: File or connected target device not found }
   /api/v1/mesh/self:
     get:
       summary: Retrieve local Go-Share node identity, hostname, OS, URLs, and ML-DSA-87 fingerprint
@@ -355,6 +662,51 @@ paths:
       security: []
       responses:
         "200": { description: Clipboard synced into volatile encrypted RAM }
+  /api/v1/mesh/update/status:
+    get:
+      summary: Signed ML-DSA-87 peer RPC returning node version, platform, update readiness, and active transfer count
+      security: []
+      responses:
+        "200":
+          description: Peer update readiness snapshot
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PeerUpdateStatus" }
+        "401": { description: Invalid or expired ML-DSA-87 peer RPC signature }
+        "403": { description: Untrusted / unpaired peer }
+  /api/v1/mesh/update/apply:
+    post:
+      summary: Streaming ML-DSA-87 signed peer RPC receiving a coordinator-relayed release archive, SHA-384 checksums, and optional ML-DSA-87 manifest for staged smoke-test and rollback-safe self-update
+      security: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [tag, archive]
+              properties:
+                tag: { type: string, example: v0.4.1 }
+                asset_name: { type: string }
+                force: { type: boolean, default: false }
+                sums: { type: string, format: binary, description: SHA384SUMS.txt payload (max 1 MiB) }
+                manifest: { type: string, format: binary, description: Optional ML-DSA-87 signed SHA384SUMS.manifest.json (max 1 MiB) }
+                archive: { type: string, format: binary, description: Verified release archive (max 256 MiB, spooled to disk while tee-hashing SHA-384) }
+      responses:
+        "202":
+          description: Relayed update verified and accepted for staged smoke-test and restart
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: accepted }
+                  target_version: { type: string }
+        "400": { description: Validation error, downgrade rejected, or self-update unsupported }
+        "401": { description: Invalid ML-DSA-87 peer signature or body SHA-384 mismatch }
+        "403": { description: Untrusted peer or AUTO_UPDATE_ALLOW_MESH=false on target node }
+        "409": { description: Update rollout already in progress on target node }
+        "413": { description: Relayed update payload exceeds maximum allowed size }
   /api/v1/events:
     get:
       summary: Real-time Server-Sent Events (SSE) stream for live file, Quick-Drop, mesh, and clipboard updates
