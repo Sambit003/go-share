@@ -5,7 +5,7 @@ Go-Share lets you move files, back up photos, and share your clipboard across yo
 This guidebook has two parts:
 
 * [Part 1: Everyday Quick Start](#part-1-everyday-quick-start) covers setup, connecting your phone and computers, and daily use in plain English.
-* [Part 2: Technical Deep Dive & Reference](#part-2-technical-deep-dive--reference) covers encryption details, all 31 CLI commands and flags, the REST API, environment variables, server deployment, and troubleshooting.
+* [Part 2: Technical Deep Dive & Reference](#part-2-technical-deep-dive--reference) covers encryption details, all 32 CLI commands and flags, the REST API, environment variables, server deployment, and troubleshooting.
 
 If you want a printable copy, download the [Go-Share v0.4.x PDF Guidebook](Go-Share-Guidebook-v0.4.x.pdf).
 
@@ -22,7 +22,7 @@ If you want a printable copy, download the [Go-Share v0.4.x PDF Guidebook](Go-Sh
 
 ### Part 2: Technical Deep Dive & Reference
 6. [Architecture, Post-Quantum Cryptography & Security Internals](#6-architecture-post-quantum-cryptography--security-internals)
-7. [Complete 31-Command CLI Reference](#7-complete-31-command-cli-reference)
+7. [Complete 32-Command CLI Reference](#7-complete-32-command-cli-reference)
 8. [REST API Reference](#8-rest-api-reference)
 9. [Environment Variables & OS Paths](#9-environment-variables--os-paths)
 10. [Optional WAN Modes, LocalSend & Building From Source](#10-optional-wan-modes-localsend--building-from-source)
@@ -375,9 +375,9 @@ On Windows prior to Authenticode / Trusted Signing provisioning, verify `SHA256S
 
 ---
 
-### 7. Complete 31-Command CLI Reference
+### 7. Complete 32-Command CLI Reference
 
-All 31 top-level commands (excluding `help` and internal `__update-restart`), verified against `cmd/server/*.go`. Bare `go-share [flags]` targets `serve`.
+All 32 top-level commands (excluding `help` and internal `__update-restart`), verified against `cmd/server/*.go`. Bare `go-share [flags]` targets `serve`.
 
 #### Server & Lifecycle
 
@@ -414,7 +414,8 @@ All 31 top-level commands (excluding `help` and internal `__update-restart`), ve
 | `trust-ca` | Install Root CA into OS trust store (`--config`, `--ca`, `--url`, `--system=false` [macOS System.keychain], `--print-only=false`, `--verbose=false`) |
 | `tls` | Subcommands: `enable` (`--config`, `--https-addr=:8443`, `--redirect-addr=:8080`), `rotate-root` (`--overlay=false`, `--verbose=false`) |
 | `discover` | Browse mDNS LAN peers (`--timeout=2s`, `--service=_goshare._tcp.local.`) |
-| `mesh` | Subcommands: `status`, `peers`, `pair start` (`--ttl=300`, `--no-qr=false`), `pair accept` (`--peer-url`, `--code`, `--pqc-fp`, `--root-ca-fp`), `unpair <NODE_ID>`, `rotate-root`, `update` (`--version`, `--peer`, `--dry-run=false`, `--force=false`). Common admin flags: `--url`, `--config`, `--token`, `--email`, `--password`, `--password-stdin=false`, `--json=false`, `--verbose=false` *(sudo-protected ops require `--password` or `GOSHARE_PASSWORD`)* |
+| `devices` | Subcommands: `list` (default), `rename [<id-or-name> <new-name>]` (interactive picker when no args; `--reset` restores a paired computer's default name). Common admin flags: `--url`, `--config`, `--token`, `--email`, `--password`, `--password-stdin=false`, `--json=false`, `--verbose=false` |
+| `mesh` | Subcommands: `status`, `peers`, `pair start` (`--ttl=300`, `--no-qr=false`), `pair accept` (`--peer-url`, `--code`, `--pqc-fp`, `--root-ca-fp`), `rename [<node-id-or-name> <new-name>]` (interactive or direct, `--reset`), `unpair <NODE_ID>`, `rotate-root`, `update` (`--version`, `--peer`, `--dry-run=false`, `--force=false`). Common admin flags: `--url`, `--config`, `--token`, `--email`, `--password`, `--password-stdin=false`, `--json=false`, `--verbose=false` *(sudo-protected ops require `--password` or `GOSHARE_PASSWORD`)* |
 
 #### Transfer, Sync, Clipboard & Beam
 

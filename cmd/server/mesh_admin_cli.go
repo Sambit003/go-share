@@ -22,9 +22,13 @@ import (
 )
 
 func runMesh(args []string, out, errOut io.Writer) error {
+	return runMeshIO(args, os.Stdin, out, errOut)
+}
+
+func runMeshIO(args []string, in io.Reader, out, errOut io.Writer) error {
 	if len(args) == 0 {
 		printMeshUsage(errOut)
-		return errors.New("expected mesh subcommand: status, peers, pair, unpair, or rotate-root")
+		return errors.New("expected mesh subcommand: status, peers, pair, rename, unpair, rotate-root, or update")
 	}
 	switch args[0] {
 	case "status":
@@ -33,6 +37,8 @@ func runMesh(args []string, out, errOut io.Writer) error {
 		return runMeshPeers(args[1:], out, errOut)
 	case "pair":
 		return runMeshPair(args[1:], out, errOut)
+	case "rename":
+		return runMeshRenameIO(args[1:], in, out, errOut)
 	case "unpair":
 		return runMeshUnpair(args[1:], out, errOut)
 	case "rotate-root":
@@ -58,6 +64,7 @@ func printMeshUsage(w io.Writer) {
 		{Key: "go-share mesh peers", Value: "List paired and nearby devices [--json]"},
 		{Key: "go-share mesh pair start", Value: "Show a 6-digit PIN and QR code to pair a device [--ttl 300] [--no-qr] [--verbose] [--json]"},
 		{Key: "go-share mesh pair accept", Value: "Join another device (--peer-url URL --code 123456)"},
+		{Key: "go-share mesh rename [id] [name]", Value: "Rename a paired computer interactively or directly [--reset] [--json]"},
 		{Key: "go-share mesh unpair <id>", Value: "Remove a paired device"},
 		{Key: "go-share mesh rotate-root", Value: "Renew this device's security key with zero downtime [--verbose] [--json]"},
 		{Key: "go-share mesh update", Value: "Roll out a verified update across paired devices [--version vX.Y.Z] [--peer NAME] [--dry-run] [--force]"},

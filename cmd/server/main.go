@@ -113,8 +113,10 @@ func runCLIDispatch(args []string, in io.Reader, out, errOut io.Writer) error {
 		return runTLS(args[1:], out, errOut)
 	case "discover":
 		return runDiscover(args[1:], out, errOut)
+	case "devices":
+		return runDevicesIO(args[1:], in, out, errOut)
 	case "mesh":
-		return runMesh(args[1:], out, errOut)
+		return runMeshIO(args[1:], in, out, errOut)
 	case "send":
 		return runSend(args[1:], out, errOut)
 	case "watch":
@@ -223,7 +225,8 @@ func printUsage(w io.Writer) {
 				{"login", "Sign in once for terminal commands"},
 				{"logout", "Sign out and remove saved login (--all)"},
 				{"discover", "Find other Go-Share devices on this Wi-Fi"},
-				{"mesh", "Pair or manage devices (status, peers, pair, unpair, update)"},
+				{"devices", "List or rename connected phones and paired computers"},
+				{"mesh", "Pair & manage devices (peers, pair, rename, unpair, update)"},
 				{"tls", "Turn on HTTPS or rotate certs (enable, --overlay)"},
 				{"trust-ca", "Remove browser warnings on this computer"},
 			},

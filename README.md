@@ -135,7 +135,7 @@ Shared clipboard is enabled by default (`CLIPBOARD_SYNC=true`). Copy text or scr
 
 ## Under the Hood (Technical Reference)
 
-For internals, all 31 CLI commands and flags, REST API endpoints, env vars, WAN recipes, and the full troubleshooting playbook, read [Part 2 of `docs/GUIDE.md`](docs/GUIDE.md#part-2-technical-deep-dive--reference).
+For internals, all 32 CLI commands and flags, REST API endpoints, env vars, WAN recipes, and the full troubleshooting playbook, read [Part 2 of `docs/GUIDE.md`](docs/GUIDE.md#part-2-technical-deep-dive--reference).
 
 ### Architecture
 
@@ -206,7 +206,7 @@ Setup & Lifecycle     go-share setup [--status | --reset] | init | doctor
                       go-share start | stop | restart | status [--qr] | open | logs -f
 
 TLS & LAN Mesh        go-share trust-ca [--system] | tls enable | tls rotate-root [--overlay] | qr [--ip] [--trust] [--portal]
-                      go-share login | logout | discover | mesh <status|peers|pair|unpair|rotate-root|update>
+                      go-share login | logout | discover | devices [list|rename] | mesh <status|peers|pair|rename|unpair|rotate-root|update>
 
 Files & Sync          go-share send <path> (--to NODE | --all)    # adaptive 4-32 MiB chunks
                       go-share watch <dir> --all | sync <dir> --all
@@ -225,7 +225,7 @@ Desktop & Updates     go-share context-menu <install|uninstall|status> | tray [-
 | Guide | What You'll Find |
 | :--- | :--- |
 | **[PDF Guidebook (v0.4.x)](docs/Go-Share-Guidebook-v0.4.x.pdf)** | Printable handbook: plain-English onboarding first, technical reference & troubleshooting second |
-| **[Setup & Usage Guidebook (Markdown)](docs/GUIDE.md)** | Two-part guide: Part 1 everyday quick start; Part 2 cryptography, all 31 CLI commands, REST API, env vars, and deep troubleshooting playbook |
+| **[Setup & Usage Guidebook (Markdown)](docs/GUIDE.md)** | Two-part guide: Part 1 everyday quick start; Part 2 cryptography, all 32 CLI commands, REST API, env vars, and deep troubleshooting playbook |
 | **[LAN Deployment Guide](docs/LAN_DEPLOYMENT.md)** | Production/appliance patterns, Docker LAN/Desktop profiles, firewall rules, and systemd/launchd/Windows service setup |
 | **[WAN & Overlay Deployment Guide](docs/WAN_DEPLOYMENT.md)** | Tailscale, Headscale, NetBird, embedded `-tags tsnet`, isolated Guest Funnel (`--wan=guest-funnel`), and reverse proxy recipes |
 | **[OpenAPI 3.1 Spec](api/openapi.yaml)** | Machine-readable REST API specification (`v0.4.0`, also served live at `GET /openapi.yaml`) |
