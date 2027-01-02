@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"go-share/internal/audit"
+	"go-share/internal/auth"
 	"go-share/internal/domain"
 	"go-share/internal/lan"
 	"go-share/internal/mesh"
@@ -31,6 +32,7 @@ const (
 
 type updateHandler struct {
 	updater         *updater.Orchestrator
+	tokens          *auth.TokenManager
 	pairing         *mesh.PairingService
 	activeTransfers func() int64
 	auditLog        *audit.Logger
@@ -92,10 +94,13 @@ func (h *updateHandler) checkNow(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, snap)
 }
 
-// startRollout serves POST /api/v1/system/update/rollout (RequireAdmin).
+// startRollout serves POST /api/v1/system/update/rollout (RequireAdmin + X-GoShare-Sudo).
 func (h *updateHandler) startRollout(w http.ResponseWriter, r *http.Request) {
 	if h.updater == nil {
 		writeError(w, r, http.StatusNotImplemented, "update_unavailable", "auto-update service is not configured", "")
+		return
+	}
+	if !requireSudo(w, r, h.tokens) {
 		return
 	}
 	var req updater.RolloutRequest
@@ -178,6 +183,20 @@ func (h *updateHandler) meshUpdateApply(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	peerSt := h.updater.PeerStatus()
+	if !peerSt.AllowMesh {
+		h.writeUpdaterError(w, r, updater.ErrMeshUpdateDisabled)
+		return
+	}
+	if !peerSt.CanSelfUpdate {
+		h.writeUpdaterError(w, r, updater.ErrSelfUpdateUnsupported)
+		return
+	}
+	if peerSt.State == updater.RolloutStateRunning {
+		h.writeUpdaterError(w, r, updater.ErrRolloutInProgress)
+		return
+	}
+
 	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || !strings.EqualFold(mediaType, "multipart/form-data") || strings.TrimSpace(params["boundary"]) == "" {
 		writeError(w, r, http.StatusBadRequest, "invalid_multipart", "Content-Type must be multipart/form-data with boundary", "")
@@ -237,6 +256,9 @@ func (h *updateHandler) meshUpdateApply(w http.ResponseWriter, r *http.Request) 
 	if err := h.updater.ApplyRelayedArchive(r.Context(), req); err != nil {
 		h.writeUpdaterError(w, r, err)
 		return
+	}
+	if cleanTag, nErr := updater.NormalizeReleaseTag(req.TargetVersion); nErr == nil {
+		req.TargetVersion = cleanTag
 	}
 
 	if h.auditLog != nil {

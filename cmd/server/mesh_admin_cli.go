@@ -64,7 +64,7 @@ func printMeshUsage(w io.Writer) {
 	})
 	fmt.Fprintln(w)
 	ui.Hint("auth flags: [--url URL] [--config PATH] [--token JWT | --email E --password P]")
-	ui.Hint("pair start, unpair, and rotate-root confirm your password interactively (or via --password-stdin / GOSHARE_PASSWORD).")
+	ui.Hint("pair start, unpair, rotate-root, and update confirm your password interactively (or via --password-stdin / GOSHARE_PASSWORD).")
 }
 
 type meshAdminFlags struct {
@@ -83,7 +83,7 @@ func bindMeshAdminFlags(fs *flag.FlagSet, f *meshAdminFlags) {
 	fs.StringVar(&f.configPath, "config", "", "Path to go-share.env configuration file")
 	fs.StringVar(&f.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN)")
 	fs.StringVar(&f.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token is not set")
-	fs.StringVar(&f.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login; also confirms pair start, unpair, and rotate-root")
+	fs.StringVar(&f.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login; also confirms pair start, unpair, rotate-root, and update")
 	fs.BoolVar(&f.passwordStdin, "password-stdin", false, "Read account password from stdin instead of command-line flags")
 	fs.BoolVar(&f.jsonOut, "json", false, "Emit raw JSON output")
 	fs.BoolVar(&f.verbose, "verbose", false, "Show technical PKI, certificate, and fingerprint details")

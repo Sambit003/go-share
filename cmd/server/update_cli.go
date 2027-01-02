@@ -52,6 +52,7 @@ type updateOptions struct {
 	currentVersion  string
 	exePath         string
 	httpClient      *http.Client
+	smokeTestFn     func(ctx context.Context, stagedPath string) error
 }
 
 func runUpdate(args []string, out, errOut io.Writer) error {
@@ -367,9 +368,11 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 		return fmt.Errorf("release %s is missing SHA384SUMS.txt; refusing unverified binary update", rel.TagName)
 	}
 
+	allowLoopback := !isDefaultGitHubAPIURL(opts.apiBaseURL)
+
 	sumsSp := termui.NewSpinner(ui, "Checking release integrity…")
 	sumsSp.Start()
-	sumsBytes, err := downloadBytes(ctx, opts.httpClient, sumsAsset.BrowserDownloadURL, updater.MaxUpdateMetadataSize)
+	sumsBytes, err := downloadBytesPolicy(ctx, opts.httpClient, sumsAsset.BrowserDownloadURL, updater.MaxUpdateMetadataSize, allowLoopback)
 	sumsSp.Stop()
 	if err != nil {
 		return fmt.Errorf("download SHA384SUMS.txt: %w", err)
@@ -380,12 +383,12 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 		if manifestAsset == nil {
 			return fmt.Errorf("release %s is missing SHA384SUMS.manifest.json required by --verify-key", rel.TagName)
 		}
-		if err := verifyReleaseSumsManifest(ctx, opts.httpClient, manifestAsset.BrowserDownloadURL, verifyKeySrc, sumsBytes); err != nil {
+		if err := verifyReleaseSumsManifestPolicy(ctx, opts.httpClient, manifestAsset.BrowserDownloadURL, verifyKeySrc, sumsBytes, allowLoopback); err != nil {
 			return err
 		}
 		fmt.Fprintf(out, "  %s ML-DSA-87 release manifest verified\n", ui.SignalBold("✓"))
 	} else if manifestAsset != nil {
-		if err := verifyReleaseSumsManifestDigestOnly(ctx, opts.httpClient, manifestAsset.BrowserDownloadURL, sumsBytes); err != nil {
+		if err := verifyReleaseSumsManifestDigestOnlyPolicy(ctx, opts.httpClient, manifestAsset.BrowserDownloadURL, sumsBytes, allowLoopback); err != nil {
 			return err
 		}
 	}
@@ -402,7 +405,7 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 	tmpArchivePath := tmpArchive.Name()
 	defer os.Remove(tmpArchivePath)
 
-	gotHex, err := downloadToFileSHA384WithProgress(ctx, opts.httpClient, archiveAsset.BrowserDownloadURL, tmpArchive, maxUpdateBinarySize, archiveAsset.Size, ui, assetName)
+	gotHex, err := downloadToFileSHA384WithProgressPolicy(ctx, opts.httpClient, archiveAsset.BrowserDownloadURL, tmpArchive, maxUpdateBinarySize, archiveAsset.Size, ui, assetName, allowLoopback)
 	_ = tmpArchive.Close()
 	if err != nil {
 		return fmt.Errorf("download %s: %w", assetName, err)
@@ -462,6 +465,17 @@ func performSelfUpdate(ctx context.Context, opts updateOptions, out io.Writer) e
 		}
 	}
 
+	smokeFn := opts.smokeTestFn
+	if smokeFn == nil {
+		smokeFn = updater.DefaultSmokeTest
+	}
+	smokeCtx, smokeCancel := context.WithTimeout(ctx, 10*time.Second)
+	smokeErr := smokeFn(smokeCtx, stagedPath)
+	smokeCancel()
+	if smokeErr != nil {
+		return fmt.Errorf("smoke test failed before replacing executable: %w", smokeErr)
+	}
+
 	if err := atomicReplaceExecutable(stagedPath, opts.exePath, opts.goos); err != nil {
 		return err
 	}
@@ -506,7 +520,11 @@ func restartDaemonWithNewBinary(newExePath, cfgFile, pidFile string, prevState *
 }
 
 func verifyReleaseSumsManifest(ctx context.Context, client *http.Client, manifestURL, pubKeySource string, sumsBytes []byte) error {
-	raw, err := downloadBytes(ctx, client, manifestURL, updater.MaxUpdateMetadataSize)
+	return verifyReleaseSumsManifestPolicy(ctx, client, manifestURL, pubKeySource, sumsBytes, true)
+}
+
+func verifyReleaseSumsManifestPolicy(ctx context.Context, client *http.Client, manifestURL, pubKeySource string, sumsBytes []byte, allowLoopback bool) error {
+	raw, err := downloadBytesPolicy(ctx, client, manifestURL, updater.MaxUpdateMetadataSize, allowLoopback)
 	if err != nil {
 		return fmt.Errorf("download SHA384SUMS.manifest.json: %w", err)
 	}
@@ -520,7 +538,11 @@ func verifyReleaseSumsManifest(ctx context.Context, client *http.Client, manifes
 }
 
 func verifyReleaseSumsManifestDigestOnly(ctx context.Context, client *http.Client, manifestURL string, sumsBytes []byte) error {
-	raw, err := downloadBytes(ctx, client, manifestURL, updater.MaxUpdateMetadataSize)
+	return verifyReleaseSumsManifestDigestOnlyPolicy(ctx, client, manifestURL, sumsBytes, true)
+}
+
+func verifyReleaseSumsManifestDigestOnlyPolicy(ctx context.Context, client *http.Client, manifestURL string, sumsBytes []byte, allowLoopback bool) error {
+	raw, err := downloadBytesPolicy(ctx, client, manifestURL, updater.MaxUpdateMetadataSize, allowLoopback)
 	if err != nil {
 		return fmt.Errorf("download SHA384SUMS.manifest.json: %w", err)
 	}
@@ -531,31 +553,54 @@ func expectedReleaseAssetName(tag, goos, goarch string) string {
 	return updater.ExpectedReleaseAssetName(tag, goos, goarch)
 }
 
+func isDefaultGitHubAPIURL(raw string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	return trimmed == "" || strings.EqualFold(trimmed, defaultGitHubAPIURL)
+}
+
 func validateUpdateURL(rawURL string) error {
+	return validateUpdateURLPolicy(rawURL, true)
+}
+
+func validateUpdateURLPolicy(rawURL string, allowLoopback bool) error {
+	if !allowLoopback {
+		return updater.ValidateUpdateURL(rawURL)
+	}
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || parsed.Host == "" {
 		return fmt.Errorf("invalid updater URL %q", rawURL)
 	}
-	if parsed.Scheme == "https" {
+	if parsed.User != nil {
+		return fmt.Errorf("refusing updater URL with embedded credentials %q", rawURL)
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	isLoopback := host == "localhost"
+	if !isLoopback {
+		if addr, aErr := netip.ParseAddr(host); aErr == nil && addr.IsLoopback() {
+			isLoopback = true
+		}
+	}
+	if isLoopback && (parsed.Scheme == "http" || parsed.Scheme == "https") {
 		return nil
 	}
-	if parsed.Scheme == "http" {
-		host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
-		if host == "localhost" {
-			return nil
-		}
-		if addr, aErr := netip.ParseAddr(host); aErr == nil && addr.IsLoopback() {
-			return nil
-		}
+	if parsed.Scheme != "https" {
+		return fmt.Errorf("refusing insecure non-HTTPS updater URL %q", rawURL)
 	}
-	return fmt.Errorf("refusing insecure non-HTTPS updater URL %q", rawURL)
+	return updater.ValidateUpdateURL(rawURL)
 }
 
 func secureUpdaterClient(base *http.Client) *http.Client {
+	return secureUpdaterClientPolicy(base, true)
+}
+
+func secureUpdaterClientPolicy(base *http.Client, allowLoopback bool) *http.Client {
+	if base == nil {
+		base = &http.Client{Timeout: 2 * time.Minute}
+	}
 	cp := *base
 	prevCheck := base.CheckRedirect
 	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if err := validateUpdateURL(req.URL.String()); err != nil {
+		if err := validateUpdateURLPolicy(req.URL.String(), allowLoopback); err != nil {
 			return err
 		}
 		if prevCheck != nil {
@@ -570,19 +615,28 @@ func secureUpdaterClient(base *http.Client) *http.Client {
 }
 
 func fetchGitHubRelease(ctx context.Context, client *http.Client, apiBaseURL, repo, tag string) (*githubRelease, error) {
-	base := strings.TrimRight(apiBaseURL, "/")
-	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", base, repo)
-	if strings.TrimSpace(tag) != "" {
-		t := strings.TrimSpace(tag)
-		if !strings.HasPrefix(t, "v") {
-			t = "v" + t
-		}
-		endpoint = fmt.Sprintf("%s/repos/%s/releases/tags/%s", base, repo, t)
-	}
-	if err := validateUpdateURL(endpoint); err != nil {
+	if err := updater.ValidateRepo(repo); err != nil {
 		return nil, err
 	}
-	client = secureUpdaterClient(client)
+	cleanRepo := strings.TrimSpace(repo)
+	base := strings.TrimRight(strings.TrimSpace(apiBaseURL), "/")
+	if base == "" {
+		base = defaultGitHubAPIURL
+	}
+	allowLoopback := !isDefaultGitHubAPIURL(base)
+
+	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", base, cleanRepo)
+	if strings.TrimSpace(tag) != "" {
+		cleanTag, err := updater.NormalizeReleaseTag(tag)
+		if err != nil {
+			return nil, err
+		}
+		endpoint = fmt.Sprintf("%s/repos/%s/releases/tags/%s", base, cleanRepo, url.PathEscape(cleanTag))
+	}
+	if err := validateUpdateURLPolicy(endpoint, allowLoopback); err != nil {
+		return nil, err
+	}
+	client = secureUpdaterClientPolicy(client, allowLoopback)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -598,18 +652,33 @@ func fetchGitHubRelease(ctx context.Context, client *http.Client, apiBaseURL, re
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return nil, fmt.Errorf("GitHub release query failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
+	const maxReleaseJSONBytes int64 = 2 << 20
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxReleaseJSONBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read GitHub release JSON: %w", err)
+	}
+	if int64(len(rawBody)) > maxReleaseJSONBytes {
+		return nil, fmt.Errorf("GitHub release JSON exceeds %d byte limit", maxReleaseJSONBytes)
+	}
 	var rel githubRelease
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
+	if err := json.Unmarshal(rawBody, &rel); err != nil {
 		return nil, fmt.Errorf("decode GitHub release JSON: %w", err)
 	}
 	return &rel, nil
 }
 
 func downloadBytes(ctx context.Context, client *http.Client, rawURL string, maxBytes int64) ([]byte, error) {
-	if err := validateUpdateURL(rawURL); err != nil {
+	return downloadBytesPolicy(ctx, client, rawURL, maxBytes, true)
+}
+
+func downloadBytesPolicy(ctx context.Context, client *http.Client, rawURL string, maxBytes int64, allowLoopback bool) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = updater.MaxUpdateMetadataSize
+	}
+	if err := validateUpdateURLPolicy(rawURL, allowLoopback); err != nil {
 		return nil, err
 	}
-	client = secureUpdaterClient(client)
+	client = secureUpdaterClientPolicy(client, allowLoopback)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
@@ -623,18 +692,29 @@ func downloadBytes(ctx context.Context, client *http.Client, rawURL string, maxB
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d downloading %s", resp.StatusCode, rawURL)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("downloaded payload from %s exceeds %d byte limit", rawURL, maxBytes)
+	}
+	return data, nil
 }
 
 func downloadToFileSHA384(ctx context.Context, client *http.Client, rawURL string, dst io.Writer, maxBytes int64) (string, error) {
-	return downloadToFileSHA384WithProgress(ctx, client, rawURL, dst, maxBytes, 0, nil, "")
+	return downloadToFileSHA384WithProgressPolicy(ctx, client, rawURL, dst, maxBytes, 0, nil, "", true)
 }
 
 func downloadToFileSHA384WithProgress(ctx context.Context, client *http.Client, rawURL string, dst io.Writer, maxBytes, expectedSize int64, ui *termui.Renderer, label string) (string, error) {
-	if err := validateUpdateURL(rawURL); err != nil {
+	return downloadToFileSHA384WithProgressPolicy(ctx, client, rawURL, dst, maxBytes, expectedSize, ui, label, true)
+}
+
+func downloadToFileSHA384WithProgressPolicy(ctx context.Context, client *http.Client, rawURL string, dst io.Writer, maxBytes, expectedSize int64, ui *termui.Renderer, label string, allowLoopback bool) (string, error) {
+	if err := validateUpdateURLPolicy(rawURL, allowLoopback); err != nil {
 		return "", err
 	}
-	client = secureUpdaterClient(client)
+	client = secureUpdaterClientPolicy(client, allowLoopback)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", err
@@ -858,6 +938,11 @@ func runMeshUpdate(args []string, out, errOut io.Writer) error {
 		return nil
 	}
 
+	sudo, err := confirmMeshAdminPasswordIO(ctx, client, baseURL, token, f.password, f.passwordStdin, os.Stdin, errOut)
+	if err != nil {
+		return err
+	}
+
 	rollReq := updater.RolloutRequest{
 		Scope:         updater.ScopeMesh,
 		TargetVersion: strings.TrimSpace(targetVersion),
@@ -865,7 +950,7 @@ func runMeshUpdate(args []string, out, errOut io.Writer) error {
 		PeerIDs:       peerIDs,
 	}
 	var initialRollout updater.RolloutStatus
-	if err := doMeshAdminJSON(ctx, client, http.MethodPost, baseURL+"/api/v1/system/update/rollout", token, rollReq, &initialRollout); err != nil {
+	if err := doMeshAdminSudoJSON(ctx, client, http.MethodPost, baseURL+"/api/v1/system/update/rollout", token, sudo, rollReq, &initialRollout); err != nil {
 		return fmt.Errorf("start mesh rollout: %w", err)
 	}
 
@@ -996,8 +1081,29 @@ func watchMeshRollout(
 			}
 		} else {
 			if snap.Rollout == nil {
-				// Coordinator restarted cleanly (either after a brief disconnect or between poll ticks).
-				if targetVersion != "" && updater.VersionsEqual(snap.CurrentVersion, targetVersion) {
+				// A rollout was already initiated on the coordinator, so Rollout == nil means
+				// the coordinator process restarted (either across a brief disconnect or between poll ticks).
+				if targetVersion != "" {
+					if updater.VersionsEqual(snap.CurrentVersion, targetVersion) {
+						if jsonOut {
+							enc := json.NewEncoder(out)
+							enc.SetIndent("", "  ")
+							return enc.Encode(snap)
+						}
+						fmt.Fprintf(out, "\n  %s Mesh rollout complete — coordinator restarted cleanly on %s\n",
+							ui.SignalBold("✓"),
+							ui.SignalBold(termui.Sanitize(snap.CurrentVersion)),
+						)
+						return nil
+					}
+					if jsonOut {
+						enc := json.NewEncoder(out)
+						enc.SetIndent("", "  ")
+						_ = enc.Encode(snap)
+					}
+					return fmt.Errorf("coordinator restarted back on %s instead of target %s (automatic rollback likely occurred)", snap.CurrentVersion, targetVersion)
+				}
+				if initialVersion != "" && !updater.VersionsEqual(snap.CurrentVersion, initialVersion) {
 					if jsonOut {
 						enc := json.NewEncoder(out)
 						enc.SetIndent("", "  ")
@@ -1009,14 +1115,12 @@ func watchMeshRollout(
 					)
 					return nil
 				}
-				if sawDisconnect && initialVersion != "" && updater.VersionsEqual(snap.CurrentVersion, initialVersion) {
-					if jsonOut {
-						enc := json.NewEncoder(out)
-						enc.SetIndent("", "  ")
-						_ = enc.Encode(snap)
-					}
-					return fmt.Errorf("coordinator restarted back on %s (automatic rollback likely occurred)", snap.CurrentVersion)
+				if jsonOut {
+					enc := json.NewEncoder(out)
+					enc.SetIndent("", "  ")
+					_ = enc.Encode(snap)
 				}
+				return fmt.Errorf("coordinator restarted back on %s (automatic rollback likely occurred)", snap.CurrentVersion)
 			}
 			sawDisconnect = false
 

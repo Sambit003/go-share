@@ -433,15 +433,29 @@ func readBoundedBody(r io.Reader, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
+// NormalizeReleaseTag validates and normalizes a GitHub release tag, rejecting path traversal,
+// query/fragment characters, percent-encoding, and control characters, and adding a leading "v"
+// to bare numeric SemVer strings.
+func NormalizeReleaseTag(raw string) (string, error) {
+	return normalizeReleaseTag(raw)
+}
+
 func normalizeReleaseTag(raw string) (string, error) {
 	t := strings.TrimSpace(raw)
 	if t == "" {
-		return "", errors.New("release tag must not be empty")
+		return "", fmt.Errorf("%w: release tag must not be empty", ErrInvalidConfig)
 	}
-	if strings.ContainsAny(t, "/\\?# \t\r\n") || strings.Contains(t, "..") {
-		return "", fmt.Errorf("invalid release tag %q", raw)
+	if t == "." || strings.Contains(t, "..") || strings.ContainsAny(t, "/\\?#%") {
+		return "", fmt.Errorf("%w: invalid release tag %q", ErrInvalidConfig, raw)
 	}
-	if !strings.HasPrefix(t, "v") && len(t) > 0 && t[0] >= '0' && t[0] <= '9' {
+	for i := 0; i < len(t); i++ {
+		if t[i] <= 0x20 || t[i] == 0x7f {
+			return "", fmt.Errorf("%w: invalid release tag %q", ErrInvalidConfig, raw)
+		}
+	}
+	if strings.HasPrefix(t, "V") && len(t) > 1 && t[1] >= '0' && t[1] <= '9' {
+		t = "v" + t[1:]
+	} else if !strings.HasPrefix(t, "v") && len(t) > 0 && t[0] >= '0' && t[0] <= '9' {
 		t = "v" + t
 	}
 	return t, nil

@@ -166,9 +166,9 @@ export function SoftwareUpdatesCard({
   className,
 }: SoftwareUpdatesCardProps) {
   const { user, isAdmin } = useAuth();
-  const { selfNode, peers, refreshPeers } = useMesh();
+  const { selfNode, peers, refreshPeers, peerDisplayName } = useMesh();
   const { eventTick } = useSSE();
-  const { requestSudo } = useSecurityUX();
+  const { privacyMode, requestSudo } = useSecurityUX();
 
   const [status, setStatus] = React.useState<UpdateStatus | null>(null);
   const [loading, setLoading] = React.useState(false);
@@ -293,7 +293,7 @@ export function SoftwareUpdatesCard({
       setStatus(next);
       lastVersionRef.current = next.current_version;
       if (next.check_error) {
-        toast.error(next.check_error);
+        toast.error(privacyMode ? "Could not check for updates" : next.check_error);
       } else if (next.update_available && next.latest_version) {
         toast.success(`Update ${formatVersion(next.latest_version)} is available`);
       } else {
@@ -346,10 +346,13 @@ export function SoftwareUpdatesCard({
 
     setStartingScope(scope);
     try {
-      const rollout = await api.startUpdateRollout({
-        scope,
-        target_version: status?.latest_version || undefined,
-      });
+      const rollout = await api.startUpdateRollout(
+        {
+          scope,
+          target_version: status?.latest_version || undefined,
+        },
+        sudoToken
+      );
       if (!mountedRef.current) return;
       setStatus((prev) => (prev ? { ...prev, rollout } : prev));
       toast.success(
@@ -508,7 +511,12 @@ export function SoftwareUpdatesCard({
             )}
 
             {status?.check_error && !rolloutRunning && (
-              <p className="text-[11px] text-amber-700 dark:text-amber-400">
+              <p
+                className={cn(
+                  "text-[11px] text-amber-700 dark:text-amber-400",
+                  privacyMode && "select-none blur-[4px]"
+                )}
+              >
                 {status.check_error}
               </p>
             )}
@@ -664,7 +672,14 @@ export function SoftwareUpdatesCard({
             className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300"
           >
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <span className="min-w-0 break-words">{status.check_error}</span>
+            <span
+              className={cn(
+                "min-w-0 break-words",
+                privacyMode && "select-none blur-[4px]"
+              )}
+            >
+              {status.check_error}
+            </span>
           </div>
         )}
 
@@ -728,7 +743,14 @@ export function SoftwareUpdatesCard({
                     Remaining devices were paused automatically to keep your network safe.
                   </p>
                   {rollout.error && (
-                    <p className="break-words opacity-90">{rollout.error}</p>
+                    <p
+                      className={cn(
+                        "break-words opacity-90",
+                        privacyMode && "select-none blur-[4px]"
+                      )}
+                    >
+                      {rollout.error}
+                    </p>
                   )}
                 </div>
               </div>
@@ -752,6 +774,11 @@ export function SoftwareUpdatesCard({
             <div className="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/70 bg-card">
               {rolloutNodes.map((node) => {
                 const meta = stageMeta(node.state);
+                const nodeDisplayName =
+                  (node.self
+                    ? node.name
+                    : peerDisplayName(node.node_id, node.name)) ||
+                  node.node_id.slice(0, 8);
                 return (
                   <div
                     key={node.node_id}
@@ -759,8 +786,13 @@ export function SoftwareUpdatesCard({
                   >
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="min-w-0 truncate text-sm font-medium text-foreground">
-                          {node.name || node.node_id.slice(0, 8)}
+                        <span
+                          className={cn(
+                            "min-w-0 truncate text-sm font-medium text-foreground",
+                            privacyMode && "select-none blur-[4px]"
+                          )}
+                        >
+                          {nodeDisplayName}
                         </span>
                         {node.self && (
                           <Badge variant="outline" className="text-[10px]">
@@ -779,7 +811,12 @@ export function SoftwareUpdatesCard({
                         </span>
                       </div>
                       {node.message && (
-                        <p className="break-words text-xs text-muted-foreground">
+                        <p
+                          className={cn(
+                            "break-words text-xs text-muted-foreground",
+                            privacyMode && "select-none blur-[4px]"
+                          )}
+                        >
                           {node.message}
                         </p>
                       )}

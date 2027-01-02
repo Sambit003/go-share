@@ -74,12 +74,15 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusUnauthorized, "unauthorized", "device session has been revoked", "")
 		return
 	}
+	subRole := domain.NormalizeRole(claims.Role)
 	if h.authSvc != nil {
-		if _, uErr := h.authSvc.ResolveLiveUser(r.Context(), claims.Subject, claims.Email); uErr != nil {
+		if liveUser, uErr := h.authSvc.ResolveLiveUser(r.Context(), claims.Subject, claims.Email); uErr != nil {
 			if errors.Is(uErr, domain.ErrNotFound) {
 				writeError(w, r, http.StatusUnauthorized, "unauthorized", "account is no longer active", "")
 				return
 			}
+		} else if liveUser != nil {
+			subRole = domain.NormalizeRole(liveUser.Role)
 		}
 	}
 
@@ -177,6 +180,18 @@ func (h *eventsHandler) stream(w http.ResponseWriter, r *http.Request) {
 		case ev, open := <-ch:
 			if !open {
 				return
+			}
+			if strings.HasPrefix(ev.Type, "update.") {
+				if h.authSvc != nil {
+					if liveUser, uErr := h.authSvc.ResolveLiveUser(streamCtx, claims.Subject, claims.Email); uErr == nil && liveUser != nil {
+						subRole = domain.NormalizeRole(liveUser.Role)
+					} else if errors.Is(uErr, domain.ErrNotFound) {
+						subRole = domain.RoleMember
+					}
+				}
+				if subRole != domain.RoleAdmin {
+					continue
+				}
 			}
 			payload, err := json.Marshal(ev)
 			if err != nil {

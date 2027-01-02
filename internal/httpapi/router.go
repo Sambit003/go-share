@@ -443,6 +443,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	}
 	updateH := &updateHandler{
 		updater:         deps.Updater,
+		tokens:          deps.Tokens,
 		pairing:         deps.MeshPairing,
 		activeTransfers: activeTransfersFn,
 		auditLog:        deps.AuditLog,

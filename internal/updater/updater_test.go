@@ -1285,3 +1285,201 @@ drainFailSSE:
 		t.Fatal("expected SSE update.failed event on circuit breaker halt")
 	}
 }
+
+func TestApplyRelayedArchiveRejectsForcedDowngradeAndNormalizesTag(t *testing.T) {
+	oldBin := []byte("peer-v0.3.4-vulnerable")
+	oldAsset, oldArchive, oldSHA := buildTestArchive(t, "v0.3.4", runtime.GOOS, runtime.GOARCH, oldBin)
+	oldSums := []byte(fmt.Sprintf("%s  %s\n", oldSHA, oldAsset))
+
+	sameBin := makeRunnableBinScript("v0.4.0-reinstall")
+	sameAsset, sameArchive, sameSHA := buildTestArchive(t, "v0.4.0", runtime.GOOS, runtime.GOARCH, sameBin)
+	sameSums := []byte(fmt.Sprintf("%s  %s\n", sameSHA, sameAsset))
+
+	newBin := makeRunnableBinScript("v0.4.1")
+	newAsset, newArchive, newSHA := buildTestArchive(t, "v0.4.1", runtime.GOOS, runtime.GOARCH, newBin)
+	newSums := []byte(fmt.Sprintf("%s  %s\n", newSHA, newAsset))
+
+	exe := filepath.Join(t.TempDir(), "go-share")
+	origBytes := []byte("patched-v0.4.0")
+	if err := os.WriteFile(exe, origBytes, 0o755); err != nil {
+		t.Fatalf("seed exe: %v", err)
+	}
+
+	orch, err := New(Options{
+		CurrentVersion:     "v0.4.0",
+		ExePath:            exe,
+		StateDir:           t.TempDir(),
+		AllowMesh:          true,
+		AllowUnpinnedRelay: true,
+		SmokeTestFn:        func(context.Context, string) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer orch.Stop()
+
+	// 1. H1: Peer-relayed Force=true with an older version MUST be rejected unconditionally.
+	for _, downgradeTag := range []string{"v0.3.4", "0.3.4", "V0.3.4", "v0.4.0-rc.1"} {
+		err := orch.ApplyRelayedArchive(context.Background(), RelayedArchiveRequest{
+			TargetVersion: downgradeTag,
+			AssetName:     oldAsset,
+			ArchiveReader: bytes.NewReader(oldArchive),
+			SumsBytes:     oldSums,
+			Force:         true,
+		})
+		if !errors.Is(err, ErrDowngradeNotAllowed) {
+			t.Fatalf("tag=%q force=true: expected ErrDowngradeNotAllowed, got %v", downgradeTag, err)
+		}
+	}
+	got, _ := os.ReadFile(exe)
+	if !bytes.Equal(got, origBytes) {
+		t.Fatal("CRITICAL: live binary was downgraded by peer-relayed force=true!")
+	}
+
+	// 2. Malformed / path-traversal tags MUST fail validation even when Force=true.
+	for _, badTag := range []string{"", "../v0.4.1", "v0.4.1/../../etc", "v0.4.1%2f..", "not-a-semver", "vabc.1.2"} {
+		err := orch.ApplyRelayedArchive(context.Background(), RelayedArchiveRequest{
+			TargetVersion: badTag,
+			ArchiveReader: bytes.NewReader(newArchive),
+			SumsBytes:     newSums,
+			Force:         true,
+		})
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("badTag=%q: expected ErrInvalidConfig, got %v", badTag, err)
+		}
+	}
+
+	// 3. Same-version reinstall with bare tag "0.4.0" and Force=true normalizes to "v0.4.0" and succeeds.
+	if err := orch.ApplyRelayedArchive(context.Background(), RelayedArchiveRequest{
+		TargetVersion: "0.4.0",
+		ArchiveReader: bytes.NewReader(sameArchive),
+		SumsBytes:     sameSums,
+		Force:         true,
+	}); err != nil {
+		t.Fatalf("expected same-version force=true reinstall with bare tag 0.4.0 to succeed: %v", err)
+	}
+	got, _ = os.ReadFile(exe)
+	if !bytes.Equal(got, sameBin) {
+		t.Fatalf("expected reinstalled binary, got %q (asset=%s)", got, sameAsset)
+	}
+
+	// 4. Forward upgrade with bare tag "0.4.1" (no leading "v") normalizes to "v0.4.1" and matches go-share_v0.4.1_*!
+	if err := orch.ApplyRelayedArchive(context.Background(), RelayedArchiveRequest{
+		TargetVersion: "0.4.1",
+		ArchiveReader: bytes.NewReader(newArchive),
+		SumsBytes:     newSums,
+		Force:         false,
+	}); err != nil {
+		t.Fatalf("expected forward upgrade with bare tag 0.4.1 to normalize and succeed: %v", err)
+	}
+	got, _ = os.ReadFile(exe)
+	if !bytes.Equal(got, newBin) {
+		t.Fatalf("expected upgraded v0.4.1 binary, got %q (asset=%s)", got, newAsset)
+	}
+}
+
+func TestOrchestratorRestartAsyncLeavesRolloutRunningForOutgoingProcess(t *testing.T) {
+	newBin := makeRunnableBinScript("v0.4.1")
+	assetName, archiveBytes, shaHex := buildTestArchive(t, "v0.4.1", runtime.GOOS, runtime.GOARCH, newBin)
+	sumsTxt := fmt.Sprintf("%s  %s\n", shaHex, assetName)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/Sambit003/go-share/releases/latest":
+			_ = json.NewEncoder(w).Encode(GitHubRelease{
+				TagName: "v0.4.1",
+				Assets: []GitHubAsset{
+					{Name: assetName, BrowserDownloadURL: srv.URL + "/dl/" + assetName},
+					{Name: "SHA384SUMS.txt", BrowserDownloadURL: srv.URL + "/dl/SHA384SUMS.txt"},
+				},
+			})
+		case "/dl/SHA384SUMS.txt":
+			_, _ = w.Write([]byte(sumsTxt))
+		case "/dl/" + assetName:
+			_, _ = w.Write(archiveBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	exe := filepath.Join(t.TempDir(), "go-share")
+	if err := os.WriteFile(exe, []byte("old-v0.4.0"), 0o755); err != nil {
+		t.Fatalf("seed exe: %v", err)
+	}
+
+	broker := events.NewBroker()
+	defer broker.Close()
+	sseCh, cancelSSE := broker.Subscribe("admin")
+	defer cancelSSE()
+
+	var restartHelperSpawned atomic.Bool
+	orch, err := New(Options{
+		CurrentVersion: "v0.4.0",
+		NodeID:         "coord-self",
+		NodeName:       "Coordinator",
+		ExePath:        exe,
+		StateDir:       t.TempDir(),
+		AllowMesh:      true,
+		APIBaseURL:     srv.URL,
+		GitHubWebURL:   srv.URL,
+		AllowLoopback:  true,
+		HTTPClient:     srv.Client(),
+		Broker:         broker,
+		RestartAsync:   true,
+		SmokeTestFn:    func(context.Context, string) error { return nil },
+		RestartFn: func(context.Context, string, string) error {
+			restartHelperSpawned.Store(true)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer orch.Stop()
+
+	if _, err := orch.StartRollout(context.Background(), RolloutRequest{Scope: ScopeSelf}); err != nil {
+		t.Fatalf("StartRollout: %v", err)
+	}
+	res, err := orch.WaitRollout(context.Background())
+	if err != nil {
+		t.Fatalf("WaitRollout: %v", err)
+	}
+	if !restartHelperSpawned.Load() {
+		t.Fatal("expected RestartFn to be invoked")
+	}
+	if res.State != RolloutStateRunning || res.FinishedAt != nil {
+		t.Fatalf("H3 regression: outgoing process emitted state=%q finishedAt=%v instead of staying %q until helper restarts server",
+			res.State, res.FinishedAt, RolloutStateRunning)
+	}
+	if len(res.Nodes) != 1 || res.Nodes[0].State != NodeStateRestarting {
+		t.Fatalf("H3 regression: expected self node in %q, got %+v", NodeStateRestarting, res.Nodes)
+	}
+	if orch.PeerStatus().State != RolloutStateRunning {
+		t.Fatalf("expected PeerStatus().State=%q during pending async restart, got %q", RolloutStateRunning, orch.PeerStatus().State)
+	}
+	if _, err := orch.StartRollout(context.Background(), RolloutRequest{Scope: ScopeSelf}); !errors.Is(err, ErrRolloutInProgress) {
+		t.Fatalf("expected concurrent StartRollout during pending async restart to return ErrRolloutInProgress, got %v", err)
+	}
+
+	// Outgoing process MUST NOT emit update.completed before the new binary starts!
+	sawProgress := false
+drainAsyncSSE:
+	for {
+		select {
+		case ev := <-sseCh:
+			if ev.Type == events.TypeUpdateCompleted {
+				t.Fatal("H3 regression: outgoing process prematurely published SSE update.completed before async restart!")
+			}
+			if ev.Type == events.TypeUpdateProgress {
+				sawProgress = true
+			}
+		default:
+			break drainAsyncSSE
+		}
+	}
+	if !sawProgress {
+		t.Fatal("expected SSE update.progress events up to restarting stage")
+	}
+}

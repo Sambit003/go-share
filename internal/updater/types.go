@@ -127,6 +127,7 @@ type PeerUpdateStatus struct {
 	AllowMesh       bool   `json:"allow_mesh"`
 	HasPinnedKey    bool   `json:"has_pinned_key"`
 	ActiveTransfers int    `json:"active_transfers"`
+	State           string `json:"state,omitempty"`
 }
 
 // ConfigUpdate is the JSON request body for PATCH /api/v1/system/update/config.

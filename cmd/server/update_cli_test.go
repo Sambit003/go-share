@@ -5,9 +5,11 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -118,6 +120,7 @@ func TestSelfUpdaterVerifiesSHA384AndReplacesBinary(t *testing.T) {
 		currentVersion: "v0.2.3",
 		exePath:        exePath,
 		httpClient:     srv.Client(),
+		smokeTestFn:    func(context.Context, string) error { return nil },
 	}, &updOut)
 	if err != nil {
 		t.Fatalf("performSelfUpdate failed: %v\nout=%s", err, updOut.String())
@@ -337,6 +340,7 @@ func TestMeshUpdateCLIDryRunRolloutAndCoordinatorRestart(t *testing.T) {
 
 	var (
 		rolloutCalls atomic.Int32
+		sudoCalls    atomic.Int32
 		pollCount    atomic.Int32
 		lastRollReq  updater.RolloutRequest
 	)
@@ -348,6 +352,18 @@ func TestMeshUpdateCLIDryRunRolloutAndCoordinatorRestart(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/verify-password":
+			sudoCalls.Add(1)
+			var in struct {
+				Password string `json:"password"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			if in.Password != "test-password" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"invalid credentials"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"verified": true, "sudo_token": "test-sudo"})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/mesh/peers":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"self": mesh.NodeInfo{NodeID: "node-self", Name: "Studio-Mac", OS: "darwin", Arch: "arm64", Version: "v0.4.0"},
@@ -398,6 +414,11 @@ func TestMeshUpdateCLIDryRunRolloutAndCoordinatorRestart(t *testing.T) {
 				})
 			}
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/system/update/rollout":
+			if strings.TrimSpace(r.Header.Get("X-GoShare-Sudo")) != "test-sudo" {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"code":"sudo_required","message":"please confirm your password to do this"}}`))
+				return
+			}
 			rolloutCalls.Add(1)
 			_ = json.NewDecoder(r.Body).Decode(&lastRollReq)
 			w.WriteHeader(http.StatusAccepted)
@@ -413,23 +434,34 @@ func TestMeshUpdateCLIDryRunRolloutAndCoordinatorRestart(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// 1. --dry-run prints plan without invoking POST /rollout.
+	// 1. --dry-run prints plan without invoking POST /verify-password or POST /rollout.
 	var dryOut, errOut bytes.Buffer
 	if err := runMesh([]string{"update", "--dry-run", "--peer", "Laptop-B", "--url", srv.URL, "--token", "test-jwt"}, &dryOut, &errOut); err != nil {
 		t.Fatalf("mesh update --dry-run failed: %v", err)
 	}
-	if rolloutCalls.Load() != 0 {
-		t.Fatalf("expected zero rollout calls on --dry-run, got %d", rolloutCalls.Load())
+	if rolloutCalls.Load() != 0 || sudoCalls.Load() != 0 {
+		t.Fatalf("expected zero rollout/sudo calls on --dry-run, got rollout=%d sudo=%d", rolloutCalls.Load(), sudoCalls.Load())
 	}
 	if !strings.Contains(dryOut.String(), "Laptop-B") || !strings.Contains(dryOut.String(), "v0.4.1") {
 		t.Fatalf("unexpected dry-run output:\n%s", dryOut.String())
 	}
 
-	// 2. Live rollout resolves --peer name -> node ID, survives coordinator restart disconnect, and completes!
+	// 1b. Non-interactive live rollout without password fails before hitting /rollout.
+	if err := runMesh([]string{"update", "--peer", "Laptop-B", "--version", "v0.4.1", "--url", srv.URL, "--token", "test-jwt"}, &bytes.Buffer{}, &errOut); err == nil {
+		t.Fatal("expected live mesh update without password confirmation to fail")
+	}
+	if rolloutCalls.Load() != 0 {
+		t.Fatalf("expected zero rollout calls without password, got %d", rolloutCalls.Load())
+	}
+
+	// 2. Live rollout confirms password via X-GoShare-Sudo, resolves --peer name -> node ID, survives coordinator restart disconnect, and completes!
 	pollCount.Store(0)
 	var liveOut bytes.Buffer
-	if err := runMesh([]string{"update", "--peer", "Laptop-B", "--version", "v0.4.1", "--url", srv.URL, "--token", "test-jwt"}, &liveOut, &errOut); err != nil {
+	if err := runMesh([]string{"update", "--peer", "Laptop-B", "--version", "v0.4.1", "--url", srv.URL, "--token", "test-jwt", "--password", "test-password"}, &liveOut, &errOut); err != nil {
 		t.Fatalf("mesh update live failed: %v\nout=%s", err, liveOut.String())
+	}
+	if sudoCalls.Load() != 1 {
+		t.Fatalf("expected 1 verify-password sudo exchange, got %d", sudoCalls.Load())
 	}
 	if rolloutCalls.Load() != 1 || len(lastRollReq.PeerIDs) != 1 || lastRollReq.PeerIDs[0] != "node-peer-1" || lastRollReq.Scope != updater.ScopeMesh {
 		t.Fatalf("unexpected rollout request: %+v calls=%d", lastRollReq, rolloutCalls.Load())
@@ -583,6 +615,181 @@ func TestUpdateRestartHelperHealthVerifiedSuccessAndAutomaticRollback(t *testing
 		}
 		t.Fatal("expected restored previous binary to be relaunched after automatic rollback")
 	})
+}
+
+func TestWatchMeshRolloutDetectsSubSecondRollbackWithoutSawDisconnect(t *testing.T) {
+	origPoll := meshUpdatePollInterval
+	meshUpdatePollInterval = 10 * time.Millisecond
+	t.Cleanup(func() { meshUpdatePollInterval = origPoll })
+
+	// Simulate coordinator restarting + rolling back to v0.4.0 between two poll ticks (zero HTTP errors observed!).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(updater.StatusSnapshot{
+			CurrentVersion: "v0.4.0",
+			GOOS:           runtime.GOOS,
+			GOARCH:         runtime.GOARCH,
+			Rollout:        nil,
+		})
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 1*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	ui := termui.NewPlain(&out)
+	err := watchMeshRollout(ctx, srv.Client(), srv.URL, "test-jwt", "v0.4.0", updater.RolloutStatus{
+		ID:            "roll-fast-rb",
+		State:         updater.RolloutStateRunning,
+		TargetVersion: "v0.4.1",
+		Scope:         updater.ScopeMesh,
+	}, false, ui, &out)
+	if err == nil || !strings.Contains(err.Error(), "automatic rollback likely occurred") {
+		t.Fatalf("H3 regression: expected rollback error when Rollout==nil on old version without sawDisconnect, got: %v", err)
+	}
+}
+
+func TestUpdateCLIHardeningAllowlistRedirectsRepoTagOversizeAndSmokeTest(t *testing.T) {
+	// 1. Bad --repo and path-traversal --version tags rejected before network or path interpolation.
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/redirect-evil":
+			http.Redirect(w, r, "https://evil.example.com/malicious.tar.gz", http.StatusFound)
+		case "/oversize-sums":
+			_, _ = w.Write(bytes.Repeat([]byte("a"), 1025))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	for _, badRepo := range []string{"", "onlyowner", "../evil/repo", "owner/repo/extra", "owner/.."} {
+		if _, err := fetchGitHubRelease(t.Context(), srv.Client(), srv.URL, badRepo, ""); err == nil {
+			t.Fatalf("expected bad repo %q to be rejected", badRepo)
+		}
+	}
+	for _, badTag := range []string{"../v0.4.0", "v0.4.0/../../users", "v0.4.0?draft=1", "v0.4.0#frag", "v0.4.0%2f.."} {
+		if _, err := fetchGitHubRelease(t.Context(), srv.Client(), srv.URL, defaultUpdateRepo, badTag); err == nil {
+			t.Fatalf("expected bad tag %q to be rejected", badTag)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected zero HTTP requests for invalid repo/tag inputs, got %d", hits.Load())
+	}
+
+	// 2. Host allowlist & redirect enforcement.
+	if err := validateUpdateURL("https://evil.example.com/go-share.tar.gz"); err == nil || !strings.Contains(err.Error(), "outside GitHub allowlist") {
+		t.Fatalf("expected non-GitHub HTTPS host to be rejected, got: %v", err)
+	}
+	// When apiBaseURL == defaultGitHubAPIURL (strict production policy), loopback URLs are also rejected.
+	if err := validateUpdateURLPolicy("http://127.0.0.1:8080/SHA384SUMS.txt", false); err == nil {
+		t.Fatal("expected strict GitHub policy to reject loopback URL")
+	}
+	// Redirect to https://evil.example.com MUST be blocked before following.
+	if _, err := downloadBytes(t.Context(), srv.Client(), srv.URL+"/redirect-evil", 1024); err == nil || !strings.Contains(err.Error(), "outside GitHub allowlist") {
+		t.Fatalf("expected redirect to evil.example.com to be blocked, got: %v", err)
+	}
+	redirectAPISrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://evil.example.com/fake-release.json", http.StatusFound)
+	}))
+	defer redirectAPISrv.Close()
+	if _, err := fetchGitHubRelease(t.Context(), redirectAPISrv.Client(), redirectAPISrv.URL, defaultUpdateRepo, ""); err == nil || !strings.Contains(err.Error(), "outside GitHub allowlist") {
+		t.Fatalf("expected release API redirect to evil.example.com to be blocked, got: %v", err)
+	}
+
+	// 3. Oversize metadata download MUST fail instead of silently truncating at maxBytes.
+	if data, err := downloadBytes(t.Context(), srv.Client(), srv.URL+"/oversize-sums", 1024); err == nil {
+		t.Fatalf("M3 regression: expected oversize metadata error, got %d truncated bytes", len(data))
+	}
+
+	// 4. Staged binary smoke-test failure MUST abort BEFORE atomicReplaceExecutable!
+	badBin := []byte("#!/bin/sh\necho crashed >&2\nexit 1\n")
+	assetName, archiveBytes := buildTestReleaseArchive(t, "v0.4.1", runtime.GOOS, runtime.GOARCH, badBin)
+	sum := sha512.Sum384(archiveBytes)
+	sumsTxt := fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), assetName)
+
+	var relSrv *httptest.Server
+	relSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/Sambit003/go-share/releases/latest":
+			_ = json.NewEncoder(w).Encode(githubRelease{
+				TagName: "v0.4.1",
+				Assets: []githubAsset{
+					{Name: assetName, BrowserDownloadURL: relSrv.URL + "/dl/" + assetName, Size: int64(len(archiveBytes))},
+					{Name: "SHA384SUMS.txt", BrowserDownloadURL: relSrv.URL + "/dl/SHA384SUMS.txt", Size: int64(len(sumsTxt))},
+				},
+			})
+		case "/dl/" + assetName:
+			_, _ = w.Write(archiveBytes)
+		case "/dl/SHA384SUMS.txt":
+			_, _ = w.Write([]byte(sumsTxt))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer relSrv.Close()
+
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "go-share")
+	if runtime.GOOS == "windows" {
+		exePath += ".exe"
+	}
+	origContent := []byte("known-good-v0.4.0")
+	if err := os.WriteFile(exePath, origContent, 0o755); err != nil {
+		t.Fatalf("seed exe: %v", err)
+	}
+
+	// 4a. Injectable smokeTestFn failure across all OSes.
+	var smokeCalled atomic.Bool
+	err := performSelfUpdate(t.Context(), updateOptions{
+		repo:           defaultUpdateRepo,
+		apiBaseURL:     relSrv.URL,
+		goos:           runtime.GOOS,
+		goarch:         runtime.GOARCH,
+		currentVersion: "v0.4.0",
+		exePath:        exePath,
+		httpClient:     relSrv.Client(),
+		smokeTestFn: func(_ context.Context, stagedPath string) error {
+			smokeCalled.Store(true)
+			if _, statErr := os.Stat(stagedPath); statErr != nil {
+				t.Errorf("expected staged binary to exist during smoke test: %v", statErr)
+			}
+			return errors.New("simulated broken binary")
+		},
+	}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "smoke test failed") || !smokeCalled.Load() {
+		t.Fatalf("expected smoke test failure, got err=%v smokeCalled=%t", err, smokeCalled.Load())
+	}
+	gotOrig, _ := os.ReadFile(exePath)
+	if !bytes.Equal(gotOrig, origContent) {
+		t.Fatal("CRITICAL: live binary was overwritten despite smoke test failure!")
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 {
+		t.Fatalf("expected staged temp binary cleaned up after failed smoke test, found %d files in %s", len(entries), dir)
+	}
+
+	// 4b. Real updater.DefaultSmokeTest on Unix rejects exiting-1 binary before swap.
+	if runtime.GOOS != "windows" {
+		err = performSelfUpdate(t.Context(), updateOptions{
+			repo:           defaultUpdateRepo,
+			apiBaseURL:     relSrv.URL,
+			goos:           runtime.GOOS,
+			goarch:         runtime.GOARCH,
+			currentVersion: "v0.4.0",
+			exePath:        exePath,
+			httpClient:     relSrv.Client(),
+		}, &bytes.Buffer{})
+		if err == nil || !strings.Contains(err.Error(), "smoke test failed") {
+			t.Fatalf("expected DefaultSmokeTest to reject broken binary, got: %v", err)
+		}
+		gotOrig, _ = os.ReadFile(exePath)
+		if !bytes.Equal(gotOrig, origContent) {
+			t.Fatal("CRITICAL: live binary was overwritten despite DefaultSmokeTest failure!")
+		}
+	}
 }
 
 

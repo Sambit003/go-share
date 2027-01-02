@@ -39,6 +39,7 @@ type Options struct {
 	HTTPClient        *http.Client
 	DrainFn           func(ctx context.Context) error
 	RestartFn         func(ctx context.Context, targetVersion, backupPath string) error
+	RestartAsync      bool
 	SmokeTestFn       func(ctx context.Context, stagedPath string) error
 	ActiveTransfersFn func() int
 
@@ -75,6 +76,7 @@ type Orchestrator struct {
 	httpClient        *http.Client
 	drainFn           func(ctx context.Context) error
 	restartFn         func(ctx context.Context, targetVersion, backupPath string) error
+	restartAsync      bool
 	smokeTestFn       func(ctx context.Context, stagedPath string) error
 	activeTransfersFn func() int
 
@@ -238,6 +240,7 @@ func New(opts Options) (*Orchestrator, error) {
 		httpClient:         httpClient,
 		drainFn:            opts.DrainFn,
 		restartFn:          opts.RestartFn,
+		restartAsync:       opts.RestartAsync,
 		smokeTestFn:        smokeFn,
 		activeTransfersFn:  opts.ActiveTransfersFn,
 		allowLoopback:      opts.AllowLoopback,
@@ -417,10 +420,20 @@ func (o *Orchestrator) statusLocked() StatusSnapshot {
 	}
 }
 
+func (o *Orchestrator) isRolloutActiveLocked() bool {
+	return o.rolloutInFlight || (o.rollout != nil && o.rollout.State == RolloutStateRunning)
+}
+
 // PeerStatus returns this node's update capabilities for GET /api/v1/mesh/update/status.
 func (o *Orchestrator) PeerStatus() PeerUpdateStatus {
 	o.mu.RLock()
 	allowMesh := o.allowMesh
+	state := RolloutStateIdle
+	if o.isRolloutActiveLocked() {
+		state = RolloutStateRunning
+	} else if o.rollout != nil && o.rollout.State != "" {
+		state = o.rollout.State
+	}
 	o.mu.RUnlock()
 
 	active := 0
@@ -437,6 +450,7 @@ func (o *Orchestrator) PeerStatus() PeerUpdateStatus {
 		AllowMesh:       allowMesh,
 		HasPinnedKey:    o.verifyKeySource != "",
 		ActiveTransfers: active,
+		State:           state,
 	}
 }
 
@@ -551,7 +565,7 @@ func (o *Orchestrator) StartRollout(_ context.Context, req RolloutRequest) (Roll
 	now := o.nowFn().UTC()
 
 	o.mu.Lock()
-	if o.rolloutInFlight {
+	if o.isRolloutActiveLocked() {
 		o.mu.Unlock()
 		return RolloutStatus{}, ErrRolloutInProgress
 	}
@@ -753,9 +767,9 @@ func (o *Orchestrator) runRollout(ctx context.Context, req RolloutRequest) {
 			case !req.Force && !IsDevVersion(st.Version) && CompareSemver(targetVersion, st.Version) == 0:
 				node.State = NodeStateSkipped
 				node.Message = "already running target version"
-			case !req.Force && !IsDevVersion(st.Version) && CompareSemver(targetVersion, st.Version) < 0:
+			case !IsDevVersion(st.Version) && CompareSemver(targetVersion, st.Version) < 0:
 				node.State = NodeStateSkipped
-				node.Message = fmt.Sprintf("skipped downgrade (%s -> %s requires force)", st.Version, targetVersion)
+				node.Message = fmt.Sprintf("skipped downgrade (%s -> %s not permitted over mesh)", st.Version, targetVersion)
 			}
 			nodes = append(nodes, node)
 		}
@@ -936,6 +950,14 @@ func (o *Orchestrator) runRollout(ctx context.Context, req RolloutRequest) {
 		return
 	}
 
+	if o.restartFn != nil && o.restartAsync {
+		// Outgoing process handed off restart + /healthz verification to the detached
+		// restart helper. Leave self in NodeStateRestarting and rollout in RolloutStateRunning
+		// so WebUI and CLI continue polling across process replacement instead of seeing a
+		// premature completed state from the outgoing binary.
+		return
+	}
+
 	o.updateNodeState(selfIdx, NodeStateHealthy, fmt.Sprintf("updated to %s", targetVersion))
 	o.finishRollout(RolloutStateCompleted, "")
 }
@@ -980,7 +1002,8 @@ func (o *Orchestrator) waitPeerHealthy(ctx context.Context, nodeID, targetVersio
 // ApplyRelayedArchive verifies and applies an update archive relayed by a paired mesh coordinator.
 // Security model:
 //  1. Rejects immediately if allowMesh == false or canSelfUpdate == false.
-//  2. Enforces anti-downgrade guard unless req.Force == true.
+//  2. Normalizes/validates target SemVer tag and unconditionally rejects peer-relayed downgrades
+//     on non-dev nodes (req.Force is permitted strictly for same-version reinstalls).
 //  3. Verifies archive integrity via:
 //     - pinned ML-DSA-87 key (VerifyKeySource) when configured, OR
 //     - direct HTTPS fetch of SHA384SUMS.txt from GitHub when !allowUnpinnedRelay (default fail-closed), OR
@@ -997,7 +1020,7 @@ func (o *Orchestrator) ApplyRelayedArchive(ctx context.Context, req RelayedArchi
 		o.mu.Unlock()
 		return ErrSelfUpdateUnsupported
 	}
-	if o.rolloutInFlight {
+	if o.isRolloutActiveLocked() {
 		o.mu.Unlock()
 		return ErrRolloutInProgress
 	}
@@ -1013,7 +1036,16 @@ func (o *Orchestrator) ApplyRelayedArchive(ctx context.Context, req RelayedArchi
 		o.mu.Unlock()
 	}()
 
-	targetVersion := strings.TrimSpace(req.TargetVersion)
+	targetVersion, err := normalizeReleaseTag(req.TargetVersion)
+	if err != nil {
+		return err
+	}
+	if _, ok := parseSemverStrict(targetVersion); !ok {
+		return fmt.Errorf("%w: invalid target semantic version %q", ErrInvalidConfig, req.TargetVersion)
+	}
+	if !IsDevVersion(o.currentVersion) && CompareSemver(targetVersion, o.currentVersion) < 0 {
+		return fmt.Errorf("%w: peer-relayed downgrade from %s to %s is not permitted", ErrDowngradeNotAllowed, o.currentVersion, targetVersion)
+	}
 	if err := CheckVersionTransition(o.currentVersion, targetVersion, req.Force); err != nil {
 		return err
 	}

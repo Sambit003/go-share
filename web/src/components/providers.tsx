@@ -131,7 +131,7 @@ export interface MeshContextValue {
   selfNode: NodeInfo | null;
   peers: NodeInfo[];
   refreshPeers: () => Promise<void>;
-  peerDisplayName: (nodeId?: string) => string;
+  peerDisplayName: (nodeId?: string, fallback?: string) => string;
 }
 
 export interface SSEContextValue {
@@ -1608,11 +1608,12 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   }, [clearSudo]);
 
   const peerDisplayName = React.useCallback(
-    (nodeId?: string): string => {
-      if (!nodeId) return "This Device";
-      if (selfNode && nodeId === selfNode.node_id) return selfNode.name || "This Device";
+    (nodeId?: string, fallback?: string): string => {
+      if (!nodeId) return fallback || "This Device";
+      if (selfNode && nodeId === selfNode.node_id) return selfNode.name || fallback || "This Device";
       const match = peers.find((p) => p.node_id === nodeId);
-      return match ? match.name || match.hostname || nodeId.slice(0, 8) : nodeId.slice(0, 8);
+      if (match) return match.name || match.hostname || fallback || nodeId.slice(0, 8);
+      return fallback || nodeId.slice(0, 8);
     },
     [peers, selfNode]
   );

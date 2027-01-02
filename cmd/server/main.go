@@ -1827,6 +1827,7 @@ func runServe(args []string, out, errOut io.Writer) error {
 				ServeArgs:    preservedServeArgs,
 			})
 		},
+		RestartAsync: true,
 	})
 	if uErr != nil {
 		logger.Warn("auto-update orchestrator initialization skipped", "error", uErr)

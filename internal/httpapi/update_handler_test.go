@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"archive/tar"
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -89,7 +90,16 @@ func signTestSumsManifest(t *testing.T, signer crypto.Signer, sumsBytes []byte) 
 	return raw
 }
 
-func newUpdateAPIEnv(t *testing.T, orch *updater.Orchestrator, pairing *mesh.PairingService, active *atomic.Int64) (http.Handler, string, string) {
+type updateAPIEnv struct {
+	handler   http.Handler
+	adminTok  string
+	adminID   string
+	memberTok string
+	memberID  string
+	broker    *events.Broker
+}
+
+func newUpdateAPIEnvFull(t *testing.T, orch *updater.Orchestrator, pairing *mesh.PairingService, active *atomic.Int64, broker *events.Broker) updateAPIEnv {
 	t.Helper()
 	mem := memory.NewStore()
 	localStore, err := storage.NewLocalStorage(t.TempDir())
@@ -133,9 +143,43 @@ func newUpdateAPIEnv(t *testing.T, orch *updater.Orchestrator, pairing *mesh.Pai
 		Storage:         localStore,
 		MeshPairing:     pairing,
 		Updater:         orch,
+		EventBroker:     broker,
 		TransferCounter: active,
 	})
-	return h, adminPair.Tokens.AccessToken, memberPair.Tokens.AccessToken
+	return updateAPIEnv{
+		handler:   h,
+		adminTok:  adminPair.Tokens.AccessToken,
+		adminID:   adminPair.User.ID,
+		memberTok: memberPair.Tokens.AccessToken,
+		memberID:  memberPair.User.ID,
+		broker:    broker,
+	}
+}
+
+func newUpdateAPIEnv(t *testing.T, orch *updater.Orchestrator, pairing *mesh.PairingService, active *atomic.Int64) (http.Handler, string, string) {
+	t.Helper()
+	env := newUpdateAPIEnvFull(t, orch, pairing, active, nil)
+	return env.handler, env.adminTok, env.memberTok
+}
+
+func obtainTestSudoToken(t *testing.T, handler http.Handler, accessTok, password string) string {
+	t.Helper()
+	body := fmt.Sprintf(`{"password":%q}`, password)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/verify-password", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+accessTok)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("verify-password: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		SudoToken string `json:"sudo_token"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&out); err != nil || out.SudoToken == "" {
+		t.Fatalf("decode sudo_token: err=%v body=%s", err, rec.Body.String())
+	}
+	return out.SudoToken
 }
 
 func TestGuestFunnelRouterIsolatesAllUpdateRoutes(t *testing.T) {
@@ -313,18 +357,40 @@ func TestUpdateAdminEndpointsRBACConfigCheckAndRollout(t *testing.T) {
 		t.Fatalf("expected update_available=true v0.4.1, got %+v", snap)
 	}
 
-	// 5. Invalid rollout scope -> 400.
+	// 5. H2: POST /api/v1/system/update/rollout MUST require X-GoShare-Sudo step-up token!
+	noSudoRoll := httptest.NewRequest(http.MethodPost, "/api/v1/system/update/rollout", strings.NewReader(`{"scope":"self","target_version":"v0.4.1"}`))
+	noSudoRoll.Header.Set("Authorization", "Bearer "+adminTok)
+	noSudoRec := httptest.NewRecorder()
+	handler.ServeHTTP(noSudoRec, noSudoRoll)
+	if noSudoRec.Code != http.StatusForbidden || !strings.Contains(noSudoRec.Body.String(), "sudo_required") {
+		t.Fatalf("POST rollout without X-GoShare-Sudo: got %d (%s), want 403 sudo_required", noSudoRec.Code, noSudoRec.Body.String())
+	}
+
+	reuseAccessRoll := httptest.NewRequest(http.MethodPost, "/api/v1/system/update/rollout", strings.NewReader(`{"scope":"self","target_version":"v0.4.1"}`))
+	reuseAccessRoll.Header.Set("Authorization", "Bearer "+adminTok)
+	reuseAccessRoll.Header.Set("X-GoShare-Sudo", adminTok)
+	reuseAccessRec := httptest.NewRecorder()
+	handler.ServeHTTP(reuseAccessRec, reuseAccessRoll)
+	if reuseAccessRec.Code != http.StatusForbidden || !strings.Contains(reuseAccessRec.Body.String(), "sudo_expired") {
+		t.Fatalf("POST rollout with access token as sudo: got %d (%s), want 403 sudo_expired", reuseAccessRec.Code, reuseAccessRec.Body.String())
+	}
+
+	adminSudoTok := obtainTestSudoToken(t, handler, adminTok, "StrongPassword123!")
+
+	// 6. Invalid rollout scope (with valid sudo) -> 400.
 	badRoll := httptest.NewRequest(http.MethodPost, "/api/v1/system/update/rollout", strings.NewReader(`{"scope":"planet"}`))
 	badRoll.Header.Set("Authorization", "Bearer "+adminTok)
+	badRoll.Header.Set("X-GoShare-Sudo", adminSudoTok)
 	badRollRec := httptest.NewRecorder()
 	handler.ServeHTTP(badRollRec, badRoll)
 	if badRollRec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid rollout scope: got %d, want 400", badRollRec.Code)
 	}
 
-	// 6. Start rollout -> 202 Accepted; concurrent second rollout -> 409 Conflict.
+	// 7. Start rollout with valid X-GoShare-Sudo -> 202 Accepted; concurrent second rollout -> 409 Conflict.
 	rollReq := httptest.NewRequest(http.MethodPost, "/api/v1/system/update/rollout", strings.NewReader(`{"scope":"self","target_version":"v0.4.1"}`))
 	rollReq.Header.Set("Authorization", "Bearer "+adminTok)
+	rollReq.Header.Set("X-GoShare-Sudo", adminSudoTok)
 	rollRec := httptest.NewRecorder()
 	handler.ServeHTTP(rollRec, rollReq)
 	if rollRec.Code != http.StatusAccepted {
@@ -341,6 +407,7 @@ func TestUpdateAdminEndpointsRBACConfigCheckAndRollout(t *testing.T) {
 	// Concurrent rollout MUST return 409 Conflict.
 	dupReq := httptest.NewRequest(http.MethodPost, "/api/v1/system/update/rollout", strings.NewReader(`{"scope":"self"}`))
 	dupReq.Header.Set("Authorization", "Bearer "+adminTok)
+	dupReq.Header.Set("X-GoShare-Sudo", adminSudoTok)
 	dupRec := httptest.NewRecorder()
 	handler.ServeHTTP(dupRec, dupReq)
 	if dupRec.Code != http.StatusConflict {
@@ -567,6 +634,357 @@ func TestMeshUpdatePeerRPCStreamingVerificationAndEndToEndRelay(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
 		t.Fatalf("expected HTTP 403 when allow_mesh=false, got: %v", err)
+	}
+}
+
+type failOnReadReader struct {
+	reads atomic.Int64
+}
+
+func (f *failOnReadReader) Read(p []byte) (int, error) {
+	f.reads.Add(1)
+	if len(p) == 0 {
+		return 0, nil
+	}
+	p[0] = 'x'
+	return 1, nil
+}
+
+func setupPairedPeerRelayTarget(t *testing.T, orch *updater.Orchestrator, coordSigner, peerSigner crypto.Signer) http.Handler {
+	t.Helper()
+	peerMem := memory.NewStore()
+	peerSelf := mesh.BuildLocalNodeInfo(peerSigner, "Peer-Node", "peer.local", []string{"https://127.0.0.1:8443"}, true)
+	peerReg := mesh.NewPeerRegistry(peerSelf, nil)
+	peerReg.SetAllowLoopbackForTest(true)
+	peerPairing, err := mesh.NewPairingService(t.Context(), peerReg, peerMem.TrustedPeers(), peerSigner, nil)
+	if err != nil {
+		t.Fatalf("peer pairing: %v", err)
+	}
+	coordFP := sha512.Sum384(coordSigner.PublicKeyBytes())
+	if err := peerMem.TrustedPeers().Upsert(t.Context(), &domain.TrustedPeer{
+		NodeID:            coordSigner.KeyID(),
+		Name:              "Coord-Node",
+		SigningAlgorithm:  string(coordSigner.Algorithm()),
+		SigningPublicKey:  coordSigner.PublicKeyBytes(),
+		FingerprintSHA384: hex.EncodeToString(coordFP[:]),
+		BaseURLs:          []string{"https://127.0.0.1:8443"},
+		PairedAt:          time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("upsert coord on peer: %v", err)
+	}
+	h, _, _ := newUpdateAPIEnv(t, orch, peerPairing, nil)
+	return h
+}
+
+func TestMeshUpdateApplyRejectsForcedRemoteDowngradeAndBadTags(t *testing.T) {
+	releaseSigner, err := crypto.LoadOrCreateMLDSASigner(filepath.Join(t.TempDir(), "release.key"), crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("release signer: %v", err)
+	}
+	pinnedPubB64 := base64.StdEncoding.EncodeToString(releaseSigner.PublicKeyBytes())
+
+	coordSigner, err := crypto.LoadOrCreateMLDSASigner(filepath.Join(t.TempDir(), "coord.key"), crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("coord signer: %v", err)
+	}
+	peerSigner, err := crypto.LoadOrCreateMLDSASigner(filepath.Join(t.TempDir(), "peer.key"), crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("peer signer: %v", err)
+	}
+
+	oldBin := []byte("#!/bin/sh\necho vulnerable-v0.3.4\n")
+	oldAsset, oldArchive := buildUpdateTestArchive(t, "v0.3.4", runtime.GOOS, runtime.GOARCH, oldBin)
+	oldSum := sha512.Sum384(oldArchive)
+	oldSumsBytes := []byte(fmt.Sprintf("%s  %s\n", hex.EncodeToString(oldSum[:]), oldAsset))
+	oldManifest := signTestSumsManifest(t, releaseSigner, oldSumsBytes)
+
+	sameBin := []byte("#!/bin/sh\necho reinstalled-v0.4.0\n")
+	sameAsset, sameArchive := buildUpdateTestArchive(t, "v0.4.0", runtime.GOOS, runtime.GOARCH, sameBin)
+	sameSum := sha512.Sum384(sameArchive)
+	sameSumsBytes := []byte(fmt.Sprintf("%s  %s\n", hex.EncodeToString(sameSum[:]), sameAsset))
+	sameManifest := signTestSumsManifest(t, releaseSigner, sameSumsBytes)
+
+	peerExe := filepath.Join(t.TempDir(), "go-share-peer")
+	if err := os.WriteFile(peerExe, []byte("patched-v0.4.0"), 0o755); err != nil {
+		t.Fatalf("seed exe: %v", err)
+	}
+
+	orch, err := updater.New(updater.Options{
+		CurrentVersion:  "v0.4.0",
+		GOOS:            runtime.GOOS,
+		GOARCH:          runtime.GOARCH,
+		NodeID:          peerSigner.KeyID(),
+		NodeName:        "Peer-Node",
+		ExePath:         peerExe,
+		StateDir:        t.TempDir(),
+		AllowMesh:       true,
+		VerifyKeySource: pinnedPubB64,
+		SmokeTestFn:     func(context.Context, string) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("updater.New: %v", err)
+	}
+	defer orch.Stop()
+
+	peerHandler := setupPairedPeerRelayTarget(t, orch, coordSigner, peerSigner)
+
+	sendRelayed := func(tag, asset string, archive, sums, manifest []byte, force string) *httptest.ResponseRecorder {
+		t.Helper()
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("tag", tag)
+		if asset != "" {
+			_ = mw.WriteField("asset_name", asset)
+		}
+		if force != "" {
+			_ = mw.WriteField("force", force)
+		}
+		_ = mw.WriteField("sums", string(sums))
+		_ = mw.WriteField("manifest", string(manifest))
+		part, _ := mw.CreateFormFile("archive", "archive.bin")
+		_, _ = part.Write(archive)
+		_ = mw.Close()
+
+		bodySum := sha512.Sum384(buf.Bytes())
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/mesh/update/apply", bytes.NewReader(buf.Bytes()))
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		if err := mesh.SignPeerRequestHash(coordSigner, req, hex.EncodeToString(bodySum[:]), time.Now().UTC()); err != nil {
+			t.Fatalf("sign relay req: %v", err)
+		}
+		rec := httptest.NewRecorder()
+		peerHandler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. H1: force=true with older version (v0.3.4 and bare 0.3.4) MUST return 400 downgrade_not_allowed!
+	for _, tag := range []string{"v0.3.4", "0.3.4"} {
+		rec := sendRelayed(tag, oldAsset, oldArchive, oldSumsBytes, oldManifest, "true")
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "downgrade_not_allowed") {
+			t.Fatalf("tag=%q force=true: got HTTP %d (%s), want 400 downgrade_not_allowed", tag, rec.Code, rec.Body.String())
+		}
+	}
+	curBytes, _ := os.ReadFile(peerExe)
+	if string(curBytes) != "patched-v0.4.0" {
+		t.Fatal("CRITICAL: peer executable was downgraded by remote peer force=true!")
+	}
+
+	// 2. Malformed / path-traversal tags return 400 validation_error.
+	for _, badTag := range []string{"../v0.4.1", "not-semver"} {
+		rec := sendRelayed(badTag, "", sameArchive, sameSumsBytes, sameManifest, "true")
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "validation_error") {
+			t.Fatalf("badTag=%q: got HTTP %d (%s), want 400 validation_error", badTag, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Same-version reinstall with bare tag "0.4.0" and force=true returns 202 Accepted (normalized to v0.4.0).
+	rec := sendRelayed("0.4.0", "", sameArchive, sameSumsBytes, sameManifest, "true")
+	if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"target_version":"v0.4.0"`) {
+		t.Fatalf("same-version force=true reinstall: got HTTP %d (%s), want 202 Accepted", rec.Code, rec.Body.String())
+	}
+	curBytes, _ = os.ReadFile(peerExe)
+	if !bytes.Equal(curBytes, sameBin) {
+		t.Fatalf("expected reinstalled binary, got %q (asset=%s)", curBytes, sameAsset)
+	}
+}
+
+func TestMeshUpdateApplyFailFastBeforeSpoolingBody(t *testing.T) {
+	coordSigner, err := crypto.LoadOrCreateMLDSASigner(filepath.Join(t.TempDir(), "coord.key"), crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("coord signer: %v", err)
+	}
+	peerSigner, err := crypto.LoadOrCreateMLDSASigner(filepath.Join(t.TempDir(), "peer.key"), crypto.SignMLDSA87)
+	if err != nil {
+		t.Fatalf("peer signer: %v", err)
+	}
+
+	dummyHash := strings.Repeat("a", 96)
+
+	assertFailFast := func(t *testing.T, orch *updater.Orchestrator, wantStatus int, wantCode string) {
+		t.Helper()
+		peerHandler := setupPairedPeerRelayTarget(t, orch, coordSigner, peerSigner)
+		spyBody := &failOnReadReader{}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/mesh/update/apply", spyBody)
+		req.Header.Set("Content-Type", "multipart/form-data; boundary=testboundary")
+		if err := mesh.SignPeerRequestHash(coordSigner, req, dummyHash, time.Now().UTC()); err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		rec := httptest.NewRecorder()
+		peerHandler.ServeHTTP(rec, req)
+		if rec.Code != wantStatus || !strings.Contains(rec.Body.String(), wantCode) {
+			t.Fatalf("got HTTP %d (%s), want %d %s", rec.Code, rec.Body.String(), wantStatus, wantCode)
+		}
+		if reads := spyBody.reads.Load(); reads != 0 {
+			t.Fatalf("M2 regression: meshUpdateApply read %d time(s) from r.Body instead of failing fast before spooling!", reads)
+		}
+	}
+
+	// 1. allow_mesh == false -> 403 mesh_update_disabled with 0 body reads.
+	t.Run("allow_mesh_disabled", func(t *testing.T) {
+		exe := filepath.Join(t.TempDir(), "go-share")
+		_ = os.WriteFile(exe, []byte("bin"), 0o755)
+		orch, err := updater.New(updater.Options{
+			CurrentVersion: "v0.4.0",
+			ExePath:        exe,
+			AllowMesh:      false,
+		})
+		if err != nil {
+			t.Fatalf("updater.New: %v", err)
+		}
+		defer orch.Stop()
+		assertFailFast(t, orch, http.StatusForbidden, "mesh_update_disabled")
+	})
+
+	// 2. can_self_update == false -> 400 self_update_unsupported with 0 body reads.
+	t.Run("self_update_unsupported", func(t *testing.T) {
+		canSelf := false
+		orch, err := updater.New(updater.Options{
+			CurrentVersion: "v0.4.0",
+			AllowMesh:      true,
+			CanSelfUpdate:  &canSelf,
+		})
+		if err != nil {
+			t.Fatalf("updater.New: %v", err)
+		}
+		defer orch.Stop()
+		assertFailFast(t, orch, http.StatusBadRequest, "self_update_unsupported")
+	})
+
+	// 3. rollout already running -> 409 rollout_in_progress with 0 body reads.
+	t.Run("rollout_in_progress", func(t *testing.T) {
+		blockCh := make(chan struct{})
+		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-blockCh
+			http.NotFound(w, r)
+		}))
+		defer ghSrv.Close()
+		defer close(blockCh)
+
+		exe := filepath.Join(t.TempDir(), "go-share")
+		_ = os.WriteFile(exe, []byte("bin"), 0o755)
+		orch, err := updater.New(updater.Options{
+			CurrentVersion: "v0.4.0",
+			ExePath:        exe,
+			AllowMesh:      true,
+			APIBaseURL:     ghSrv.URL,
+			GitHubWebURL:   ghSrv.URL,
+			AllowLoopback:  true,
+			HTTPClient:     ghSrv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("updater.New: %v", err)
+		}
+		defer orch.Stop()
+
+		if _, err := orch.StartRollout(t.Context(), updater.RolloutRequest{Scope: updater.ScopeSelf}); err != nil {
+			t.Fatalf("StartRollout: %v", err)
+		}
+		assertFailFast(t, orch, http.StatusConflict, "rollout_in_progress")
+	})
+}
+
+func TestUpdateSSEEventsRestrictedToAdminsOnly(t *testing.T) {
+	broker := events.NewBroker()
+	defer broker.Close()
+
+	orch, err := updater.New(updater.Options{
+		CurrentVersion: "v0.4.0",
+		Mode:           updater.ModeOff,
+		Broker:         broker,
+	})
+	if err != nil {
+		t.Fatalf("updater.New: %v", err)
+	}
+	defer orch.Stop()
+
+	env := newUpdateAPIEnvFull(t, orch, nil, nil, broker)
+	srv := httptest.NewServer(env.handler)
+	defer srv.Close()
+
+	connectSSE := func(tok string) (<-chan string, context.CancelFunc) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(t.Context())
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/v1/events", nil)
+		if err != nil {
+			t.Fatalf("new SSE req: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("connect SSE: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("SSE status: %d", resp.StatusCode)
+		}
+		lines := make(chan string, 128)
+		go func() {
+			defer resp.Body.Close()
+			defer close(lines)
+			sc := bufio.NewScanner(resp.Body)
+			for sc.Scan() {
+				lines <- sc.Text()
+			}
+		}()
+		return lines, cancel
+	}
+
+	waitForEvent := func(ch <-chan string, want string) []string {
+		t.Helper()
+		var collected []string
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case line, ok := <-ch:
+				if !ok {
+					t.Fatalf("SSE stream closed before receiving %q (got=%v)", want, collected)
+				}
+				collected = append(collected, line)
+				if strings.Contains(line, want) {
+					return collected
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for %q (got=%v)", want, collected)
+			}
+		}
+	}
+
+	adminLines, cancelAdmin := connectSSE(env.adminTok)
+	defer cancelAdmin()
+	memberLines, cancelMember := connectSSE(env.memberTok)
+	defer cancelMember()
+
+	waitForEvent(adminLines, "event: connected")
+	waitForEvent(memberLines, "event: connected")
+
+	// Broadcast all 4 admin-only update.* event types, followed by a non-update sentinel event for member.
+	for _, evType := range []string{
+		events.TypeUpdateAvailable,
+		events.TypeUpdateProgress,
+		events.TypeUpdateCompleted,
+		events.TypeUpdateFailed,
+	} {
+		broker.Publish(events.Event{
+			Type: evType,
+			Data: map[string]any{"secret_node_inventory": "Studio-Mac", "raw_error": "/var/lib/goshare/go-share"},
+		})
+	}
+	broker.Publish(events.Event{
+		Type:   events.TypeClipboardUpdated,
+		UserID: env.memberID,
+		Data:   map[string]any{"sentinel": true},
+	})
+
+	// Admin MUST receive all 4 update.* events.
+	waitForEvent(adminLines, "event: "+events.TypeUpdateAvailable)
+	waitForEvent(adminLines, "event: "+events.TypeUpdateProgress)
+	waitForEvent(adminLines, "event: "+events.TypeUpdateCompleted)
+	waitForEvent(adminLines, "event: "+events.TypeUpdateFailed)
+
+	// Member receives the post-update sentinel event, proving all preceding update.* events were processed and filtered!
+	memberReceived := waitForEvent(memberLines, "event: "+events.TypeClipboardUpdated)
+	for _, line := range memberReceived {
+		if strings.Contains(line, "update.") || strings.Contains(line, "secret_node_inventory") || strings.Contains(line, "/var/lib/goshare") {
+			t.Fatalf("M1 SECURITY LEAK: non-admin member SSE stream received admin-only update event line: %q", line)
+		}
 	}
 }
 

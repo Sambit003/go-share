@@ -1804,10 +1804,13 @@ export const api = {
     apiJSON<UpdateStatus>("/api/v1/system/update/check", {
       method: "POST",
     }),
-  startUpdateRollout: (payload: UpdateRolloutRequest) =>
-    apiJSON<UpdateRolloutStatus>("/api/v1/system/update/rollout", {
+  startUpdateRollout: (payload: UpdateRolloutRequest, sudoToken?: string) => {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (sudoToken) headers["X-GoShare-Sudo"] = sudoToken;
+    return apiJSON<UpdateRolloutStatus>("/api/v1/system/update/rollout", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(payload),
-    }),
+    });
+  },
 };
