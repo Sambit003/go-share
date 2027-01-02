@@ -66,6 +66,25 @@ import { friendlyErrorMessage } from "@/lib/friendly-error";
 import { isSafeHTTPURL } from "@/lib/preview";
 import { cn, formatBytes } from "@/lib/utils";
 
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? React.useLayoutEffect : React.useEffect;
+
+const PERSISTENT_SHELL_ROUTES = new Set([
+  "/",
+  "/app",
+  "/drop",
+  "/clipboard",
+  "/nodes",
+  "/room",
+  "/security",
+]);
+
+function normalizePathname(p: string | null | undefined): string {
+  if (!p) return "/";
+  const stripped = p.replace(/\.html$/, "").replace(/\/+$/, "");
+  return stripped || "/";
+}
+
 /**
  * Primary 3-action navigation across desktop & mobile:
  * Drop, Vault, Clipboard (+ Admin Drawer trigger for full mobile parity).
@@ -846,6 +865,67 @@ export function AppShell({
   const [storage, setStorage] = React.useState<StorageSummary | null>(null);
   const [showConnectionStrip, setShowConnectionStrip] = React.useState(false);
 
+  const normPathname = normalizePathname(pathname);
+  const activeNavIndex = NAV_ITEMS.findIndex(
+    (item) => normPathname === item.href || (item.href === "/" && normPathname === "/app")
+  );
+  const mobileActiveIndex = adminOpen && user ? 3 : activeNavIndex;
+
+  const desktopNavRef = React.useRef<HTMLDivElement | null>(null);
+  const desktopItemRefs = React.useRef<Array<HTMLAnchorElement | null>>([]);
+  const [desktopIndicator, setDesktopIndicator] = React.useState<{ y: number; visible: boolean }>(() =>
+    activeNavIndex >= 0 ? { y: activeNavIndex * 40 + 8, visible: true } : { y: 48, visible: false }
+  );
+
+  const mobileNavRef = React.useRef<HTMLDivElement | null>(null);
+  const mobileItemRefs = React.useRef<Array<HTMLElement | null>>([]);
+  const [mobileIndicator, setMobileIndicator] = React.useState<{
+    x: number;
+    visible: boolean;
+    measured: boolean;
+  }>({ x: 0, visible: mobileActiveIndex >= 0, measured: false });
+
+  // Measure real DOM positions for both desktop & mobile Signal indicators so pitch never drifts under zoom/font-scaling
+  useIsomorphicLayoutEffect(() => {
+    const syncDesktop = () => {
+      if (activeNavIndex < 0) {
+        setDesktopIndicator((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+        return;
+      }
+      const el = desktopItemRefs.current[activeNavIndex];
+      const y = el ? el.offsetTop + Math.round((el.offsetHeight - 20) / 2) : activeNavIndex * 40 + 8;
+      setDesktopIndicator((prev) => (prev.y === y && prev.visible ? prev : { y, visible: true }));
+    };
+
+    const syncMobile = () => {
+      if (mobileActiveIndex < 0) {
+        setMobileIndicator((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+        return;
+      }
+      const el = mobileItemRefs.current[mobileActiveIndex];
+      if (el && el.offsetWidth > 0) {
+        const x = el.offsetLeft + Math.round((el.offsetWidth - 28) / 2);
+        setMobileIndicator((prev) =>
+          prev.x === x && prev.visible && prev.measured ? prev : { x, visible: true, measured: true }
+        );
+      } else {
+        setMobileIndicator((prev) => (prev.visible ? prev : { ...prev, visible: true }));
+      }
+    };
+
+    syncDesktop();
+    syncMobile();
+
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      syncDesktop();
+      syncMobile();
+    });
+    if (desktopNavRef.current) ro.observe(desktopNavRef.current);
+    if (mobileNavRef.current) ro.observe(mobileNavRef.current);
+    return () => ro.disconnect();
+  }, [activeNavIndex, mobileActiveIndex, user, authLoading, vaultLocked, wizardActive]);
+
   // Show immediately when offline or health probe fails; debounce SSE-only blips by 2.5s.
   React.useEffect(() => {
     if (!isOnline || serverUnreachable) {
@@ -1071,10 +1151,6 @@ export function AppShell({
     storage && storage.user_quota_bytes > 0
       ? Math.min(1, Math.max(0, storage.user_used_bytes / storage.user_quota_bytes))
       : 0;
-  const activeNavIndex = NAV_ITEMS.findIndex(
-    (item) => pathname === item.href || (item.href === "/" && pathname === "/app")
-  );
-  const mobileActiveIndex = adminOpen && user ? 3 : activeNavIndex;
 
   return (
     <div className="flex min-h-[100dvh] bg-background">
@@ -1085,21 +1161,26 @@ export function AppShell({
         </Link>
 
         <nav className="flex-1 space-y-1">
-          <div className="relative flex flex-col gap-1">
-            {activeNavIndex >= 0 && (
-              <span
-                aria-hidden="true"
-                className="gs-nav-indicator pointer-events-none absolute left-0 top-2 z-10 h-5 w-[2.5px] rounded-full bg-signal"
-                style={{ transform: `translateY(${activeNavIndex * 40}px)` }}
-              />
-            )}
-            {NAV_ITEMS.map((item) => {
+          <div ref={desktopNavRef} className="relative flex flex-col gap-1">
+            <span
+              aria-hidden="true"
+              className={cn(
+                "gs-nav-indicator pointer-events-none absolute left-0 top-0 z-10 h-5 w-[2.5px] rounded-full bg-signal",
+                desktopIndicator.visible ? "opacity-100" : "opacity-0"
+              )}
+              style={{ transform: `translateY(${desktopIndicator.y}px)` }}
+            />
+            {NAV_ITEMS.map((item, idx) => {
               const Icon = item.icon;
-              const active = pathname === item.href || (item.href === "/" && pathname === "/app");
+              const active = idx === activeNavIndex;
               return (
                 <Link
                   key={item.href}
+                  ref={(el) => {
+                    desktopItemRefs.current[idx] = el;
+                  }}
                   href={item.href}
+                  aria-current={active ? "page" : undefined}
                   data-tour={
                     item.href === "/drop"
                       ? "nav-drop"
@@ -1184,20 +1265,20 @@ export function AppShell({
               <button
                 type="button"
                 onClick={() => setHelpOpen(true)}
-                className="flex w-full items-center justify-between rounded-md px-1.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary/60 hover:text-foreground active:scale-[0.98]"
+                className="group flex w-full items-center justify-between rounded-md px-1.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary/60 hover:text-foreground active:scale-[0.98]"
               >
                 <span className="flex items-center gap-1.5">
-                  <HelpCircle className="h-3.5 w-3.5 text-muted-foreground" />
+                  <HelpCircle className="gs-nudge-scale h-3.5 w-3.5 text-muted-foreground group-hover:text-foreground" />
                   Quick Tour &amp; Help
                 </span>
               </button>
               <button
                 type="button"
                 onClick={() => setAdminOpen(true)}
-                className="flex w-full items-center justify-between rounded-md px-1.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary/60 hover:text-foreground active:scale-[0.98]"
+                className="group flex w-full items-center justify-between rounded-md px-1.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out-quint hover:bg-secondary/60 hover:text-foreground active:scale-[0.98]"
               >
                 <span className="flex items-center gap-1.5">
-                  <ShieldCheck className="h-3.5 w-3.5 text-muted-foreground" />
+                  <ShieldCheck className="gs-nudge-scale h-3.5 w-3.5 text-muted-foreground group-hover:text-foreground" />
                   {isAdmin ? "Settings & Security" : "Settings & Device Setup"}
                 </span>
               </button>
@@ -1217,7 +1298,7 @@ export function AppShell({
             <button
               type="button"
               onClick={() => setCmdOpen(true)}
-              className="hidden h-8 w-52 items-center justify-between rounded-md border border-border/80 bg-secondary/40 px-2.5 text-xs text-muted-foreground transition-[background-color,border-color,transform] duration-150 ease-out-quint hover:bg-secondary/80 active:scale-[0.98] sm:flex md:w-64"
+              className="hidden h-8 w-52 items-center justify-between rounded-md border border-border/80 bg-secondary/40 px-2.5 text-xs text-muted-foreground transition-[background-color,border-color,color,transform] duration-150 ease-out-quint hover:border-foreground/25 hover:bg-secondary/80 hover:text-foreground active:scale-[0.98] sm:flex md:w-64"
             >
               <span className="flex min-w-0 items-center gap-2 truncate">
                 <Search className="h-3.5 w-3.5 shrink-0" /> <span className="truncate">Search files, rooms, devices...</span>
@@ -1444,7 +1525,7 @@ export function AppShell({
               </div>
             </section>
           )}
-          <div key={pathname} className="gs-page-enter">
+          <div key={normPathname} className="gs-page-enter">
             {children}
           </div>
         </main>
@@ -1455,26 +1536,36 @@ export function AppShell({
         aria-label="Primary navigation"
         className="glass-chrome fixed inset-x-0 bottom-0 z-30 border-t border-border/60 pb-[env(safe-area-inset-bottom,0px)] pl-[max(0.5rem,env(safe-area-inset-left,0px))] pr-[max(0.5rem,env(safe-area-inset-right,0px))] pt-1 lg:hidden"
       >
-        <div className={cn("relative mx-auto grid max-w-md gap-1", user ? "grid-cols-4" : "grid-cols-3")}>
-          {mobileActiveIndex >= 0 && (
-            <span
-              aria-hidden="true"
-              className={cn(
-                "gs-nav-indicator pointer-events-none absolute -top-1 left-0 flex justify-center",
-                user ? "w-1/4" : "w-1/3"
-              )}
-              style={{ transform: `translateX(${mobileActiveIndex * 100}%)` }}
-            >
-              <span className="h-[2px] w-7 rounded-full bg-signal" />
-            </span>
-          )}
-          {NAV_ITEMS.map((item) => {
+        <div
+          ref={mobileNavRef}
+          className={cn("relative mx-auto grid max-w-md gap-1", user ? "grid-cols-4" : "grid-cols-3")}
+        >
+          <span
+            aria-hidden="true"
+            className={cn(
+              "gs-nav-indicator pointer-events-none absolute -top-1 left-0 flex justify-center",
+              mobileIndicator.measured ? "w-7" : user ? "w-1/4" : "w-1/3",
+              mobileIndicator.visible ? "opacity-100" : "opacity-0"
+            )}
+            style={{
+              transform: mobileIndicator.measured
+                ? `translateX(${mobileIndicator.x}px)`
+                : `translateX(${Math.max(0, mobileActiveIndex) * 100}%)`,
+            }}
+          >
+            <span className="h-[2px] w-7 rounded-full bg-signal" />
+          </span>
+          {NAV_ITEMS.map((item, idx) => {
             const Icon = item.icon;
-            const active = pathname === item.href || (item.href === "/" && pathname === "/app");
+            const active = idx === activeNavIndex;
             return (
               <Link
                 key={item.href}
+                ref={(el) => {
+                  mobileItemRefs.current[idx] = el;
+                }}
                 href={item.href}
+                aria-current={active ? "page" : undefined}
                 data-tour={
                   item.href === "/drop"
                     ? "nav-drop"
@@ -1495,6 +1586,9 @@ export function AppShell({
           {user && (
             <button
               type="button"
+              ref={(el) => {
+                mobileItemRefs.current[3] = el;
+              }}
               onClick={() => setAdminOpen(true)}
               className={cn(
                 "group relative flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-lg px-1 py-1.5 text-[11px] font-medium transition-[transform,color] duration-150 ease-out-quint active:scale-[0.94]",
@@ -1535,4 +1629,41 @@ export function AppShell({
       />
     </div>
   );
+}
+
+/**
+ * Persistent shell gate mounted in RootLayout so navigating across primary & secondary
+ * workspace pages (/, /drop, /clipboard, /nodes, /room, /security) keeps sidebar/header/dock
+ * DOM persistent and lets the Signal nav indicator slide smoothly without remounting.
+ * Standalone guest routes (/s, /quick, /share-target, /room/<code>, unauthenticated /drop)
+ * bypass the persistent shell cleanly.
+ */
+export function WorkspaceShellGate({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
+  const { user, authLoading } = useAuth();
+  const [roomHasQueryCode, setRoomHasQueryCode] = React.useState(false);
+
+  const norm = normalizePathname(pathname);
+  const isRoomPath = norm === "/room";
+
+  useIsomorphicLayoutEffect(() => {
+    if (!isRoomPath || typeof window === "undefined") {
+      setRoomHasQueryCode(false);
+      return;
+    }
+    const code = new URLSearchParams(window.location.search).get("code");
+    setRoomHasQueryCode(Boolean(code && code.trim()));
+  }, [isRoomPath, pathname]);
+
+  if (!PERSISTENT_SHELL_ROUTES.has(norm)) {
+    return <>{children}</>;
+  }
+  if (isRoomPath && roomHasQueryCode) {
+    return <>{children}</>;
+  }
+  if (norm === "/drop" && !user && !authLoading) {
+    return <>{children}</>;
+  }
+
+  return <AppShell allowGuest={norm === "/drop"}>{children}</AppShell>;
 }

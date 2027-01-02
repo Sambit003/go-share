@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { createPortal } from "react-dom";
 import dynamic from "next/dynamic";
 import {
   Archive,
@@ -34,7 +35,6 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { AppShell } from "@/components/app-shell";
 import { FileGridCard, FileTableRow, FileTypeIcon } from "@/components/file-list-items";
 import { FolderKindIcon } from "@/components/folder-icon";
 import { GettingStartedStrip } from "@/components/getting-started-strip";
@@ -992,31 +992,34 @@ function FilesWorkspace() {
         }}
       />
 
-      {/* Full-Viewport Monochrome Drop Overlay (keeps desktop sidebar exposed for direct phone beaming) */}
-      {windowDragOver && (
-        <div data-state="open" className="glass-chrome gs-overlay fixed inset-0 z-40 flex items-center justify-center p-4 sm:p-6 lg:left-56">
-          <div className="gs-bar-enter flex w-full max-w-md flex-col items-center rounded-xl border border-dashed border-foreground/35 bg-card/90 p-8 text-center shadow-2xl sm:p-10">
-            <UploadCloud className="h-10 w-10 text-foreground" />
-            <div className="mt-4 flex max-w-full items-center gap-1.5 text-base font-semibold tracking-tight">
-              {folder ? (
-                <>
-                  <span className="shrink-0">Drop to upload into</span>
-                  <MiddleTruncate text={formatFolderDisplay(folder).label} tailLength={16} />
-                </>
-              ) : (
-                <span>Drop to upload to Vault</span>
-              )}
+      {/* Full-Viewport Monochrome Drop Overlay (portaled outside .gs-page-enter; keeps desktop sidebar exposed for direct phone beaming) */}
+      {windowDragOver &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div data-state="open" className="glass-chrome gs-overlay fixed inset-0 z-40 flex items-center justify-center p-4 sm:p-6 lg:left-56">
+            <div className="gs-bar-enter flex w-full max-w-md flex-col items-center rounded-xl border border-dashed border-foreground/35 bg-card/90 p-8 text-center shadow-2xl sm:p-10">
+              <UploadCloud className="h-10 w-10 text-foreground" />
+              <div className="mt-4 flex max-w-full items-center gap-1.5 text-base font-semibold tracking-tight">
+                {folder ? (
+                  <>
+                    <span className="shrink-0">Drop to upload into</span>
+                    <MiddleTruncate text={formatFolderDisplay(folder).label} tailLength={16} />
+                  </>
+                ) : (
+                  <span>Drop to upload to Vault</span>
+                )}
+              </div>
+              <p className="mt-1.5 inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                <Lock className="h-3 w-3 shrink-0" />
+                <span>
+                  {encLabel}
+                  {autoReplicate ? " · copying to all my devices" : ""}
+                </span>
+              </p>
             </div>
-            <p className="mt-1.5 inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-              <Lock className="h-3 w-3 shrink-0" />
-              <span>
-                {encLabel}
-                {autoReplicate ? " · copying to all my devices" : ""}
-              </span>
-            </p>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
 
       {/* Level 1: Canvas Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-5">
@@ -1572,33 +1575,33 @@ function FilesWorkspace() {
                   window.dispatchEvent(new Event("goshare:open-connect-phone"));
                 }
               }}
-              className="group gs-interactive-card gs-stagger-item flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-card p-4 text-left hover:border-foreground/35 hover:bg-secondary/35"
+              className="group gs-interactive-card gs-stagger-item flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-card p-4 text-left hover:border-foreground/35 hover:bg-secondary/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <span className="gs-nudge-scale flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
                 <Smartphone className="h-4 w-4" />
               </span>
-              <div>
-                <p className="text-xs font-semibold text-foreground">Scan QR to send from phone</p>
-                <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
+              <span className="block">
+                <span className="block text-xs font-semibold text-foreground">Scan QR to send from phone</span>
+                <span className="mt-0.5 block text-[11px] leading-relaxed text-muted-foreground">
                   Scan a QR code with your phone camera to connect and send files in 1 tap.
-                </p>
-              </div>
+                </span>
+              </span>
             </button>
 
             <button
               type="button"
               onClick={() => setPhotoBackupOpen(true)}
-              className="group gs-interactive-card gs-stagger-item flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-card p-4 text-left hover:border-foreground/35 hover:bg-secondary/35"
+              className="group gs-interactive-card gs-stagger-item flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-card p-4 text-left hover:border-foreground/35 hover:bg-secondary/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <span className="gs-nudge-scale flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
                 <ImageUp className="h-4 w-4" />
               </span>
-              <div>
-                <p className="text-xs font-semibold text-foreground">Back up photos</p>
-                <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
+              <span className="block">
+                <span className="block text-xs font-semibold text-foreground">Back up photos</span>
+                <span className="mt-0.5 block text-[11px] leading-relaxed text-muted-foreground">
                   Skips duplicate photos automatically and only copies new photos &amp; videos over Wi-Fi.
-                </p>
-              </div>
+                </span>
+              </span>
             </button>
 
             <button
@@ -1608,17 +1611,17 @@ function FilesWorkspace() {
                   window.dispatchEvent(new Event("goshare:start-tour"));
                 }
               }}
-              className="group gs-interactive-card gs-stagger-item flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-card p-4 text-left hover:border-foreground/35 hover:bg-secondary/35"
+              className="group gs-interactive-card gs-stagger-item flex flex-col items-start gap-2 rounded-xl border border-border/80 bg-card p-4 text-left hover:border-foreground/35 hover:bg-secondary/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <span className="gs-nudge-scale flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary text-foreground">
                 <Compass className="h-4 w-4" />
               </span>
-              <div>
-                <p className="text-xs font-semibold text-foreground">Take a 45-second tour</p>
-                <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
+              <span className="block">
+                <span className="block text-xs font-semibold text-foreground">Take a 45-second tour</span>
+                <span className="mt-0.5 block text-[11px] leading-relaxed text-muted-foreground">
                   See how to share with your phone, drop files with guests, and sync your clipboard.
-                </p>
-              </div>
+                </span>
+              </span>
             </button>
           </div>
 
@@ -2196,9 +2199,5 @@ function FilesWorkspace() {
 }
 
 export default function HomePage() {
-  return (
-    <AppShell>
-      <FilesWorkspace />
-    </AppShell>
-  );
+  return <FilesWorkspace />;
 }

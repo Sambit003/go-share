@@ -84,13 +84,13 @@ export function BrandWordmark({
   className?: string;
 }) {
   return (
-    <div className={cn("inline-flex items-center gap-2.5", className)}>
+    <span className={cn("inline-flex items-center gap-2.5", className)}>
       <BrandLogo size={size} variant={variant} />
       {!compact && (
         <span className="font-display text-[15px] font-semibold tracking-[-0.035em] text-foreground">
           Go-Share
         </span>
       )}
-    </div>
+    </span>
   );
 }

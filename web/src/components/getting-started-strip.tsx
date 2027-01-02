@@ -228,8 +228,8 @@ export function GettingStartedStrip({
             type="button"
             onClick={step.onClick}
             className={cn(
-              "flex min-h-[44px] w-full items-center gap-2.5 py-2 text-left text-xs transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.99] sm:min-h-[36px] sm:px-3 sm:py-1.5 first:sm:pl-0 last:sm:pr-0",
-              step.done ? "text-muted-foreground" : "text-foreground hover:text-foreground"
+              "group flex min-h-[44px] w-full items-center gap-2.5 rounded-md py-2 text-left text-xs transition-[background-color,color,transform] duration-150 ease-out-quint active:scale-[0.99] sm:min-h-[36px] sm:px-3 sm:py-1.5 first:sm:pl-1 last:sm:pr-1",
+              step.done ? "text-muted-foreground" : "text-foreground hover:bg-secondary/35 hover:text-foreground"
             )}
           >
             <span
@@ -238,7 +238,7 @@ export function GettingStartedStrip({
                 "flex h-4 w-4 shrink-0 items-center justify-center rounded-md border transition-colors duration-150",
                 step.done
                   ? "border-signal bg-signal text-signal-foreground"
-                  : "border-border bg-background"
+                  : "border-border bg-background group-hover:border-foreground/40"
               )}
             >
               {step.done && <Check className="gs-check-pop h-3 w-3 stroke-[2.5]" />}
@@ -252,7 +252,7 @@ export function GettingStartedStrip({
               {step.label}
             </span>
             {!step.done && (
-              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <ChevronRight className="gs-nudge-right h-3.5 w-3.5 shrink-0 text-muted-foreground group-hover:text-foreground" aria-hidden="true" />
             )}
           </button>
         ))}

@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import { WorkspaceShellGate } from "@/components/app-shell";
 import { Providers } from "@/components/providers";
 import "./globals.css";
 
@@ -37,7 +38,9 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   return (
     <html lang="en" suppressHydrationWarning>
       <body>
-        <Providers>{children}</Providers>
+        <Providers>
+          <WorkspaceShellGate>{children}</WorkspaceShellGate>
+        </Providers>
       </body>
     </html>
   );

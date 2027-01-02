@@ -23,7 +23,6 @@ import {
   Users,
 } from "lucide-react";
 import { toast } from "sonner";
-import { AppShell } from "@/components/app-shell";
 import { BrandLogo } from "@/components/brand-logo";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -147,7 +146,7 @@ const RoomFeedItem = React.memo(function RoomFeedItem({
   }`;
 
   return (
-    <div className="gs-bar-enter gs-interactive-card flex flex-col justify-between gap-3 rounded-xl border border-border/80 bg-card px-4 py-3.5 hover:border-foreground/25 sm:flex-row sm:items-start">
+    <div className="gs-bar-enter gs-card-hover flex flex-col justify-between gap-3 rounded-xl border border-border/80 bg-card px-4 py-3.5 sm:flex-row sm:items-start">
       <div className="min-w-0 flex-1 space-y-2">
         <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
           <span className="max-w-[160px] truncate font-medium text-foreground">{item.author}</span>
@@ -1005,9 +1004,5 @@ export default function RoomPage() {
     return <LiveRoomSession initialCode={roomCode} />;
   }
 
-  return (
-    <AppShell>
-      <BroadcastRoomsHub />
-    </AppShell>
-  );
+  return <BroadcastRoomsHub />;
 }

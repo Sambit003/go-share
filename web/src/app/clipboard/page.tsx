@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { createPortal } from "react-dom";
 import dynamic from "next/dynamic";
 import {
   AlertTriangle,
@@ -34,7 +35,6 @@ import {
   ZoomIn,
 } from "lucide-react";
 import { toast } from "sonner";
-import { AppShell } from "@/components/app-shell";
 import { useAuth, useMesh, useSecurityUX, useSSE, useUploadActions } from "@/components/providers";
 import { SecureContextPrompt } from "@/components/tls-upgrade-banner";
 import { Badge } from "@/components/ui/badge";
@@ -351,7 +351,7 @@ const ClipboardHistoryCard = React.memo(function ClipboardHistoryCard({
   return (
     <div
       className={cn(
-        "gs-interactive-card space-y-2.5 rounded-xl border border-border/80 bg-card p-3.5 hover:border-foreground/25",
+        "gs-card-hover space-y-2.5 rounded-xl border border-border/80 bg-card p-3.5",
         isNewArrival && "gs-bar-enter"
       )}
     >
@@ -1364,23 +1364,26 @@ function ClipboardWorkspace() {
       onDragLeave={handleWorkspaceDragLeave}
       onDrop={handleWorkspaceDrop}
     >
-      {/* Full-Workspace Drag-Drop Overlay */}
-      {dragActive && (
-        <div
-          aria-live="polite"
-          className="gs-bar-enter pointer-events-none fixed inset-4 z-40 flex items-center justify-center rounded-xl border-2 border-dashed border-signal bg-background/85 backdrop-blur-sm"
-        >
-          <div className="flex flex-col items-center gap-2 px-6 text-center">
-            <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-signal/30 bg-signal/10 text-signal-ink">
-              <ImagePlus className="h-6 w-6" />
+      {/* Full-Workspace Drag-Drop Overlay (portaled outside .gs-page-enter) */}
+      {dragActive &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            aria-live="polite"
+            className="gs-bar-enter pointer-events-none fixed inset-4 z-40 flex items-center justify-center rounded-xl border-2 border-dashed border-signal bg-background/85 backdrop-blur-sm"
+          >
+            <div className="flex flex-col items-center gap-2 px-6 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-signal/30 bg-signal/10 text-signal-ink">
+                <ImagePlus className="h-6 w-6" />
+              </div>
+              <p className="font-display text-base font-semibold tracking-tight text-foreground">
+                Drop image to add to Shared Clipboard
+              </p>
+              <p className="text-xs text-muted-foreground">PNG, JPEG, or WebP · up to 8 MB · never saved to disk</p>
             </div>
-            <p className="font-display text-base font-semibold tracking-tight text-foreground">
-              Drop image to add to Shared Clipboard
-            </p>
-            <p className="text-xs text-muted-foreground">PNG, JPEG, or WebP · up to 8 MB · never saved to disk</p>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
 
       <input
         ref={imageInputRef}
@@ -1860,9 +1863,5 @@ function ClipboardWorkspace() {
 }
 
 export default function ClipboardPage() {
-  return (
-    <AppShell>
-      <ClipboardWorkspace />
-    </AppShell>
-  );
+  return <ClipboardWorkspace />;
 }

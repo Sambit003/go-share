@@ -220,22 +220,22 @@
 @keyframes gs-modal-in {
   from {
     opacity: 0;
-    transform: translate(-50%, -50%) scale(0.96);
+    transform: translate(var(--tw-translate-x, -50%), var(--tw-translate-y, -50%)) scale(0.96);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
+    transform: translate(var(--tw-translate-x, -50%), var(--tw-translate-y, -50%)) scale(1);
   }
 }
 
 @keyframes gs-modal-out {
   from {
     opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
+    transform: translate(var(--tw-translate-x, -50%), var(--tw-translate-y, -50%)) scale(1);
   }
   to {
     opacity: 0;
-    transform: translate(-50%, -50%) scale(0.96);
+    transform: translate(var(--tw-translate-x, -50%), var(--tw-translate-y, -50%)) scale(0.96);
   }
 }
 
@@ -470,13 +470,20 @@
     transform: scale(0.97);
   }
 
-  /* Reusable interactive card surface (hover lift strictly gated to fine pointer devices) */
+  /* Container cards holding inner action buttons: calm border brightening + subtle surface tint on hover,
+     ZERO :active whole-card shrink and ZERO translateY lift clipping. */
+  .gs-card-hover {
+    transition: border-color 160ms ease, background-color 160ms ease;
+  }
+
+  /* Single-action clickable cards/tiles: crisp lift + border brightening on fine-pointer hover,
+     snappy press feedback on :active. */
   .gs-interactive-card {
     transition: transform 160ms var(--ease-out), border-color 160ms ease, background-color 160ms ease, opacity 160ms ease;
   }
 
   .gs-interactive-card:active {
-    transform: scale(0.992);
+    transform: scale(0.985);
   }
 
   /* Subtle icon directional micro-nudges & brand arrow nudge (strictly gated on hover devices) */
@@ -490,27 +497,41 @@
   }
 
   @media (hover: hover) and (pointer: fine) {
+    .gs-card-hover:not([data-state="selected"]):not([data-drag-over="true"]):hover {
+      border-color: hsl(var(--foreground) / 0.28);
+      background-color: hsl(var(--secondary) / 0.25);
+    }
+
     .gs-interactive-card:hover {
-      transform: translateY(-1px);
+      transform: translateY(-2px);
     }
 
-    .group:hover .gs-nudge-up {
-      transform: translateY(-1.5px);
+    .gs-interactive-card:not([aria-checked="true"]):not([data-drag-over="true"]):hover {
+      border-color: hsl(var(--foreground) / 0.35);
     }
 
-    .group:hover .gs-nudge-down {
-      transform: translateY(1.5px);
+    :is(.group, button, a):hover > .gs-nudge-up,
+    .group:hover > :not(.group):not(button):not(a) > .gs-nudge-up {
+      transform: translateY(-2px);
     }
 
-    .group:hover .gs-nudge-right {
-      transform: translateX(1.5px);
+    :is(.group, button, a):hover > .gs-nudge-down,
+    .group:hover > :not(.group):not(button):not(a) > .gs-nudge-down {
+      transform: translateY(2px);
     }
 
-    .group:hover .gs-nudge-diag {
+    :is(.group, button, a):hover > .gs-nudge-right,
+    .group:hover > :not(.group):not(button):not(a) > .gs-nudge-right {
+      transform: translateX(2px);
+    }
+
+    :is(.group, button, a):hover > .gs-nudge-diag,
+    .group:hover > :not(.group):not(button):not(a) > .gs-nudge-diag {
       transform: translate(1.5px, -1.5px);
     }
 
-    .group:hover .gs-nudge-scale {
+    :is(.group, button, a):hover > .gs-nudge-scale,
+    .group:hover > :not(.group):not(button):not(a) > .gs-nudge-scale {
       transform: scale(1.06);
     }
 
@@ -552,12 +573,12 @@
   .gs-interactive-card:hover,
   .gs-interactive-card:active,
   .gs-pressable:active,
-  .group:hover .gs-nudge-up,
-  .group:hover .gs-nudge-down,
-  .group:hover .gs-nudge-right,
-  .group:hover .gs-nudge-diag,
-  .group:hover .gs-nudge-scale,
-  .group:hover .gs-brand-arrow {
+  .gs-nudge-up,
+  .gs-nudge-down,
+  .gs-nudge-right,
+  .gs-nudge-diag,
+  .gs-nudge-scale,
+  .gs-brand-arrow {
     transform: none !important;
   }
 

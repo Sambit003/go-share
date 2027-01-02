@@ -37,7 +37,6 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { AppShell } from "@/components/app-shell";
 import { BrandWordmark } from "@/components/brand-logo";
 import { FolderKindIcon } from "@/components/folder-icon";
 import { NearbyDevicesStrip } from "@/components/nearby-devices-strip";
@@ -1171,17 +1170,8 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
 
         <TabsContent value="files" className="mt-3 space-y-4">
           <div
-            role={canDropFiles ? "button" : undefined}
-            tabIndex={canDropFiles ? 0 : -1}
-            aria-disabled={!canDropFiles}
             onClick={() => {
               if (canDropFiles) fileInputRef.current?.click();
-            }}
-            onKeyDown={(e) => {
-              if (canDropFiles && (e.key === "Enter" || e.key === " ")) {
-                e.preventDefault();
-                fileInputRef.current?.click();
-              }
             }}
             onDragOver={(e) => {
               if (!canDropFiles) return;
@@ -1202,11 +1192,11 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
               }
             }}
             className={cn(
-              "group flex flex-col items-center justify-center rounded-xl border border-dashed bg-card px-5 py-8 text-center transition-[border-color,background-color,opacity,transform] duration-150 ease-out-quint",
+              "group flex flex-col items-center justify-center rounded-xl border border-dashed bg-card px-5 py-8 text-center transition-[border-color,background-color,opacity] duration-150 ease-out-quint",
               canDropFiles
                 ? dropActive
-                  ? "scale-[1.005] cursor-pointer border-signal bg-signal/10"
-                  : "cursor-pointer border-border hover:border-foreground/40 active:scale-[0.99]"
+                  ? "cursor-pointer border-signal bg-signal/10"
+                  : "cursor-pointer border-border hover:border-foreground/40"
                 : "cursor-not-allowed border-border/60 opacity-60"
             )}
           >
@@ -1701,7 +1691,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                     size="sm"
                     variant="secondary"
                     className={cn(
-                      "h-10 gap-1.5 px-3.5 text-xs transition-[border-color,color,transform] duration-150 sm:h-9",
+                      "h-10 gap-1.5 px-3.5 text-xs sm:h-9",
                       copiedKey === "pin" && "border border-signal/40 text-signal-ink"
                     )}
                     onClick={() =>
@@ -1720,8 +1710,8 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                       size="sm"
                       variant="outline"
                       className={cn(
-                        "h-10 gap-1.5 px-3.5 text-xs transition-[border-color,color,transform] duration-150 sm:h-9",
-                        copiedKey === "link" && "border-signal/40 text-signal-ink"
+                        "h-10 gap-1.5 px-3.5 text-xs sm:h-9",
+                        copiedKey === "link" && "border border-signal/40 text-signal-ink"
                       )}
                       onClick={() => void copyValue("link", createdDropURL, "Copied Quick-Drop link")}
                     >
@@ -2158,9 +2148,5 @@ export default function DropPage() {
     );
   }
 
-  return (
-    <AppShell allowGuest>
-      <QuickDropWorkspace />
-    </AppShell>
-  );
+  return <QuickDropWorkspace />;
 }

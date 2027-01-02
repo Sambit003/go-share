@@ -817,7 +817,7 @@ export const ShareDialog = React.memo(function ShareDialog({
                   <Button
                     variant="default"
                     className={cn(
-                      "h-10 shrink-0 gap-1.5 px-3.5 text-xs transition-[background-color,color,transform] duration-150 sm:h-9",
+                      "h-10 shrink-0 gap-1.5 px-3.5 text-xs sm:h-9",
                       copiedId === "created" && "bg-signal text-signal-foreground hover:bg-signal/90"
                     )}
                     onClick={() => void copyValue("created", shareURL, "Share URL copied")}

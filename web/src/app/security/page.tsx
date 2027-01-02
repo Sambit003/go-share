@@ -3,7 +3,6 @@
 import * as React from "react";
 import { AlertTriangle, Check, Copy, Download, EyeOff, FileKey2, HardDrive, Lock, RefreshCw, RotateCw, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
-import { AppShell } from "@/components/app-shell";
 import { DiscoveryStatusPill } from "@/components/nearby-devices-strip";
 import { useAuth, useSecurityUX } from "@/components/providers";
 import { Badge } from "@/components/ui/badge";
@@ -799,9 +798,5 @@ function SecurityAuditWorkspace() {
 }
 
 export default function SecurityPage() {
-  return (
-    <AppShell>
-      <SecurityAuditWorkspace />
-    </AppShell>
-  );
+  return <SecurityAuditWorkspace />;
 }

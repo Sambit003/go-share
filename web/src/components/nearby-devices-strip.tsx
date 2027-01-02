@@ -115,7 +115,7 @@ function CircularProgressRing({ pct }: { pct: number }) {
   const offset = circ - (clamped / 100) * circ;
   const completed = clamped >= 100;
   return (
-    <div
+    <span
       role="progressbar"
       aria-valuemin={0}
       aria-valuemax={100}
@@ -151,7 +151,7 @@ function CircularProgressRing({ pct }: { pct: number }) {
           <Check className="h-5 w-5 stroke-[2.5]" />
         </span>
       )}
-    </div>
+    </span>
   );
 }
 
@@ -354,36 +354,37 @@ function DeviceTile({
         <PopoverTrigger asChild>
           <button
             type="button"
+            data-drag-over={dragTarget ? "true" : undefined}
             onDragOver={canDrop ? onDragOverTile : undefined}
             onDragLeave={canDrop ? onDragLeaveTile : undefined}
             onDrop={canDrop ? (e) => onDropFiles(e, device) : undefined}
             className={cn(
-              "group gs-interactive-card gs-stagger-item flex h-[116px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border px-2.5 py-3 text-center",
+              "group gs-interactive-card gs-stagger-item flex h-[116px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border px-2.5 py-3 text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
               dragTarget
                 ? "scale-[1.03] border-signal bg-signal/10 ring-1 ring-signal/40"
                 : device.online
-                ? "border-border/80 bg-card hover:border-foreground/30 hover:bg-secondary/35"
-                : "border-border/60 bg-card/60 opacity-60 hover:border-foreground/25 hover:opacity-85"
+                ? "border-border/80 bg-card hover:bg-secondary/35"
+                : "border-border/60 bg-card/60 opacity-60 hover:opacity-85"
             )}
           >
-            <div className="gs-nudge-scale relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-border/80 bg-secondary/70 text-foreground">
+            <span className="gs-nudge-scale relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-border/80 bg-secondary/70 text-foreground">
               {progressPct !== null && <CircularProgressRing pct={progressPct} />}
               {isPhone ? <Smartphone className="h-5 w-5" /> : <Laptop className="h-5 w-5" />}
-            </div>
+            </span>
 
-            <div className="flex w-full min-w-0 flex-col items-center gap-0.5">
-              <p
+            <span className="flex w-full min-w-0 flex-col items-center gap-0.5">
+              <span
                 className={cn(
-                  "w-full truncate text-xs font-medium text-foreground",
+                  "block w-full truncate text-xs font-medium text-foreground",
                   privacyMode && isClientDevice && "select-none blur-[4px]"
                 )}
                 title={privacyMode && isClientDevice ? undefined : display.title}
               >
                 {display.title}
-              </p>
-              <p
+              </span>
+              <span
                 className={cn(
-                  "w-full truncate font-mono text-[10px] leading-tight",
+                  "block w-full truncate font-mono text-[10px] leading-tight",
                   dragTarget || progressPct !== null ? "font-medium text-signal-ink" : "text-muted-foreground",
                   privacyMode && isClientDevice && !dragTarget && progressPct === null && "select-none blur-[4px]"
                 )}
@@ -393,8 +394,8 @@ function DeviceTile({
                   : isClientDevice && display.subtitle
                   ? display.subtitle
                   : tileSubtitle}
-              </p>
-            </div>
+              </span>
+            </span>
           </button>
         </PopoverTrigger>
 
@@ -591,6 +592,7 @@ function DeviceTile({
                     onChange={(e) => setBeamInput(e.target.value)}
                   />
                   <Button
+                    type="submit"
                     size="sm"
                     variant="secondary"
                     className="h-9 shrink-0 px-2.5 text-xs sm:h-8"
@@ -631,7 +633,7 @@ function DeviceTile({
                   value={pairCode}
                   onChange={(e) => setPairCode(e.target.value.replace(/\D/g, ""))}
                 />
-                <Button size="sm" className="h-9 shrink-0 gap-1 text-xs sm:h-8" disabled={pairing || pairCode.length !== 6}>
+                <Button type="submit" size="sm" className="h-9 shrink-0 gap-1 text-xs sm:h-8" disabled={pairing || pairCode.length !== 6}>
                   <KeyRound className="h-3 w-3" /> Pair
                 </Button>
               </div>
@@ -1232,7 +1234,7 @@ export function NearbyDevicesStrip({
       {!collapsed && (
         <div className="mt-3 space-y-3">
           <div className="relative">
-            <div className="no-scrollbar flex snap-x snap-mandatory scroll-px-1 items-stretch gap-2.5 overflow-x-auto overscroll-x-contain pb-1 pr-6">
+            <div className="no-scrollbar -mx-1 -my-1.5 flex snap-x snap-mandatory scroll-px-1 items-stretch gap-2.5 overflow-x-auto overscroll-x-contain px-1 py-1.5 pr-7">
               {visibleDevices.map((dev) => (
                 <DeviceTile
                   key={`${dev.kind}:${dev.id}`}
@@ -1265,15 +1267,15 @@ export function NearbyDevicesStrip({
               <button
                 type="button"
                 onClick={handleConnectClick}
-                className="group gs-interactive-card flex h-[116px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border border-dashed border-border/90 bg-background/40 px-2.5 py-3 text-center hover:border-foreground/40 hover:bg-secondary/40"
+                className="group gs-interactive-card flex h-[116px] w-[112px] shrink-0 snap-start flex-col items-center justify-between rounded-xl border border-dashed border-border/90 bg-background/40 px-2.5 py-3 text-center hover:border-foreground/40 hover:bg-secondary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <span className="gs-nudge-scale flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-dashed border-border text-muted-foreground group-hover:text-foreground">
                   <Plus className="h-5 w-5" />
                 </span>
-                <div className="flex w-full flex-col items-center gap-0.5">
+                <span className="flex w-full flex-col items-center gap-0.5">
                   <span className="w-full truncate text-xs font-medium text-foreground">Connect Phone</span>
                   <span className="font-mono text-[10px] leading-tight text-muted-foreground">1-scan QR</span>
-                </div>
+                </span>
               </button>
             </div>
             <div

@@ -17,7 +17,6 @@ import {
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { AppShell } from "@/components/app-shell";
 import { DiscoveryStatusPill } from "@/components/nearby-devices-strip";
 import { useAuth, useMesh, useSecurityUX, useSSE } from "@/components/providers";
 import { SoftwareUpdatesCard } from "@/components/software-updates-card";
@@ -1139,9 +1138,5 @@ function MeshNodesWorkspace() {
 }
 
 export default function NodesPage() {
-  return (
-    <AppShell>
-      <MeshNodesWorkspace />
-    </AppShell>
-  );
+  return <MeshNodesWorkspace />;
 }

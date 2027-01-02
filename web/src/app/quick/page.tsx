@@ -472,7 +472,8 @@ export default function QuickDropStandalonePage() {
                 }}
               />
 
-              <div
+              <button
+                type="button"
                 onDragOver={(e) => {
                   e.preventDefault();
                   setDropActive(true);
@@ -489,27 +490,19 @@ export default function QuickDropStandalonePage() {
                   }
                 }}
                 onClick={() => fileInputRef.current?.click()}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    fileInputRef.current?.click();
-                  }
-                }}
                 className={cn(
-                  "flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-5 py-8 text-center transition-[border-color,background-color,transform] duration-150 ease-out-quint active:scale-[0.99]",
+                  "group flex w-full cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-5 py-8 text-center transition-[border-color,background-color,transform] duration-150 ease-out-quint active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   dropActive
                     ? "border-signal bg-signal/10"
                     : "border-border bg-background/40 hover:border-foreground/40"
                 )}
               >
-                <UploadCloud className="h-7 w-7 text-foreground" />
-                <p className="mt-2.5 text-sm font-medium text-foreground">Select Photos or Files</p>
-                <p className="mt-1 text-xs text-muted-foreground">
+                <UploadCloud className="gs-nudge-up h-7 w-7 text-foreground" />
+                <span className="mt-2.5 block text-sm font-medium text-foreground">Select Photos or Files</span>
+                <span className="mt-1 block text-xs text-muted-foreground">
                   Drop multiple files here — no account needed, saved privately for this drop
-                </p>
-              </div>
+                </span>
+              </button>
 
               {/* Upload Progress Queue */}
               {queue.length > 0 && (

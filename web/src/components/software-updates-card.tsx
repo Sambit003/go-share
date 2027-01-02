@@ -863,7 +863,7 @@ export function SoftwareUpdatesCard({
                       "gs-interactive-card flex min-h-[56px] flex-col items-start justify-center gap-0.5 rounded-lg border px-3.5 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-60",
                       selected
                         ? "border-foreground/50 bg-secondary/50 text-foreground"
-                        : "border-border/70 bg-background/40 text-muted-foreground hover:border-border hover:bg-secondary/25 hover:text-foreground"
+                        : "border-border/70 bg-background/40 text-muted-foreground hover:bg-secondary/25 hover:text-foreground"
                     )}
                   >
                     <span className="flex w-full items-center justify-between gap-2 text-xs font-semibold text-foreground">

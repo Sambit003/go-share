@@ -84,7 +84,7 @@ export const FileThumbnail = React.memo(function FileThumbnail({
     isLocal && isImageFile(file) && (file.encryption_mode === "managed" || file.encryption_mode === "none");
   const cacheKey = `${file.id}:${file.sha256 || file.updated_at}`;
 
-  const containerRef = React.useRef<HTMLDivElement | null>(null);
+  const containerRef = React.useRef<HTMLSpanElement | null>(null);
   const [inView, setInView] = React.useState<boolean>(() => !canThumb || thumbCache.has(cacheKey));
   const [src, setSrc] = React.useState<string | null>(() =>
     canThumb && thumbCache.has(cacheKey) ? thumbCache.get(cacheKey) || null : null
@@ -167,7 +167,7 @@ export const FileThumbnail = React.memo(function FileThumbnail({
   const audio = isAudioFile(file);
 
   return (
-    <div
+    <span
       ref={containerRef}
       className="relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden bg-secondary/45"
     >
@@ -184,19 +184,19 @@ export const FileThumbnail = React.memo(function FileThumbnail({
             setSrc(null);
             setLoaded(false);
           }}
-          className={`h-full w-full object-cover transition-[transform,opacity] duration-200 ease-out-quint [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[1.03] ${
+          className={`h-full w-full object-cover transition-[transform,opacity] duration-200 ease-out-quint motion-reduce:transform-none [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[1.03] ${
             loaded ? "opacity-100" : "opacity-0"
           }`}
         />
       ) : (
-        <div className="flex flex-col items-center gap-1.5">
+        <span className="flex flex-col items-center gap-1.5">
           <FallbackGlyph file={file} />
           {file.encryption_mode === "passphrase" && (
             <span className="inline-flex items-center gap-1 text-[10px] text-muted-foreground">
               <Lock className="h-2.5 w-2.5" /> Locked
             </span>
           )}
-        </div>
+        </span>
       )}
 
       {(video || audio) && (
@@ -204,6 +204,6 @@ export const FileThumbnail = React.memo(function FileThumbnail({
           <Play className="h-2.5 w-2.5 fill-current" /> {video ? "Stream" : "Audio"}
         </span>
       )}
-    </div>
+    </span>
   );
 });

@@ -334,7 +334,7 @@ export function SidebarPhoneSection({
         <button
           type="button"
           onClick={onConnectPhone}
-          className="group gs-interactive-card flex w-full items-center gap-2.5 rounded-lg border border-border/80 bg-card px-2.5 py-2 text-[13px] font-medium text-foreground hover:border-foreground/30 hover:bg-secondary/60"
+          className="group gs-interactive-card flex w-full items-center gap-2.5 rounded-lg border border-border/80 bg-card px-2.5 py-2 text-[13px] font-medium text-foreground hover:bg-secondary/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <Smartphone className="gs-nudge-scale h-4 w-4 text-muted-foreground group-hover:text-foreground" />
           <span>Connect Phone</span>
@@ -373,7 +373,7 @@ export function SidebarPhoneSection({
       <div
         className={cn(
           "space-y-2",
-          otherDevices.length > 2 && "max-h-[240px] overflow-y-auto overscroll-contain pr-0.5"
+          otherDevices.length > 2 && "-mx-0.5 -my-1 max-h-[240px] overflow-y-auto overscroll-contain px-0.5 py-1"
         )}
       >
         {otherDevices.map((dev) => {
@@ -389,6 +389,7 @@ export function SidebarPhoneSection({
             <div
               key={devId}
               data-device-drop-target="true"
+              data-drag-over={isDragOver ? "true" : undefined}
               onDragEnter={(e) => {
                 if (!isSupportedDrag(e)) return;
                 e.preventDefault();
@@ -409,10 +410,10 @@ export function SidebarPhoneSection({
               }}
               onDrop={(e) => void handleDropOnCard(e, dev)}
               className={cn(
-                "gs-bar-enter gs-interactive-card relative overflow-hidden rounded-xl border bg-card p-2.5",
+                "gs-bar-enter gs-card-hover relative overflow-hidden rounded-xl border bg-card p-2.5",
                 isDragOver
                   ? "border-signal bg-signal/10 ring-1 ring-signal/40"
-                  : "border-border/80 hover:border-foreground/25"
+                  : "border-border/80"
               )}
             >
               {/* Identity Row: Icon + Name + Model + Inline Rename */}
