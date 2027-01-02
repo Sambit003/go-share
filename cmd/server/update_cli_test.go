@@ -475,48 +475,110 @@ func TestMeshUpdateCLIDryRunRolloutAndCoordinatorRestart(t *testing.T) {
 }
 
 func TestRunStatusShowsUpdateRowWhenAvailable(t *testing.T) {
-	t.Setenv("GOSHARE_TOKEN", "status-admin-jwt")
+	isolateEnv := func(t *testing.T) {
+		t.Helper()
+		tmp := t.TempDir()
+		t.Setenv("HOME", tmp)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "config"))
+		t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "data"))
+		t.Setenv("APPDATA", filepath.Join(tmp, "appdata"))
+		t.Setenv("LOCALAPPDATA", filepath.Join(tmp, "localappdata"))
+		t.Setenv("GOSHARE_TOKEN", "status-admin-jwt")
+	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/api/v1/mesh/self":
-			_ = json.NewEncoder(w).Encode(mesh.NodeInfo{
-				NodeID:  "9f15c03fd942b9cb",
-				Name:    "WORKSTATION",
-				OS:      "linux",
-				Arch:    "amd64",
-				Version: "v0.4.0",
-				URLs:    []string{"https://192.168.1.50:8443"},
-				Online:  true,
-			})
-		case "/api/v1/system/update":
-			if r.Header.Get("Authorization") != "Bearer status-admin-jwt" {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
+	newTargetServer := func(t *testing.T) *httptest.Server {
+		t.Helper()
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/mesh/self":
+				_ = json.NewEncoder(w).Encode(mesh.NodeInfo{
+					NodeID:  "9f15c03fd942b9cb",
+					Name:    "WORKSTATION",
+					OS:      "linux",
+					Arch:    "amd64",
+					Version: "v0.4.0",
+					URLs:    []string{"https://192.168.1.50:8443"},
+					Online:  true,
+				})
+			case "/api/v1/system/update":
+				if r.Header.Get("Authorization") != "Bearer status-admin-jwt" {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(updater.StatusSnapshot{
+					CurrentVersion:  "v0.4.0",
+					LatestVersion:   "v0.4.1",
+					UpdateAvailable: true,
+				})
+			default:
+				http.NotFound(w, r)
 			}
-			_ = json.NewEncoder(w).Encode(updater.StatusSnapshot{
-				CurrentVersion:  "v0.4.0",
-				LatestVersion:   "v0.4.1",
-				UpdateAvailable: true,
-			})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
+		}))
+	}
 
-	var out, errOut bytes.Buffer
-	if err := runStatus([]string{"--url", srv.URL}, &out, &errOut); err != nil {
-		t.Fatalf("runStatus failed: %v", err)
-	}
-	got := out.String()
-	if !strings.Contains(got, "Update") || !strings.Contains(got, "v0.4.0 -> v0.4.1  run go-share update") {
-		t.Fatalf("expected Update row in status output, got:\n%s", got)
-	}
-	if strings.Contains(got, "\x1b[36m") || strings.Contains(got, "\x1b[1;36m") {
-		t.Fatalf("forbidden cyan ANSI found in status output:\n%q", got)
-	}
+	t.Run("remote_url_api_fallback", func(t *testing.T) {
+		isolateEnv(t)
+		srv := newTargetServer(t)
+		defer srv.Close()
+
+		var out, errOut bytes.Buffer
+		if err := runStatus([]string{"--url", srv.URL}, &out, &errOut); err != nil {
+			t.Fatalf("runStatus failed: %v", err)
+		}
+		got := out.String()
+		if !strings.Contains(got, "Update") || !strings.Contains(got, "v0.4.0 -> v0.4.1  run go-share update") {
+			t.Fatalf("expected Update row in status output, got:\n%s", got)
+		}
+		if strings.Contains(got, "\x1b[36m") || strings.Contains(got, "\x1b[1;36m") {
+			t.Fatalf("forbidden cyan ANSI found in status output:\n%q", got)
+		}
+	})
+
+	t.Run("explicit_url_ignores_unrelated_local_daemon", func(t *testing.T) {
+		isolateEnv(t)
+
+		var localControlCalls atomic.Int32
+		ctrlAddr, ctrlToken, closeCtrl, err := startLoopbackControlServerWithStatus(func() {}, func() any {
+			localControlCalls.Add(1)
+			return updater.StatusSnapshot{
+				CurrentVersion:  "v0.4.0",
+				LatestVersion:   "v0.4.0",
+				UpdateAvailable: false,
+			}
+		})
+		if err != nil {
+			t.Fatalf("startLoopbackControlServerWithStatus failed: %v", err)
+		}
+		defer closeCtrl()
+
+		_, _, _, pidFile, _ := resolveDaemonPaths("")
+		if err := writeDaemonState(pidFile, daemonState{
+			PID:          os.Getpid(),
+			Version:      "v0.4.0",
+			StartedAt:    time.Now().UTC(),
+			URL:          "https://127.0.0.1:8443",
+			ControlAddr:  ctrlAddr,
+			ControlToken: ctrlToken,
+		}); err != nil {
+			t.Fatalf("writeDaemonState failed: %v", err)
+		}
+
+		srv := newTargetServer(t)
+		defer srv.Close()
+
+		var out, errOut bytes.Buffer
+		if err := runStatus([]string{"--url", srv.URL}, &out, &errOut); err != nil {
+			t.Fatalf("runStatus failed: %v", err)
+		}
+		if localControlCalls.Load() != 0 {
+			t.Fatalf("expected explicit --url to skip unrelated local daemon control socket, got %d calls", localControlCalls.Load())
+		}
+		got := out.String()
+		if !strings.Contains(got, "Update") || !strings.Contains(got, "v0.4.0 -> v0.4.1  run go-share update") {
+			t.Fatalf("expected Update row from --url target server, got:\n%s", got)
+		}
+	})
 }
 
 func TestUpdateRestartHelperHealthVerifiedSuccessAndAutomaticRollback(t *testing.T) {

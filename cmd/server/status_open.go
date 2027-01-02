@@ -197,7 +197,7 @@ func runStatus(args []string, out, errOut io.Writer) error {
 	if details.LogFile != "" {
 		rows = append(rows, termui.KVRow{Key: "Log File", Value: details.LogFile})
 	}
-	if updRow, ok := buildStatusUpdateRow(details, configPath, info.Version, timeout); ok {
+	if updRow, ok := buildStatusUpdateRow(baseURL, details, configPath, info.Version, timeout); ok {
 		rows = append(rows, updRow)
 	}
 	ui.KV(rows)
@@ -385,7 +385,7 @@ func probeLocalServerHealth(ctx context.Context, baseURL string, caPEM []byte, t
 	return false
 }
 
-func buildStatusUpdateRow(details nodeRuntimeDetails, configPath, fallbackVersion string, timeout time.Duration) (termui.KVRow, bool) {
+func buildStatusUpdateRow(baseURL string, details nodeRuntimeDetails, configPath, fallbackVersion string, timeout time.Duration) (termui.KVRow, bool) {
 	probeTimeout := timeout
 	if probeTimeout <= 0 || probeTimeout > 500*time.Millisecond {
 		probeTimeout = 500 * time.Millisecond
@@ -393,12 +393,17 @@ func buildStatusUpdateRow(details nodeRuntimeDetails, configPath, fallbackVersio
 
 	var snap *updater.StatusSnapshot
 
-	// 1. Prefer authenticated local loopback control socket when inspecting a local daemon.
+	// 1. Prefer authenticated local loopback control socket only when inspecting the local daemon
+	// (either no explicit --url was provided, or --url matches the local daemon's recorded URL).
 	if details.PID > 0 {
 		_, _, _, pidFile, _ := resolveDaemonPaths(configPath)
 		if st, err := readDaemonState(pidFile); err == nil && st.PID == details.PID && st.ControlAddr != "" && st.ControlToken != "" {
-			if s, sErr := fetchDaemonControlUpdateStatus(*st, probeTimeout); sErr == nil && s != nil {
-				snap = s
+			useLocalControl := strings.TrimSpace(baseURL) == "" ||
+				(strings.TrimSpace(st.URL) != "" && strings.EqualFold(strings.TrimRight(strings.TrimSpace(st.URL), "/"), strings.TrimRight(strings.TrimSpace(details.TargetURL), "/")))
+			if useLocalControl {
+				if s, sErr := fetchDaemonControlUpdateStatus(*st, probeTimeout); sErr == nil && s != nil {
+					snap = s
+				}
 			}
 		}
 	}

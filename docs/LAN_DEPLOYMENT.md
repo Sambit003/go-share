@@ -186,7 +186,7 @@ sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /usr/local/bin
 Important macOS caveats:
 - **Stealth Mode:** Firewall Stealth Mode can interfere with LAN probes; run `go-share doctor` to verify firewall and mDNS status.
 - **Unsigned binary updates:** macOS tracks unsigned binaries by code hash, so replacing an unsigned `go-share` binary invalidates the firewall rule — re-run both `--add` and `--unblockapp` after upgrading.
-- **macOS Sequoia / Tahoe (15+) Local Network Privacy:** Enable Go-Share (and your terminal app if running in foreground) under **System Settings → Privacy & Security → Local Network**. See [macOS Discovery & Firewall Troubleshooting](GUIDE.md#macos-discovery--firewall-troubleshooting) for full details.
+- **macOS Sequoia / Tahoe (15+) Local Network Privacy:** Enable Go-Share (and your terminal app if running in foreground) under **System Settings → Privacy & Security → Local Network**. See [macOS Discovery & Firewall Troubleshooting](GUIDE.md#5-macos-cannot-discover-peers-or-accept-connections) for full details.
 
 ### Windows Defender Firewall
 Handled automatically by `deploy/windows/install-service.ps1` scoped strictly to `-Profile Private` (TCP `8080` and `8443`, UDP `5353`).
