@@ -3,6 +3,7 @@ package crypto
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/binary"
 	"encoding/hex"
@@ -381,5 +382,457 @@ func TestPassphraseWrapIterations(t *testing.T) {
 	opened, err := current.UnwrapWithPassphrase(legacy, "correct horse battery", aad)
 	if err != nil || !bytes.Equal(opened, dek) {
 		t.Fatalf("legacy wrap no longer opens: %v", err)
+	}
+}
+
+type failAfterReader struct {
+	data  []byte
+	limit int
+	read  int
+	err   error
+}
+
+func (r *failAfterReader) Read(p []byte) (int, error) {
+	if r.read >= r.limit {
+		return 0, r.err
+	}
+	rem := r.limit - r.read
+	if len(p) > rem {
+		p = p[:rem]
+	}
+	n := copy(p, r.data[r.read:])
+	r.read += n
+	return n, nil
+}
+
+type failAfterWriter struct {
+	limit   int
+	written int
+	err     error
+}
+
+func (w *failAfterWriter) Write(p []byte) (int, error) {
+	if w.written >= w.limit {
+		return 0, w.err
+	}
+	rem := w.limit - w.written
+	if len(p) > rem {
+		w.written += rem
+		return rem, w.err
+	}
+	w.written += len(p)
+	return len(p), nil
+}
+
+// assertSameWireStructure verifies two GSHR blobs have identical header version/suite/chunkSize
+// and identical per-frame lengths and finality flags.
+func assertSameWireStructure(t *testing.T, a, b []byte) {
+	t.Helper()
+	if len(a) != len(b) {
+		t.Fatalf("ciphertext length mismatch: got %d, want %d", len(a), len(b))
+	}
+	if len(a) < streamHeaderV1Size {
+		t.Fatalf("ciphertext too short: %d", len(a))
+	}
+	if !bytes.Equal(a[0:5], b[0:5]) {
+		t.Fatalf("magic/version mismatch: %x vs %x", a[0:5], b[0:5])
+	}
+	hdrLen := streamHeaderV1Size
+	if a[4] == streamVersionV2 {
+		hdrLen = streamHeaderV2Size
+		if !bytes.Equal(a[5:12], b[5:12]) {
+			t.Fatalf("v2 header metadata mismatch: %x vs %x", a[5:12], b[5:12])
+		}
+	} else if !bytes.Equal(a[5:10], b[5:10]) {
+		t.Fatalf("v1 header metadata mismatch: %x vs %x", a[5:10], b[5:10])
+	}
+
+	off := hdrLen
+	frameIdx := 0
+	for off < len(a) {
+		if off+frameHeaderSize > len(a) {
+			t.Fatalf("truncated frame %d header", frameIdx)
+		}
+		if !bytes.Equal(a[off:off+frameHeaderSize], b[off:off+frameHeaderSize]) {
+			t.Fatalf("frame %d header mismatch: %x vs %x", frameIdx, a[off:off+frameHeaderSize], b[off:off+frameHeaderSize])
+		}
+		ctLen := int(binary.BigEndian.Uint32(a[off : off+4]))
+		off += frameHeaderSize + ctLen
+		frameIdx++
+	}
+	if off != len(a) {
+		t.Fatalf("frame walk ended at %d != len %d", off, len(a))
+	}
+}
+
+func TestEncryptWriterWireCompatibilityAndEdgeCases(t *testing.T) {
+	key, err := GenerateDEK()
+	if err != nil {
+		t.Fatalf("GenerateDEK: %v", err)
+	}
+
+	suites := []SuiteID{
+		SuiteAES256GCM_HKDFSHA256,
+		SuiteAES256GCM_HKDFSHA384,
+		SuiteAES256GCM_HKDFSHA512,
+	}
+	chunkSizes := []int{MinChunkSize, DefaultChunkSize, HighThroughputChunkSize}
+
+	for _, suite := range suites {
+		for _, cs := range chunkSizes {
+			sizes := []int{0, 1, cs - 1, cs, cs + 1, 2 * cs}
+			if cs <= DefaultChunkSize {
+				sizes = append(sizes, 3*cs+137)
+			}
+			for _, sz := range sizes {
+				plain := make([]byte, sz)
+				if sz > 0 {
+					_, _ = rand.Read(plain)
+				}
+
+				opts := StreamOptions{Suite: suite, ChunkSize: cs}
+				var refBuf bytes.Buffer
+				refN, err := EncryptStreamWithOptions(&refBuf, bytes.NewReader(plain), key, opts)
+				if err != nil || refN != int64(sz) {
+					t.Fatalf("EncryptStreamWithOptions(suite=%s cs=%d sz=%d): n=%d err=%v", suite, cs, sz, refN, err)
+				}
+
+				// Write via EncryptWriter using mixed small, unaligned, and multi-chunk writes.
+				var ewBuf bytes.Buffer
+				ew, err := NewEncryptWriter(&ewBuf, key, opts)
+				if err != nil {
+					t.Fatalf("NewEncryptWriter: %v", err)
+				}
+				stepPattern := []int{7, 13, cs + 29, 0, cs*2 + 5, 1, cs}
+				pos := 0
+				for i := 0; pos < len(plain); i++ {
+					step := stepPattern[i%len(stepPattern)]
+					if pos+step > len(plain) {
+						step = len(plain) - pos
+					}
+					n, err := ew.Write(plain[pos : pos+step])
+					if err != nil || n != step {
+						t.Fatalf("Write(step=%d): n=%d err=%v", step, n, err)
+					}
+					pos += n
+				}
+				if err := ew.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+				// Idempotent Close
+				if err := ew.Close(); err != nil {
+					t.Fatalf("second Close: %v", err)
+				}
+				if _, err := ew.Write([]byte("after-close")); err == nil {
+					t.Fatal("expected Write after Close to fail")
+				}
+				if ew.BytesWritten() != int64(sz) {
+					t.Fatalf("BytesWritten=%d want %d", ew.BytesWritten(), sz)
+				}
+				if ew.CiphertextWritten() != int64(ewBuf.Len()) {
+					t.Fatalf("CiphertextWritten=%d want %d", ew.CiphertextWritten(), ewBuf.Len())
+				}
+
+				assertSameWireStructure(t, ewBuf.Bytes(), refBuf.Bytes())
+
+				// Decrypt with NewDecryptReader
+				dr, err := NewDecryptReader(bytes.NewReader(ewBuf.Bytes()), key)
+				if err != nil {
+					t.Fatalf("NewDecryptReader: %v", err)
+				}
+				got, err := io.ReadAll(dr)
+				if err != nil || !bytes.Equal(got, plain) {
+					t.Fatalf("DecryptReader mismatch(suite=%s cs=%d sz=%d): err=%v len=%d", suite, cs, sz, err, len(got))
+				}
+
+				// Decrypt with NewDecryptReadSeeker
+				rs, err := NewDecryptReadSeeker(bytes.NewReader(ewBuf.Bytes()), key, int64(sz))
+				if err != nil {
+					t.Fatalf("NewDecryptReadSeeker: %v", err)
+				}
+				gotSeek, err := io.ReadAll(rs)
+				if err != nil || !bytes.Equal(gotSeek, plain) {
+					t.Fatalf("DecryptReadSeeker mismatch(suite=%s cs=%d sz=%d): err=%v len=%d", suite, cs, sz, err, len(gotSeek))
+				}
+			}
+		}
+	}
+
+	// Validation & write error propagation
+	if _, err := NewEncryptWriter(nil, key, StreamOptions{}); err == nil {
+		t.Fatal("expected error for nil dst")
+	}
+	if _, err := NewEncryptWriter(io.Discard, []byte("short"), StreamOptions{}); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("expected ErrInvalidKey, got %v", err)
+	}
+
+	sentinel := errors.New("disk full")
+	fw := &failAfterWriter{limit: 100, err: sentinel}
+	ew, err := NewEncryptWriter(fw, key, StreamOptions{ChunkSize: MinChunkSize})
+	if err != nil {
+		t.Fatalf("NewEncryptWriter(fw): %v", err)
+	}
+	_, _ = ew.Write(make([]byte, 400*1024)) // exceed 256 KiB bufio buffer to trigger underlying write error
+	if closeErr := ew.Close(); !errors.Is(closeErr, sentinel) {
+		t.Fatalf("expected sentinel write error, got %v", closeErr)
+	}
+}
+
+func TestEncryptStreamWithHashesRoundTripAndErrors(t *testing.T) {
+	key, err := GenerateDEK()
+	if err != nil {
+		t.Fatalf("GenerateDEK: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		suite     SuiteID
+		chunkSize int
+		size      int
+	}{
+		{"empty_v2_64k", SuiteAES256GCM_HKDFSHA384, DefaultChunkSize, 0},
+		{"small_v1_1k", SuiteAES256GCM_HKDFSHA256, MinChunkSize, 37},
+		{"exact_1_chunk_1k", SuiteAES256GCM_HKDFSHA384, MinChunkSize, MinChunkSize},
+		{"exact_2_chunks_1k", SuiteAES256GCM_HKDFSHA512, MinChunkSize, 2 * MinChunkSize},
+		{"multi_chunk_1k", SuiteAES256GCM_HKDFSHA384, MinChunkSize, 7*MinChunkSize + 333},
+		{"single_large_chunk_1m", SuiteAES256GCM_HKDFSHA384, HighThroughputChunkSize, 200*1024 + 19},
+		{"multi_chunk_64k", SuiteAES256GCM_HKDFSHA384, DefaultChunkSize, 5*DefaultChunkSize + 1234},
+		{"exact_2_chunks_1m", SuiteAES256GCM_HKDFSHA384, HighThroughputChunkSize, 2 * HighThroughputChunkSize},
+		{"multi_chunk_1m", SuiteAES256GCM_HKDFSHA384, HighThroughputChunkSize, 2*HighThroughputChunkSize + 511},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plain := make([]byte, tc.size)
+			if tc.size > 0 {
+				_, _ = rand.Read(plain)
+			}
+			want256Sum := sha256.Sum256(plain)
+			want384Sum := sha512.Sum384(plain)
+			want256 := hex.EncodeToString(want256Sum[:])
+			want384 := hex.EncodeToString(want384Sum[:])
+
+			opts := StreamOptions{Suite: tc.suite, ChunkSize: tc.chunkSize}
+			var enc bytes.Buffer
+			n, got256, got384, err := EncryptStreamWithHashes(&enc, bytes.NewReader(plain), key, opts)
+			if err != nil {
+				t.Fatalf("EncryptStreamWithHashes: %v", err)
+			}
+			if n != int64(tc.size) {
+				t.Fatalf("written=%d want %d", n, tc.size)
+			}
+			if got256 != want256 {
+				t.Fatalf("sha256 mismatch: got %s want %s", got256, want256)
+			}
+			if got384 != want384 {
+				t.Fatalf("sha384 mismatch: got %s want %s", got384, want384)
+			}
+
+			// Verify wire structure matches EncryptStreamWithOptions
+			var ref bytes.Buffer
+			if _, err := EncryptStreamWithOptions(&ref, bytes.NewReader(plain), key, opts); err != nil {
+				t.Fatalf("EncryptStreamWithOptions: %v", err)
+			}
+			assertSameWireStructure(t, enc.Bytes(), ref.Bytes())
+
+			// Verify DecryptReader (including WriteTo path via io.Copy)
+			dr, err := NewDecryptReader(bytes.NewReader(enc.Bytes()), key)
+			if err != nil {
+				t.Fatalf("NewDecryptReader: %v", err)
+			}
+			var decBuf bytes.Buffer
+			if _, err := io.Copy(&decBuf, dr); err != nil {
+				t.Fatalf("io.Copy(DecryptReader): %v", err)
+			}
+			if !bytes.Equal(decBuf.Bytes(), plain) {
+				t.Fatalf("DecryptReader payload mismatch")
+			}
+
+			// Verify DecryptReadSeeker
+			rs, err := NewDecryptReadSeeker(bytes.NewReader(enc.Bytes()), key, int64(tc.size))
+			if err != nil {
+				t.Fatalf("NewDecryptReadSeeker: %v", err)
+			}
+			decSeek, err := io.ReadAll(rs)
+			if err != nil || !bytes.Equal(decSeek, plain) {
+				t.Fatalf("DecryptReadSeeker payload mismatch: err=%v", err)
+			}
+		})
+	}
+
+	t.Run("mid_stream_read_error", func(t *testing.T) {
+		sentinel := errors.New("read exploded")
+		src := &failAfterReader{data: make([]byte, 10*MinChunkSize), limit: 3*MinChunkSize + 17, err: sentinel}
+		_, _, _, err := EncryptStreamWithHashes(io.Discard, src, key, StreamOptions{ChunkSize: MinChunkSize})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("expected sentinel read error, got %v", err)
+		}
+	})
+
+	t.Run("mid_stream_write_error", func(t *testing.T) {
+		sentinel := errors.New("write exploded")
+		fw := &failAfterWriter{limit: 128, err: sentinel}
+		_, _, _, err := EncryptStreamWithHashes(fw, bytes.NewReader(make([]byte, 512*1024)), key, StreamOptions{ChunkSize: DefaultChunkSize})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("expected sentinel write error, got %v", err)
+		}
+	})
+}
+
+const benchPayloadSize = 16 << 20 // 16 MiB (matches baseline #277)
+
+func makeBenchPayload(b *testing.B) ([]byte, []byte) {
+	b.Helper()
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	plain := make([]byte, benchPayloadSize)
+	_, _ = rand.Read(plain)
+	return key, plain
+}
+
+func BenchmarkEncryptStream64K(b *testing.B) {
+	key, plain := makeBenchPayload(b)
+	b.SetBytes(benchPayloadSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := EncryptStreamWithOptions(io.Discard, bytes.NewReader(plain), key, StreamOptions{
+			Suite:     SuiteAES256GCM_HKDFSHA384,
+			ChunkSize: DefaultChunkSize,
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkEncryptStream1M(b *testing.B) {
+	key, plain := makeBenchPayload(b)
+	b.SetBytes(benchPayloadSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := EncryptStreamWithOptions(io.Discard, bytes.NewReader(plain), key, StreamOptions{
+			Suite:     SuiteAES256GCM_HKDFSHA384,
+			ChunkSize: HighThroughputChunkSize,
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkEncryptStream64KParallel(b *testing.B) {
+	key, plain := makeBenchPayload(b)
+	b.SetBytes(benchPayloadSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := EncryptStreamWithOptions(io.Discard, bytes.NewReader(plain), key, StreamOptions{
+				Suite:     SuiteAES256GCM_HKDFSHA384,
+				ChunkSize: DefaultChunkSize,
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkEncryptWriter1M(b *testing.B) {
+	key, plain := makeBenchPayload(b)
+	b.SetBytes(benchPayloadSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ew, err := NewEncryptWriter(io.Discard, key, StreamOptions{
+			Suite:     SuiteAES256GCM_HKDFSHA384,
+			ChunkSize: HighThroughputChunkSize,
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := ew.Write(plain); err != nil {
+			b.Fatal(err)
+		}
+		if err := ew.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkEncryptStreamWithHashes64K(b *testing.B) {
+	key, plain := makeBenchPayload(b)
+	b.SetBytes(benchPayloadSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, _, err := EncryptStreamWithHashes(io.Discard, bytes.NewReader(plain), key, StreamOptions{
+			Suite:     SuiteAES256GCM_HKDFSHA384,
+			ChunkSize: DefaultChunkSize,
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkEncryptStreamWithHashes1M(b *testing.B) {
+	key, plain := makeBenchPayload(b)
+	b.SetBytes(benchPayloadSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, _, err := EncryptStreamWithHashes(io.Discard, bytes.NewReader(plain), key, StreamOptions{
+			Suite:     SuiteAES256GCM_HKDFSHA384,
+			ChunkSize: HighThroughputChunkSize,
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDecryptReader64K(b *testing.B) {
+	key, plain := makeBenchPayload(b)
+	var ct bytes.Buffer
+	if _, err := EncryptStreamWithOptions(&ct, bytes.NewReader(plain), key, StreamOptions{
+		Suite:     SuiteAES256GCM_HKDFSHA384,
+		ChunkSize: DefaultChunkSize,
+	}); err != nil {
+		b.Fatal(err)
+	}
+	encoded := ct.Bytes()
+	b.SetBytes(benchPayloadSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		dr, err := NewDecryptReader(bytes.NewReader(encoded), key)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := io.Copy(io.Discard, dr); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDecryptReader1M(b *testing.B) {
+	key, plain := makeBenchPayload(b)
+	var ct bytes.Buffer
+	if _, err := EncryptStreamWithOptions(&ct, bytes.NewReader(plain), key, StreamOptions{
+		Suite:     SuiteAES256GCM_HKDFSHA384,
+		ChunkSize: HighThroughputChunkSize,
+	}); err != nil {
+		b.Fatal(err)
+	}
+	encoded := ct.Bytes()
+	b.SetBytes(benchPayloadSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		dr, err := NewDecryptReader(bytes.NewReader(encoded), key)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := io.Copy(io.Discard, dr); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

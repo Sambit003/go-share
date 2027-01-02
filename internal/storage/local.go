@@ -8,9 +8,19 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"go-share/internal/domain"
 )
+
+const localCopyBufferSize = 1 << 20 // 1 MiB
+
+var localCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, localCopyBufferSize)
+		return &b
+	},
+}
 
 // LocalStorage stores blobs on the local filesystem with path-containment guards and atomic writes.
 type LocalStorage struct {
@@ -45,53 +55,188 @@ func (l *LocalStorage) resolve(key string) (string, error) {
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
 		return "", fmt.Errorf("storage key escapes base directory: %q", key)
 	}
+	if err := l.verifyNoSymlinksUnderBase(rel); err != nil {
+		return "", err
+	}
 	return full, nil
 }
 
-// Put atomically writes the stream to a temporary file and renames it into place.
-func (l *LocalStorage) Put(ctx context.Context, key string, r io.Reader) (int64, error) {
+// verifyNoSymlinksUnderBase ensures no existing path component beneath basePath is a symlink.
+func (l *LocalStorage) verifyNoSymlinksUnderBase(rel string) error {
+	parts := strings.Split(rel, string(filepath.Separator))
+	cur := l.basePath
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("inspect storage path: %w", err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("storage key traverses symbolic link: %q", rel)
+		}
+	}
+	return nil
+}
+
+type tempWriterState uint8
+
+const (
+	tempWriterOpen tempWriterState = iota
+	tempWriterCommitted
+	tempWriterAborted
+)
+
+// TempObjectWriter streams bytes directly into a temporary file in the destination
+// object directory and atomically commits it into place on Commit() or cleans it up
+// on Abort(). Callers should always defer Abort() after OpenTempWriter; Abort() is a
+// safe no-op after a successful Commit().
+type TempObjectWriter struct {
+	file    *os.File
+	tmpPath string
+	dstPath string
+	key     string
+	written int64
+	state   tempWriterState
+}
+
+// OpenTempWriter creates a path-contained temporary file in the destination directory for key.
+// Callers can stream directly (e.g., via crypto.NewEncryptWriter) with zero io.Pipe or
+// staging-to-storage re-copy, then finalize with Commit() or clean up with Abort().
+func (l *LocalStorage) OpenTempWriter(ctx context.Context, key string) (*TempObjectWriter, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return nil, err
 	}
 	dstPath, err := l.resolve(key)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	dir := filepath.Dir(dstPath)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return 0, fmt.Errorf("create object directory: %w", err)
+		return nil, fmt.Errorf("create object directory: %w", err)
+	}
+	// Re-verify no symlink was introduced along the created path before opening the temp file.
+	if _, err := l.resolve(key); err != nil {
+		return nil, err
 	}
 
 	tmp, err := os.CreateTemp(dir, ".upload-*.tmp")
 	if err != nil {
-		return 0, fmt.Errorf("create temp file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	written, err := copyWithContext(ctx, tmp, r)
-	if err != nil {
-		return written, fmt.Errorf("write object data: %w", err)
+		return nil, fmt.Errorf("create temp file: %w", err)
 	}
 	if err := tmp.Chmod(0o640); err != nil && !errors.Is(err, os.ErrPermission) {
 		// On Windows chmod may be partial; ignore non-fatal permission errors.
 	}
-	if err := tmp.Close(); err != nil {
-		return written, fmt.Errorf("close temp file: %w", err)
+	return &TempObjectWriter{
+		file:    tmp,
+		tmpPath: tmp.Name(),
+		dstPath: dstPath,
+		key:     key,
+		state:   tempWriterOpen,
+	}, nil
+}
+
+// Write appends bytes to the temporary object file.
+func (w *TempObjectWriter) Write(p []byte) (int, error) {
+	if w.state != tempWriterOpen {
+		return 0, errors.New("temp object writer is closed")
+	}
+	n, err := w.file.Write(p)
+	w.written += int64(n)
+	return n, err
+}
+
+// BytesWritten returns the total number of bytes written to the temporary file.
+func (w *TempObjectWriter) BytesWritten() int64 {
+	return w.written
+}
+
+// Key returns the storage key this writer targets.
+func (w *TempObjectWriter) Key() string {
+	return w.key
+}
+
+// Commit applies 0640 permissions, closes the temp file, and atomically renames it into
+// its final destination path. On failure, the temp file is cleaned up automatically.
+func (w *TempObjectWriter) Commit() error {
+	switch w.state {
+	case tempWriterCommitted:
+		return errors.New("temp object writer already committed")
+	case tempWriterAborted:
+		return errors.New("temp object writer already aborted")
 	}
 
-	// On Windows os.Rename fails if destination already exists; remove first if present.
-	_ = os.Remove(dstPath)
-	if err := os.Rename(tmpPath, dstPath); err != nil {
-		return written, fmt.Errorf("commit object file: %w", err)
+	if err := w.file.Chmod(0o640); err != nil && !errors.Is(err, os.ErrPermission) {
+		// On Windows chmod may be partial; ignore non-fatal permission errors.
 	}
-	cleanup = false
+	if err := w.file.Close(); err != nil {
+		w.state = tempWriterAborted
+		_ = os.Remove(w.tmpPath)
+		return fmt.Errorf("close temp file: %w", err)
+	}
+
+	if err := renameAtomic(w.tmpPath, w.dstPath); err != nil {
+		w.state = tempWriterAborted
+		_ = os.Remove(w.tmpPath)
+		return fmt.Errorf("commit object file: %w", err)
+	}
+	w.state = tempWriterCommitted
+	return nil
+}
+
+// Abort closes and removes the temporary file if Commit has not succeeded.
+// Calling Abort after Commit or after a prior Abort is a safe no-op.
+func (w *TempObjectWriter) Abort() error {
+	if w.state != tempWriterOpen {
+		return nil
+	}
+	w.state = tempWriterAborted
+	var firstErr error
+	if w.file != nil {
+		if err := w.file.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			firstErr = err
+		}
+	}
+	if err := os.Remove(w.tmpPath); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
+// renameAtomic renames tmpPath to dstPath atomically on POSIX and falls back to
+// remove-then-rename when the target filesystem (e.g. Windows) refuses overwriting.
+func renameAtomic(tmpPath, dstPath string) error {
+	err := os.Rename(tmpPath, dstPath)
+	if err == nil {
+		return nil
+	}
+	// On Windows os.Rename fails if destination already exists; remove first and retry.
+	if remErr := os.Remove(dstPath); remErr == nil {
+		return os.Rename(tmpPath, dstPath)
+	}
+	return err
+}
+
+// Put atomically writes the stream to a temporary file and renames it into place.
+func (l *LocalStorage) Put(ctx context.Context, key string, r io.Reader) (int64, error) {
+	tw, err := l.OpenTempWriter(ctx, key)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tw.Abort() }()
+
+	written, err := copyWithContext(ctx, tw, r)
+	if err != nil {
+		return written, fmt.Errorf("write object data: %w", err)
+	}
+	if err := tw.Commit(); err != nil {
+		return written, err
+	}
 	return written, nil
 }
 
@@ -168,7 +313,10 @@ func (l *LocalStorage) Ping(ctx context.Context) error {
 }
 
 func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
-	buf := make([]byte, 32*1024)
+	bp := localCopyBufPool.Get().(*[]byte)
+	defer localCopyBufPool.Put(bp)
+	buf := *bp
+
 	var total int64
 	for {
 		if err := ctx.Err(); err != nil {
