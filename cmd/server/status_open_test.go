@@ -420,4 +420,28 @@ func TestRunOpenLocalAutoSignInAndSecurityBoundaries(t *testing.T) {
 	if strings.Contains(out.String(), "signed in automatically") {
 		t.Fatalf("409 fallback must not say auto signed in, got:\n%s", out.String())
 	}
+
+	// 7. L1: --url containing query string & existing fragment preserves query and cleanly attaches #src=cli&t=...
+	claimMode.Store(0)
+	openedURL = ""
+	out.Reset()
+	errOut.Reset()
+	if err := runOpen([]string{"--config", cfgPath, "--url", "https://127.0.0.1:8443?tab=files#old"}, &out, &errOut); err != nil {
+		t.Fatalf("runOpen with query+fragment failed: %v", err)
+	}
+	wantQueryLaunch := "https://127.0.0.1:8443/?tab=files#src=cli&t=" + secretClaimToken
+	if openedURL != wantQueryLaunch {
+		t.Fatalf("query+fragment opened %q, want %q", openedURL, wantQueryLaunch)
+	}
+
+	// 8. L1: unexpected positional URL argument returns a clear hint instead of silently opening 127.0.0.1.
+	openedURL = ""
+	out.Reset()
+	errOut.Reset()
+	if err := runOpen([]string{"--config", cfgPath, "https://192.168.1.50:8443"}, &out, &errOut); err == nil || !strings.Contains(err.Error(), "pass --url") {
+		t.Fatalf("expected unexpected positional arg error with --url hint, got %v", err)
+	}
+	if openedURL != "" {
+		t.Fatalf("must not launch browser on invalid positional argument, got %q", openedURL)
+	}
 }

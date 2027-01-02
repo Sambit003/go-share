@@ -839,11 +839,18 @@ func (h *authHandler) createMobileQR(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, resp)
 }
 
-// isDirectLoopbackPeer returns true iff the direct TCP socket peer in r.RemoteAddr
-// is a loopback address (127.0.0.0/8 or ::1). It NEVER inspects X-Forwarded-For or
-// trustedProxies so a spoofed forwarded header can never satisfy LoopbackOnly handoffs.
-func isDirectLoopbackPeer(r *http.Request) bool {
+// isDirectLoopbackPeer returns true iff the request arrived directly from a loopback
+// TCP peer (127.0.0.0/8 or ::1), resolved clientIP is also loopback, AND no reverse-proxy
+// forwarding headers (X-Forwarded-For, X-Real-IP, Forwarded) are present. This blocks
+// external clients routed through a same-host reverse proxy or tunnel (e.g. Caddy, Nginx,
+// tailscale serve, cloudflared) from redeeming LoopbackOnly handoffs.
+func isDirectLoopbackPeer(r *http.Request, clientIP string) bool {
 	if r == nil {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-Real-IP")) != "" ||
+		strings.TrimSpace(r.Header.Get("Forwarded")) != "" {
 		return false
 	}
 	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
@@ -851,10 +858,14 @@ func isDirectLoopbackPeer(r *http.Request) bool {
 		return false
 	}
 	addr, err := netip.ParseAddr(host)
-	if err != nil {
+	if err != nil || !addr.Unmap().IsLoopback() {
 		return false
 	}
-	return addr.Unmap().IsLoopback()
+	cAddr, err := netip.ParseAddr(strings.TrimSpace(clientIP))
+	if err != nil || !cAddr.Unmap().IsLoopback() {
+		return false
+	}
+	return true
 }
 
 // mobileClaim serves POST /api/v1/auth/mobile-claim (unauthenticated, rate-limited 5/min/IP),
@@ -877,7 +888,7 @@ func (h *authHandler) mobileClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clientIP := lan.ClientIPString(r, h.trustedProxies)
-	directLoopback := isDirectLoopbackPeer(r)
+	directLoopback := isDirectLoopbackPeer(r, clientIP)
 	userID, handoffID, loopbackOnly, err := h.mobileQR.ClaimFromPeer(clientIP, in.Token, directLoopback)
 	if err != nil {
 		writeDomainError(w, r, h.logger, err)

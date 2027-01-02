@@ -258,6 +258,9 @@ func runOpen(args []string, out, errOut io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q (pass --url <url>)", termui.Sanitize(fs.Arg(0)))
+	}
 
 	targetURL, _ := resolveLocalServerURL(baseURL, configPath)
 	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
@@ -268,8 +271,15 @@ func runOpen(args []string, out, errOut io.Writer) error {
 	autoSignedIn := false
 	if !noLogin && isLoopbackServerURL(targetURL) {
 		if tok, err := tryLocalDaemonWebClaim(context.Background(), targetURL, configPath); err == nil && tok != "" {
-			launchURL = strings.TrimRight(targetURL, "/") + "/#src=cli&t=" + url.QueryEscape(tok)
-			autoSignedIn = true
+			if parsed, pErr := url.Parse(targetURL); pErr == nil {
+				if parsed.Path == "" {
+					parsed.Path = "/"
+				}
+				parsed.Fragment = ""
+				parsed.RawFragment = ""
+				launchURL = parsed.String() + "#src=cli&t=" + url.QueryEscape(tok)
+				autoSignedIn = true
+			}
 		}
 	}
 

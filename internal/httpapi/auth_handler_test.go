@@ -123,6 +123,70 @@ func TestMobileClaimLoopbackOnlyEnforcementCookiesBurnAndNoSudo(t *testing.T) {
 		t.Fatalf("SECURITY FAILURE: rejected non-loopback claim set cookies: %+v", recRemote.Result().Cookies())
 	}
 
+	// 2b. M1: Same-host reverse proxy / tunnel forwarding (RemoteAddr=127.0.0.1 + X-Forwarded-For/X-Real-IP/Forwarded)
+	//     MUST also be rejected with 401 unauthorized (both with TrustedProxies=127.0.0.1/32 and without).
+	for _, hdr := range [][2]string{
+		{"X-Forwarded-For", "203.0.113.9"},
+		{"X-Real-IP", "203.0.113.9"},
+		{"Forwarded", "for=203.0.113.9"},
+	} {
+		proxyBody, _ := json.Marshal(map[string]any{
+			"token":       claim1.Token,
+			"device_id":   "proxy-dev-1",
+			"device_name": "Proxied",
+			"platform":    "linux",
+		})
+		proxyReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/v1/auth/mobile-claim", bytes.NewReader(proxyBody))
+		proxyReq.RemoteAddr = "127.0.0.1:54321"
+		proxyReq.Header.Set("Content-Type", "application/json")
+		proxyReq.Header.Set("X-GoShare-Client", "web")
+		proxyReq.Header.Set(hdr[0], hdr[1])
+		proxyRec := httptest.NewRecorder()
+		handler.ServeHTTP(proxyRec, proxyReq)
+		if proxyRec.Code != http.StatusUnauthorized {
+			t.Fatalf("M1 proxy %s=%s status = %d, want 401 (body=%s)", hdr[0], hdr[1], proxyRec.Code, proxyRec.Body.String())
+		}
+		if strings.Contains(proxyRec.Body.String(), "access_token") || len(proxyRec.Result().Cookies()) != 0 {
+			t.Fatalf("SECURITY FAILURE: proxied loopback claim (%s) minted tokens or cookies", hdr[0])
+		}
+	}
+
+	// Also verify with TrustedProxies=127.0.0.1/32 explicitly enabled (AllowedCIDRs: nil so request reaches mobileClaim directly).
+	trustedProxyHandler := httpapi.NewHandler(httpapi.Dependencies{
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Tokens:         tokens,
+		AuthService:    authSvc,
+		FileService:    fileSvc,
+		MobileQR:       mobileQR,
+		AuditLog:       auditLog,
+		DBHealth:       mem,
+		Storage:        localStore,
+		MaxUploadBytes: 5 << 20,
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+		LANOnly:        false,
+	})
+	{
+		proxyBody, _ := json.Marshal(map[string]any{
+			"token":       claim1.Token,
+			"device_id":   "proxy-dev-2",
+			"device_name": "Proxied",
+			"platform":    "linux",
+		})
+		proxyReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/v1/auth/mobile-claim", bytes.NewReader(proxyBody))
+		proxyReq.RemoteAddr = "127.0.0.1:54321"
+		proxyReq.Header.Set("Content-Type", "application/json")
+		proxyReq.Header.Set("X-GoShare-Client", "web")
+		proxyReq.Header.Set("X-Forwarded-For", "203.0.113.9")
+		proxyRec := httptest.NewRecorder()
+		trustedProxyHandler.ServeHTTP(proxyRec, proxyReq)
+		if proxyRec.Code != http.StatusUnauthorized {
+			t.Fatalf("M1 trusted-proxy XFF status = %d, want 401 (body=%s)", proxyRec.Code, proxyRec.Body.String())
+		}
+		if strings.Contains(proxyRec.Body.String(), "access_token") || len(proxyRec.Result().Cookies()) != 0 {
+			t.Fatal("SECURITY FAILURE: trusted-proxy XFF loopback claim minted tokens or cookies")
+		}
+	}
+
 	// 3. Direct IPv4 loopback RemoteAddr (127.0.0.1) succeeds, sets HttpOnly; SameSite=Strict refresh cookie,
 	//    and returns an access token without sudo privileges.
 	recLoopback := doClaim("127.0.0.1:54321", claim1.Token, false)
