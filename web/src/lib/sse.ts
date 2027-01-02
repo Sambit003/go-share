@@ -37,6 +37,10 @@ const KNOWN_EVENTS = [
   "localsend.incoming",
   "localsend.completed",
   "localsend.peers_updated",
+  "update.available",
+  "update.progress",
+  "update.completed",
+  "update.failed",
 ] as const;
 
 export function useEventStream(

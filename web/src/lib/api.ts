@@ -92,6 +92,75 @@ export interface GuestFunnelStatus {
   last_error?: string;
 }
 
+export type AutoUpdateMode = "off" | "check" | "apply" | "mesh";
+export type RolloutState = "idle" | "running" | "completed" | "failed" | "halted";
+export type NodeRolloutState =
+  | "pending"
+  | "downloading"
+  | "relaying"
+  | "draining"
+  | "verifying"
+  | "restarting"
+  | "healthy"
+  | "skipped"
+  | "rolled_back"
+  | "failed";
+
+export interface NodeRolloutStatus {
+  node_id: string;
+  name: string;
+  self: boolean;
+  goos: string;
+  goarch: string;
+  from_version: string;
+  target_version: string;
+  state: NodeRolloutState;
+  message?: string;
+  updated_at?: string;
+}
+
+export interface UpdateRolloutStatus {
+  id: string;
+  state: RolloutState;
+  target_version?: string;
+  scope?: "self" | "mesh";
+  started_at?: string;
+  finished_at?: string;
+  error?: string;
+  nodes: NodeRolloutStatus[];
+}
+
+export interface UpdateStatus {
+  current_version: string;
+  goos: string;
+  goarch: string;
+  mode: AutoUpdateMode;
+  interval_seconds: number;
+  repo: string;
+  allow_mesh: boolean;
+  has_pinned_key: boolean;
+  can_self_update: boolean;
+  last_checked_at?: string;
+  latest_version?: string;
+  release_url?: string;
+  update_available: boolean;
+  check_error?: string;
+  rollout?: UpdateRolloutStatus | null;
+}
+
+export interface UpdateConfigPatch {
+  mode?: AutoUpdateMode;
+  interval_seconds?: number;
+  allow_mesh?: boolean;
+}
+
+export interface UpdateRolloutRequest {
+  scope: "self" | "mesh";
+  target_version?: string;
+  force?: boolean;
+  peer_ids?: string[];
+}
+
 export interface NearbyResponse {
   discovery?: DiscoveryTelemetry;
   devices: NearbyDevice[];
@@ -1720,5 +1789,25 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enabled }),
+    }),
+
+  // Orchestrated Auto-Update
+  getUpdateStatus: (signal?: AbortSignal) =>
+    apiJSON<UpdateStatus>("/api/v1/system/update", { signal }),
+  updateUpdateConfig: (patch: UpdateConfigPatch) =>
+    apiJSON<UpdateStatus>("/api/v1/system/update/config", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    }),
+  checkForUpdate: () =>
+    apiJSON<UpdateStatus>("/api/v1/system/update/check", {
+      method: "POST",
+    }),
+  startUpdateRollout: (payload: UpdateRolloutRequest) =>
+    apiJSON<UpdateRolloutStatus>("/api/v1/system/update/rollout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
     }),
 };

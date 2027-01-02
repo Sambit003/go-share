@@ -20,6 +20,7 @@ import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { DiscoveryStatusPill } from "@/components/nearby-devices-strip";
 import { useAuth, useMesh, useSecurityUX, useSSE } from "@/components/providers";
+import { SoftwareUpdatesCard } from "@/components/software-updates-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -939,6 +940,11 @@ function MeshNodesWorkspace() {
             </details>
           </div>
         </div>
+      </section>
+
+      {/* Software Updates */}
+      <section id="software-updates" className="scroll-mt-20 border-t border-border/60 pt-8">
+        <SoftwareUpdatesCard pairedCount={pairedPeers.length} />
       </section>
 
       {/* Transfer Queue */}

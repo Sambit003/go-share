@@ -138,6 +138,7 @@ export interface SSEContextValue {
   sseStatus: SSEStatus;
   eventTick: Record<string, number>;
   lastEvent: SSEMessage | null;
+  availableUpdate?: { version: string; release_url?: string; at: number } | null;
 }
 
 export interface UploadActionsValue {
@@ -395,6 +396,11 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   } | null>(null);
   const [eventTick, setEventTick] = React.useState<Record<string, number>>({});
   const [lastEvent, setLastEvent] = React.useState<SSEMessage | null>(null);
+  const [availableUpdate, setAvailableUpdate] = React.useState<{
+    version: string;
+    release_url?: string;
+    at: number;
+  } | null>(null);
   const [uploads, setUploads] = React.useState<QueuedUploadItem[]>([]);
   const [selfDeviceId, setSelfDeviceId] = React.useState<string>("");
 
@@ -1166,6 +1172,75 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
+      if (msg.type === "update.progress") {
+        return;
+      }
+
+      if (msg.type === "update.available") {
+        const rawVer =
+          typeof msg.data?.latest_version === "string" && msg.data.latest_version
+            ? msg.data.latest_version
+            : typeof msg.data?.version === "string" && msg.data.version
+            ? msg.data.version
+            : "";
+        const rawReleaseURL =
+          typeof msg.data?.release_url === "string" && isSafeHTTPURL(msg.data.release_url)
+            ? msg.data.release_url
+            : undefined;
+        if (rawVer) {
+          setAvailableUpdate({ version: rawVer, release_url: rawReleaseURL, at: Date.now() });
+        }
+        if (!vaultLockedRef.current && isAdminRef.current && rawVer) {
+          const verLabel = rawVer.startsWith("v") ? rawVer : `v${rawVer}`;
+          toast(`Go-Share ${verLabel} is available`, {
+            id: `goshare-app-update-${rawVer}`,
+            description: "Review and install from Software Updates.",
+            duration: 12000,
+            action: {
+              label: "View",
+              onClick: () => {
+                routerRef.current.push("/nodes#software-updates");
+              },
+            },
+          });
+        }
+        return;
+      }
+
+      if (msg.type === "update.completed") {
+        setAvailableUpdate(null);
+        if (!vaultLockedRef.current) {
+          const rawVer =
+            typeof msg.data?.target_version === "string" && msg.data.target_version
+              ? msg.data.target_version
+              : typeof msg.data?.version === "string" && msg.data.version
+              ? msg.data.version
+              : "";
+          const verLabel = rawVer ? (rawVer.startsWith("v") ? rawVer : `v${rawVer}`) : "";
+          toast.success(verLabel ? `Updated to ${verLabel}` : "Software update completed", {
+            id: "goshare-app-update-completed",
+          });
+        }
+        return;
+      }
+
+      if (msg.type === "update.failed") {
+        if (!vaultLockedRef.current && isAdminRef.current) {
+          toast.error("Update paused for safety", {
+            id: "goshare-app-update-failed",
+            description: "Remaining devices were paused automatically to keep your network safe.",
+            duration: 12000,
+            action: {
+              label: "View",
+              onClick: () => {
+                routerRef.current.push("/nodes#software-updates");
+              },
+            },
+          });
+        }
+        return;
+      }
+
       if (msg.type === "localsend.completed") {
         bumpEvent("file.created");
         bumpHiddenAppBadge();
@@ -1529,6 +1604,7 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
     setUser(null);
     setPeers([]);
     setConnectedDevices([]);
+    setAvailableUpdate(null);
   }, [clearSudo]);
 
   const peerDisplayName = React.useCallback(
@@ -1748,8 +1824,8 @@ function AppStateProvider({ children }: { children: React.ReactNode }) {
   );
 
   const sseValue = React.useMemo<SSEContextValue>(
-    () => ({ sseStatus, eventTick, lastEvent }),
-    [sseStatus, eventTick, lastEvent]
+    () => ({ sseStatus, eventTick, lastEvent, availableUpdate }),
+    [sseStatus, eventTick, lastEvent, availableUpdate]
   );
 
   const uploadActionsValue = React.useMemo<UploadActionsValue>(

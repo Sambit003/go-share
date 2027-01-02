@@ -26,6 +26,7 @@ import {
 import { toast } from "sonner";
 import { DiscoveryStatusPill } from "@/components/nearby-devices-strip";
 import { useAuth, useMesh, useSecurityUX } from "@/components/providers";
+import { SoftwareUpdatesCard } from "@/components/software-updates-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { HoldButton } from "@/components/ui/hold-button";
@@ -541,6 +542,8 @@ export function AdminDrawer({
                 </p>
               </section>
             )}
+
+            <SoftwareUpdatesCard compact onNavigate={() => onOpenChange(false)} />
           </div>
         ) : (
           /* Admin Full Tabbed Console with sticky header + tabs */
@@ -879,6 +882,13 @@ export function AdminDrawer({
                     </Link>
                   </Button>
                 </div>
+
+                {/* Software Updates Summary (Admin Only) */}
+                <SoftwareUpdatesCard
+                  compact
+                  pairedCount={pairedPeers.length}
+                  onNavigate={() => onOpenChange(false)}
+                />
 
                 {/* Public Guest Links Toggle (Admin Only) */}
                 <div className="space-y-3.5 rounded-xl border border-border/80 bg-card p-4">
