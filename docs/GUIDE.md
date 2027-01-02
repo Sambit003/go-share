@@ -153,7 +153,7 @@ If you use Firefox, it keeps its own certificate list by default. Open `about:co
 4. Install the certificate once. On iPhone or iPad, open the page in Safari, tap **Download iOS Profile**, go to **Settings → Profile Downloaded → Install**, and then go to **Settings → General → About → Certificate Trust Settings** to turn on full trust for **Go-Share Local Root CA**. On Android, tap **Download Root CA**, go to **Settings → Security → Encryption & credentials → Install a certificate → CA certificate**, and pick the downloaded file.
 5. Save Go-Share to your Home Screen. In Safari tap **Share → Add to Home Screen**; in Chrome tap the menu and choose **Add to Home screen**. It opens full-screen like an app, keeps the screen awake during large transfers, and reconnects if Wi-Fi drops briefly.
 
-After you sign in on your phone, it appears in the **Connected Phone** card in the sidebar with its real name and model. From there you can rename it, send a file to it, or disconnect it.
+After you sign in on your phone, it appears in the **Connected Phone** card in the sidebar with its real name and model. From there you can rename it (click the pencil icon in the Sidebar, Nearby Devices strip, or `/nodes`, or run `go-share devices rename` for an interactive picker), send a file to it, or disconnect it. Custom names survive restarts.
 
 You only install this certificate once per phone. Any extra computers you pair later will be trusted automatically.
 
@@ -453,7 +453,7 @@ The machine-readable OpenAPI 3.1 specification is at [`api/openapi.yaml`](../api
 | **Shares, Links, Drop & Quick** | `GET/POST /api/v1/files/{id}/links`, `DELETE /api/v1/links/{linkId}`, `GET/POST /api/v1/files/{id}/shares`, `DELETE /api/v1/files/{id}/shares/{shareId}`, `GET /api/v1/shared-with-me`, `GET /api/v1/s/{token}`, `GET /api/v1/s/{token}/{manifest,qr}`, `GET/POST /api/v1/s/{token}/download`, `GET/POST /api/v1/drop-sessions`, `DELETE /api/v1/drop-sessions/{id}`, `GET /api/v1/drop/{pin}/info`, `POST /api/v1/drop/{pin}`, `POST /api/v1/drop/{pin}/text`, `POST /api/v1/drop/{pin}/uploads`, `PATCH/DELETE /api/v1/drop/{pin}/uploads/{uploadId}`, `POST /api/v1/drop/{pin}/uploads/{uploadId}/complete`, `GET /api/v1/quick/info`, `POST /api/v1/quick/{verify,upload}`, `GET /api/v1/quick/files/{id}` |
 | **Clipboard v2 & Events** | `GET/POST /api/v1/clipboard`, `POST /api/v1/clipboard/image`, `GET /api/v1/clipboard/history`, `GET /api/v1/clipboard/items/{id}/content`, `POST /api/v1/clipboard/items/{id}/pin`, `DELETE /api/v1/clipboard/items/{id}`, `GET/POST /api/v1/clipboard/shortcut-tokens`, `DELETE /api/v1/clipboard/shortcut-tokens/{id}`, `GET /api/v1/events` *(SSE)* |
 | **Broadcast Rooms** | `GET/POST /api/v1/rooms`, `GET/DELETE /api/v1/rooms/{code}`, `POST /api/v1/rooms/{code}/{unlock,messages,files}`, `GET /api/v1/rooms/{code}/{qr,events}`, `GET /api/v1/rooms/{code}/items/{itemId}/download` |
-| **Mesh, PKI & Peer RPC** | `GET /api/v1/mesh/{self,peers,directory,pki/status,transfers,update/status}`, `POST /api/v1/mesh/pair/{start,accept,complete}`, `DELETE /api/v1/mesh/pair/start`, `DELETE /api/v1/mesh/{peers/{nodeId},transfers/{id}}`, `POST /api/v1/mesh/pki/{challenge,enroll,renew,standby-crosscert,rotate-root}`, `POST /api/v1/mesh/{push,broadcast,beam,update/apply}`, `POST /api/v1/mesh/rpc/{ping,kem-key,receive-blob,beam}`, `GET/HEAD /api/v1/mesh/rpc/files/{id}/download`, `POST /api/v1/mesh/sync/{users,catalog,clipboard}` |
+| **Mesh, PKI & Peer RPC** | `GET /api/v1/mesh/{self,peers,directory,pki/status,transfers,update/status}`, `POST /api/v1/mesh/pair/{start,accept,complete}`, `DELETE /api/v1/mesh/pair/start`, `PATCH/DELETE /api/v1/mesh/peers/{nodeId}`, `DELETE /api/v1/mesh/transfers/{id}`, `POST /api/v1/mesh/pki/{challenge,enroll,renew,standby-crosscert,rotate-root}`, `POST /api/v1/mesh/{push,broadcast,beam,update/apply}`, `POST /api/v1/mesh/rpc/{ping,kem-key,receive-blob,beam}`, `GET/HEAD /api/v1/mesh/rpc/files/{id}/download`, `POST /api/v1/mesh/sync/{users,catalog,clipboard}` |
 | **WebDAV** | RFC 4918 WebDAV mounted at `/dav/` |
 
 ---
@@ -492,6 +492,7 @@ See [`.env.example`](../.env.example) for the full template. Environment variabl
 | `AUDIT_LOG_PATH` | `<dataDir>/audit/audit.jsonl` | SHA-384 hash-chained, ML-DSA-87 signed audit log path |
 | `LOG_FILE` | `<dataDir>/logs/server.log` | Rotating JSONL server log path (`off` / `none` to disable) |
 | `CLIPBOARD_SYNC` | `true` | Start built-in native OS clipboard bridge active on boot (`--clip-sync=false` to disable) |
+| `CLI_LOCAL_AUTH` | `true` | Allow automatic local CLI & `go-share open` one-time sign-in via the `0600` loopback control socket; set `false` on shared hosts |
 | `AUTO_UPDATE_MODE` | `off` | `off` (zero outbound traffic under `--wan=off`), `check`, `apply`, or `mesh` |
 | `AUTO_UPDATE_INTERVAL` | `6h` | Background release check cadence when enabled (minimum `15m`) |
 | `AUTO_UPDATE_REPO` | `Sambit003/go-share` | GitHub release repository (`owner/repo`) |
