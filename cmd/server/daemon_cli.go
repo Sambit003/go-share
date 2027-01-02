@@ -527,11 +527,20 @@ func resolvePIDFileForLocalAuth(configPath string) string {
 }
 
 func readEnvValueFromFile(path, wantKey string) (string, bool) {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return "", false
 	}
 	defer f.Close()
+
+	finfo, err := f.Stat()
+	if err != nil || !finfo.Mode().IsRegular() || !os.SameFile(info, finfo) {
+		return "", false
+	}
 
 	scanner := bufio.NewScanner(io.LimitReader(f, 64<<10))
 	for scanner.Scan() {

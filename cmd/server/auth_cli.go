@@ -353,6 +353,9 @@ func tryLocalDaemonCLISession(ctx context.Context, serverURL, configPath string)
 	if err != nil {
 		return "", err
 	}
+	if st.PID <= 0 || !processAlive(st.PID) {
+		return "", fmt.Errorf("local daemon pid %d is not running", st.PID)
+	}
 	daemonPort, ok := daemonStateListenPort(st)
 	if !ok || daemonPort != targetPort {
 		return "", errLocalAuthPortMismatch
@@ -481,6 +484,11 @@ func resolveCLITokenPairForConfig(ctx context.Context, client *http.Client, serv
 	}
 
 	if strings.TrimSpace(entry.RefreshToken) == "" {
+		if localTok, localErr := tryLocalDaemonCLISession(ctx, serverURL, configPath); localErr == nil && localTok != "" {
+			return localTok, "", nil
+		} else if errors.Is(localErr, errLocalSetupRequired) {
+			return "", "", errors.New("no account created yet — open Go-Share in your browser or run 'go-share setup' first")
+		}
 		return "", "", fmt.Errorf("saved session for %s has expired and has no refresh token\nhint: run `go-share login --url %s` to re-authenticate", entry.ServerURL, entry.ServerURL)
 	}
 
@@ -489,6 +497,11 @@ func resolveCLITokenPairForConfig(ctx context.Context, client *http.Client, serv
 	}
 	refreshed, err := performCLIRefresh(ctx, client, entry.ServerURL, entry.RefreshToken)
 	if err != nil {
+		if localTok, localErr := tryLocalDaemonCLISession(ctx, serverURL, configPath); localErr == nil && localTok != "" {
+			return localTok, "", nil
+		} else if errors.Is(localErr, errLocalSetupRequired) {
+			return "", "", errors.New("no account created yet — open Go-Share in your browser or run 'go-share setup' first")
+		}
 		return "", "", fmt.Errorf("refresh saved session for %s: %w\nhint: run `go-share login --url %s` to re-authenticate", entry.ServerURL, err, entry.ServerURL)
 	}
 

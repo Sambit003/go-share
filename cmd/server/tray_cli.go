@@ -107,6 +107,11 @@ func runTray(args []string, out, errOut io.Writer) error {
 	}
 
 	targetURL, _ := resolveLocalServerURL(serverURL, resolvedCfg)
+	if resolvedCfg != "" {
+		opts.configPath = resolvedCfg
+	} else {
+		opts.configPath = configPath
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

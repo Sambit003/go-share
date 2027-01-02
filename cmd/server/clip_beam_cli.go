@@ -68,6 +68,7 @@ type cliTokenSession struct {
 	refreshToken string
 	client       *http.Client
 	baseURL      string
+	configPath   string
 }
 
 func (s *cliTokenSession) Token() string {
@@ -79,8 +80,20 @@ func (s *cliTokenSession) Token() string {
 func (s *cliTokenSession) Refresh(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	rt := s.refreshToken
+	baseURL := s.baseURL
+	configPath := s.configPath
 	s.mu.Unlock()
 	if rt == "" {
+		if isLoopbackServerURL(baseURL) {
+			tok, err := tryLocalDaemonCLISession(ctx, baseURL, configPath)
+			if err != nil {
+				return "", fmt.Errorf("renew local CLI session: %w", err)
+			}
+			s.mu.Lock()
+			s.accessToken = tok
+			s.mu.Unlock()
+			return tok, nil
+		}
 		return "", errors.New("no refresh token available to renew expired CLI session")
 	}
 	body, err := json.Marshal(map[string]string{"refresh_token": rt})
@@ -167,9 +180,8 @@ func runClipGet(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("clip get", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	var opts meshCLIOptions
-	var configPath string
 	fs.StringVar(&opts.target, "url", "", "Go-Share server URL (auto-detected from config if omitted)")
-	fs.StringVar(&configPath, "config", "", "Path to go-share.env configuration file")
+	fs.StringVar(&opts.configPath, "config", "", "Path to go-share.env configuration file")
 	fs.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN)")
 	fs.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token is not set")
 	fs.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token is not set")
@@ -177,7 +189,7 @@ func runClipGet(args []string, out, errOut io.Writer) error {
 		return err
 	}
 
-	baseURL, _ := resolveLocalServerURL(opts.target, configPath)
+	baseURL, _ := resolveLocalServerURL(opts.target, opts.configPath)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	client := newLANHTTPClient(15 * time.Second)
@@ -200,11 +212,10 @@ func runClipSet(args []string, in io.Reader, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("clip set", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	var opts meshCLIOptions
-	var configPath string
 	var ttlSeconds int64
 	var gossip bool
 	fs.StringVar(&opts.target, "url", "", "Go-Share server URL (auto-detected from config if omitted)")
-	fs.StringVar(&configPath, "config", "", "Path to go-share.env configuration file")
+	fs.StringVar(&opts.configPath, "config", "", "Path to go-share.env configuration file")
 	fs.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN)")
 	fs.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token is not set")
 	fs.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token is not set")
@@ -231,7 +242,7 @@ func runClipSet(args []string, in io.Reader, out, errOut io.Writer) error {
 		return errors.New("clipboard text cannot be empty")
 	}
 
-	baseURL, _ := resolveLocalServerURL(opts.target, configPath)
+	baseURL, _ := resolveLocalServerURL(opts.target, opts.configPath)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	client := newLANHTTPClient(15 * time.Second)
@@ -273,11 +284,10 @@ func runClipSync(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("clip sync", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	var opts meshCLIOptions
-	var configPath string
 	var interval time.Duration
 	var ttlSeconds int64
 	fs.StringVar(&opts.target, "url", "", "Go-Share server URL (auto-detected from config if omitted)")
-	fs.StringVar(&configPath, "config", "", "Path to go-share.env configuration file")
+	fs.StringVar(&opts.configPath, "config", "", "Path to go-share.env configuration file")
 	fs.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN)")
 	fs.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token is not set")
 	fs.StringVar(&opts.password, "password", os.Getenv("GOSHARE_PASSWORD"), "Account password for login if --token is not set")
@@ -290,7 +300,7 @@ func runClipSync(args []string, out, errOut io.Writer) error {
 		interval = 100 * time.Millisecond
 	}
 
-	baseURL, _ := resolveLocalServerURL(opts.target, configPath)
+	baseURL, _ := resolveLocalServerURL(opts.target, opts.configPath)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -304,6 +314,7 @@ func runClipSync(args []string, out, errOut io.Writer) error {
 		refreshToken: refreshTok,
 		client:       client,
 		baseURL:      baseURL,
+		configPath:   opts.configPath,
 	}
 
 	adapter := defaultOSClipboard()
@@ -851,7 +862,6 @@ func runBeam(args []string, out, errOut io.Writer) error {
 	fs.SetOutput(errOut)
 	var (
 		opts       meshCLIOptions
-		configPath string
 		serverURL  string
 		targetNode string
 		title      string
@@ -859,7 +869,7 @@ func runBeam(args []string, out, errOut io.Writer) error {
 		allPeers   bool
 	)
 	fs.StringVar(&serverURL, "url", "", "Local Go-Share server URL (auto-detected from config if omitted)")
-	fs.StringVar(&configPath, "config", "", "Path to go-share.env configuration file")
+	fs.StringVar(&opts.configPath, "config", "", "Path to go-share.env configuration file")
 	fs.StringVar(&targetNode, "to", "", "Target paired node ID (defaults to all paired nodes when omitted or --all)")
 	fs.BoolVar(&allPeers, "all", false, "Beam to all paired nodes")
 	fs.StringVar(&title, "title", "", "Optional display title for the beamed link/note")
@@ -884,7 +894,7 @@ func runBeam(args []string, out, errOut io.Writer) error {
 		return errors.New("usage: go-share beam <https://url-or-note> [--to NODE_ID | --all] [--title TITLE]")
 	}
 
-	baseURL, _ := resolveLocalServerURL(serverURL, configPath)
+	baseURL, _ := resolveLocalServerURL(serverURL, opts.configPath)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	client := newLANHTTPClient(20 * time.Second)

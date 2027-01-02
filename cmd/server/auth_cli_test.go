@@ -9,9 +9,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -1259,5 +1261,420 @@ func TestResolveCLITokenPairForCustomConfigPath(t *testing.T) {
 	}
 	if access != "custom-cfg-access-token" || refresh != "" {
 		t.Fatalf("unexpected token pair: (%q, %q)", access, refresh)
+	}
+
+	// Verify meshCLIOptions.configPath propagates through resolveAuthToken / resolveAuthTokenPair.
+	gotTok, gotRef, err := resolveAuthTokenPair(context.Background(), nil, "https://127.0.0.1:9443", meshCLIOptions{
+		configPath: customCfg,
+	})
+	if err != nil {
+		t.Fatalf("resolveAuthTokenPair with custom configPath failed: %v", err)
+	}
+	if gotTok != "custom-cfg-access-token" || gotRef != "" {
+		t.Fatalf("unexpected resolveAuthTokenPair result: (%q, %q)", gotTok, gotRef)
+	}
+
+	// Verify readEnvValueFromFile refuses non-regular paths (e.g. a directory).
+	if val, ok := readEnvValueFromFile(customState, "DB_LOCAL_DIR"); ok || val != "" {
+		t.Fatalf("expected readEnvValueFromFile to reject directory path, got (%q, %v)", val, ok)
+	}
+}
+
+func TestRunSendBareLocalDaemonAutoTarget(t *testing.T) {
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	xdgCfg := filepath.Join(tmp, "xdg-cfg")
+	xdgData := filepath.Join(tmp, "xdg-data")
+	stateDir := filepath.Join(tmp, "state")
+	credsPath := filepath.Join(tmp, "credentials.json")
+
+	for _, k := range []string{"DB_LOCAL_DIR", "HTTP_ADDR", "TLS_MODE", "JWT_ALG", "DB_DRIVER", "GOSHARE_TOKEN", "GOSHARE_EMAIL", "GOSHARE_PASSWORD"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", xdgCfg)
+	t.Setenv("XDG_DATA_HOME", xdgData)
+	t.Setenv(cli.EnvCredentialsFile, credsPath)
+
+	wd := filepath.Join(tmp, "wd")
+	if err := os.MkdirAll(wd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origWD, _ := os.Getwd()
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := os.Chdir(wd); err != nil {
+		t.Fatal(err)
+	}
+
+	// Real httpapi upload backend on an ephemeral loopback port.
+	mem := memory.NewStore()
+	localStore, err := storage.NewLocalStorage(filepath.Join(tmp, "uploads"))
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	masterKey := make([]byte, 32)
+	_, _ = rand.Read(masterKey)
+	envCipher, err := crypto.NewEnvelopeCipher(masterKey, 10000)
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher: %v", err)
+	}
+	jwtSecret := make([]byte, 32)
+	_, _ = rand.Read(jwtSecret)
+	tokens, err := auth.NewTokenManager(jwtSecret, "go-share-test", 15*time.Minute, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	hasher := crypto.NewPasswordHasher(1000)
+	authSvc := service.NewAuthService(mem.Users(), hasher, tokens)
+	fileSvc := service.NewFileService(mem.Files(), mem.Shares(), localStore, envCipher)
+	uploadMgr, err := service.NewUploadSessionManager(filepath.Join(tmp, "staging"), fileSvc, 5<<20, time.Hour)
+	if err != nil {
+		t.Fatalf("NewUploadSessionManager: %v", err)
+	}
+	if _, err := authSvc.Register(t.Context(), service.RegisterInput{
+		Email:    "owner@lan.local",
+		Name:     "Local Owner",
+		Password: "Password123!",
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	apiSrv := httptest.NewServer(httpapi.NewHandler(httpapi.Dependencies{
+		Tokens:         tokens,
+		AuthService:    authSvc,
+		FileService:    fileSvc,
+		UploadService:  uploadMgr,
+		DBHealth:       mem,
+		Storage:        localStore,
+		MaxUploadBytes: 5 << 20,
+		AllowedCIDRs:   lan.DefaultPrivateCIDRs(),
+		LANOnly:        true,
+	}))
+	defer apiSrv.Close()
+
+	_, portStr, err := net.SplitHostPort(apiSrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	listenPort, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("Atoi port: %v", err)
+	}
+
+	// Write user-level go-share.env pointing to the running test server and stateDir.
+	cfgPath := filepath.Join(xdgCfg, "go-share", "go-share.env")
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgContent := "JWT_ALG=MLDSA87\nDB_DRIVER=local\nDB_LOCAL_DIR=" + stateDir + "\nTLS_MODE=off\nHTTP_ADDR=:" + portStr + "\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o600); err != nil {
+		t.Fatalf("write go-share.env: %v", err)
+	}
+
+	srcFile := filepath.Join(tmp, "note.txt")
+	if err := os.WriteFile(srcFile, []byte("bare-send-local-daemon-payload"), 0o644); err != nil {
+		t.Fatalf("write srcFile: %v", err)
+	}
+
+	// 1. When NO local daemon is running (no go-share.pid) and credentials.json is empty,
+	//    bare `runSend` MUST still fail with "no target server specified".
+	var out, errOut bytes.Buffer
+	if err := runSend([]string{srcFile}, &out, &errOut); err == nil {
+		t.Fatal("expected bare runSend to fail when no local daemon is running and credentials.json is empty")
+	} else if !strings.Contains(err.Error(), "no target server specified") {
+		t.Fatalf("expected 'no target server specified' error, got: %v", err)
+	}
+
+	// 2. Start loopback control server and write go-share.pid -> bare `runSend <file>`
+	//    with ZERO flags and empty credentials.json must auto-target the local daemon and succeed!
+	ctrlAddr, ctrlToken, closeCtrl, err := startLoopbackControlServerWithCallbacks(loopbackControlCallbacks{
+		IssueCLISession: newCLILocalSessionIssuer(mem.Users(), tokens, nil),
+	})
+	if err != nil {
+		t.Fatalf("startLoopbackControlServerWithCallbacks: %v", err)
+	}
+	pidFile := filepath.Join(stateDir, "go-share.pid")
+	if err := writeDaemonState(pidFile, daemonState{
+		PID:          os.Getpid(),
+		StartedAt:    time.Now().UTC(),
+		ConfigPath:   cfgPath,
+		URL:          apiSrv.URL,
+		ListenPort:   listenPort,
+		ControlAddr:  ctrlAddr,
+		ControlToken: ctrlToken,
+	}); err != nil {
+		closeCtrl()
+		t.Fatalf("writeDaemonState: %v", err)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if err := runSend([]string{srcFile}, &out, &errOut); err != nil {
+		closeCtrl()
+		t.Fatalf("bare runSend against running local daemon failed: %v (stderr=%s)", err, errOut.String())
+	}
+	if !strings.Contains(out.String(), "[OK] note.txt") {
+		closeCtrl()
+		t.Fatalf("unexpected bare runSend output: %q", out.String())
+	}
+	if _, statErr := os.Stat(credsPath); !os.IsNotExist(statErr) {
+		closeCtrl()
+		t.Fatalf("bare runSend local auto-auth must NOT create credentials.json, stat err=%v", statErr)
+	}
+
+	// 3. Stop control server -> bare `runSend` fails cleanly again (pingDaemonControl returns false).
+	closeCtrl()
+	out.Reset()
+	errOut.Reset()
+	if err := runSend([]string{srcFile}, &out, &errOut); err == nil {
+		t.Fatal("expected bare runSend to fail after local daemon control server stops")
+	} else if !strings.Contains(err.Error(), "no target server specified") {
+		t.Fatalf("expected 'no target server specified' after daemon stop, got: %v", err)
+	}
+}
+
+func TestResolveCLITokenExpiredUnrefreshableFallbackToLocalDaemon(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	credsPath := filepath.Join(tmp, "credentials.json")
+	t.Setenv("DB_LOCAL_DIR", stateDir)
+	t.Setenv(cli.EnvCredentialsFile, credsPath)
+	t.Setenv("GOSHARE_TOKEN", "")
+	t.Setenv("GOSHARE_EMAIL", "")
+	t.Setenv("GOSHARE_PASSWORD", "")
+
+	// Local HTTP server whose /api/v1/auth/refresh always rejects expired refresh tokens with 401.
+	var refreshCalls atomic.Int32
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/refresh" {
+			refreshCalls.Add(1)
+			http.Error(w, `{"error":"refresh token expired"}`, http.StatusUnauthorized)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer apiSrv.Close()
+
+	_, portStr, err := net.SplitHostPort(apiSrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	apiPort, _ := strconv.Atoi(portStr)
+
+	var cliSessionCalls atomic.Int32
+	ctrlAddr, ctrlToken, closeCtrl, err := startLoopbackControlServerWithCallbacks(loopbackControlCallbacks{
+		IssueCLISession: func(ctx context.Context) (*cliLocalSessionResponse, int, error) {
+			cliSessionCalls.Add(1)
+			return &cliLocalSessionResponse{
+				AccessToken: "fallback-local-owner-jwt",
+				ExpiresIn:   900,
+				User:        cliLocalSessionUser{ID: "admin-1", Email: "owner@lan.local", Role: domain.RoleAdmin},
+			}, http.StatusOK, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("startLoopbackControlServerWithCallbacks: %v", err)
+	}
+	defer closeCtrl()
+
+	pidFile := filepath.Join(stateDir, "go-share.pid")
+	if err := writeDaemonState(pidFile, daemonState{
+		PID:          os.Getpid(),
+		StartedAt:    time.Now().UTC(),
+		URL:          apiSrv.URL,
+		ListenPort:   apiPort,
+		ControlAddr:  ctrlAddr,
+		ControlToken: ctrlToken,
+	}); err != nil {
+		t.Fatalf("writeDaemonState: %v", err)
+	}
+
+	// 1. Expired saved entry with NO refresh token targeting running local daemon -> falls back to /cli-session.
+	if err := cli.Set(cli.CredentialEntry{
+		ServerURL:    apiSrv.URL,
+		Email:        "old@lan.local",
+		AccessToken:  "expired-access-no-rt",
+		RefreshToken: "",
+		ExpiresAt:    time.Now().UTC().Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("cli.Set: %v", err)
+	}
+	tok, ref, err := resolveCLITokenPair(context.Background(), apiSrv.Client(), apiSrv.URL, "", "", "")
+	if err != nil {
+		t.Fatalf("expired no-refresh local fallback failed: %v", err)
+	}
+	if tok != "fallback-local-owner-jwt" || ref != "" {
+		t.Fatalf("unexpected fallback token pair: (%q, %q)", tok, ref)
+	}
+	if cliSessionCalls.Load() != 1 {
+		t.Fatalf("expected 1 /cli-session call, got %d", cliSessionCalls.Load())
+	}
+
+	// 2. Expired saved entry whose refresh token fails (HTTP 401) targeting running local daemon -> falls back to /cli-session.
+	if err := cli.Set(cli.CredentialEntry{
+		ServerURL:    apiSrv.URL,
+		Email:        "old@lan.local",
+		AccessToken:  "expired-access-bad-rt",
+		RefreshToken: "expired-refresh-token",
+		ExpiresAt:    time.Now().UTC().Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("cli.Set: %v", err)
+	}
+	tok, ref, err = resolveCLITokenPair(context.Background(), apiSrv.Client(), apiSrv.URL, "", "", "")
+	if err != nil {
+		t.Fatalf("expired failed-refresh local fallback failed: %v", err)
+	}
+	if tok != "fallback-local-owner-jwt" || ref != "" {
+		t.Fatalf("unexpected fallback token pair: (%q, %q)", tok, ref)
+	}
+	if refreshCalls.Load() != 1 {
+		t.Fatalf("expected refresh to be attempted once before local fallback, got %d", refreshCalls.Load())
+	}
+	if cliSessionCalls.Load() != 2 {
+		t.Fatalf("expected 2 /cli-session calls total, got %d", cliSessionCalls.Load())
+	}
+
+	// 3. Valid saved entry STILL wins at priority #3 without calling /cli-session.
+	if err := cli.Set(cli.CredentialEntry{
+		ServerURL:   apiSrv.URL,
+		Email:       "valid@lan.local",
+		AccessToken: "still-valid-saved-jwt",
+		ExpiresAt:   time.Now().UTC().Add(10 * time.Minute),
+	}); err != nil {
+		t.Fatalf("cli.Set: %v", err)
+	}
+	tok, _, err = resolveCLITokenPair(context.Background(), apiSrv.Client(), apiSrv.URL, "", "", "")
+	if err != nil || tok != "still-valid-saved-jwt" {
+		t.Fatalf("valid saved token priority failed: tok=%q err=%v", tok, err)
+	}
+	if cliSessionCalls.Load() != 2 {
+		t.Fatalf("valid saved session must not call /cli-session, got %d calls", cliSessionCalls.Load())
+	}
+
+	// 4. Expired + unrefreshable saved credentials for a REMOTE URL must fail cleanly with original error
+	//    and NEVER invoke /cli-session.
+	remoteURL := "https://192.168.0.50:" + portStr
+	if err := cli.Set(cli.CredentialEntry{
+		ServerURL:    remoteURL,
+		Email:        "remote@lan.local",
+		AccessToken:  "expired-remote-no-rt",
+		RefreshToken: "",
+		ExpiresAt:    time.Now().UTC().Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("cli.Set remote: %v", err)
+	}
+	beforeCalls := cliSessionCalls.Load()
+	_, _, err = resolveCLITokenPair(context.Background(), nil, remoteURL, "", "", "")
+	if err == nil || !strings.Contains(err.Error(), "has expired and has no refresh token") {
+		t.Fatalf("expected original expired-no-refresh error for remote URL, got: %v", err)
+	}
+	if cliSessionCalls.Load() != beforeCalls {
+		t.Fatal("SECURITY FAILURE: /cli-session must never be called for remote URL")
+	}
+
+	// 5. Expired saved credential on mismatched loopback port preserves original error.
+	mismatchURL := "http://127.0.0.1:19876"
+	if err := cli.Set(cli.CredentialEntry{
+		ServerURL:    mismatchURL,
+		Email:        "mismatch@lan.local",
+		AccessToken:  "expired-mismatch",
+		RefreshToken: "",
+		ExpiresAt:    time.Now().UTC().Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("cli.Set mismatch: %v", err)
+	}
+	_, _, err = resolveCLITokenPair(context.Background(), nil, mismatchURL, "", "", "")
+	if err == nil || !strings.Contains(err.Error(), "has expired and has no refresh token") {
+		t.Fatalf("expected original expired error on mismatched loopback port, got: %v", err)
+	}
+
+	// 6. When CLI_LOCAL_AUTH=false (403), expired saved credential preserves original refresh error.
+	ctrlOffAddr, ctrlOffTok, closeCtrlOff, err := startLoopbackControlServerWithCallbacks(loopbackControlCallbacks{})
+	if err != nil {
+		t.Fatalf("startLoopbackControlServerWithCallbacks(off): %v", err)
+	}
+	defer closeCtrlOff()
+	if err := writeDaemonState(pidFile, daemonState{
+		PID:          os.Getpid(),
+		StartedAt:    time.Now().UTC(),
+		URL:          apiSrv.URL,
+		ListenPort:   apiPort,
+		ControlAddr:  ctrlOffAddr,
+		ControlToken: ctrlOffTok,
+	}); err != nil {
+		t.Fatalf("writeDaemonState(off): %v", err)
+	}
+	if err := cli.Set(cli.CredentialEntry{
+		ServerURL:    apiSrv.URL,
+		Email:        "old@lan.local",
+		AccessToken:  "expired-access",
+		RefreshToken: "expired-rt",
+		ExpiresAt:    time.Now().UTC().Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("cli.Set: %v", err)
+	}
+	_, _, err = resolveCLITokenPair(context.Background(), apiSrv.Client(), apiSrv.URL, "", "", "")
+	if err == nil || !strings.Contains(err.Error(), "refresh saved session for") {
+		t.Fatalf("expected original refresh error when CLI_LOCAL_AUTH=false, got: %v", err)
+	}
+}
+
+func TestTryLocalDaemonCLISessionRefusesStaleDeadPID(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	t.Setenv("DB_LOCAL_DIR", stateDir)
+
+	var hits atomic.Int32
+	ctrlAddr, ctrlToken, closeCtrl, err := startLoopbackControlServerWithCallbacks(loopbackControlCallbacks{
+		IssueCLISession: func(ctx context.Context) (*cliLocalSessionResponse, int, error) {
+			hits.Add(1)
+			return &cliLocalSessionResponse{
+				AccessToken: "should-never-be-minted",
+				ExpiresIn:   900,
+				User:        cliLocalSessionUser{ID: "admin-1", Email: "owner@lan.local", Role: domain.RoleAdmin},
+			}, http.StatusOK, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("startLoopbackControlServerWithCallbacks: %v", err)
+	}
+	defer closeCtrl()
+
+	// Spawn a short-lived process and wait for exit to obtain a guaranteed-dead PID.
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("run helper subprocess to obtain dead PID: %v", err)
+	}
+	deadPID := cmd.Process.Pid
+	if processAlive(deadPID) {
+		t.Skipf("exited subprocess PID %d was immediately recycled by OS", deadPID)
+	}
+
+	pidFile := filepath.Join(stateDir, "go-share.pid")
+	for _, tc := range []struct {
+		name string
+		pid  int
+	}{
+		{"zero PID", 0},
+		{"negative PID", -42},
+		{"exited dead PID", deadPID},
+	} {
+		if err := writeDaemonState(pidFile, daemonState{
+			PID:          tc.pid,
+			StartedAt:    time.Now().UTC(),
+			URL:          "https://127.0.0.1:8443",
+			ListenPort:   8443,
+			ControlAddr:  ctrlAddr,
+			ControlToken: ctrlToken,
+		}); err != nil {
+			t.Fatalf("writeDaemonState(%s): %v", tc.name, err)
+		}
+		if _, err := tryLocalDaemonCLISession(context.Background(), "https://127.0.0.1:8443", ""); err == nil {
+			t.Fatalf("SECURITY FAILURE (%s): expected stale/invalid PID to be refused", tc.name)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("SECURITY FAILURE: control server was contacted %d times for stale/dead PIDs, want 0", hits.Load())
 	}
 }

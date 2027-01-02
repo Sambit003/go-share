@@ -40,6 +40,7 @@ import (
 
 type meshCLIOptions struct {
 	target          string
+	configPath      string
 	broadcastAll    bool
 	followSymlinks  bool
 	token           string
@@ -57,7 +58,8 @@ func runSend(args []string, out, errOut io.Writer) error {
 	flags.SetOutput(errOut)
 
 	var opts meshCLIOptions
-	flags.StringVar(&opts.target, "to", "", "Target peer URL (http(s)://...) or LAN node name/ID (defaults to saved login server if omitted)")
+	flags.StringVar(&opts.target, "to", "", "Target peer URL (http(s)://...) or LAN node name/ID (defaults to saved login server or running local daemon if omitted)")
+	flags.StringVar(&opts.configPath, "config", "", "Path to go-share.env configuration file")
 	flags.BoolVar(&opts.broadcastAll, "all", false, "Broadcast each uploaded file to every paired node (queuing offline peers automatically)")
 	flags.BoolVar(&opts.followSymlinks, "follow-symlinks", false, "Allow uploading the target of a symbolic link (disabled by default for safety)")
 	flags.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN; omit to use saved `go-share login` credentials)")
@@ -84,9 +86,11 @@ func runSend(args []string, out, errOut io.Writer) error {
 	)
 	if strings.TrimSpace(opts.target) == "" {
 		if opts.broadcastAll {
-			baseURL, _ = resolveLocalServerURL("", "")
+			baseURL, _ = resolveLocalServerURL("", opts.configPath)
 		} else if savedURL := resolveDefaultSavedServerURL(); savedURL != "" {
 			baseURL = savedURL
+		} else if localURL := resolveRunningLocalDaemonURL(opts.configPath); localURL != "" {
+			baseURL = localURL
 		} else {
 			baseURL, err = resolveSendTarget(ctx, opts.target, opts.discoverTimeout)
 			if err != nil {
@@ -121,6 +125,7 @@ func runWatch(args []string, out, errOut io.Writer) error {
 	var interval time.Duration
 	var once bool
 	flags.StringVar(&opts.target, "to", "", "Target peer URL (http(s)://...) or mDNS node name/ID (defaults to local node when --all is set)")
+	flags.StringVar(&opts.configPath, "config", "", "Path to go-share.env configuration file")
 	flags.BoolVar(&opts.broadcastAll, "all", false, "Broadcast each synced file to every paired node (queuing offline peers automatically)")
 	flags.StringVar(&opts.token, "token", os.Getenv("GOSHARE_TOKEN"), "Bearer JWT access token (or GOSHARE_TOKEN; omit to use saved `go-share login` credentials)")
 	flags.StringVar(&opts.email, "email", os.Getenv("GOSHARE_EMAIL"), "Account email for login if --token and saved credentials are not used")
@@ -156,7 +161,7 @@ func runWatch(args []string, out, errOut io.Writer) error {
 
 	var baseURL string
 	if strings.TrimSpace(opts.target) == "" && opts.broadcastAll {
-		baseURL, _ = resolveLocalServerURL("", "")
+		baseURL, _ = resolveLocalServerURL("", opts.configPath)
 	} else {
 		baseURL, err = resolveSendTarget(ctx, opts.target, opts.discoverTimeout)
 		if err != nil {
@@ -669,6 +674,29 @@ func resolveDefaultSavedServerURL() string {
 	return strings.TrimRight(strings.TrimSpace(entries[0].ServerURL), "/")
 }
 
+// resolveRunningLocalDaemonURL returns the local server URL from configPath when
+// the local Go-Share daemon is verified to be actively running on that port and
+// responding on its authenticated loopback control server.
+func resolveRunningLocalDaemonURL(configPath string) string {
+	localURL, _ := resolveLocalServerURL("", configPath)
+	targetPort, ok := extractEffectiveURLPort(localURL)
+	if !ok {
+		return ""
+	}
+	st, err := readDaemonStateSecure(resolvePIDFileForLocalAuth(configPath))
+	if err != nil || st.PID <= 0 || !processAlive(st.PID) {
+		return ""
+	}
+	daemonPort, ok := daemonStateListenPort(st)
+	if !ok || daemonPort != targetPort {
+		return ""
+	}
+	if !pingDaemonControl(*st, 500*time.Millisecond) {
+		return ""
+	}
+	return localURL
+}
+
 func resolveSendTarget(ctx context.Context, target string, timeout time.Duration) (string, error) {
 	t := strings.TrimSpace(target)
 	if t == "" {
@@ -713,7 +741,7 @@ func resolveAuthToken(ctx context.Context, client *http.Client, baseURL string, 
 }
 
 func resolveAuthTokenPair(ctx context.Context, client *http.Client, baseURL string, opts meshCLIOptions) (string, string, error) {
-	access, refresh, err := resolveCLITokenPair(ctx, client, baseURL, opts.token, opts.email, opts.password)
+	access, refresh, err := resolveCLITokenPairForConfig(ctx, client, baseURL, opts.token, opts.email, opts.password, opts.configPath)
 	if err != nil {
 		return "", "", err
 	}
