@@ -59,7 +59,7 @@ import {
 } from "@/lib/api";
 import { formatFolderDisplay } from "@/lib/folder-labels";
 import { downloadBlobSafely, safeCopyText } from "@/lib/preview";
-import { extractDroppedFiles } from "@/lib/uploader";
+import { extractDroppedFiles, formatSpeedDecimal } from "@/lib/uploader";
 import { cn, formatBytes, formatDateTime } from "@/lib/utils";
 import { acquireWakeLock, releaseWakeLock } from "@/lib/wake-lock";
 
@@ -1005,7 +1005,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
       />
 
       {isFunnelGuestView && (
-        <div className="space-y-1 rounded-xl border border-amber-500/30 bg-amber-500/5 px-3.5 py-2.5">
+        <div className="space-y-1 rounded-xl border border-border/80 bg-secondary/40 px-3.5 py-2.5">
           <Badge variant="warning" className="gap-1">
             <Globe className="h-3 w-3" />
             Public web link
@@ -1289,8 +1289,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                 {queue.map((item) => {
                   const pct = item.total > 0 ? Math.min(100, Math.round((item.loaded / item.total) * 100)) : 100;
                   const folderDisplay = item.folderPath ? formatFolderDisplay(item.folderPath) : null;
-                  const speedText = item.speedBps > 0 ? ` · ${formatBytes(Math.round(item.speedBps))}/s` : "";
-                  const etaText = item.etaSeconds ? ` · ${formatEta(item.etaSeconds)}` : "";
+                  const etaText = item.etaSeconds ? formatEta(item.etaSeconds) : "";
                   return (
                     <div key={item.id} className="gs-bar-enter space-y-1.5 px-3.5 py-2.5 text-xs">
                       <div className="flex items-center justify-between gap-2">
@@ -1343,14 +1342,28 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                         </div>
                       </div>
                       {item.status === "uploading" && (
-                        <>
-                          <Progress value={pct} />
+                        <div className="space-y-1.5">
+                          {item.speedBps > 0 && (
+                            <div className="flex items-baseline justify-between gap-2">
+                              <span
+                                className="font-pixel text-lg font-semibold leading-none tracking-tight text-foreground tabular-nums sm:text-xl"
+                                aria-live="off"
+                              >
+                                {formatSpeedDecimal(item.speedBps)}
+                              </span>
+                              {etaText && (
+                                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                                  {etaText}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          <Progress value={pct} className="h-1 [&>div]:bg-signal" />
                           <p className="font-mono text-[10px] text-muted-foreground tabular-nums">
                             {pct}% · {formatBytes(item.loaded)} / {formatBytes(item.file.size)}
-                            {speedText}
-                            {etaText}
+                            {item.speedBps <= 0 && " · Starting…"}
                           </p>
-                        </>
+                        </div>
                       )}
                       {item.status === "done" && (
                         <p className="font-mono text-[10px] text-signal-ink tabular-nums">
@@ -2046,7 +2059,7 @@ function QuickDropWorkspace({ standaloneGuest = false }: { standaloneGuest?: boo
                   <Radio
                     className={cn(
                       "h-3.5 w-3.5 shrink-0",
-                      localSendStatus.running ? "text-muted-foreground" : "text-amber-500"
+                      localSendStatus.running ? "text-signal-ink" : "text-muted-foreground"
                     )}
                   />
                   <span className="min-w-0 leading-snug text-foreground">

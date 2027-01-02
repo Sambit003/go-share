@@ -22,7 +22,7 @@ import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
 import { formatFolderDisplay } from "@/lib/folder-labels";
 import { safeCopyText } from "@/lib/preview";
-import type { QueuedUploadItem } from "@/lib/uploader";
+import { formatSpeedDecimal, type QueuedUploadItem } from "@/lib/uploader";
 import { cn, formatBytes } from "@/lib/utils";
 import { acquireWakeLock, releaseWakeLock } from "@/lib/wake-lock";
 
@@ -96,7 +96,7 @@ const UploadRow = React.memo(function UploadRow({
               {item.status === "completed" && `Saved & encrypted · ${formatBytes(item.totalSize)}`}
               {item.status === "uploading" &&
                 (item.speedBps > 0
-                  ? `${displayPct}% · ${formatBytes(item.offset)} / ${formatBytes(item.totalSize)} · ${formatBytes(item.speedBps)}/s`
+                  ? `${displayPct}% · ${formatBytes(item.offset)} / ${formatBytes(item.totalSize)} · ${formatSpeedDecimal(item.speedBps)}`
                   : `${displayPct}% · ${formatBytes(item.offset)} / ${formatBytes(item.totalSize)} · Starting…`)}
               {item.status === "queued" && `Queued · ${formatBytes(item.totalSize)}`}
               {item.status === "paused" && `Paused at ${displayPct}%`}
@@ -292,10 +292,13 @@ export function UploadDock() {
   const aggPct = totalBatchBytes > 0 ? Math.min(100, (uploadedBatchBytes / totalBatchBytes) * 100) : 0;
   const activeSpeedBps = uploads.reduce((acc, u) => acc + (u.status === "uploading" ? u.speedBps : 0), 0);
 
+  const showSpeedHero = activeCount > 0 && activeSpeedBps > 0;
+
   let headerText: string;
   if (activeCount > 0) {
-    const speedPart = activeSpeedBps > 0 ? ` · ${formatBytes(activeSpeedBps)}/s` : " · Starting…";
-    headerText = `Uploading ${activeCount} · ${Math.round(aggPct)}%${speedPart}`;
+    headerText = showSpeedHero
+      ? `Uploading ${activeCount} · ${Math.round(aggPct)}%`
+      : `Uploading ${activeCount} · ${Math.round(aggPct)}% · Starting…`;
   } else if (pausedCount > 0) {
     headerText = `${pausedCount} paused · ${Math.round(aggPct)}%`;
   } else if (errorCount > 0) {
@@ -347,11 +350,34 @@ export function UploadDock() {
         </div>
       </div>
 
-      {/* Compact GPU-composited progress hairline visible when collapsed during active transfers */}
-      {collapsed && (activeCount > 0 || pausedCount > 0) && (
+      {/* Live Doto speed hero readout & GPU-composited Signal progress hairline during active transfers */}
+      {showSpeedHero && (
+        <div className={cn("px-3 py-2 sm:px-3.5", !collapsed && "border-b border-border/60")}>
+          <div className="flex items-baseline justify-between gap-2">
+            <span
+              className="font-pixel text-lg font-semibold leading-none tracking-tight text-foreground tabular-nums sm:text-xl"
+              aria-live="off"
+            >
+              {formatSpeedDecimal(activeSpeedBps)}
+            </span>
+            <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+              {formatBytes(uploadedBatchBytes)} / {formatBytes(totalBatchBytes)}
+            </span>
+          </div>
+          <div className="mt-2 h-0.5 w-full overflow-hidden rounded-full bg-secondary/80" aria-hidden="true">
+            <div
+              className="h-full w-full origin-left bg-signal transition-transform duration-150 ease-out-quint"
+              style={{ transform: `scaleX(${Math.max(0.02, aggPct / 100)})` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Compact GPU-composited progress hairline visible when collapsed while starting or paused */}
+      {collapsed && !showSpeedHero && (activeCount > 0 || pausedCount > 0) && (
         <div className="h-0.5 w-full overflow-hidden bg-secondary/80" aria-hidden="true">
           <div
-            className="h-full w-full origin-left bg-signal transition-transform duration-150"
+            className="h-full w-full origin-left bg-signal transition-transform duration-150 ease-out-quint"
             style={{ transform: `scaleX(${Math.max(0.02, aggPct / 100)})` }}
           />
         </div>
