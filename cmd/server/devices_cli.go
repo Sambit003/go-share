@@ -122,12 +122,18 @@ func printDevicesUsage(w io.Writer) {
 }
 
 func resolveAdminFlagsPasswordStdin(f *meshAdminFlags, in io.Reader) error {
-	if !f.passwordStdin || f.password != "" || f.token != "" || strings.TrimSpace(f.email) == "" {
+	if !f.passwordStdin {
 		return nil
+	}
+	if strings.TrimSpace(f.token) == "" && strings.TrimSpace(f.email) == "" {
+		return errors.New("--email is required when using --password-stdin")
 	}
 	pw, err := cli.ReadPassword(in, nil, "")
 	if err != nil {
 		return fmt.Errorf("read password from stdin: %w", err)
+	}
+	if pw == "" {
+		return errors.New("password from stdin must not be empty")
 	}
 	f.password = pw
 	return nil
@@ -173,6 +179,12 @@ func runDevicesListIO(args []string, in io.Reader, out, errOut io.Writer) error 
 	}
 	if err := fs.Parse(reorderPositionalAfterFlags(args, fs)); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		if strings.EqualFold(fs.Arg(0), "rename") {
+			return errors.New("place subcommand before flags: go-share devices rename [flags]")
+		}
+		return fmt.Errorf("unexpected arguments for 'go-share devices list': %s", termui.Sanitize(strings.Join(fs.Args(), " ")))
 	}
 	if err := resolveAdminFlagsPasswordStdin(&f, in); err != nil {
 		return err
@@ -303,6 +315,9 @@ func runDevicesRenameIO(args []string, in io.Reader, out, errOut io.Writer, scop
 		}
 		if f.jsonOut {
 			return fmt.Errorf("--json requires positional arguments (usage: go-share %s <id-or-name> <new-name> --json)", cmdName)
+		}
+		if f.passwordStdin {
+			return fmt.Errorf("--password-stdin requires positional arguments (usage: go-share %s <id-or-name> <new-name> --email <email> --password-stdin)", cmdName)
 		}
 	} else {
 		if resetName && len(posArgs) > 1 {

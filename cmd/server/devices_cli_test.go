@@ -613,3 +613,99 @@ func TestDevicesRenameEmptyListAndHelp(t *testing.T) {
 		t.Fatalf("expected mesh rename in mesh help:\n%s", out.String())
 	}
 }
+
+func TestDevicesRenamePasswordStdinAndListPositionalGuards(t *testing.T) {
+	t.Setenv("GOSHARE_PASSWORD", "ambient-wrong-password")
+	t.Setenv("GOSHARE_TOKEN", "")
+	t.Setenv("GOSHARE_EMAIL", "")
+
+	var loginPassword string
+	var patchedName string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/login":
+			var body struct {
+				Email    string `json:"email"`
+				Password string `json:"password"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			loginPassword = body.Password
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"stdin-jwt","user":{"email":"admin@lan.local"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/devices":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"devices":[{"device_id":"dev-111111","device_name":"Pixel 9","platform":"android"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/mesh/peers":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"self":{"node_id":"self-1","name":"Home"},"peers":[]}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/devices/dev-111111":
+			var body struct {
+				DeviceName string `json:"device_name"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			patchedName = body.DeviceName
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"device_id":"dev-111111","device_name":"` + body.DeviceName + `","platform":"android"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	// H1: interactive mode rejects --password-stdin and NEVER echoes piped secret to stdout/stderr.
+	const secret = "SuperSecret123!"
+	for _, argv := range [][]string{
+		{"devices", "rename", "--url", ts.URL, "--token", "test-jwt", "--password-stdin"},
+		{"devices", "rename", "--url", ts.URL, "--email", "admin@lan.local", "--password-stdin"},
+		{"mesh", "rename", "--url", ts.URL, "--password-stdin"},
+	} {
+		var out, errOut bytes.Buffer
+		err := runCLI(argv, strings.NewReader(secret+"\n"), &out, &errOut)
+		if err == nil || !strings.Contains(err.Error(), "--password-stdin requires positional arguments") {
+			t.Fatalf("argv=%v: expected --password-stdin positional error, got err=%v", argv, err)
+		}
+		if strings.Contains(out.String(), secret) || strings.Contains(errOut.String(), secret) || strings.Contains(err.Error(), secret) {
+			t.Fatalf("argv=%v: leaked plaintext password in output!", argv)
+		}
+	}
+
+	// H1: direct mode requires --email when using --password-stdin without --token.
+	{
+		var out, errOut bytes.Buffer
+		err := runCLI([]string{"devices", "rename", "dev-111111", "Work Phone", "--url", ts.URL, "--password-stdin"}, strings.NewReader(secret+"\n"), &out, &errOut)
+		if err == nil || !strings.Contains(err.Error(), "--email is required") {
+			t.Fatalf("expected --email required error, got %v", err)
+		}
+	}
+
+	// H1: direct mode with --email --password-stdin overrides ambient GOSHARE_PASSWORD and renames cleanly.
+	{
+		var out, errOut bytes.Buffer
+		err := runCLI([]string{"devices", "rename", "dev-111111", "Work Phone", "--url", ts.URL, "--email", "admin@lan.local", "--password-stdin"}, strings.NewReader(secret+"\n"), &out, &errOut)
+		if err != nil {
+			t.Fatalf("direct rename with --password-stdin failed: %v", err)
+		}
+		if loginPassword != secret {
+			t.Fatalf("expected stdin password %q, got %q", secret, loginPassword)
+		}
+		if patchedName != "Work Phone" {
+			t.Fatalf("expected patched name 'Work Phone', got %q", patchedName)
+		}
+	}
+
+	// L1: flags-before-subcommand and unexpected trailing args on `devices list` fail clearly.
+	{
+		var out, errOut bytes.Buffer
+		err := runCLI([]string{"devices", "--url", ts.URL, "--token", "test-jwt", "rename"}, strings.NewReader(""), &out, &errOut)
+		if err == nil || !strings.Contains(err.Error(), "place subcommand before flags") {
+			t.Fatalf("expected subcommand placement hint, got %v", err)
+		}
+	}
+	{
+		var out, errOut bytes.Buffer
+		err := runCLI([]string{"devices", "list", "--url", ts.URL, "--token", "test-jwt", "unexpected"}, strings.NewReader(""), &out, &errOut)
+		if err == nil || !strings.Contains(err.Error(), "unexpected arguments") {
+			t.Fatalf("expected unexpected arguments error, got %v", err)
+		}
+	}
+}
