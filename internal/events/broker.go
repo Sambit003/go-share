@@ -36,6 +36,10 @@ const (
 	TypeLocalSendIncoming     = "localsend.incoming"
 	TypeLocalSendCompleted    = "localsend.completed"
 	TypeLocalSendPeersUpdated = "localsend.peers_updated"
+	TypeUpdateAvailable       = "update.available"
+	TypeUpdateProgress        = "update.progress"
+	TypeUpdateCompleted       = "update.completed"
+	TypeUpdateFailed          = "update.failed"
 )
 
 // Event represents a real-time notification pushed to connected SSE clients.

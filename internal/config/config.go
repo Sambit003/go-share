@@ -32,6 +32,16 @@ const (
 
 	DefaultFunnelMaxUploadBytes int64   = 1 << 30 // 1 GiB cap for public guest funnel uploads
 	DefaultFunnelRateLimitRPS   float64 = 5       // 5 req/sec default per-IP rate limit for guest funnel
+
+	DefaultAutoUpdateMode     = "off"
+	DefaultAutoUpdateInterval = 6 * time.Hour
+	MinAutoUpdateInterval     = 15 * time.Minute
+	DefaultAutoUpdateRepo     = "Sambit003/go-share"
+
+	AutoUpdateModeOff   = "off"
+	AutoUpdateModeCheck = "check"
+	AutoUpdateModeApply = "apply"
+	AutoUpdateModeMesh  = "mesh"
 )
 
 const (
@@ -149,6 +159,13 @@ type Config struct {
 	S3AccessKey    string
 	S3SecretKey    string
 	S3UsePathStyle bool
+
+	AutoUpdateMode               string
+	AutoUpdateInterval           time.Duration
+	AutoUpdateRepo               string
+	AutoUpdatePubKey             string
+	AutoUpdateAllowMesh          bool
+	AutoUpdateAllowUnpinnedRelay bool
 }
 
 // PostgresDSN returns a PostgreSQL connection URI / key-value DSN.
@@ -214,6 +231,10 @@ func Load(envFiles ...string) (Config, error) {
 		defaultAuditLogPath = filepath.Join(filepath.Dir(filepath.Clean(dbLocalDir)), "audit", "audit.jsonl")
 		defaultTSStateDir = filepath.Join(filepath.Dir(filepath.Clean(dbLocalDir)), "tsnet")
 	}
+	autoUpdatePubKey := getEnv("AUTO_UPDATE_PUBKEY", "")
+	if autoUpdatePubKey == "" {
+		autoUpdatePubKey = getEnv("GOSHARE_UPDATE_PUBKEY", "")
+	}
 
 	var err error
 	cfg := Config{
@@ -262,8 +283,11 @@ func Load(envFiles ...string) (Config, error) {
 		S3Endpoint:      getEnv("S3_ENDPOINT", ""),
 		S3Region:        getEnv("S3_REGION", "us-east-1"),
 		S3Bucket:        getEnv("S3_BUCKET", ""),
-		S3AccessKey:     getEnv("S3_ACCESS_KEY", ""),
-		S3SecretKey:     getEnv("S3_SECRET_KEY", ""),
+		S3AccessKey:      getEnv("S3_ACCESS_KEY", ""),
+		S3SecretKey:      getEnv("S3_SECRET_KEY", ""),
+		AutoUpdateMode:   strings.ToLower(getEnv("AUTO_UPDATE_MODE", DefaultAutoUpdateMode)),
+		AutoUpdateRepo:   getEnv("AUTO_UPDATE_REPO", DefaultAutoUpdateRepo),
+		AutoUpdatePubKey: autoUpdatePubKey,
 	}
 
 	origins := getEnv("CORS_ALLOWED_ORIGINS", "")
@@ -348,6 +372,18 @@ func Load(envFiles ...string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.LocalSendAutoAccept, err = getEnvBool("LOCALSEND_AUTO_ACCEPT", false); err != nil {
+		return Config{}, err
+	}
+	if cfg.AutoUpdateInterval, err = getEnvDuration("AUTO_UPDATE_INTERVAL", DefaultAutoUpdateInterval); err != nil {
+		return Config{}, err
+	}
+	if strings.TrimSpace(os.Getenv("AUTO_UPDATE_INTERVAL")) != "" && cfg.AutoUpdateInterval < MinAutoUpdateInterval {
+		return Config{}, fmt.Errorf("AUTO_UPDATE_INTERVAL must be at least %s (got %s)", MinAutoUpdateInterval, cfg.AutoUpdateInterval)
+	}
+	if cfg.AutoUpdateAllowMesh, err = getEnvBool("AUTO_UPDATE_ALLOW_MESH", true); err != nil {
+		return Config{}, err
+	}
+	if cfg.AutoUpdateAllowUnpinnedRelay, err = getEnvBool("AUTO_UPDATE_ALLOW_UNPINNED_RELAY", false); err != nil {
 		return Config{}, err
 	}
 	if cfg.TLSAllowCGNAT, err = getEnvBool("TLS_ALLOW_CGNAT", false); err != nil {
@@ -521,7 +557,41 @@ func (c Config) Validate() error {
 			return fmt.Errorf("LOCALSEND_TARGET_FOLDER: %w", err)
 		}
 	}
+	um := strings.ToLower(strings.TrimSpace(c.AutoUpdateMode))
+	if um != "" && um != AutoUpdateModeOff && um != AutoUpdateModeCheck && um != AutoUpdateModeApply && um != AutoUpdateModeMesh {
+		return fmt.Errorf("unsupported AUTO_UPDATE_MODE %q (expected off, check, apply, or mesh)", c.AutoUpdateMode)
+	}
+	if c.AutoUpdateInterval != 0 && c.AutoUpdateInterval < MinAutoUpdateInterval {
+		return fmt.Errorf("AUTO_UPDATE_INTERVAL must be at least %s (got %s)", MinAutoUpdateInterval, c.AutoUpdateInterval)
+	}
+	if strings.TrimSpace(c.AutoUpdateRepo) != "" && !isValidAutoUpdateRepo(c.AutoUpdateRepo) {
+		return fmt.Errorf("AUTO_UPDATE_REPO %q must be in strict owner/repo format", c.AutoUpdateRepo)
+	}
 	return nil
+}
+
+func isValidAutoUpdateRepo(raw string) bool {
+	s := strings.TrimSpace(raw)
+	parts := strings.Split(s, "/")
+	if len(parts) != 2 {
+		return false
+	}
+	for _, seg := range parts {
+		if len(seg) == 0 || len(seg) > 100 || seg == "." || seg == ".." || strings.Contains(seg, "..") {
+			return false
+		}
+		for i := 0; i < len(seg); i++ {
+			ch := seg[i]
+			isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+			if i == 0 && !isAlphaNum {
+				return false
+			}
+			if !isAlphaNum && ch != '-' && ch != '_' && ch != '.' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // EffectiveOverlayEnabled reports whether --wan=overlay, --wan=tsnet, or deprecated TLS_ALLOW_CGNAT=true is active.
