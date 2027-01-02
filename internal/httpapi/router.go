@@ -439,6 +439,14 @@ func NewHandler(deps Dependencies) http.Handler {
 	}
 	limiter := NewRateLimiter(deps.RateLimitRPS, deps.RateLimitBurst)
 	limitMW := limiter.Middleware(deps.TrustedProxies)
+	var uploadChunkRPS float64
+	var uploadChunkBurst int
+	if deps.RateLimitRPS > 0 && deps.RateLimitBurst > 0 {
+		uploadChunkRPS = max(200.0, deps.RateLimitRPS*10)
+		uploadChunkBurst = max(400, deps.RateLimitBurst*10)
+	}
+	uploadChunkLimiter := NewRateLimiter(uploadChunkRPS, uploadChunkBurst)
+	uploadChunkLimitMW := uploadChunkLimiter.Middleware(deps.TrustedProxies)
 	dropLimiter := NewRateLimiter(deps.DropRateLimitRPS, deps.DropRateLimitBurst)
 	dropLimitMW := dropLimiter.Middleware(deps.TrustedProxies)
 	sharePwRPS := deps.DropRateLimitRPS
@@ -654,9 +662,9 @@ func NewHandler(deps Dependencies) http.Handler {
 
 	// Resumable chunked uploads (authenticated)
 	rt.handle(http.MethodPost, "/api/v1/uploads", limitMW(requireAuth(http.HandlerFunc(uploadH.create))))
-	rt.handle(http.MethodHead, "/api/v1/uploads/{id}", limitMW(requireAuth(http.HandlerFunc(uploadH.status))))
+	rt.handle(http.MethodHead, "/api/v1/uploads/{id}", uploadChunkLimitMW(requireAuth(http.HandlerFunc(uploadH.status))))
 	rt.handle(http.MethodGet, "/api/v1/uploads/{id}", limitMW(requireAuth(http.HandlerFunc(uploadH.status))))
-	rt.handle(http.MethodPatch, "/api/v1/uploads/{id}", limitMW(requireAuth(http.HandlerFunc(uploadH.appendChunk))))
+	rt.handle(http.MethodPatch, "/api/v1/uploads/{id}", uploadChunkLimitMW(requireAuth(http.HandlerFunc(uploadH.appendChunk))))
 	rt.handle(http.MethodPost, "/api/v1/uploads/{id}/complete", limitMW(requireAuth(http.HandlerFunc(uploadH.complete))))
 	rt.handle(http.MethodDelete, "/api/v1/uploads/{id}", limitMW(requireAuth(http.HandlerFunc(uploadH.abort))))
 

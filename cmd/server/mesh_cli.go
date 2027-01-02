@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -66,7 +67,7 @@ func runSend(args []string, out, errOut io.Writer) error {
 	flags.StringVar(&opts.folderPrefix, "folder", "", "Optional remote destination folder prefix")
 	flags.StringVar(&opts.encryptionMode, "encryption", "managed", "Encryption mode (managed or none)")
 	flags.DurationVar(&opts.discoverTimeout, "discover-timeout", 2*time.Second, "mDNS browse timeout when --to is a node name")
-	flags.Int64Var(&opts.chunkSize, "chunk-size", defaultUploadChunkSize, "Resumable upload chunk size in bytes")
+	flags.Int64Var(&opts.chunkSize, "chunk-size", 0, "Resumable upload chunk size in bytes (0 = adaptive 4-32 MiB)")
 
 	if err := flags.Parse(reorderPositionalAfterFlags(args, flags)); err != nil {
 		return err
@@ -128,7 +129,7 @@ func runWatch(args []string, out, errOut io.Writer) error {
 	flags.StringVar(&opts.folderPrefix, "folder", "", "Optional remote destination folder prefix")
 	flags.StringVar(&opts.encryptionMode, "encryption", "managed", "Encryption mode (managed or none)")
 	flags.DurationVar(&opts.discoverTimeout, "discover-timeout", 2*time.Second, "mDNS browse timeout when --to is a node name")
-	flags.Int64Var(&opts.chunkSize, "chunk-size", defaultUploadChunkSize, "Resumable upload chunk size in bytes")
+	flags.Int64Var(&opts.chunkSize, "chunk-size", 0, "Resumable upload chunk size in bytes (0 = adaptive 4-32 MiB)")
 	flags.DurationVar(&interval, "interval", 2*time.Second, "Directory polling interval")
 	flags.BoolVar(&once, "once", false, "Run a single watch sync pass and exit")
 
@@ -415,11 +416,7 @@ func uploadFileResumableWithUI(ctx context.Context, client *http.Client, baseURL
 		return nil, fmt.Errorf("decode upload session: %w", err)
 	}
 
-	chunkSize := opts.chunkSize
-	if chunkSize <= 0 {
-		chunkSize = defaultUploadChunkSize
-	}
-	buf := make([]byte, chunkSize)
+	chunkSize := adaptiveUploadChunkSize(totalSize, opts.chunkSize)
 	hasher384 := sha512.New384()
 	var offset int64
 	started := time.Now()
@@ -430,42 +427,84 @@ func uploadFileResumableWithUI(ctx context.Context, client *http.Client, baseURL
 		pb.Update(0)
 	}
 
-	for offset < totalSize {
-		n, readErr := f.Read(buf)
-		if n > 0 {
-			chunk := buf[:n]
-			_, _ = hasher384.Write(chunk)
+	// Overlap client-side SHA-384 hashing on a dedicated worker goroutine while chunks
+	// stream over the network using a 2-slot buffer pipeline (zero serial pre-hash stall).
+	type cliHashTask struct {
+		data []byte
+		done chan struct{}
+	}
+	hashCh := make(chan cliHashTask, 2)
+	var hashWG sync.WaitGroup
+	hashWG.Add(1)
+	go func() {
+		defer hashWG.Done()
+		for task := range hashCh {
+			_, _ = hasher384.Write(task.data)
+			task.done <- struct{}{}
+		}
+	}()
+	hashStopped := false
+	stopHasher := func() {
+		if hashStopped {
+			return
+		}
+		hashStopped = true
+		close(hashCh)
+		hashWG.Wait()
+	}
+	defer stopHasher()
 
-			patchURL := strings.TrimRight(baseURL, "/") + "/api/v1/uploads/" + sess.ID
-			patchReq, err := http.NewRequestWithContext(ctx, http.MethodPatch, patchURL, bytes.NewReader(chunk))
-			if err != nil {
-				pb.Abort()
-				return nil, err
-			}
-			patchReq.Header.Set("Authorization", "Bearer "+token)
-			patchReq.Header.Set("Content-Type", "application/offset+octet-stream")
-			patchReq.Header.Set("Upload-Offset", strconv.FormatInt(offset, 10))
-			patchReq.Header.Set("Expect", "100-continue")
-			patchResp, err := client.Do(patchReq)
-			if err != nil {
-				pb.Abort()
-				return nil, fmt.Errorf("upload chunk at offset %d: %w", offset, err)
-			}
-			_, _ = io.Copy(io.Discard, patchResp.Body)
-			_ = patchResp.Body.Close()
-			if patchResp.StatusCode != http.StatusOK {
-				pb.Abort()
-				return nil, fmt.Errorf("patch upload chunk failed (HTTP %d)", patchResp.StatusCode)
-			}
-			offset += int64(n)
-			pb.Update(offset)
+	if totalSize > 0 {
+		bufSize := chunkSize
+		if totalSize < bufSize {
+			bufSize = totalSize
 		}
-		if errors.Is(readErr, io.EOF) {
-			break
-		}
-		if readErr != nil {
-			pb.Abort()
-			return nil, fmt.Errorf("read local file %q: %w", localPath, readErr)
+		bufs := [2][]byte{make([]byte, bufSize), make([]byte, bufSize)}
+		bufDone := [2]chan struct{}{make(chan struct{}, 1), make(chan struct{}, 1)}
+		bufDone[0] <- struct{}{}
+		bufDone[1] <- struct{}{}
+		slot := 0
+		patchURL := strings.TrimRight(baseURL, "/") + "/api/v1/uploads/" + sess.ID
+
+		for offset < totalSize {
+			<-bufDone[slot]
+			n, readErr := io.ReadFull(f, bufs[slot])
+			if n > 0 {
+				chunk := bufs[slot][:n]
+				hashCh <- cliHashTask{data: chunk, done: bufDone[slot]}
+
+				patchReq, err := http.NewRequestWithContext(ctx, http.MethodPatch, patchURL, bytes.NewReader(chunk))
+				if err != nil {
+					pb.Abort()
+					return nil, err
+				}
+				patchReq.Header.Set("Authorization", "Bearer "+token)
+				patchReq.Header.Set("Content-Type", "application/offset+octet-stream")
+				patchReq.Header.Set("Upload-Offset", strconv.FormatInt(offset, 10))
+				patchResp, err := client.Do(patchReq)
+				if err != nil {
+					pb.Abort()
+					return nil, fmt.Errorf("upload chunk at offset %d: %w", offset, err)
+				}
+				_, _ = io.Copy(io.Discard, patchResp.Body)
+				_ = patchResp.Body.Close()
+				if patchResp.StatusCode != http.StatusOK {
+					pb.Abort()
+					return nil, fmt.Errorf("patch upload chunk failed (HTTP %d)", patchResp.StatusCode)
+				}
+				offset += int64(n)
+				pb.Update(offset)
+				slot ^= 1
+			} else {
+				bufDone[slot] <- struct{}{}
+			}
+			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+				break
+			}
+			if readErr != nil {
+				pb.Abort()
+				return nil, fmt.Errorf("read local file %q: %w", localPath, readErr)
+			}
 		}
 	}
 
@@ -493,6 +532,7 @@ func uploadFileResumableWithUI(ctx context.Context, client *http.Client, baseURL
 		return nil, fmt.Errorf("decode completed file: %w", err)
 	}
 
+	stopHasher()
 	localSHA384 := hex.EncodeToString(hasher384.Sum(nil))
 	if uploaded.SHA384 != "" && !strings.EqualFold(uploaded.SHA384, localSHA384) {
 		pb.Abort()
@@ -713,7 +753,7 @@ func newLANHTTPClientForServer(timeout time.Duration, serverURL string) *http.Cl
 func newUploadHTTPClientForServer(timeout time.Duration, serverURL, explicitCAPath string) *http.Client {
 	client := httpClientForMeshWithStoreForServer(timeout, loadCLIPeerDirectoryStore(), serverURL, explicitCAPath)
 	if tr, ok := client.Transport.(*http.Transport); ok {
-		tr.ExpectContinueTimeout = 2 * time.Second
+		tuneUploadTransport(tr)
 	}
 	client.Transport = &rateLimitRetry{base: client.Transport}
 	return client

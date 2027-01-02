@@ -3,7 +3,12 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -232,6 +237,180 @@ func TestFinding06_UploadSessionRejectsSymlinkDirPartMetaAndHardlinks(t *testing
 	for _, e := range entries {
 		if strings.Contains(e.Name(), ".tmp") {
 			t.Fatalf("unexpected leftover temp file %s", e.Name())
+		}
+	}
+}
+
+type failingTailReader struct {
+	data []byte
+	pos  int
+	err  error
+}
+
+func (r *failingTailReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.data) {
+		return 0, r.err
+	}
+	n := copy(p, r.data[r.pos:])
+	r.pos += n
+	return n, nil
+}
+
+func TestUploadSessionLiveSinglePassManagedAndNone(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	storageDir := t.TempDir()
+	localStore, err := storage.NewLocalStorage(storageDir)
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	env, err := crypto.NewEnvelopeCipher(bytes.Repeat([]byte{0x5A}, 32), 1000)
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher: %v", err)
+	}
+	fileSvc := NewFileService(mem.Files(), mem.Shares(), localStore, env)
+
+	stageDir := filepath.Join(t.TempDir(), "live-staging")
+	mgr, err := NewUploadSessionManager(stageDir, fileSvc, 32<<20, time.Hour)
+	if err != nil {
+		t.Fatalf("NewUploadSessionManager: %v", err)
+	}
+	t.Cleanup(func() {
+		if mgr.root != nil {
+			_ = mgr.root.Close()
+		}
+	})
+
+	ownerID := "33333333-3333-4333-8333-333333333333"
+	payload := make([]byte, (2<<20)+(384<<10)+19) // ~2.375 MiB (> 1 MiB threshold)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	sum256 := sha256.Sum256(payload)
+	want256 := hex.EncodeToString(sum256[:])
+	sum384 := sha512.Sum384(payload)
+	want384 := hex.EncodeToString(sum384[:])
+
+	for _, mode := range []domain.EncryptionMode{domain.EncryptionManaged, domain.EncryptionNone} {
+		t.Run(string(mode), func(t *testing.T) {
+			sess, err := mgr.Create(ctx, ownerID, CreateUploadRequest{
+				FileName:       "big-" + string(mode) + ".bin",
+				ContentType:    "application/octet-stream",
+				EncryptionMode: mode,
+				TotalSize:      int64(len(payload)),
+			})
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+
+			// Chunk 1: 1 MiB
+			cut1 := 1 << 20
+			st, err := mgr.AppendChunk(ctx, ownerID, sess.ID, 0, bytes.NewReader(payload[:cut1]))
+			if err != nil || st.Offset != int64(cut1) {
+				t.Fatalf("AppendChunk 1: st=%+v err=%v", st, err)
+			}
+
+			// Chunk 2: simulate mid-chunk disconnect after 512 KiB -> resume via Status()
+			cut2 := cut1 + (512 << 10)
+			if _, err := mgr.AppendChunk(ctx, ownerID, sess.ID, int64(cut1), &failingTailReader{
+				data: payload[cut1:cut2],
+				err:  errors.New("simulated network drop"),
+			}); err == nil {
+				t.Fatal("expected error from simulated network drop")
+			}
+			st, err = mgr.Status(ctx, ownerID, sess.ID)
+			if err != nil || st.Offset != int64(cut2) {
+				t.Fatalf("expected resumed offset %d after mid-chunk drop, got st=%+v err=%v", cut2, st, err)
+			}
+
+			// Chunk 3: remainder to EOF
+			st, err = mgr.AppendChunk(ctx, ownerID, sess.ID, int64(cut2), bytes.NewReader(payload[cut2:]))
+			if err != nil || st.Offset != int64(len(payload)) {
+				t.Fatalf("AppendChunk 3: st=%+v err=%v", st, err)
+			}
+
+			uploaded, err := mgr.Complete(ctx, ownerID, sess.ID, "")
+			if err != nil {
+				t.Fatalf("Complete: %v", err)
+			}
+			if uploaded.Size != int64(len(payload)) || uploaded.SHA256 != want256 || uploaded.SHA384 != want384 {
+				t.Fatalf("metadata mismatch: size=%d sha256=%s sha384=%s", uploaded.Size, uploaded.SHA256, uploaded.SHA384)
+			}
+
+			if mode == domain.EncryptionManaged {
+				rawBlob, err := os.ReadFile(filepath.Join(storageDir, ownerID, uploaded.ID))
+				if err != nil {
+					t.Fatalf("read stored blob: %v", err)
+				}
+				if !bytes.HasPrefix(rawBlob, []byte{'G', 'S', 'H', 'R', 0x02}) {
+					t.Fatal("expected GSHR v2 header on live-streamed managed blob")
+				}
+			}
+
+			// Verify both DownloadSequential (NewDecryptReader) and Download (NewDecryptReadSeeker + Range seek)
+			dlSeq, err := fileSvc.DownloadSequential(ctx, ownerID, uploaded.ID, "")
+			if err != nil {
+				t.Fatalf("DownloadSequential: %v", err)
+			}
+			gotSeq, err := io.ReadAll(dlSeq.Reader)
+			_ = dlSeq.Reader.Close()
+			if err != nil || !bytes.Equal(gotSeq, payload) {
+				t.Fatalf("DownloadSequential mismatch: err=%v len=%d", err, len(gotSeq))
+			}
+
+			dlSeek, err := fileSvc.Download(ctx, ownerID, uploaded.ID, "")
+			if err != nil {
+				t.Fatalf("Download: %v", err)
+			}
+			rs := dlSeek.Reader.(io.ReadSeeker)
+			const seekOff = (1 << 20) + 12345
+			if _, err := rs.Seek(seekOff, io.SeekStart); err != nil {
+				t.Fatalf("Seek: %v", err)
+			}
+			gotTail, err := io.ReadAll(dlSeek.Reader)
+			_ = dlSeek.Reader.Close()
+			if err != nil || !bytes.Equal(gotTail, payload[seekOff:]) {
+				t.Fatalf("Download seek mismatch: err=%v len=%d", err, len(gotTail))
+			}
+		})
+	}
+
+	// Verify overflow (> TotalSize) returns ErrTooLarge and Abort/SweepExpired clean up temp files.
+	overSess, err := mgr.Create(ctx, ownerID, CreateUploadRequest{
+		FileName:       "overflow.bin",
+		EncryptionMode: domain.EncryptionManaged,
+		TotalSize:      crypto.HighThroughputChunkSize,
+	})
+	if err != nil {
+		t.Fatalf("Create overflow: %v", err)
+	}
+	if _, err := mgr.AppendChunk(ctx, ownerID, overSess.ID, 0, bytes.NewReader(make([]byte, crypto.HighThroughputChunkSize+16))); !errors.Is(err, domain.ErrTooLarge) {
+		t.Fatalf("expected ErrTooLarge on live-stream overflow, got %v", err)
+	}
+	if err := mgr.Abort(ctx, ownerID, overSess.ID); err != nil {
+		t.Fatalf("Abort after overflow: %v", err)
+	}
+
+	abortSess, err := mgr.Create(ctx, ownerID, CreateUploadRequest{
+		FileName:       "abort.bin",
+		EncryptionMode: domain.EncryptionManaged,
+		TotalSize:      2 << 20,
+	})
+	if err != nil {
+		t.Fatalf("Create abort: %v", err)
+	}
+	if _, err := mgr.AppendChunk(ctx, ownerID, abortSess.ID, 0, bytes.NewReader(make([]byte, 512<<10))); err != nil {
+		t.Fatalf("AppendChunk abort: %v", err)
+	}
+	if err := mgr.Abort(ctx, ownerID, abortSess.ID); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+
+	// Verify zero leftover .upload-*.tmp files under storageDir/<ownerID>
+	ownerEntries, _ := os.ReadDir(filepath.Join(storageDir, ownerID))
+	for _, e := range ownerEntries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("leftover temp object file %s after live-stream abort/complete", e.Name())
 		}
 	}
 }

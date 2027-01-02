@@ -2,9 +2,13 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,7 +18,9 @@ import (
 	"sync"
 	"time"
 
+	"go-share/internal/crypto"
 	"go-share/internal/domain"
+	"go-share/internal/storage"
 )
 
 const (
@@ -75,7 +81,276 @@ type UploadSessionService interface {
 	SweepExpired(ctx context.Context) (int, error)
 }
 
-// UploadSessionManager implements UploadSessionService backed by durable disk staging files.
+type liveUploadStream struct {
+	fileID     string
+	storageKey string
+	mode       domain.EncryptionMode
+	wrappedDEK []byte
+	tw         *storage.TempObjectWriter
+	encW       *crypto.EncryptWriter
+	h256       hash.Hash
+	h384       hash.Hash
+	written    int64
+}
+
+func (ls *liveUploadStream) abort() {
+	if ls == nil {
+		return
+	}
+	if ls.encW != nil {
+		_ = ls.encW.Close()
+		ls.encW = nil
+	}
+	if ls.tw != nil {
+		_ = ls.tw.Abort()
+		ls.tw = nil
+	}
+}
+
+// appendStreamChunk streams up to maxBytes from r into the live upload stream,
+// overlapping SHA-256, SHA-384, and AEAD encryption + disk writes across a 3-slot
+// 1 MiB pooled ring buffer. Returns bytes written, whether r had excess bytes beyond
+// maxBytes, any read error from r, and any fatal write error to storage/cipher.
+func (ls *liveUploadStream) appendStreamChunk(ctx context.Context, r io.Reader, maxBytes int64) (written int64, overflowed bool, readErr error, writeErr error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err, nil
+	}
+
+	var dst io.Writer = ls.tw
+	if ls.encW != nil {
+		dst = ls.encW
+	}
+
+	lim := io.LimitReader(r, maxBytes)
+
+	slot0Ptr := fileCopyBufPool.Get().(*[]byte)
+	slot0Buf := *slot0Ptr
+	n0, rerr0 := io.ReadFull(lim, slot0Buf)
+	var done0 bool
+	switch {
+	case rerr0 == nil:
+		done0 = false
+	case errors.Is(rerr0, io.EOF) || errors.Is(rerr0, io.ErrUnexpectedEOF):
+		done0 = true
+	default:
+		defer fileCopyBufPool.Put(slot0Ptr)
+		if n0 > 0 {
+			data := slot0Buf[:n0]
+			_, _ = ls.h256.Write(data)
+			_, _ = ls.h384.Write(data)
+			wn, werr := dst.Write(data)
+			if werr != nil {
+				return int64(wn), false, nil, werr
+			}
+			if wn != n0 {
+				return int64(wn), false, nil, io.ErrShortWrite
+			}
+			ls.written += int64(n0)
+			return int64(n0), false, rerr0, nil
+		}
+		return 0, false, rerr0, nil
+	}
+
+	if done0 {
+		defer fileCopyBufPool.Put(slot0Ptr)
+		if n0 > 0 {
+			data := slot0Buf[:n0]
+			if n0 > 64<<10 {
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					_, _ = ls.h256.Write(data)
+				}()
+				go func() {
+					defer wg.Done()
+					_, _ = ls.h384.Write(data)
+				}()
+				wn, werr := dst.Write(data)
+				wg.Wait()
+				if werr != nil {
+					return int64(wn), false, nil, werr
+				}
+				if wn != n0 {
+					return int64(wn), false, nil, io.ErrShortWrite
+				}
+			} else {
+				_, _ = ls.h256.Write(data)
+				_, _ = ls.h384.Write(data)
+				wn, werr := dst.Write(data)
+				if werr != nil {
+					return int64(wn), false, nil, werr
+				}
+				if wn != n0 {
+					return int64(wn), false, nil, io.ErrShortWrite
+				}
+			}
+			written = int64(n0)
+			ls.written += written
+		}
+		if written == maxBytes {
+			var probe [1]byte
+			pn, perr := r.Read(probe[:])
+			if pn > 0 {
+				return written, true, nil, nil
+			}
+			if perr != nil && !errors.Is(perr, io.EOF) {
+				return written, false, perr, nil
+			}
+		}
+		return written, false, nil, nil
+	}
+
+	// Multi-chunk PATCH: 3-slot 1 MiB ring buffer with chunk-scoped hash worker goroutines
+	// (zero idle goroutines retained between PATCH requests).
+	const numSlots = 3
+	type slot struct {
+		ptr     *[]byte
+		buf     []byte
+		done256 chan struct{}
+		done384 chan struct{}
+	}
+	var slots [numSlots]slot
+	slots[0] = slot{
+		ptr:     slot0Ptr,
+		buf:     slot0Buf,
+		done256: make(chan struct{}, 1),
+		done384: make(chan struct{}, 1),
+	}
+	for i := 1; i < numSlots; i++ {
+		p := fileCopyBufPool.Get().(*[]byte)
+		slots[i] = slot{
+			ptr:     p,
+			buf:     *p,
+			done256: make(chan struct{}, 1),
+			done384: make(chan struct{}, 1),
+		}
+		slots[i].done256 <- struct{}{}
+		slots[i].done384 <- struct{}{}
+	}
+
+	h256Ch := make(chan plainHashTask, numSlots)
+	h384Ch := make(chan plainHashTask, numSlots)
+	var workersWG sync.WaitGroup
+	workersWG.Add(2)
+	go func() {
+		defer workersWG.Done()
+		for task := range h256Ch {
+			_, _ = ls.h256.Write(task.data)
+			task.done <- struct{}{}
+		}
+	}()
+	go func() {
+		defer workersWG.Done()
+		for task := range h384Ch {
+			_, _ = ls.h384.Write(task.data)
+			task.done <- struct{}{}
+		}
+	}()
+
+	stopAndRelease := func() {
+		close(h256Ch)
+		close(h384Ch)
+		workersWG.Wait()
+		for i := range slots {
+			if slots[i].ptr != nil {
+				fileCopyBufPool.Put(slots[i].ptr)
+				slots[i].ptr = nil
+				slots[i].buf = nil
+			}
+		}
+	}
+
+	// Process slot 0 concurrently.
+	h256Ch <- plainHashTask{data: slots[0].buf[:n0], done: slots[0].done256}
+	h384Ch <- plainHashTask{data: slots[0].buf[:n0], done: slots[0].done384}
+	if wn, werr := dst.Write(slots[0].buf[:n0]); werr != nil {
+		stopAndRelease()
+		return int64(wn), false, nil, werr
+	} else if wn != n0 {
+		stopAndRelease()
+		return int64(wn), false, nil, io.ErrShortWrite
+	}
+	written = int64(n0)
+	ls.written += int64(n0)
+
+	for idx := 1; ; idx++ {
+		if err := ctx.Err(); err != nil {
+			stopAndRelease()
+			return written, false, err, nil
+		}
+		s := &slots[idx%numSlots]
+		<-s.done256
+		<-s.done384
+
+		n, rerr := io.ReadFull(lim, s.buf)
+		var isFinal bool
+		switch {
+		case rerr == nil:
+			isFinal = false
+		case errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF):
+			isFinal = true
+		default:
+			if n > 0 {
+				h256Ch <- plainHashTask{data: s.buf[:n], done: s.done256}
+				h384Ch <- plainHashTask{data: s.buf[:n], done: s.done384}
+				wn, werr := dst.Write(s.buf[:n])
+				if werr != nil {
+					stopAndRelease()
+					return written, false, nil, werr
+				}
+				if wn != n {
+					stopAndRelease()
+					return written, false, nil, io.ErrShortWrite
+				}
+				written += int64(n)
+				ls.written += int64(n)
+			} else {
+				s.done256 <- struct{}{}
+				s.done384 <- struct{}{}
+			}
+			stopAndRelease()
+			return written, false, rerr, nil
+		}
+
+		if n > 0 {
+			h256Ch <- plainHashTask{data: s.buf[:n], done: s.done256}
+			h384Ch <- plainHashTask{data: s.buf[:n], done: s.done384}
+			wn, werr := dst.Write(s.buf[:n])
+			if werr != nil {
+				stopAndRelease()
+				return written, false, nil, werr
+			}
+			if wn != n {
+				stopAndRelease()
+				return written, false, nil, io.ErrShortWrite
+			}
+			written += int64(n)
+			ls.written += int64(n)
+		} else {
+			s.done256 <- struct{}{}
+			s.done384 <- struct{}{}
+		}
+
+		if isFinal {
+			stopAndRelease()
+			if written == maxBytes {
+				var probe [1]byte
+				pn, perr := r.Read(probe[:])
+				if pn > 0 {
+					return written, true, nil, nil
+				}
+				if perr != nil && !errors.Is(perr, io.EOF) {
+					return written, false, perr, nil
+				}
+			}
+			return written, false, nil, nil
+		}
+	}
+}
+
+// UploadSessionManager implements UploadSessionService backed by durable disk staging files
+// and single-pass direct streaming for high-throughput managed/unencrypted local uploads.
 type UploadSessionManager struct {
 	mu             sync.Mutex
 	stagingDir     string
@@ -85,6 +360,7 @@ type UploadSessionManager struct {
 	ttl            time.Duration
 	now            func() time.Time
 	sessions       map[string]*UploadSession
+	liveStreams    map[string]*liveUploadStream
 	inFlight       map[string]bool
 }
 
@@ -126,6 +402,7 @@ func NewUploadSessionManager(stagingDir string, fileSvc *FileService, maxUploadB
 		ttl:            ttl,
 		now:            time.Now,
 		sessions:       make(map[string]*UploadSession),
+		liveStreams:    make(map[string]*liveUploadStream),
 		inFlight:       make(map[string]bool),
 	}
 	m.recoverFromDisk()
@@ -407,6 +684,86 @@ func (m *UploadSessionManager) saveMetaLocked(sess *UploadSession) error {
 	return nil
 }
 
+func (m *UploadSessionManager) canLiveStream(sess *UploadSession) bool {
+	if sess == nil || sess.TotalSize < crypto.HighThroughputChunkSize {
+		return false
+	}
+	if sess.EncryptionMode != domain.EncryptionManaged && sess.EncryptionMode != domain.EncryptionNone {
+		return false
+	}
+	if m.fileSvc == nil {
+		return false
+	}
+	if sess.EncryptionMode == domain.EncryptionManaged && (m.fileSvc.envelope == nil || !m.fileSvc.envelope.HasMasterKey()) {
+		return false
+	}
+	_, ok := m.fileSvc.storage.(*storage.LocalStorage)
+	return ok
+}
+
+func (m *UploadSessionManager) initLiveStream(ctx context.Context, sess *UploadSession) (*liveUploadStream, error) {
+	localStore, ok := m.fileSvc.storage.(*storage.LocalStorage)
+	if !ok {
+		return nil, errors.New("local storage unavailable for live upload stream")
+	}
+	fileID, err := domain.NewUUID()
+	if err != nil {
+		return nil, err
+	}
+	storageKey := sess.OwnerID + "/" + fileID
+
+	var wrappedDEK []byte
+	var dek []byte
+	if sess.EncryptionMode == domain.EncryptionManaged {
+		dek, err = crypto.GenerateDEK()
+		if err != nil {
+			return nil, fmt.Errorf("generate file key: %w", err)
+		}
+		defer zeroBytes(dek)
+		wrappedDEK, err = m.fileSvc.envelope.WrapManaged(dek, []byte(fileID))
+		if err != nil {
+			return nil, fmt.Errorf("wrap file key: %w", err)
+		}
+	}
+
+	tw, err := localStore.OpenTempWriter(ctx, storageKey)
+	if err != nil {
+		return nil, fmt.Errorf("open live upload temp writer: %w", err)
+	}
+
+	var encW *crypto.EncryptWriter
+	if sess.EncryptionMode == domain.EncryptionManaged {
+		encW, err = crypto.NewEncryptWriter(tw, dek, crypto.StreamOptions{
+			Suite:     m.fileSvc.streamSuite,
+			ChunkSize: crypto.HighThroughputChunkSize,
+		})
+		if err != nil {
+			_ = tw.Abort()
+			return nil, fmt.Errorf("initialize live encrypt writer: %w", err)
+		}
+	}
+
+	return &liveUploadStream{
+		fileID:     fileID,
+		storageKey: storageKey,
+		mode:       sess.EncryptionMode,
+		wrappedDEK: wrappedDEK,
+		tw:         tw,
+		encW:       encW,
+		h256:       sha256.New(),
+		h384:       sha512.New384(),
+	}, nil
+}
+
+func (m *UploadSessionManager) cleanupSessionLocked(sessionID string) {
+	if ls, ok := m.liveStreams[sessionID]; ok {
+		ls.abort()
+		delete(m.liveStreams, sessionID)
+	}
+	delete(m.sessions, sessionID)
+	m.removeFiles(sessionID)
+}
+
 func (m *UploadSessionManager) removeFiles(sessionID string) {
 	if m.root != nil {
 		_ = m.root.Remove(m.partName(sessionID))
@@ -505,11 +862,13 @@ func (m *UploadSessionManager) Create(ctx context.Context, ownerID string, req C
 		CreatedAt:      now,
 	}
 
-	f, err := m.root.OpenFile(m.partName(id), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("create upload staging file: %w", err)
+	if !m.canLiveStream(sess) {
+		f, err := m.root.OpenFile(m.partName(id), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("create upload staging file: %w", err)
+		}
+		_ = f.Close()
 	}
-	_ = f.Close()
 
 	if err := m.saveMetaLocked(sess); err != nil {
 		m.removeFiles(id)
@@ -564,8 +923,85 @@ func (m *UploadSessionManager) AppendChunk(ctx context.Context, ownerID, session
 	startOffset := sess.Offset
 	remaining := sess.TotalSize - startOffset
 	partName := m.partName(sessionID)
+	ls := m.liveStreams[sessionID]
+	startLive := ls == nil && startOffset == 0 && m.canLiveStream(sess)
+	sessSnap := cloneSession(sess)
 	m.inFlight[sessionID] = true
 	m.mu.Unlock()
+
+	if startLive {
+		var initErr error
+		ls, initErr = m.initLiveStream(ctx, sessSnap)
+		if initErr != nil {
+			m.mu.Lock()
+			delete(m.inFlight, sessionID)
+			m.mu.Unlock()
+			return nil, initErr
+		}
+		m.mu.Lock()
+		if _, ok := m.sessions[sessionID]; !ok {
+			delete(m.inFlight, sessionID)
+			m.mu.Unlock()
+			ls.abort()
+			return nil, domain.ErrNotFound
+		}
+		m.liveStreams[sessionID] = ls
+		m.mu.Unlock()
+	}
+
+	if ls != nil {
+		var (
+			written    int64
+			overflowed bool
+			readErr    error
+			writeErr   error
+		)
+		func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					m.mu.Lock()
+					if curLS, ok := m.liveStreams[sessionID]; ok {
+						curLS.abort()
+						delete(m.liveStreams, sessionID)
+					}
+					delete(m.inFlight, sessionID)
+					m.mu.Unlock()
+					panic(rec)
+				}
+			}()
+			written, overflowed, readErr, writeErr = ls.appendStreamChunk(ctx, r, remaining)
+		}()
+
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		delete(m.inFlight, sessionID)
+
+		cur, ok := m.sessions[sessionID]
+		if !ok {
+			ls.abort()
+			delete(m.liveStreams, sessionID)
+			return nil, domain.ErrNotFound
+		}
+		if overflowed {
+			ls.abort()
+			delete(m.liveStreams, sessionID)
+			cur.Offset = 0
+			return nil, domain.ErrTooLarge
+		}
+		if writeErr != nil {
+			ls.abort()
+			delete(m.liveStreams, sessionID)
+			cur.Offset = 0
+			return nil, fmt.Errorf("write upload chunk: %w", writeErr)
+		}
+		if readErr != nil {
+			// Keep all contiguous bytes already fed into the live stream so client can resume via HEAD.
+			cur.Offset = startOffset + written
+			return nil, fmt.Errorf("write upload chunk: %w", readErr)
+		}
+		cur.Offset = startOffset + written
+		return cloneSession(cur), nil
+	}
 
 	var (
 		written     int64
@@ -597,7 +1033,9 @@ func (m *UploadSessionManager) AppendChunk(ctx context.Context, ownerID, session
 
 		// Read at most remaining+1 bytes to detect overflow cleanly without exceeding TotalSize.
 		limited := io.LimitReader(r, remaining+1)
-		written, copyErr = io.Copy(f, limited)
+		bp := fileCopyBufPool.Get().(*[]byte)
+		defer fileCopyBufPool.Put(bp)
+		written, copyErr = io.CopyBuffer(f, limited, *bp)
 		if written > remaining {
 			// Truncate back to previous offset so session stays clean and resumable.
 			_ = f.Truncate(startOffset)
@@ -636,14 +1074,12 @@ func (m *UploadSessionManager) AppendChunk(ctx context.Context, ownerID, session
 	}
 
 	cur.Offset = startOffset + written
-	if err := m.saveMetaLocked(cur); err != nil {
-		return nil, fmt.Errorf("update upload session metadata: %w", err)
-	}
 	return cloneSession(cur), nil
 }
 
 // Complete verifies all expected bytes have arrived, encrypts and commits the staged file
-// through FileService.Upload, and cleans up staging artifacts.
+// through FileService.Upload (or commits the pre-streamed single-pass blob in O(1) time),
+// and cleans up staging artifacts.
 func (m *UploadSessionManager) Complete(ctx context.Context, ownerID, sessionID, passphrase string) (*domain.File, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -667,6 +1103,10 @@ func (m *UploadSessionManager) Complete(ctx context.Context, ownerID, sessionID,
 	}
 	snap := cloneSession(sess)
 	partName := m.partName(sessionID)
+	ls := m.liveStreams[sessionID]
+	if ls != nil {
+		delete(m.liveStreams, sessionID)
+	}
 	m.inFlight[sessionID] = true
 	m.mu.Unlock()
 
@@ -675,6 +1115,61 @@ func (m *UploadSessionManager) Complete(ctx context.Context, ownerID, sessionID,
 		delete(m.inFlight, sessionID)
 		m.mu.Unlock()
 	}()
+
+	if ls != nil {
+		defer ls.abort()
+		if ls.written != snap.TotalSize {
+			return nil, domain.NewValidationError("upload", fmt.Sprintf("staged upload size mismatch: expected %d bytes, found %d", snap.TotalSize, ls.written))
+		}
+		if ls.encW != nil {
+			if err := ls.encW.Close(); err != nil {
+				return nil, fmt.Errorf("finalize encrypted upload stream: %w", err)
+			}
+			ls.encW = nil
+		}
+		if err := ls.tw.Commit(); err != nil {
+			return nil, fmt.Errorf("commit live upload blob: %w", err)
+		}
+
+		contentType := strings.TrimSpace(snap.ContentType)
+		if contentType == "" {
+			contentType = "application/octet-stream"
+		}
+		var replicas []string
+		if m.fileSvc.localNodeID != "" {
+			replicas = []string{m.fileSvc.localNodeID}
+		}
+		now := m.fileSvc.now().UTC()
+		file := &domain.File{
+			ID:             ls.fileID,
+			OwnerID:        snap.OwnerID,
+			Name:           snap.FileName,
+			FolderPath:     snap.FolderPath,
+			ContentType:    contentType,
+			Size:           ls.written,
+			SHA256:         hex.EncodeToString(ls.h256.Sum(nil)),
+			SHA384:         hex.EncodeToString(ls.h384.Sum(nil)),
+			Description:    snap.Description,
+			StorageKey:     ls.storageKey,
+			EncryptionMode: ls.mode,
+			WrappedDEK:     ls.wrappedDEK,
+			OriginNodeID:   m.fileSvc.localNodeID,
+			Replicas:       replicas,
+			SyncPolicy:     domain.SyncPolicyLocal,
+			Version:        1,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}
+		uploaded, finErr := m.fileSvc.finalizeNewFile(ctx, file, nil)
+		if finErr != nil {
+			return nil, finErr
+		}
+		m.mu.Lock()
+		delete(m.sessions, sessionID)
+		m.removeFiles(sessionID)
+		m.mu.Unlock()
+		return uploaded, nil
+	}
 
 	f, fi, err := m.openExistingStagingFile(partName, os.O_RDONLY)
 	if err != nil {
@@ -692,6 +1187,7 @@ func (m *UploadSessionManager) Complete(ctx context.Context, ownerID, sessionID,
 		Description:    snap.Description,
 		EncryptionMode: snap.EncryptionMode,
 		Passphrase:     passphrase,
+		ExpectedSize:   snap.TotalSize,
 		Content:        f,
 	})
 	_ = f.Close()
@@ -721,8 +1217,7 @@ func (m *UploadSessionManager) Abort(ctx context.Context, ownerID, sessionID str
 	if m.inFlight[sessionID] {
 		return fmt.Errorf("%w: upload session has an operation in progress", domain.ErrConflict)
 	}
-	delete(m.sessions, sessionID)
-	m.removeFiles(sessionID)
+	m.cleanupSessionLocked(sessionID)
 	return nil
 }
 
@@ -744,8 +1239,7 @@ func (m *UploadSessionManager) sweepExpiredLocked(now time.Time) int {
 			continue
 		}
 		if !now.Before(sess.ExpiresAt) {
-			delete(m.sessions, id)
-			m.removeFiles(id)
+			m.cleanupSessionLocked(id)
 			swept++
 		}
 	}
@@ -761,8 +1255,7 @@ func (m *UploadSessionManager) getAuthorizedLocked(ownerID, sessionID string) (*
 		return nil, domain.ErrForbidden
 	}
 	if !m.now().UTC().Before(sess.ExpiresAt) {
-		delete(m.sessions, sessionID)
-		m.removeFiles(sessionID)
+		m.cleanupSessionLocked(sessionID)
 		return nil, domain.ErrNotFound
 	}
 	return sess, nil
